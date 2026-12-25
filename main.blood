@@ -32883,3 +32883,144 @@ test "E125 lua variadic tuple return values" {
     let empty = lv_unpack(Vec.new<LuaVal>())
     assert empty.len() == 0u64
 }
+
+// ----- E126/M04j: StarLexicalCast model -----
+// Source: StarLexicalCast.hpp:16-65 (tryLexicalCast:
+// fast_float from_chars, ok iff res.ptr==last and
+// ec is 0 or result_out_of_range; maybeLexicalCast
+// wraps it; lexicalCast throws via
+// throwLexicalCastError), StarLexicalCast.cpp:5-34
+// (error text: invalid_argument gets the suffix,
+// other errors do not; bool try/lexical specialis-
+// ations use literal strncmp against "true" and
+// "false" with n = input length -- so a prefix
+// of "true" reads true, a prefix of "false" reads
+// false, and the empty string reads true (n==0).
+// Model reuses the E47 sj_scan_star_number grammar
+// plus sj_parse_i64_manual; std.num.parse_f64 does
+// the double conversion. Out-of-range clamping of
+// fast_float is not modelled (overflow parse
+// fails). lexicalCast throwing forms return
+// Option, None standing for the throw.
+priv fn lx_strncmp_eq(s: str, word: str) -> bool {
+    // strncmp(s, word, len(s)) == 0, with the word
+    // NUL-terminated past its end and an embedded
+    // NUL in s ending the comparison equal
+    let b = std.bytes.of_str(s.clone())
+    let wb = std.bytes.of_str(word.clone())
+    let i = 0u64
+    while i < b.len() {
+        let wch: u8 = if i < wb.len() { wb[i] } else { 0u8 }
+        if b[i] == 0u8 { return wch == 0u8 }
+        if b[i] != wch { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn lx_try_bool(s: str) -> Option<bool> {
+    // tryLexicalCast<bool> (cpp:13-23): true-match ->
+    // true; false-match -> false; neither -> fail
+    if lx_strncmp_eq(s.clone(), "true".clone()) { return .Some(true) }
+    if lx_strncmp_eq(s.clone(), "false".clone()) == false { return .None }
+    .Some(false)
+}
+priv fn lx_lexical_bool(s: str) -> Option<bool> {
+    // lexicalCast<bool> (cpp:25-34): None = throw
+    lx_try_bool(s.clone())
+}
+priv fn lx_error_message(s: str, invalid_argument: bool) -> str {
+    // throwLexicalCastError text (cpp:5-11)
+    let t = "Lexical cast failed on '".clone()
+    t.push(s.clone())
+    if invalid_argument { t.push("' (invalid argument)".clone()); return t }
+    t.push("'".clone())
+    t
+}
+priv fn lx_try_f64(s: str) -> Option<f64> {
+    // fast_float from_chars whole-string rule
+    let b = std.bytes.of_str(s.clone())
+    let sc = sj_scan_star_number(b, 0u64)
+    if sc is .None { return .None }
+    let p = sc ?? (0u64, false)
+    if p.0 != b.len() { return .None }
+    let f: std.Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+    f
+}
+priv fn lx_try_f64_ok(s: str) -> bool {
+    // tryLexicalCast+f64 as the plain bool form
+    let r = lx_try_f64(s.clone())
+    if r is .Some(v) { true } else { false }
+}
+priv fn lx_try_i64(s: str) -> Option<i64> {
+    let b = std.bytes.of_str(s.clone())
+    let sc = sj_scan_star_number(b, 0u64)
+    if sc is .None { return .None }
+    let p = sc ?? (0u64, false)
+    if p.0 != b.len() || p.1 { return .None }
+    sj_parse_i64_manual(s.clone())
+}
+priv fn lx_parse_u64_manual(tok: str) -> Option<u64> {
+    let b = std.bytes.of_str(tok.clone())
+    if b.len() == 0u64 { return .None }
+    let acc = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+priv fn lx_try_u64(s: str) -> Option<u64> {
+    // from_chars<unsigned> rejects a sign
+    let b = std.bytes.of_str(s.clone())
+    let sc = sj_scan_star_number(b, 0u64)
+    if sc is .None { return .None }
+    let p = sc ?? (0u64, false)
+    if p.0 != b.len() || p.1 { return .None }
+    lx_parse_u64_manual(s.clone())
+}
+priv fn lx_maybe_f64(s: str) -> Option<f64> { lx_try_f64(s.clone()) }
+priv fn lx_maybe_i64(s: str) -> Option<i64> { lx_try_i64(s.clone()) }
+priv fn lx_maybe_u64(s: str) -> Option<u64> { lx_try_u64(s.clone()) }
+priv fn lx_lexical_f64(s: str) -> Option<f64> {
+    // lexicalCast<f64>: None = BadLexicalCast throw
+    lx_try_f64(s.clone())
+}
+test "E126 lexical cast model" {
+    assert lx_try_bool("true".clone()) == .Some(true)
+    assert lx_try_bool("false".clone()) == .Some(false)
+    assert lx_try_bool("tru".clone()) == .Some(true)
+    assert lx_try_bool("fals".clone()) == .Some(false)
+    assert lx_try_bool("".clone()) == .Some(true)
+    assert lx_try_bool("t".clone()) == .Some(true)
+    assert lx_try_bool("truex".clone()) is .None
+    assert lx_try_bool("yes".clone()) is .None
+    assert lx_lexical_bool("true".clone()) == .Some(true)
+    assert lx_lexical_bool("yes".clone()) is .None
+    assert lx_error_message("abc".clone(), true) == "Lexical cast failed on 'abc' (invalid argument)".clone()
+    assert lx_error_message("abc".clone(), false) == "Lexical cast failed on 'abc'".clone()
+    assert lx_try_f64("2.5".clone()) == .Some(2.5)
+    assert lx_try_f64("-3".clone()) == .Some(-3.0)
+    assert lx_try_f64("1e2".clone()) == .Some(100.0)
+    assert lx_try_f64("2.5x".clone()) is .None
+    assert lx_try_f64(".5".clone()) is .None
+    assert lx_try_f64("".clone()) is .None
+    assert lx_try_f64("inf".clone()) is .None
+    assert lx_try_f64_ok("2.5".clone()) && lx_try_f64_ok("x".clone()) == false
+    assert lx_try_i64("42".clone()) == .Some(42i64)
+    assert lx_try_i64("-7".clone()) == .Some(-7i64)
+    assert lx_try_i64("4.0".clone()) is .None
+    assert lx_try_i64("".clone()) is .None
+    assert lx_try_i64(" 42".clone()) is .None
+    assert lx_parse_u64_manual("42".clone()) == .Some(42u64)
+    assert lx_parse_u64_manual("-1".clone()) is .None
+    assert lx_try_u64("42".clone()) == .Some(42u64)
+    assert lx_try_u64("-1".clone()) is .None
+    assert lx_maybe_f64("2.5".clone()) == .Some(2.5)
+    assert lx_maybe_i64("-3".clone()) == .Some(-3i64)
+    assert lx_maybe_u64("7".clone()) == .Some(7u64)
+    assert lx_lexical_f64("2.5".clone()) == .Some(2.5)
+    assert lx_lexical_f64("x".clone()) is .None
+}
