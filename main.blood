@@ -31176,3 +31176,73 @@ test "E111 status controller script lifecycle model" {
     let cb0 = stc_make_unique_effect_callbacks(false)
     assert cb0.len() == 3u64
 }
+
+// ----- E112/M19f: LuaEngine limit/config model -----
+// Source: StarLua.hpp:472-527 (LuaEngine create/setInstructionLimit/
+// setProfilingEnabled/setInstructionMeasureInterval/setRecursionLimit/
+// compile), :235-250 (LuaThread::Status), :451-466 (LuaProfileEntry).
+// No live lua_State exists in Blood; execution outcomes are injected.
+// This port covers the deterministic C++ policy layer: limit checks
+// (0 disables), measure-interval granularity, recursion depth guard,
+// and thread status codes as data.
+priv struct LuaEngineCfg { safe: bool, instr_limit: u64, measure_interval: u64, recursion_limit: u64, profiling: bool, auto_gc: bool }
+priv fn le_new(safe: bool) -> LuaEngineCfg { LuaEngineCfg { safe: safe, instr_limit: 0u64, measure_interval: 1000u64, recursion_limit: 0u64, profiling: false, auto_gc: true } }
+priv fn le_set_instruction_limit(c: LuaEngineCfg, limit: u64) -> LuaEngineCfg { LuaEngineCfg { safe: c.safe, instr_limit: limit, measure_interval: c.measure_interval, recursion_limit: c.recursion_limit, profiling: c.profiling, auto_gc: c.auto_gc } }
+priv fn le_set_recursion_limit(c: LuaEngineCfg, limit: u64) -> LuaEngineCfg { LuaEngineCfg { safe: c.safe, instr_limit: c.instr_limit, measure_interval: c.measure_interval, recursion_limit: limit, profiling: c.profiling, auto_gc: c.auto_gc } }
+priv fn le_set_measure_interval(c: LuaEngineCfg, interval: u64) -> LuaEngineCfg { LuaEngineCfg { safe: c.safe, instr_limit: c.instr_limit, measure_interval: interval, recursion_limit: c.recursion_limit, profiling: c.profiling, auto_gc: c.auto_gc } }
+priv fn le_set_profiling(c: LuaEngineCfg, on: bool) -> LuaEngineCfg { LuaEngineCfg { safe: c.safe, instr_limit: c.instr_limit, measure_interval: c.measure_interval, recursion_limit: c.recursion_limit, profiling: on, auto_gc: c.auto_gc } }
+priv fn le_set_auto_gc(c: LuaEngineCfg, on: bool) -> LuaEngineCfg { LuaEngineCfg { safe: c.safe, instr_limit: c.instr_limit, measure_interval: c.measure_interval, recursion_limit: c.recursion_limit, profiling: c.profiling, auto_gc: on } }
+priv fn le_invoke_guard(c: LuaEngineCfg, depth: u64, instructions: u64) -> i64 {
+    // 0 = proceed. 1 = instruction limit reached (LuaInstructionLimitReached
+    // hpp:28). 2 = recursion limit reached (LuaRecursionLimitReached
+    // hpp:32). 0 limit disables respective check (hpp:492,514).
+    if c.recursion_limit > 0u64 && depth > c.recursion_limit { return 2i64 }
+    if c.instr_limit > 0u64 && instructions > c.instr_limit { return 1i64 }
+    0i64
+}
+priv fn le_profile_tick(c: LuaEngineCfg, instructions: u64) -> bool {
+    // profile sampling every measureInterval instructions (hpp:496-510);
+    // interval 0 guards against div-by-zero (original default 1000)
+    if c.profiling == false { return false }
+    if c.measure_interval == 0u64 { return false }
+    instructions % c.measure_interval == 0u64
+}
+priv fn le_thread_status(code: i64) -> i64 {
+    // LuaThread::Status hpp:238-242: 0=Dead 1=Active 2=Error (codes
+    // assigned here; original enum order Dead,Active,Error)
+    if code < 0i64 || code > 2i64 { return 0i64 }
+    code
+}
+priv fn le_compile_name(name: str) -> str {
+    // compile hpp:525-527: empty name defaults to chunk naming by
+    // caller; empty stays empty here (no bytecode in Blood)
+    name.clone()
+}
+test "E112 lua engine limit config model" {
+    let c0 = le_new(true)
+    assert c0.safe && c0.instr_limit == 0u64 && c0.measure_interval == 1000u64 && c0.recursion_limit == 0u64 && c0.profiling == false && c0.auto_gc
+    let c1 = le_set_instruction_limit(c0.clone(), 5000u64)
+    assert c1.instr_limit == 5000u64 && c1.measure_interval == 1000u64
+    let c2 = le_set_recursion_limit(c1.clone(), 32u64)
+    assert c2.recursion_limit == 32u64 && c2.instr_limit == 5000u64
+    let c3 = le_set_measure_interval(c2.clone(), 250u64)
+    assert c3.measure_interval == 250u64
+    let c4 = le_set_profiling(c3.clone(), true)
+    assert c4.profiling
+    let c5 = le_set_auto_gc(c4.clone(), false)
+    assert c5.auto_gc == false
+    // unlimited: nothing trips
+    assert le_invoke_guard(c0.clone(), 9999u64, 999999u64) == 0i64
+    // instruction limit trips only above limit (strict >)
+    assert le_invoke_guard(c1.clone(), 0u64, 5000u64) == 0i64
+    assert le_invoke_guard(c1.clone(), 0u64, 5001u64) == 1i64
+    // recursion checked before instructions
+    assert le_invoke_guard(c2.clone(), 33u64, 999999u64) == 2i64
+    assert le_invoke_guard(c2.clone(), 32u64, 10u64) == 0i64
+    // profile tick: every 250 instructions when enabled
+    assert le_profile_tick(c4.clone(), 500u64)
+    assert le_profile_tick(c4.clone(), 501u64) == false
+    assert le_profile_tick(c3.clone(), 500u64) == false
+    assert le_thread_status(0i64) == 0i64 && le_thread_status(1i64) == 1i64 && le_thread_status(2i64) == 2i64 && le_thread_status(9i64) == 0i64
+    assert le_compile_name("chunk".clone()) == "chunk".clone()
+}

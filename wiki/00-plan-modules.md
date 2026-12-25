@@ -262,3 +262,4 @@
 - E109 M04i: Maybe move/take/converting tail (wiki/m04i-maybe-move-take-convert.md) - move ctor resets src, take, converting ctor i64<->f64 (StarMaybe.hpp:133-151,305-338); operator</hash already E90.
 - E110 M21d: GuiReader registry + pane handlers (wiki/m21d-guireader-registry.md) - 25 widget types (WidgetParser defaults + GuiReader), construct dispatch validation, title/panefeature/background config (StarGuiReader.cpp:7-86).
 - E111 M18d: StatusController script lifecycle model (wiki/m18d-statuscontroller-script-lifecycle.md) - callback sets + tick/message ordering + onExpire (StarStatusController.cpp:413-441,524-530,616-621,780,792-834); Lua body = injected outcomes.
+- E112 M19f: LuaEngine limit/config model (wiki/m19f-lua-engine-limits.md) - instruction/recursion/profiling policy layer (StarLua.hpp:472-527); Lua execution itself stays injected-outcome.
