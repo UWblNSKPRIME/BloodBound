@@ -2603,6 +2603,328 @@ test "M15 direction and timers" {
     assert !sw5.1 && sw5.0.window[2u64] == 5.0f32
 }
 
+
+// M16: StatSet subset (StarStatSet.cpp:214-342,214-306 update two-phase;
+// StarStatusTypes.hpp:14-52 modifier kinds). Original throws on duplicate/
+// missing names and negative consume; Blood returns unchanged/0/false
+// (documented). Modifier groups are flattened (ids deferred to M18/M22).
+priv struct StatMod { kind: i64, name: str, val: f64 }
+priv struct SsBase { name: str, val: f64 }
+priv struct SsEff { name: str, base: f64, base_mod: f64, eff: f64 }
+priv struct SsRes { name: str, max_lit: Option<f64>, max_stat: Option<str>, delta_lit: Option<f64>, delta_stat: Option<str>, locked: bool, value: f64, max_value: Option<f64> }
+priv struct StatSet { base: Vec<SsBase>, mods: Vec<StatMod>, resources: Vec<SsRes> }
+priv fn statmod_base_mult(name: str, v: f64) -> StatMod { StatMod { kind: 0i64, name: name.clone(), val: v } }
+priv fn statmod_value(name: str, v: f64) -> StatMod { StatMod { kind: 1i64, name: name.clone(), val: v } }
+priv fn statmod_eff_mult(name: str, v: f64) -> StatMod { StatMod { kind: 2i64, name: name.clone(), val: v } }
+priv fn ss_new() -> StatSet { StatSet { base: Vec.new<SsBase>(), mods: Vec.new<StatMod>(), resources: Vec.new<SsRes>() } }
+priv fn ss_find_base(s: StatSet, name: str) -> i64 {
+    let i = 0u64
+    while i < s.base.len() { if s.base[i].name == name { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn ss_find_res(s: StatSet, name: str) -> i64 {
+    let i = 0u64
+    while i < s.resources.len() { if s.resources[i].name == name { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn ss_compute_effective(s: StatSet) -> Vec<SsEff> {
+    let effs = Vec.new<SsEff>()
+    let i = 0u64
+    while i < s.base.len() { effs.push(SsEff { name: s.base[i].name.clone(), base: s.base[i].val, base_mod: s.base[i].val, eff: s.base[i].val }); i = i + 1u64 }
+    let j = 0u64
+    while j < s.mods.len() {
+        let md = s.mods[j]
+        if md.kind != 2i64 {
+            let k = 0u64
+            let found: i64 = -1i64
+            while k < effs.len() { if effs[k].name == md.name && found == -1i64 { found = k.to_i64() }; k = k + 1u64 }
+            let idx = if found == -1i64 { effs.push(SsEff { name: md.name.clone(), base: 0.0, base_mod: 0.0, eff: 0.0 }); (effs.len() - 1u64).to_i64() } else { found }
+            let e = effs[idx.to_u64()]
+            let nb = if md.kind == 0i64 { e.base_mod + (md.val - 1.0) * e.base } else { e.base_mod + md.val }
+            effs[idx.to_u64()] = SsEff { name: e.name.clone(), base: e.base, base_mod: nb, eff: e.eff }
+        }
+        j = j + 1u64
+    }
+    let t = 0u64
+    while t < effs.len() { let e = effs[t]; effs[t] = SsEff { name: e.name.clone(), base: e.base, base_mod: e.base_mod, eff: e.base_mod }; t = t + 1u64 }
+    let u = 0u64
+    while u < s.mods.len() {
+        let md = s.mods[u]
+        if md.kind == 2i64 {
+            let k = 0u64
+            while k < effs.len() {
+                let e = effs[k]
+                if e.name == md.name { effs[k] = SsEff { name: e.name.clone(), base: e.base, base_mod: e.base_mod, eff: e.eff * md.val } }
+                k = k + 1u64
+            }
+            let exists = ss_eff_exists(effs.clone(), md.name.clone())
+            if !exists { effs.push(SsEff { name: md.name.clone(), base: 0.0, base_mod: 0.0, eff: 0.0 }) }
+        }
+        u = u + 1u64
+    }
+    effs
+}
+priv fn ss_eff_exists(effs: Vec<SsEff>, name: str) -> bool {
+    let i = 0u64
+    while i < effs.len() { if effs[i].name == name { return true }; i = i + 1u64 }
+    false
+}
+priv fn ss_effective_value(s: StatSet, name: str) -> f64 {
+    let effs = ss_compute_effective(s.clone())
+    let i = 0u64
+    while i < effs.len() { if effs[i].name == name { return effs[i].eff }; i = i + 1u64 }
+    0.0
+}
+priv fn ss_clamp_res_value(v: f64, mv: Option<f64>) -> f64 {
+    if mv is .Some(m) { clamp_f64(v, 0.0, m) } else { fmax(v, 0.0) }
+}
+priv fn ss_resolve(s: StatSet, lit: Option<f64>, stat: Option<str>) -> Option<f64> {
+    if stat is .Some(nm) { return .Some(ss_effective_value(s.clone(), nm.clone())) }
+    lit
+}
+priv fn ss_update(s: StatSet, dt: f64) -> StatSet {
+    let res = s.resources.clone()
+    let i = 0u64
+    while i < res.len() {
+        let r = res[i]
+        let new_max = ss_resolve(s.clone(), r.max_lit, r.max_stat.clone())
+        let val0 = r.value
+        let val1 = val0
+        if r.max_value is .Some(oldm) {
+            if new_max is .Some(newm) {
+                if oldm > 0.0 && newm != oldm {
+                    val1 = if val0 >= oldm { newm } else { val0 * newm / oldm }
+                }
+            }
+        }
+        let clamped = ss_clamp_res_value(val1, new_max)
+        let mut_val = clamped
+        if dt != 0.0 {
+            let d0 = ss_resolve(s.clone(), r.delta_lit, r.delta_stat.clone())
+            let dv = maybe_value_or_f64(d0, 0.0)
+            mut_val = ss_clamp_res_value(clamped + dv * dt, new_max)
+        }
+        res[i] = SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: r.locked, value: mut_val, max_value: new_max }
+        i = i + 1u64
+    }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: res }
+}
+priv fn ss_add_stat(s: StatSet, name: str, val: f64) -> StatSet {
+    if ss_find_base(s.clone(), name.clone()) != -1i64 { return s.clone() }
+    let b = s.base.clone()
+    b.push(SsBase { name: name.clone(), val: val })
+    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() }, 0.0)
+}
+priv fn ss_remove_stat(s: StatSet, name: str) -> StatSet {
+    let idx = ss_find_base(s.clone(), name.clone())
+    if idx == -1i64 { return s.clone() }
+    let b = Vec.new<SsBase>()
+    let i = 0u64
+    while i < s.base.len() { if i != idx.to_u64() { b.push(SsBase { name: s.base[i].name.clone(), val: s.base[i].val }) }; i = i + 1u64 }
+    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() }, 0.0)
+}
+priv fn ss_set_base(s: StatSet, name: str, val: f64) -> StatSet {
+    let idx = ss_find_base(s.clone(), name.clone())
+    if idx == -1i64 { return s.clone() }
+    let b = s.base.clone()
+    b[idx.to_u64()] = SsBase { name: name.clone(), val: val }
+    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() }, 0.0)
+}
+priv fn ss_stat_base(s: StatSet, name: str) -> Option<f64> {
+    let idx = ss_find_base(s.clone(), name.clone())
+    if idx == -1i64 { .None } else { .Some(s.base[idx.to_u64()].val) }
+}
+priv fn ss_is_base(s: StatSet, name: str) -> bool { ss_find_base(s.clone(), name.clone()) != -1i64 }
+priv fn ss_base_names(s: StatSet) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < s.base.len() { out.push(s.base[i].name.clone()); i = i + 1u64 }
+    out
+}
+priv fn ss_add_modifier(s: StatSet, md: StatMod) -> StatSet {
+    let ms = s.mods.clone()
+    ms.push(StatMod { kind: md.kind, name: md.name.clone(), val: md.val })
+    ss_update(StatSet { base: s.base.clone(), mods: ms, resources: s.resources.clone() }, 0.0)
+}
+priv fn ss_add_modifiers(s: StatSet, mods: Vec<StatMod>) -> StatSet {
+    let ms = s.mods.clone()
+    let i = 0u64
+    while i < mods.len() { let md = mods[i]; ms.push(StatMod { kind: md.kind, name: md.name.clone(), val: md.val }); i = i + 1u64 }
+    ss_update(StatSet { base: s.base.clone(), mods: ms, resources: s.resources.clone() }, 0.0)
+}
+priv fn ss_clear_modifiers(s: StatSet) -> StatSet {
+    ss_update(StatSet { base: s.base.clone(), mods: Vec.new<StatMod>(), resources: s.resources.clone() }, 0.0)
+}
+priv fn ss_effective_names(s: StatSet) -> Vec<str> {
+    let effs = ss_compute_effective(s.clone())
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < effs.len() { out.push(effs[i].name.clone()); i = i + 1u64 }
+    out
+}
+priv fn ss_is_effective(s: StatSet, name: str) -> bool { ss_eff_exists(ss_compute_effective(s.clone()), name.clone()) }
+priv fn ss_add_resource(s: StatSet, name: str, max_lit: Option<f64>, max_stat: Option<str>, delta_lit: Option<f64>, delta_stat: Option<str>) -> StatSet {
+    if ss_find_res(s.clone(), name.clone()) != -1i64 { return s.clone() }
+    let rs = s.resources.clone()
+    rs.push(SsRes { name: name.clone(), max_lit: max_lit, max_stat: max_stat.clone(), delta_lit: delta_lit, delta_stat: delta_stat.clone(), locked: false, value: 0.0, max_value: .None })
+    ss_update(StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }, 0.0)
+}
+priv fn ss_remove_resource(s: StatSet, name: str) -> StatSet {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return s.clone() }
+    let rs = Vec.new<SsRes>()
+    let i = 0u64
+    while i < s.resources.len() { if i != idx.to_u64() { let r = s.resources[i]; rs.push(SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: r.locked, value: r.value, max_value: r.max_value }) }; i = i + 1u64 }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }
+}
+priv fn ss_is_resource(s: StatSet, name: str) -> bool { ss_find_res(s.clone(), name.clone()) != -1i64 }
+priv fn ss_resource_names(s: StatSet) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < s.resources.len() { out.push(s.resources[i].name.clone()); i = i + 1u64 }
+    out
+}
+priv fn ss_resource_value(s: StatSet, name: str) -> f64 {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { 0.0 } else { s.resources[idx.to_u64()].value }
+}
+priv fn ss_with_res_value(s: StatSet, idx: u64, v: f64) -> StatSet {
+    let rs = s.resources.clone()
+    let r = rs[idx]
+    let nv = ss_clamp_res_value(v, r.max_value)
+    rs[idx] = SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: r.locked, value: nv, max_value: r.max_value }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }
+}
+priv fn ss_set_resource_value(s: StatSet, name: str, v: f64) -> (StatSet, f64) {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return (s.clone(), 0.0) }
+    let s2 = ss_with_res_value(s.clone(), idx.to_u64(), v)
+    (s2, ss_resource_value(s2.clone(), name.clone()))
+}
+priv fn ss_modify_resource(s: StatSet, name: str, amt: f64) -> (StatSet, f64) {
+    let cur = ss_resource_value(s.clone(), name.clone())
+    ss_set_resource_value(s.clone(), name.clone(), cur + amt)
+}
+priv fn ss_give_resource(s: StatSet, name: str, amt: f64) -> (StatSet, f64) {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return (s.clone(), 0.0) }
+    let prev = s.resources[idx.to_u64()].value
+    let s2 = ss_with_res_value(s.clone(), idx.to_u64(), prev + amt)
+    (s2.clone(), ss_resource_value(s2.clone(), name.clone()) - prev)
+}
+priv fn ss_consume(s: StatSet, name: str, amt: f64, allow_over: bool) -> (StatSet, bool) {
+    if amt < 0.0 { return (s.clone(), false) }
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return (s.clone(), false) }
+    let r = s.resources[idx.to_u64()]
+    if r.locked { return (s.clone(), false) }
+    if r.value >= amt { return (ss_with_res_value(s, idx.to_u64(), r.value - amt), true) }
+    if r.value > 0.0 && allow_over { return (ss_with_res_value(s, idx.to_u64(), 0.0), true) }
+    (s.clone(), false)
+}
+priv fn ss_resource_locked(s: StatSet, name: str) -> bool {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { false } else { s.resources[idx.to_u64()].locked }
+}
+priv fn ss_set_resource_locked(s: StatSet, name: str, locked: bool) -> StatSet {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return s.clone() }
+    let rs = s.resources.clone()
+    let r = rs[idx.to_u64()]
+    rs[idx.to_u64()] = SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: locked, value: r.value, max_value: r.max_value }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }
+}
+priv fn ss_resource_max_value(s: StatSet, name: str) -> Option<f64> {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { .None } else { s.resources[idx.to_u64()].max_value }
+}
+priv fn ss_resource_percentage(s: StatSet, name: str) -> Option<f64> {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return .None }
+    let r = s.resources[idx.to_u64()]
+    if r.max_value is .Some(m) { .Some(r.value / m) } else { .None }
+}
+priv fn ss_set_resource_percentage(s: StatSet, name: str, pct: f64) -> (StatSet, f64) {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return (s.clone(), 0.0) }
+    let r = s.resources[idx.to_u64()]
+    if r.max_value is .Some(m) { return ss_set_resource_value(s.clone(), name.clone(), pct * m) }
+    (s.clone(), 0.0)
+}
+priv fn ss_modify_resource_percentage(s: StatSet, name: str, pct: f64) -> (StatSet, f64) {
+    let idx = ss_find_res(s.clone(), name.clone())
+    if idx == -1i64 { return (s.clone(), 0.0) }
+    let r = s.resources[idx.to_u64()]
+    if r.max_value is .Some(m) { return ss_set_resource_value(s.clone(), name.clone(), r.value + pct * m) }
+    (s.clone(), 0.0)
+}
+test "M16 stat set" {
+    let s0 = ss_new()
+    let s1 = ss_add_stat(s0.clone(), "power", 200.0)
+    assert ss_stat_base(s1.clone(), "power") == .Some(200.0) && ss_is_base(s1.clone(), "power")
+    let s2 = ss_add_modifier(s1.clone(), statmod_base_mult("power", 1.1))
+    let s3 = ss_add_modifier(s2.clone(), statmod_value("power", 50.0))
+    let s4 = ss_add_modifier(s3.clone(), statmod_eff_mult("power", 1.1))
+    let s5 = ss_add_modifier(s4.clone(), statmod_eff_mult("power", 1.2))
+    assert (ss_effective_value(s5.clone(), "power") - 356.4).abs() < 0.000001
+    let b1 = ss_add_modifier(ss_add_stat(ss_new(), "hp", 200.0), statmod_base_mult("hp", 1.5))
+    let b2 = ss_add_modifier(b1.clone(), statmod_base_mult("hp", 1.5))
+    assert ss_effective_value(b2.clone(), "hp") == 400.0
+    let c1 = ss_add_modifier(ss_add_stat(ss_new(), "hp", 200.0), statmod_base_mult("hp", 0.0))
+    let c2 = ss_add_modifier(c1.clone(), statmod_base_mult("hp", 2.0))
+    assert ss_effective_value(c2.clone(), "hp") == 200.0
+    let c3 = ss_add_modifier(c2.clone(), statmod_eff_mult("hp", 0.0))
+    assert ss_effective_value(c3.clone(), "hp") == 0.0
+    assert ss_effective_value(c3.clone(), "missing") == 0.0 && !ss_is_effective(c3.clone(), "missing")
+    let c4 = ss_remove_stat(c3.clone(), "hp")
+    assert !ss_is_base(c4.clone(), "hp")
+    let c5 = ss_set_base(ss_add_stat(ss_new(), "x", 1.0), "x", 3.0)
+    assert ss_stat_base(c5.clone(), "x") == .Some(3.0)
+    let r1 = ss_add_resource(ss_add_stat(ss_new(), "healthMax", 100.0), "health", .None, .Some("healthMax"), .None, .None)
+    let r2v = ss_set_resource_value(r1.clone(), "health", 40.0)
+    assert r2v.1 == 40.0
+    let r3 = ss_set_base(r2v.0.clone(), "healthMax", 150.0)
+    assert ss_resource_value(r3.clone(), "health") == 60.0
+    let r4v = ss_set_resource_value(r3.clone(), "health", 150.0)
+    let r5 = ss_set_base(r4v.0.clone(), "healthMax", 200.0)
+    assert ss_resource_value(r5.clone(), "health") == 200.0
+    assert ss_resource_max_value(r5.clone(), "health") == .Some(200.0)
+    assert ss_resource_percentage(r5.clone(), "health") == .Some(1.0)
+    let p1 = ss_set_resource_percentage(r5.clone(), "health", 0.25)
+    assert p1.1 == 50.0
+    let p2 = ss_modify_resource_percentage(p1.0.clone(), "health", 0.25)
+    assert p2.1 == 100.0
+    let g1 = ss_give_resource(p2.0.clone(), "health", 150.0)
+    assert g1.1 == 100.0 && ss_resource_value(g1.0.clone(), "health") == 200.0
+    let cc1 = ss_consume(g1.0.clone(), "health", 250.0, false)
+    assert !cc1.1 && ss_resource_value(cc1.0.clone(), "health") == 200.0
+    let cc2 = ss_consume(g1.0.clone(), "health", 250.0, true)
+    assert cc2.1 && ss_resource_value(cc2.0.clone(), "health") == 0.0
+    let cc3 = ss_consume(g1.0.clone(), "health", -1.0, false)
+    assert !cc3.1
+    let lk = ss_set_resource_locked(g1.0.clone(), "health", true)
+    assert ss_resource_locked(lk.clone(), "health")
+    let cc4 = ss_consume(lk.clone(), "health", 10.0, true)
+    assert !cc4.1
+    let d1 = ss_add_resource(ss_new(), "energy", .None, .None, .Some(10.0), .None)
+    let d2 = ss_update(d1.clone(), 0.5)
+    assert ss_resource_value(d2.clone(), "energy") == 5.0
+    let d3 = ss_update(d2.clone(), 0.0)
+    assert ss_resource_value(d3.clone(), "energy") == 5.0
+    let m1 = ss_modify_resource(d3.clone(), "energy", -3.0)
+    assert m1.1 == 2.0
+    let m2 = ss_modify_resource(d3.clone(), "energy", -99.0)
+    assert m2.1 == 0.0
+    assert ss_base_names(r5.clone()).len() == 1u64 && ss_resource_names(r5.clone()).len() == 1u64
+    assert ss_effective_names(c3.clone()).len() >= 1u64
+    let rm = ss_remove_resource(r5.clone(), "health")
+    assert !ss_is_resource(rm.clone(), "health") && ss_resource_value(rm.clone(), "health") == 0.0
+    let cl = ss_clear_modifiers(s5.clone())
+    assert ss_effective_value(cl.clone(), "power") == 200.0
+    let grp = ss_add_modifiers(ss_add_stat(ss_new(), "hp", 100.0), Vec.new<StatMod>())
+    assert ss_effective_value(grp.clone(), "hp") == 100.0
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
 }
