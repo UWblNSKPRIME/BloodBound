@@ -12728,3 +12728,210 @@ test "M15d parallel early exit" {
     let b = rs_randuint(fresh.clone(), 1000000u64).0
     assert a == b
 }
+
+// ----- M22f: compressed packet framing (zlib) + in-memory packet socket -----
+// Original: game/StarNetPacketSocket.cpp:149-269 (TCP) - PacketType u8 + VlqI(len);
+// len<0 => payload is compressData() zlib stream (core/StarCompression.cpp:11-52,
+// zlib-ng deflateInit, level MediumCompression=5 default, StarCompression.hpp:13-18;
+// empty input -> empty output :14-15). Automatic compresses only if size>64 (:184);
+// compressed emitted only if smaller (:191) or unconditionally when Enabled (:183).
+// Limits: PacketSizeLimit=64MiB (:208), PacketBatchLimit=131072 (:210).
+// Packet compression in original is zlib, NOT zstd. The zstd CompressionStream
+// (core/StarZSTDCompression.cpp) is a separate whole-stream path for
+// P2PPacketSocket when compressionStreamEnabled (:364-377) - real zstd deferred.
+priv fn pkt_size_limit() -> u64 { 67108864u64 }
+priv fn pkt_batch_limit() -> u64 { 131072u64 }
+priv fn pkt_compress(payload: Vec<u8>) -> Vec<u8> {
+    if payload.len() == 0u64 { return Vec.new<u8>() }
+    png_zlib_deflate(payload.clone())
+}
+priv fn pkt_decompress(data: Vec<u8>, limit: u64) -> Option<Vec<u8>> {
+    if data.len() == 0u64 { return .Some(Vec.new<u8>()) }
+    let r = png_inflate_zlib(data.clone())
+    if r is .Some(x) {
+        let v = r ?? Vec.new<u8>()
+        if v.len() > limit { return .None }
+        return .Some(v)
+    }
+    .None
+}
+priv struct PktFrame { ptype: u8, payload: Vec<u8>, compressed: bool }
+priv fn ds_frame_mode(ptype: u8, payload: Vec<u8>, mode: i64) -> Vec<u8> {
+    let must = mode == 1i64
+    let perhaps = mode == 2i64 && payload.len() > 64u64
+    if must || perhaps {
+        let comp = pkt_compress(payload.clone())
+        if comp.len() > 0u64 && (must || comp.len() < payload.len()) {
+            let neg = 0i64 - comp.len().to_i64()
+            let o = ds_w_u8(Vec.new<u8>(), ptype)
+            let o2 = ds_w_vlq_i(o, neg)
+            return ds_append(o2, comp.clone())
+        }
+    }
+    ds_frame(ptype, payload.clone())
+}
+priv fn ds_unframe_any(data: Vec<u8>) -> Option<PktFrame> {
+    let r0 = dsr_new(data.clone())
+    let s1 = dsr_u8(r0.clone())
+    if s1.1 is .Some(pt) {
+        let s2 = dsr_vlq_i(s1.0.clone())
+        if s2.1 is .Some(ln) {
+            let compressed = ln < 0i64
+            let n = if compressed { (0i64 - ln).to_u64() } else { ln.to_u64() }
+            if n > pkt_size_limit() { return .None }
+            if dsr_remaining(s2.0.clone()) < n { return .None }
+            let raw = Vec.new<u8>()
+            let r = s2.0.clone()
+            let i = 0u64
+            while i < n { raw.push(r.data[r.pos + i]); i = i + 1u64 }
+            if compressed {
+                let dec = pkt_decompress(raw.clone(), pkt_size_limit())
+                if dec is .Some(d) { return .Some(PktFrame { ptype: pt, payload: dec ?? Vec.new<u8>(), compressed: true }) }
+                return .None
+            }
+            return .Some(PktFrame { ptype: pt, payload: raw.clone(), compressed: false })
+        }
+    }
+    .None
+}
+priv fn ds_frame_consumed(rest: Vec<u8>) -> u64 {
+    let r0 = dsr_new(rest.clone())
+    let s1 = dsr_u8(r0.clone())
+    if s1.1 is .None { return 0u64 }
+    let s2 = dsr_vlq_i(s1.0.clone())
+    if s2.1 is .None { return 0u64 }
+    let ln = s2.1 ?? 0i64
+    let n = if ln < 0i64 { (0i64 - ln).to_u64() } else { ln.to_u64() }
+    (rest.len() - dsr_remaining(s2.0.clone())) + n
+}
+priv fn ds_parse_frames(data: Vec<u8>) -> Option<Vec<PktFrame>> {
+    let out = Vec.new<PktFrame>()
+    let pos = 0u64
+    let count = 0u64
+    while pos < data.len() {
+        let rest = Vec.new<u8>()
+        let i = pos
+        while i < data.len() { rest.push(data[i].clone()); i = i + 1u64 }
+        let consumed = ds_frame_consumed(rest.clone())
+        if consumed == 0u64 { return .Some(out.clone()) }
+        let one = ds_unframe_any(rest.clone())
+        if one is .None { return .Some(out.clone()) }
+        out.push(one ?? PktFrame { ptype: 0u8, payload: Vec.new<u8>(), compressed: false })
+        count = count + 1u64
+        if count > pkt_batch_limit() { return .None }
+        pos = pos + consumed
+    }
+    .Some(out.clone())
+}
+priv struct PktSocket { inbuf: Vec<u8>, outbuf: Vec<u8>, closed: bool }
+priv fn pktsock_new() -> PktSocket { PktSocket { inbuf: Vec.new<u8>(), outbuf: Vec.new<u8>(), closed: false } }
+priv fn PktSocket.send_frame(move s: PktSocket, ptype: u8, payload: Vec<u8>, mode: i64) -> PktSocket {
+    if s.closed { return s }
+    let fr = ds_frame_mode(ptype, payload.clone(), mode)
+    PktSocket { inbuf: s.inbuf.clone(), outbuf: ds_append(s.outbuf.clone(), fr.clone()), closed: s.closed }
+}
+priv fn PktSocket.feed(move s: PktSocket, bytes: Vec<u8>) -> PktSocket {
+    if s.closed { return s }
+    PktSocket { inbuf: ds_append(s.inbuf.clone(), bytes.clone()), outbuf: s.outbuf.clone(), closed: s.closed }
+}
+priv fn PktSocket.take_outgoing(move s: PktSocket) -> (PktSocket, Vec<u8>) {
+    let out = s.outbuf.clone()
+    (PktSocket { inbuf: s.inbuf.clone(), outbuf: Vec.new<u8>(), closed: s.closed }, out)
+}
+priv fn PktSocket.receive(move s: PktSocket) -> (PktSocket, Vec<PktFrame>) {
+    let frames = Vec.new<PktFrame>()
+    let pos = 0u64
+    let count = 0u64
+    while pos < s.inbuf.len() {
+        let rest = Vec.new<u8>()
+        let i = pos
+        while i < s.inbuf.len() { rest.push(s.inbuf[i].clone()); i = i + 1u64 }
+        let consumed = ds_frame_consumed(rest.clone())
+        if consumed == 0u64 { break }
+        let one = ds_unframe_any(rest.clone())
+        if one is .None { break }
+        frames.push(one ?? PktFrame { ptype: 0u8, payload: Vec.new<u8>(), compressed: false })
+        count = count + 1u64
+        if count > pkt_batch_limit() { break }
+        pos = pos + consumed
+    }
+    let tail = Vec.new<u8>()
+    let j = pos
+    while j < s.inbuf.len() { tail.push(s.inbuf[j].clone()); j = j + 1u64 }
+    (PktSocket { inbuf: tail.clone(), outbuf: s.outbuf.clone(), closed: s.closed }, frames.clone())
+}
+priv fn PktSocket.close_sock(move s: PktSocket) -> PktSocket {
+    PktSocket { inbuf: s.inbuf.clone(), outbuf: s.outbuf.clone(), closed: true }
+}
+test "M22f compressed packet framing" {
+    assert pkt_size_limit() == 67108864u64
+    assert pkt_batch_limit() == 131072u64
+    assert pkt_compress(Vec.new<u8>()).len() == 0u64
+    let dec0 = pkt_decompress(Vec.new<u8>(), 1024u64)
+    assert dec0 is .Some(_)
+    let big = Vec.new<u8>()
+    let bi = 0u64
+    while bi < 200u64 { big.push(97u8); bi = bi + 1u64 }
+    let comp = pkt_compress(big.clone())
+    assert comp.len() < big.len()
+    assert comp[0] == 0x78u8
+    let dec1 = pkt_decompress(comp.clone(), 1024u64)
+    assert dec1 is .Some(_)
+    let back = dec1 ?? Vec.new<u8>()
+    assert back.len() == 200u64 && back[0] == 97u8 && back[199] == 97u8
+    assert (pkt_decompress(comp.clone(), 100u64) is .None)
+    let f_auto = ds_frame_mode(7u8, big.clone(), 2i64)
+    let ua = ds_unframe_any(f_auto.clone())
+    assert ua is .Some(_)
+    let fa = ua ?? PktFrame { ptype: 0u8, payload: Vec.new<u8>(), compressed: false }
+    assert fa.ptype == 7u8 && fa.compressed && fa.payload.len() == 200u64
+    let f_dis = ds_frame_mode(7u8, big.clone(), 0i64)
+    let ud = ds_unframe_any(f_dis.clone())
+    assert ud is .Some(_)
+    let fd = ud ?? PktFrame { ptype: 0u8, payload: Vec.new<u8>(), compressed: false }
+    assert fd.compressed == false && fd.payload.len() == 200u64
+    let small = Vec.new<u8>()
+    small.push(104u8)
+    small.push(105u8)
+    let f_en = ds_frame_mode(3u8, small.clone(), 1i64)
+    let ue = ds_unframe_any(f_en.clone())
+    assert ue is .Some(_)
+    let fe = ue ?? PktFrame { ptype: 0u8, payload: Vec.new<u8>(), compressed: false }
+    assert fe.compressed && fe.payload.len() == 2u64 && fe.payload[0] == 104u8
+    let f_small_auto = ds_frame_mode(3u8, small.clone(), 2i64)
+    let us = ds_unframe_any(f_small_auto.clone())
+    let fs = us ?? PktFrame { ptype: 0u8, payload: Vec.new<u8>(), compressed: true }
+    assert fs.compressed == false && fs.payload.len() == 2u64
+    let both = ds_append(f_dis.clone(), f_en.clone())
+    let parsed = ds_parse_frames(both.clone())
+    assert parsed is .Some(_)
+    let pf = parsed ?? Vec.new<PktFrame>()
+    assert pf.len() == 2u64 && pf[0].ptype == 7u8 && pf[1].compressed
+    let half = Vec.new<u8>()
+    let hi = 0u64
+    while hi < 10u64 { half.push(f_dis[hi].clone()); hi = hi + 1u64 }
+    let p2 = ds_parse_frames(half.clone())
+    assert p2 is .Some(_)
+    assert (p2 ?? Vec.new<PktFrame>()).len() == 0u64
+    let sender = PktSocket.send_frame(pktsock_new(), 9u8, big.clone(), 2i64)
+    let t1 = PktSocket.take_outgoing(move sender)
+    assert t1.1.len() > 0u64
+    let receiver = PktSocket.feed(pktsock_new(), t1.1.clone())
+    let r1 = PktSocket.receive(move receiver)
+    assert r1.1.len() == 1u64 && r1.1[0].ptype == 9u8 && r1.1[0].compressed && r1.1[0].payload.len() == 200u64
+    assert r1.0.inbuf.len() == 0u64
+    let sender2 = PktSocket.send_frame(r1.0.clone(), 1u8, small.clone(), 1i64)
+    let t2 = PktSocket.take_outgoing(move sender2)
+    let receiver2 = pktsock_new()
+    let partial = Vec.new<u8>()
+    let pi = 0u64
+    while pi + 1u64 < t2.1.len() { partial.push(t2.1[pi].clone()); pi = pi + 1u64 }
+    let receiver3 = PktSocket.feed(move receiver2, partial.clone())
+    let r2 = PktSocket.receive(move receiver3)
+    assert r2.1.len() == 0u64 && r2.0.inbuf.len() == partial.len()
+    let closed = PktSocket.close_sock(move r2.0)
+    assert closed.closed
+    let after = PktSocket.send_frame(move closed, 5u8, small.clone(), 0i64)
+    assert after.outbuf.len() == 0u64
+    assert ds_frame_consumed(f_dis.clone()) == f_dis.len()
+}
