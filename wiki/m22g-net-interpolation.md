@@ -1,0 +1,154 @@
+# 00 — План модулей и порядок переписывания BloodBound
+
+Методика: REA (Reverse Engineer Anything, https://github.com/morluto/rea),
+адаптированная с бинарей на исходный код: инвентаризация символов оригинала ->
+трассировка зависимостей/вызовов -> порт с байт-в-байт паритетом (drop-in) ->
+юнит-тесты по формулам оригинала -> отдельный коммит + wiki-страница модуля.
+
+Оригинал (не редактируется): `D:\\Projects\\BloodStarBound\\OpenStarbound\\source`
++ копия без ассетов `starbound-no-packed-assets\\source` (та же база, git 0644f066).
+Карта: `BloodStarBound_Subsystem_Map.md` (21 подсистема, 1181 файл, 14237 функций),
+индекс: `BloodStarBound_Function_Index.csv`.
+
+## Правила одной части
+1. Одна логическая часть = один коммит + одна страница `wiki/mNN-*.md`.
+2. После каждой правки: `blood test`; в конце части: `blood check`, `blood lint`,
+   сборка `--release --opt 2`.
+3. Паритет: публичные имена, формат данных, порядок операций, float-арифметика
+   оригинала не меняются. Разошлись биты — правка откатывается.
+4. Только универсальные оптимизации (инварианты алгоритма), без допущений о сцене.
+5. Неопределённые символы оригинала не выдумывать: помечать отложенными
+   (пример: `norm`/`vec2d` в StarVector.hpp:688,726-812 — нет определения в дереве).
+
+## Разбивка на модули (снизу вверх, по зависимостям)
+
+| Модуль | Оригинал (source/) | Подсистема из карты | Зависит от |
+|---|---|---|---|
+| M00 каркас | package.blood, README, AGENTS, wiki-каркас | - | - |
+| M01 ядро-математика | core/StarMathCommon.hpp | 19 Core | std math Blood |
+| M02 векторы | core/StarVector.hpp (+StarArray) | 19 Core | M01 |
+| M03 интерполяция | core/StarInterpolation.hpp (+StarMaybe) | 19 Core | M01, M02 |
+| M04 алгоритмы/опционы | core/StarAlgorithm.hpp, StarMaybe.hpp | 19 Core | M01 |
+| M05 строки/кодировки | core/StarString*, StarEncoding*, StarDataStream* | 18 Images/IO | M04 |
+| M06 JSON/конфиг/ассеты | base/StarJson*, StarAssets, StarRoot, StarConfiguration | 17 Assets | M05 |
+| M07 изображения/шрифты/цвет | core/StarImage*, StarFont*, StarColor* | 18 Images | M06 |
+| M08 геометрия мира | base/StarWorldGeometry, StarPoly*, StarRect* | 2 Physics | M02 |
+| M09 освещение (ядро) | base/StarCellularLightArray, StarCellularLighting | 1 Lighting | M08 |
+| M10 свет/источники игры | game/StarLightSource и др. | 1 Lighting | M09 |
+| M11 аудио-движок | core/StarAudio* | 16 Audio | M06 |
+| M12 рендер (headless-математика) | rendering/*, StarRenderer* без GL | 3 Rendering | M07, M09 |
+| M13 мир/генератор | game/StarWorld*, StarTerrain*, StarDungeonGenerator | 4 WorldGen | M08, M06 |
+| M14 физика/движение | game/Star*Movement*, StarCollision*, pathfinding | 2 Physics | M13 |
+| M15 сущности/ИИ | game/StarEntity*, StarMonster*, StarNpc*, StarObject* | 5 Entities | M14 |
+| M16 игрок/персонаж | game/StarPlayer*, StarHumanoid* | 6 Player | M15 |
+| M17 предметы/инвентарь | game/StarItem*, StarInventory* | 8 Items | M16 |
+| M18 бой/статусы/проектили | game/StarDamage*, StarProjectile*, StarStatus* | 7 Combat | M17 |
+| M19 скриптинг Lua (бекенд/биндинги) | core/StarLua*, game/scripting/* | 13 Lua | M06 |
+| M20 проводка/объекты-устройства | game/StarWire*, StarObject устройства | 9 Wiring | M15 |
+| M21 интерфейс/виджеты | frontend/*, windowing/* | 14-15 UI | M12 |
+| M22 сеть/симуляция | game/StarNet*, StarUniverse*, StarWorldServer/Client | 12 Networking | M13-M21 |
+| M23 приложение/платформа | application/*, client/*, server/*, platform/* | 20 App | M22 |
+| M24 утилиты/диагностика | utility/*, json_tool, mod_uploader | 21 Tools | по мере готовности |
+
+Порядок строгий по зависимостям; внутри модуля — по файлам оригинала сверху вниз
+(заголовок -> реализации -> зависимости), с тестами из формул и граничных случаев.
+
+## Статус
+- [x] M00 каркас — `d2f9b9f`
+- [x] M01 ядро-математика — `3a8130e`; M01b (log2/nearEqual/nearZero/intPow/ceilPow2/sigmoid/ppow) — `d2619d5`
+- [x] M02 векторы — `5862577`; M02b (углы) — `d2619d5`
+- [x] M03 интерполяция — `c08a57a`+`27c5a7c`+`0ed854c`
+- [x] M04 алгоритмы/опционы — `8d5dd5e`+`0175345`
+- [x] M05 строки/кодировки — M05a `fc3d446`, M05b `0764c61`; M05c (utf8 decode/encode/sanitize) — `d2619d5`
+- [x] M06 JSON/конфиг — M06a `b65e398`, M06b `3fcf5c0`, M06c `1d1a74b`, M06d `816e93f`, M06e (JsonPath) `0de930b`, M06f (JsonPatch) `d2619d5`, M06g (FormattedJson) `806dc4b`
+- [x] M07 изображения/цвет — M07a `757ee87`, M07b `d68d765`, M07c (PNG) `a847f12`
+- [x] M08 геометрия мира — `e1e73a6`
+- [x] M09 освещение — ядро `5e61224`, калькулятор M09c `f850a9f`
+- [x] M10 источники света — `baa94fc`
+- [x] M11 аудио — `baa94fc`
+- [x] M12 рендер-математика — `baa94fc`
+- [x] M13 мир/генератор — RandomSource+Perlin `4b844fd`, M13b (Perlin3D) `6371cd7`
+- [x] M14 движение — `b8b2c05`
+- [x] M15 сущности/ИИ — таймеры `b8b2c05`, M15b (behavior tree) `a847f12`
+- [x] M16 игрок/статы — StatSet `8c6f94d`, M16b (StatCollection) `931d496`
+- [x] M17 предметы — ItemBag `ff1d941`, M17b (ItemDatabase) `b28c086`
+- [x] M18 бой/статусы — `ff1d941`
+- [x] M19 Lua — конвертеры `158d7ec`, M19b (композиты) `f850a9f`
+- [x] M20 проводка — `158d7ec`, M20b (loadNetwork) `f850a9f`
+- [x] M21 интерфейс/виджеты — `158d7ec`, M21b (якоря) `c8ba1ca`
+- [x] M22 сеть — DataStream/пакеты `158d7ec`, M22c `0de930b`, M22d (NetElementMap) `be7b89c`
+- [x] M23 приложение/платформа — `158d7ec`
+- [x] M24 утилиты/диагностика — `158d7ec`, M24b (logger sinks) `9f6c346`
+
+Остатки (опционально, по мере надобности): полный DEFLATE PNG, zstd-сжатие пакетов, сокеты, DynamicGroup (M22), протокол декораторов behavior tree (M15b), настоящий all-f32 PerlinF (M13b), JSON query/setPath (M06), item instantiation + builder Lua (M17b).
+- MCP-инструменты (fastsh/obscura) — см. `wiki/tools-mcp.md` (нужен рестарт Freecode).
+
+
+## Этапы E1–E5 (хвосты подмодулей)
+
+- E1 M06h query/setPath/erasePath — `249ab56` (wiki `m06h-json-query.md`)
+- E2 M13c true f32 PerlinF — `16592fe` (wiki `m13c-perlinf.md`)
+- E3 M09d true scalar LightArrayS — `06807ab` (wiki `m09d-scalar-lighting.md`)
+- E4 M17c ItemDescriptor + itemConfig merge — `ddb14cf` (wiki `m17c-descriptor-itemconfig.md`)
+- E5 M22e NetElementDynamicGroup subset — `f708c64` (wiki `m22e-dynamic-group.md`)
+
+Гейт после E5: 69/69 тестов, check ok, build ok, аудит 1142/1142 priv fn с внешними ссылками.
+
+
+## Этапы E6–E7 (коммиты)
+
+- E6 `e4f1717` M09e: LightCalc mono на истинном скалярном массиве (LightArrayS, brightnessLimit из конфига) — `wiki/m09e-mono-calculator.md`.
+- E7 `d1f66cc` M07d: полный DEFLATE-inflate (fixed/dynamic Huffman) + PNG unfilter всех 5 фильтров — `wiki/m07d-png-deflate.md`.
+
+Остатки (отложено): zstd-сжатие пакетов, сокеты, decorator-корутина M15b, DEFLATE-сжатие при записи PNG (stored), проверка adler32, 16-бит PNG, LightIntensityCalc на скалярном массиве.
+
+
+## Этапы E8–E9 (коммиты)
+
+- E8 `d451d28` M07e: PNG запись с DEFLATE-сжатием (fixed Huffman + LZ77), проверка adler32 при чтении, полные трансформации типов (strip-16 старший байт, gray/palette/tRNS) — `wiki/m07e-png-deflate-write.md`.
+- E9 `49218d8` M09f+M15c: LightIntensityCalc на скалярном массиве (порог луча 0.0001, pointAdditive=false захардкожен); протокол декоратора behavior-tree init/resume таблицами dec_init/dec_succ/dec_fail — `wiki/m09f-scalar-intensity.md`, `wiki/m15c-decorator-protocol.md`.
+
+Остатки (отложено): zstd-сжатие сетевых пакетов, сокеты; CRC чанков PNG при чтенииport не сверяется (оригинал — через libpng); parallel в BT досрочный выход при пороге не портирован (статусы совпадают).
+
+
+## Этап E10 (коммиты)
+
+- M07f+M15d: проверка CRC критических чанков PNG при чтении (ancillary пропускаются — мягче libpng, задокументировано); досрочный выход parallel behavior-tree при пороге succeed/fail — `wiki/m07f-m15d-crc-parallel.md`.
+
+Остатки: zstd-сжатие пакетов, сокеты.
+
+
+## Этапы E11–E12 (коммиты)
+
+- E11 `cc2a047` M22f: compressed packet framing — zlib (не zstd: compressData/zlib-ng, StarNetPacketSocket.cpp:182-199), режимы Disabled/Enabled/Automatic(>64B), лимиты 64MiB/131072, in-memory PktSocket — `wiki/m22f-compressed-packets.md`.
+- E12 M25a: TCP-обёртка поверх PktSocket на std.sys.Net (listen/connect/accept/send/recv_upto, pump recv->feed->drain), тест на std.sim.NetEnv — `wiki/m25a-tcp-transport.md`.
+
+Остаток: настоящий zstd-кодек потокового пути P2P (StarZSTDCompression) отложен — нет zstd в Blood std; неблокирующий Poll-цикл сокета — по мере надобности.
+
+- E13 `M25b`: zstd frame decoder subset (Raw/RLE блоки, magic/FHD/FCS, без compressed-блоков и без проверки xxhash) — `wiki/m25b-zstd-subset.md`. Полный zstd (FSE/Huffman compressed blocks + CompressionStream) отложен: нет zstd в Blood std.
+
+- E14 `M25c`: xxhash64 целиком, проверка zstd content-checksum в декодере, `zstd_compress` (Raw-блоки, single-segment, FCS, опц. checksum) — `wiki/m25c-xxhash-zstd-encode.md`. Compressed-блоки типа 2 и zstd-сжатие по-прежнему отложены.
+
+- E15 `M25d`: неблокирующий Poll-цикл на std.sys.Poll (wait_readable, poll_pump, set_nonblocking, accept_nonblocking), тест на sim — `wiki/m25d-tcp-poll.md`.
+
+- E16 `M08b`: SAT/directional SAT, convexHull (monotone chain), Rect containsEpsilon — `wiki/m08b-sat-hull.md`.
+
+- E17 `M12b`: Matrix3 rotate/translate/scale (global), orthogonalize (Gram-Schmidt), trace, eq/scalar ops — `wiki/m12b-mat3-ops.md`.
+
+- E18 `M06i`: FormattedJson whitespace-style detection on insert (detectWhitespace + styled set/prepend/array insert/append) — `wiki/m06i-formatted-json-ws.md`.
+
+- E19 `M08c`: Rect subtract (полосы left/right/bottom/top, quirk с x-диапазоном вычитаемого) — `wiki/m08c-rect-subtract.md`.
+
+- E20 `M14b`: MovementController tickMaster pure core (surface-carry, substeps, sticky/bounce/axis-cancel, passive forces, rest, friction) — `wiki/m14b-tickmaster.md`.
+
+- E21 `M06j`: FormattedJson insertBefore/insertAfter (key-anchored styled insert) — `wiki/m06j-formatted-json-insertkey.md`.
+
+- E22 `M08d`: wrap-splitrect по границе мира (TileSectorArray::splitRect, i64+f64) — `wiki/m08d-wrap-split.md`.
+
+- E23 `M07g`: Color fused byte HSV variants (bytesToHsv/hsvToBytes/hueShiftVec4B/shiftSaturationVec4B/scaleValueVec4B) — `wiki/m07g-color-fused.md`.
+
+- E24 `M06k`: VersionedJson core (бинарный/JSON/файловый форматы SBVJ01 + subVersioning) — `wiki/m06k-versioned-json.md`.
+
+- E25 `M06l`: VersioningDatabase core (реестр версий, парсинг имён скриптов, update-цикл с инжектируемыми исходами) — `wiki/m06l-versioning-db.md`.
+
+- E26 `M22g`: NetElement interpolation (float-family data points + group blank sweep) — `wiki/m22g-net-interpolation.md`.

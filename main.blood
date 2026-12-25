@@ -15134,3 +15134,370 @@ test "M06l versioning database" {
     assert vdb_parse_u64("007".clone()) == .Some(7u64)
     assert vdb_parse_u64("12a".clone()) is .None
 }
+
+// ----- E26/M22g: NetElement interpolation for DynamicGroup -----
+// Original: core/StarNetElementFloatFields.hpp (NetElementFloating, the
+// interpolated family) + StarNetElementBasicFields.hpp (the delayed
+// non-interpolated family) + StarNetElementDynamicGroup.hpp:139-158,
+// 251-325 (enable/disable/tick fan-out, receivedIds blank sweep,
+// readyElement propagation). Our NetElD is an f64 value (M22e subset),
+// so the float-family data-point machine is the model: enabled state
+// holds Vec<(time, value)> points seeded with {0, current}; deltas
+// append {interpolationTime, value} (clearing when time goes backward,
+// :174-175); blankNetDelta re-appends the last point at the new time
+// (:184-196); tick subtracts dt, drops leading points while size>2 and
+// point[1].time<=0 (:126-127), then presents interpolate() (:217-245)
+// with an injected interpolator flag (linear vs step at offset>=1).
+// interpolate uses the same upper-bound search + Extrapolate bound as
+// the original; stepDist = max(dist, 1.0), offset clamped to
+// [0, 1 + extrapolation/stepDist]. Group level: codes>1 mark the id
+// received; after the loop, enabled + not received -> blankNetDelta
+// (all elements share the group's interpolationTime), then clear.
+priv struct NegI { enabled: bool, extrap: f64, points: Vec<(f64, f64)>, linear: bool }
+priv struct DynGroupI { g: DynGroup, interp: Vec<NegI>, received: Vec<u64> }
+priv fn negi_new(linear: bool) -> NegI { NegI { enabled: false, extrap: 0.0, points: Vec.new<(f64, f64)>(), linear: linear } }
+priv fn negi_drop_first(pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let o = Vec.new<(f64, f64)>()
+    let i = 1u64
+    while i < pts.len() { o.push(pts[i].clone()); i = i + 1u64 }
+    o
+}
+priv fn negi_interp_of(ni: NegI, value: f64) -> f64 {
+    if ni.enabled == false { return value }
+    let pts = ni.points.clone()
+    if pts.len() == 0u64 { return value }
+    if pts.len() == 1u64 { return pts[0].1 }
+    // inverseLinearInterpolateUpper for 0.0: first index with time > 0
+    let ipos = pts.len().to_f64()
+    let k = 0u64
+    while k < pts.len() {
+        if pts[k].0 > 0.0 { ipos = k.to_f64(); break }
+        k = k + 1u64
+    }
+    // getBound2 Extrapolate (StarInterpolation.hpp): segment around ipos
+    let mut_i0 = 0u64
+    let mut_i1 = 0u64
+    let mut_off = 0.0
+    if ipos <= 0.0 {
+        mut_i0 = 0u64; mut_i1 = 1u64
+        let t0 = pts[0].0; let t1 = pts[1].0
+        mut_off = if t1 == t0 { 0.0 } else { (0.0 - t0) / (t1 - t0) }
+    } else if ipos >= (pts.len() - 1u64).to_f64() {
+        let n = pts.len()
+        mut_i0 = n - 2u64; mut_i1 = n - 1u64
+        let t0 = pts[n - 2u64].0; let t1 = pts[n - 1u64].0
+        mut_off = if t1 == t0 { 0.0 } else { 1.0 + (0.0 - t1) / (t1 - t0) }
+    } else {
+        let idx = ipos.to_u64()
+        mut_i0 = idx - 1u64; mut_i1 = idx
+        let t0 = pts[mut_i0].0; let t1 = pts[mut_i1].0
+        mut_off = if t1 == t0 { 0.0 } else { (0.0 - t0) / (t1 - t0) }
+    }
+    let i0 = mut_i0; let i1 = mut_i1
+    if ni.linear == false {
+        if mut_off < 1.0 { return pts[i0].1 }
+        return pts[i1].1
+    }
+    let step = pts[i1].0 - pts[i0].0
+    let step_dist = if step > 1.0 { step } else { 1.0 }
+    let hi = 1.0 + ni.extrap / step_dist
+    let off = if mut_off < 0.0 { 0.0 } else if mut_off > hi { hi } else { mut_off }
+    pts[i0].1 + (pts[i1].1 - pts[i0].1) * off
+}
+priv fn negi_enable(ni: NegI, extrap: f64, value: f64) -> NegI {
+    if ni.enabled { return NegI { enabled: true, extrap: extrap, points: ni.points.clone(), linear: ni.linear } }
+    let pts = Vec.new<(f64, f64)>()
+    pts.push((0.0, value))
+    NegI { enabled: true, extrap: extrap, points: pts, linear: ni.linear }
+}
+priv fn negi_disable(ni: NegI, value: f64) -> (NegI, f64) {
+    if ni.enabled == false { return (ni.clone(), value) }
+    let cur = if ni.points.len() > 0u64 { ni.points[ni.points.len() - 1u64].1 } else { value }
+    (NegI { enabled: false, extrap: 0.0, points: Vec.new<(f64, f64)>(), linear: ni.linear }, cur)
+}
+priv fn negi_tick(ni: NegI, dt: f64) -> NegI {
+    if ni.enabled == false { return ni.clone() }
+    let pts = Vec.new<(f64, f64)>()
+    let i = 0u64
+    while i < ni.points.len() { let p = ni.points[i].clone(); pts.push((p.0 - dt, p.1)); i = i + 1u64 }
+    let pruned = pts.clone()
+    while pruned.len() > 2u64 && pruned[1].0 <= 0.0 { pruned = negi_drop_first(pruned.clone()) }
+    NegI { enabled: true, extrap: ni.extrap, points: pruned.clone(), linear: ni.linear }
+}
+priv fn negi_apply_delta(ni: NegI, t: f64, v: f64, cur: f64) -> (NegI, f64) {
+    if ni.enabled == false { return (ni.clone(), v) }
+    let pts = Vec.new<(f64, f64)>()
+    if ni.points.len() > 0u64 && t < ni.points[ni.points.len() - 1u64].0 {
+        // backward in time: clear (:174-175)
+        pts.push((t, v))
+    } else {
+        let i = 0u64
+        while i < ni.points.len() { pts.push(ni.points[i].clone()); i = i + 1u64 }
+        pts.push((t, v))
+    }
+    let nn = NegI { enabled: true, extrap: ni.extrap, points: pts.clone(), linear: ni.linear }
+    (nn.clone(), negi_interp_of(nn.clone(), cur))
+}
+priv fn negi_blank(ni: NegI, t: f64, cur: f64) -> (NegI, f64) {
+    if ni.enabled == false { return (ni.clone(), cur) }
+    if ni.points.len() == 0u64 { return (ni.clone(), cur) }
+    let last = ni.points[ni.points.len() - 1u64].clone()
+    let last_t = last.0
+    let pts = Vec.new<(f64, f64)>()
+    if t < last_t {
+        pts.push((t, last.1))
+    } else {
+        let i = 0u64
+        while i < ni.points.len() { pts.push(ni.points[i].clone()); i = i + 1u64 }
+        pts.push((t, last.1))
+    }
+    let nn = NegI { enabled: true, extrap: ni.extrap, points: pts.clone(), linear: ni.linear }
+    (nn.clone(), negi_interp_of(nn.clone(), cur))
+}
+priv fn negi_presented(g: DynGroup, gi: DynGroupI, idx: u64) -> f64 {
+    let stored = g.els[idx].clone()
+    negi_interp_of(gi.interp[idx].clone(), stored.value)
+}
+priv fn negi_find(gi: DynGroupI, id: u64) -> Option<u64> { neg_find(gi.g.clone(), id) }
+priv fn negi_set_at(gi: DynGroupI, idx: u64, ni: NegI) -> DynGroupI {
+    let interps = gi.interp.clone()
+    interps[idx] = ni.clone()
+    DynGroupI { g: gi.g.clone(), interp: interps, received: gi.received.clone() }
+}
+priv fn negi_sync_elements(gi: DynGroupI, els: Vec<NetElD>) -> DynGroupI {
+    DynGroupI { g: DynGroup { ids: gi.g.ids.clone(), els: els.clone(), changes: gi.g.changes.clone(), last_version: gi.g.last_version, version: gi.g.version, next_id: gi.g.next_id }, interp: gi.interp.clone(), received: gi.received.clone() }
+}
+priv fn negi_new_group(g: DynGroup, linear: bool) -> DynGroupI {
+    let interps = Vec.new<NegI>()
+    let i = 0u64
+    while i < g.els.len() { interps.push(negi_new(linear)); i = i + 1u64 }
+    DynGroupI { g: g.clone(), interp: interps, received: Vec.new<u64>() }
+}
+priv fn negi_enable_group(gi: DynGroupI, extrap: f64) -> DynGroupI {
+    let out = gi.clone()
+    let i = 0u64
+    while i < out.g.els.len() {
+        let nn = negi_enable(out.interp[i].clone(), extrap, out.g.els[i].value)
+        out = negi_set_at(out.clone(), i, nn.clone())
+        i = i + 1u64
+    }
+    out
+}
+priv fn negi_disable_group(gi: DynGroupI) -> DynGroupI {
+    let out = gi.clone()
+    let els = out.g.els.clone()
+    let i = 0u64
+    while i < out.g.els.len() {
+        let r = negi_disable(out.interp[i].clone(), out.g.els[i].value)
+        out = negi_set_at(out.clone(), i, r.0.clone())
+        let e = els[i].clone()
+        els[i] = NetElD { version: e.version, value: r.1, base: e.base }
+        i = i + 1u64
+    }
+    negi_sync_elements(out.clone(), els.clone())
+}
+priv fn negi_tick_group(gi: DynGroupI, dt: f64) -> DynGroupI {
+    let out = gi.clone()
+    let els = out.g.els.clone()
+    let i = 0u64
+    while i < out.g.els.len() {
+        let nn = negi_tick(out.interp[i].clone(), dt)
+        out = negi_set_at(out.clone(), i, nn.clone())
+        let e = els[i].clone()
+        els[i] = NetElD { version: e.version, value: negi_interp_of(nn.clone(), e.value), base: e.base }
+        i = i + 1u64
+    }
+    negi_sync_elements(out.clone(), els.clone())
+}
+priv fn negi_blank_group(gi: DynGroupI, t: f64) -> DynGroupI {
+    let out = gi.clone()
+    let els = out.g.els.clone()
+    let i = 0u64
+    while i < out.g.els.len() {
+        let r = negi_blank(out.interp[i].clone(), t, els[i].value)
+        out = negi_set_at(out.clone(), i, r.0.clone())
+        let e = els[i].clone()
+        els[i] = NetElD { version: e.version, value: r.1, base: e.base }
+        i = i + 1u64
+    }
+    negi_sync_elements(out.clone(), els.clone())
+}
+priv fn negi_received_has(gi: DynGroupI, id: u64) -> bool {
+    let i = 0u64
+    while i < gi.received.len() { if gi.received[i] == id { return true }; i = i + 1u64 }
+    false
+}
+priv fn negi_read_delta(gi: DynGroupI, bytes: Vec<u8>, interp_time: f64) -> Option<DynGroupI> {
+    let s0 = dsr_u8(dsr_new(bytes.clone()))
+    if s0.1 is .None { return .None }
+    let is_full = (s0.1 ?? 0u8) != 0u8
+    let mr0 = s0.0.clone()
+    if is_full {
+        let loaded = neg_load_bytes(dsr_remaining_bytes(mr0.clone()))
+        if loaded is .None { return .None }
+        let lg = loaded ?? neg_new()
+        return .Some(negi_new_group(lg.clone(), true))
+    }
+    let out0 = neg_read_delta(gi.g.clone(), bytes.clone()) ?? neg_new()
+    // replay element deltas through the interpolation machine: re-read
+    // the byte stream, this time applying per-element presentation.
+    let out = DynGroupI { g: out0.clone(), interp: gi.interp.clone(), received: Vec.new<u64>() }
+    let mr = mr0.clone()
+    let done = false
+    while done == false {
+        let s1 = dsr_vlq_u(mr.clone())
+        if s1.1 is .None { return .None }
+        let code = s1.1 ?? 0u64
+        mr = s1.0.clone()
+        if code == 0u64 { done = true }
+        if code == 1u64 {
+            let s2 = dsr_u8(mr.clone())
+            if s2.1 is .None { return .None }
+            let tag = (s2.1 ?? 0u8).to_i64()
+            mr = s2.0.clone()
+            if tag == 0i64 {
+                // reset clears all elements (and their interp slots)
+                out.g = DynGroup { ids: Vec.new<u64>(), els: Vec.new<NetElD>(), changes: out.g.changes.clone(), last_version: out.g.last_version, version: out.g.version, next_id: out.g.next_id }
+                out.interp = Vec.new<NegI>()
+            }
+            if tag == 2i64 {
+                let s3 = dsr_u32le(mr.clone())
+                if s3.1 is .None { return .None }
+                let id = (s3.1 ?? 0u32).to_u64()
+                let s4 = dsr_bytes_vlq(s3.0.clone())
+                if s4.1 is .None { return .None }
+                let payload = s4.1 ?? Vec.new<u8>()
+                let el = neg_elem_from_payload(payload.clone(), 0.0)
+                if el is .None { return .None }
+                let ev = el ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }
+                let f = neg_find(out.g.clone(), id)
+                if f is .Some(idx) {
+                    out.interp[idx] = negi_new(out.interp[idx].linear)
+                    if negi_ref_enabled_at(out.clone(), idx) {
+                        out.interp[idx] = negi_enable(out.interp[idx].clone(), 0.0, ev.value)
+                    }
+                } else {
+                    out.g = neg_place(out.g.clone(), id, ev.clone())
+                    out.interp.push(negi_new(true))
+                }
+                mr = s4.0.clone()
+            }
+            if tag == 1i64 {
+                let s3 = dsr_u32le(mr.clone())
+                if s3.1 is .None { return .None }
+                let id = (s3.1 ?? 0u32).to_u64()
+                let f = neg_find(out.g.clone(), id)
+                if f is .Some(idx) {
+                    out.g = neg_remove_at(out.g.clone(), idx)
+                    let ni = Vec.new<NegI>()
+                    let j = 0u64
+                    while j < out.interp.len() { if j != idx { ni.push(out.interp[j].clone()) }; j = j + 1u64 }
+                    out.interp = ni.clone()
+                }
+                mr = s3.0.clone()
+            }
+            if tag != 0i64 && tag != 1i64 && tag != 2i64 { return .None }
+        }
+        if code > 1u64 {
+            let id = code - 1u64
+            let s2 = dsr_vlq_i(mr.clone())
+            if s2.1 is .None { return .None }
+            let q = (s2.1 ?? 0i64).to_f64()
+            mr = s2.0.clone()
+            let f = neg_find(out.g.clone(), id)
+            if f is .Some(idx) {
+                let old = out.g.els[idx].clone()
+                let value = if old.base == 0.0 { q } else { q * old.base }
+                let r = negi_apply_delta(out.interp[idx].clone(), interp_time, value, old.value)
+                out.interp[idx] = r.0.clone()
+                let els = out.g.els.clone()
+                els[idx] = NetElD { version: old.version + 1i64, value: if out.interp[idx].enabled { value } else { value }, base: old.base }
+                out.g = DynGroup { ids: out.g.ids.clone(), els: els.clone(), changes: out.g.changes.clone(), last_version: out.g.last_version, version: out.g.version, next_id: out.g.next_id }
+                if out.interp[idx].enabled { out.received.push(id) }
+            }
+        }
+        if done { break }
+    }
+    // blank sweep for enabled + not received (:287-294)
+    let any_enabled = out.interp.len() > 0u64 && out.interp[0].enabled
+    if any_enabled {
+        let els = out.g.els.clone()
+        let i = 0u64
+        while i < out.g.ids.len() {
+            if negi_received_has(out.clone(), out.g.ids[i]) == false {
+                let r = negi_blank(out.interp[i].clone(), interp_time, els[i].value)
+                out.interp[i] = r.0.clone()
+                let e = els[i].clone()
+                els[i] = NetElD { version: e.version, value: r.1, base: e.base }
+            }
+            i = i + 1u64
+        }
+        out.g = DynGroup { ids: out.g.ids.clone(), els: els.clone(), changes: out.g.changes.clone(), last_version: out.g.last_version, version: out.g.version, next_id: out.g.next_id }
+    }
+    out.received = Vec.new<u64>()
+    .Some(out.clone())
+}
+priv fn negi_ref_enabled_at(gi: DynGroupI, idx: u64) -> bool {
+    if idx < gi.interp.len() { gi.interp[idx].enabled } else { false }
+}
+
+test "M22g dynamic group interpolation" {
+    // element primitives (NetElementFloating semantics, f64)
+    let ni0 = negi_new(true)
+    assert ni0.enabled == false
+    let ni1 = negi_enable(ni0.clone(), 0.0, 100.0)
+    assert ni1.enabled && ni1.points.len() == 1u64 && ni1.points[0].1 == 100.0
+    let d1 = negi_apply_delta(ni1.clone(), 0.5, 200.0, 100.0)
+    assert d1.0.points.len() == 2u64
+    // at time 0 with points (0,100),(0.5,200): presented = 100 (offset 0)
+    assert d1.1 == 100.0
+    let tk1 = negi_tick(d1.0.clone(), 0.25)
+    // points now (-0.25,100),(0.25,200): offset 0.5 -> 150
+    assert negi_interp_of(tk1.clone(), 999.0) == 150.0
+    let tk2 = negi_tick(tk1.clone(), 0.25)
+    // points (-0.5,100),(0,200): ipos first time>0 none -> last segment offset 1 -> 200
+    assert negi_interp_of(tk2.clone(), 999.0) == 200.0
+    // backward time clears to single point
+    let dback = negi_apply_delta(tk2.clone(), -1.0, 50.0, 200.0)
+    assert dback.0.points.len() == 1u64 && dback.0.points[0].1 == 50.0
+    // disable takes last pending value
+    let dis = negi_disable(tk1.clone(), 0.0)
+    assert dis.1 == 200.0 && dis.0.enabled == false
+    // blank appends last point at new time
+    let bl = negi_blank(ni1.clone(), 0.5, 100.0)
+    assert bl.0.points.len() == 2u64 && bl.0.points[1].0 == 0.5 && bl.0.points[1].1 == 100.0
+    // step (non-linear) interpolator: offset<1 -> i0 value
+    let ns = negi_enable(negi_new(false), 0.0, 10.0)
+    let ds = negi_apply_delta(ns.clone(), 1.0, 20.0, 10.0)
+    assert ds.1 == 10.0
+    let tks = negi_tick(ds.0.clone(), 0.5)
+    assert negi_interp_of(tks.clone(), 0.0) == 10.0
+    let tks2 = negi_tick(tks.clone(), 0.6)
+    assert negi_interp_of(tks2.clone(), 0.0) == 20.0
+    // group level
+    let a1 = neg_add(neg_new(), netel_new(1000.0, 0.0))
+    let g1 = neg_elem_set(a1.0.clone(), 1u64, 3000.0).0.clone()
+    let gi = negi_new_group(g1.clone(), true)
+    let ge = negi_enable_group(gi.clone(), 0.0)
+    assert ge.interp[0].enabled && ge.interp[0].points.len() == 1u64
+    let sender = neg_elem_set(g1.clone(), 1u64, 4000.0).0.clone()
+    let delta = neg_write_delta(sender.clone(), 1u64) ?? Vec.new<u8>()
+    let applied_o = negi_read_delta(ge.clone(), delta.clone(), 0.5)
+    assert applied_o is .Some(_)
+    let applied = applied_o ?? ge.clone()
+    assert applied.interp.len() == 1u64
+    assert (neg_get(applied.g.clone(), 1u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 4000.0
+    // presented before tick is the seeded 3000 (offset 0), tick 0.25 -> halfway-ish toward segment extrapolated clamp
+    assert negi_presented(applied.g.clone(), applied.clone(), 0u64) == 3000.0
+    let ticked = negi_tick_group(applied.clone(), 0.25)
+    // points ( -0.25,3000),(0.25,4000): offset .5 -> 3500
+    assert (neg_get(ticked.g.clone(), 1u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 3500.0
+    let disabled = negi_disable_group(ticked.clone())
+    assert disabled.interp[0].enabled == false
+    assert (neg_get(disabled.g.clone(), 1u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 4000.0
+    // blank group appends points
+    let blanked = negi_blank_group(ge.clone(), 0.75)
+    assert blanked.interp[0].points.len() == 2u64
+    assert negi_find(ge.clone(), 1u64) == .Some(0u64)
+    assert negi_presented(ge.g.clone(), ge.clone(), 0u64) == 3000.0
+}
