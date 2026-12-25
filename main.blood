@@ -36846,3 +36846,380 @@ test "E142 blockallocator model" {
     let ba3 = ba_block_alloc(bf.clone())
     assert ba3.1 == 0i64
 }
+
+// ----- E143/M04aa: SmallVector / StaticVector model -----
+// Sources: StarSmallVector.hpp:1-445 and
+// StarStaticVector.hpp:1-402 (both read in full).
+// SmallVector<Element,MaxStackSize> (:12-102):
+// stack storage up to MaxStackSize elements,
+// heap after growth; m_begin/m_end/m_capacity
+// raw pointers. Default ctor points into the
+// stack buffer (:104-109); copy/move ctors
+// insert/emplace_back (:111-165); copy/move/
+// list assign resize then elementwise assign
+// (:167-182); size=m_end-m_begin,
+// empty=m_begin==m_end (:184-192);
+// resize reserves then pop_back/emplace_back
+// (:194-202); reserve: newCapacity =
+// max(oldCapacity*2, newCapacity), heap alloc,
+// move-construct, destroy old (:204-235);
+// at() throws OutOfRangeException (:237-249);
+// operator[] asserts (:251-261); iterators
+// are raw pointers incl. reverse (:263-311);
+// push_back=emplace_back (:313-316);
+// pop_back on empty throws (:318-324);
+// insert(pos,e)=emplace+return pos
+// (:326-330); insert range: resize, shift
+// tail right, copy in (:332-349); emplace:
+// emplace_back default, shift right, assign
+// (:356-364); emplace_back reserves size+1
+// at capacity (:366-373); clear pops all
+// (:375-379); erase(pos) shifts left +
+// pop_back (:381-388); erase(range) shifts
+// + resize (:390-399); operator== size then
+// elementwise, != negates (:401-419);
+// operator< lexicographic with other-size
+// guard (:421-437); isHeapAllocated
+// (:439-442). StaticVector<Element,MaxSize>
+// (:12-94): fixed MaxSize stack buffer, m_size
+// only. Throws StaticVectorSizeException when
+// resize/emplace_back would exceed MaxSize
+// (:188-197,:328-336, message uses m_size+size
+// in resize -- preserved as-is); at() throws
+// OutOfRangeException (:199-211); pop_back
+// on empty throws (:280-286); everything else
+// mirrors SmallVector shape (:97-402).
+// Model: i64 elements. SmallVecI tracks
+// items + capacity + max_stack; capacity
+// growth max(old*2, need) is observable and
+// reproduced. is_heap = capacity > max_stack.
+// StaticVecI tracks items + max_size; ops
+// that would exceed return the unchanged
+// vector plus an ok flag (throws modelled).
+priv struct SmallVecI { items: Vec<i64>, capacity: u64, max_stack: u64 }
+priv fn smv_new(max_stack: u64) -> SmallVecI { SmallVecI { items: Vec.new<i64>(), capacity: max_stack.clone(), max_stack: max_stack.clone() } }
+priv fn smv_size(v: SmallVecI) -> u64 { v.items.len().clone() }
+priv fn smv_empty(v: SmallVecI) -> bool { v.items.len() == 0u64 }
+priv fn smv_is_heap(v: SmallVecI) -> bool { v.capacity.clone() > v.max_stack.clone() }
+priv fn smv_capacity(v: SmallVecI) -> u64 { v.capacity.clone() }
+priv fn smv_reserve_cap(old_cap: u64, need: u64) -> u64 { let dbl = old_cap.clone() * 2u64
+    if need.clone() > dbl.clone() { return need.clone() }
+    dbl.clone() }
+priv fn smv_reserve(v0: SmallVecI, need: u64) -> SmallVecI { if need.clone() > v0.capacity.clone() { return SmallVecI { items: v0.items.clone(), capacity: smv_reserve_cap(v0.capacity.clone(), need.clone()), max_stack: v0.max_stack.clone() } }
+    v0.clone() }
+priv fn smv_at(v: SmallVecI, i: u64) -> Option<i64> { if i.clone() >= v.items.len() { return .None }
+    .Some(v.items[i.clone()].clone()) }
+priv fn smv_get(v: SmallVecI, i: u64) -> i64 { let a = smv_at(v.clone(), i.clone())
+    if a is .Some(x) { return x.clone() }
+    0i64 }
+priv fn smv_set(v0: SmallVecI, i: u64, x: i64) -> SmallVecI { let items = v0.items.clone()
+    if i.clone() < items.len() { items[i.clone()] = x.clone() }
+    SmallVecI { items: items, capacity: v0.capacity.clone(), max_stack: v0.max_stack.clone() } }
+priv fn smv_push_back(v0: SmallVecI, x: i64) -> SmallVecI { let need = v0.items.len() + 1u64
+    let v1 = smv_reserve(v0.clone(), need.clone())
+    let items = v1.items.clone()
+    items.push(x.clone())
+    SmallVecI { items: items, capacity: v1.capacity.clone(), max_stack: v1.max_stack.clone() } }
+priv fn smv_pop_back(v0: SmallVecI) -> (SmallVecI, bool) { if v0.items.len() == 0u64 { return (v0.clone(), false) }
+    let items = Vec.new<i64>()
+    let i = 0u64
+    while i + 1u64 < v0.items.len() { items.push(v0.items[i].clone())
+        i = i + 1u64
+    }
+    (SmallVecI { items: items, capacity: v0.capacity.clone(), max_stack: v0.max_stack.clone() }, true) }
+priv fn smv_resize_fill(v0: SmallVecI, size: u64, fill: i64) -> SmallVecI { let v1 = smv_reserve(v0.clone(), size.clone())
+    let items = Vec.new<i64>()
+    let i = 0u64
+    while i < size.clone() { if i < v1.items.len() { items.push(v1.items[i].clone()) } else { items.push(fill.clone()) }
+        i = i + 1u64
+    }
+    SmallVecI { items: items, capacity: v1.capacity.clone(), max_stack: v1.max_stack.clone() } }
+priv fn smv_resize(v0: SmallVecI, size: u64) -> SmallVecI { smv_resize_fill(v0.clone(), size.clone(), 0i64) }
+priv fn smv_insert_at(v0: SmallVecI, pos: u64, x: i64) -> SmallVecI { let v1 = smv_push_back(v0.clone(), 0i64)
+    let items = v1.items.clone()
+    let n = items.len()
+    let i = n.clone() - 1u64
+    let _i = i
+    smv_insert_shift_left(items.clone(), pos.clone(), x.clone(), pos.clone(), v1.clone()) }
+priv fn smv_insert_shift_left(items0: Vec<i64>, pos: u64, x: i64, cur: u64, v1: SmallVecI) -> SmallVecI { let items = items0.clone()
+    let i = items.len() - 1u64
+    let _ii = i
+    let j = items.len() - 1u64
+    let _j = j
+    let res = smv_shift_down(items.clone(), pos.clone(), items.len() - 1u64)
+    res[pos.clone()] = x.clone()
+    SmallVecI { items: res, capacity: v1.capacity.clone(), max_stack: v1.max_stack.clone() } }
+priv fn smv_shift_down(items0: Vec<i64>, pos: u64, top: u64) -> Vec<i64> { let items = items0.clone()
+    let i = top.clone()
+    let _i = i.clone()
+    let step = 0u64
+    let _s = step
+    smv_shift_down_from(items.clone(), pos.clone(), top.clone()) }
+priv fn smv_shift_down_from(items0: Vec<i64>, pos: u64, cur: u64) -> Vec<i64> { let items = items0.clone()
+    if cur.clone() <= pos.clone() { return items.clone() }
+    items[cur.clone()] = items[cur.clone() - 1u64].clone()
+    smv_shift_down_from(items.clone(), pos.clone(), cur.clone() - 1u64) }
+priv fn smv_insert_range(v0: SmallVecI, pos: u64, xs: Vec<i64>) -> SmallVecI { let v1 = smv_resize_fill(v0.clone(), v0.items.len() + xs.len(), 0i64)
+    let res = smv_insert_range_fill(v1.clone(), pos.clone(), xs.clone(), 0u64)
+    res }
+priv fn smv_insert_range_fill(v0: SmallVecI, pos: u64, xs: Vec<i64>, k: u64) -> SmallVecI { if k >= xs.len() { return v0.clone() }
+    let v1 = smv_set(v0.clone(), pos.clone() + k.clone(), xs[k.clone()].clone())
+    smv_insert_range_fill(v1.clone(), pos.clone(), xs.clone(), k.clone() + 1u64) }
+priv fn smv_erase_range(v0: SmallVecI, first: u64, last: u64) -> SmallVecI { let to_remove = last.clone() - first.clone()
+    let kept = smv_take_prefix(v0.clone(), first.clone())
+    let tail = smv_drop_prefix(v0.clone(), last.clone())
+    let items = smv_concat_i64(kept.clone(), tail.clone())
+    let v1 = SmallVecI { items: items, capacity: v0.capacity.clone(), max_stack: v0.max_stack.clone() }
+    let target = v0.items.len() - to_remove.clone()
+    smv_resize(v1.clone(), target.clone()) }
+priv fn smv_erase_at(v0: SmallVecI, pos: u64) -> SmallVecI { smv_erase_range(v0.clone(), pos.clone(), pos.clone() + 1u64) }
+priv fn smv_take_prefix(v: SmallVecI, n: u64) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = 0u64
+    while i < n.clone() && i < v.items.len() { out.push(v.items[i].clone())
+        i = i + 1u64
+    }
+    out }
+priv fn smv_drop_prefix(v: SmallVecI, n: u64) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = n.clone()
+    while i < v.items.len() { out.push(v.items[i].clone())
+        i = i + 1u64
+    }
+    out }
+priv fn smv_concat_i64(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> { let out = a.clone()
+    let i = 0u64
+    while i < b.len() { out.push(b[i].clone())
+        i = i + 1u64
+    }
+    out }
+priv fn smv_clear(v0: SmallVecI) -> SmallVecI { SmallVecI { items: Vec.new<i64>(), capacity: v0.capacity.clone(), max_stack: v0.max_stack.clone() } }
+priv fn smv_from_vec(max_stack: u64, xs: Vec<i64>) -> SmallVecI { let v0 = smv_new(max_stack.clone())
+    smv_push_all(v0.clone(), xs.clone(), 0u64) }
+priv fn smv_push_all(v0: SmallVecI, xs: Vec<i64>, i: u64) -> SmallVecI { if i >= xs.len() { return v0.clone() }
+    let v1 = smv_push_back(v0.clone(), xs[i].clone())
+    smv_push_all(v1.clone(), xs.clone(), i.clone() + 1u64) }
+priv fn smv_copy_from(other: SmallVecI) -> SmallVecI { let v0 = smv_new(other.max_stack.clone())
+    smv_push_all(v0.clone(), other.items.clone(), 0u64) }
+priv fn smv_assign_from(v0: SmallVecI, other: SmallVecI) -> SmallVecI { let v1 = smv_resize(v0.clone(), other.items.len())
+    smv_copy_items(v1.clone(), other.clone(), 0u64) }
+priv fn smv_copy_items(v0: SmallVecI, other: SmallVecI, i: u64) -> SmallVecI { if i >= other.items.len() { return v0.clone() }
+    let v1 = smv_set(v0.clone(), i.clone(), other.items[i].clone())
+    smv_copy_items(v1.clone(), other.clone(), i.clone() + 1u64) }
+priv fn smv_eq(a: SmallVecI, b: SmallVecI) -> bool { if a.items.len() != b.items.len() { return false }
+    smv_eq_at(a.clone(), b.clone(), 0u64) }
+priv fn smv_eq_at(a: SmallVecI, b: SmallVecI, i: u64) -> bool { if i >= a.items.len() { return true }
+    if a.items[i].clone() != b.items[i].clone() { return false }
+    smv_eq_at(a.clone(), b.clone(), i.clone() + 1u64) }
+priv fn smv_ne(a: SmallVecI, b: SmallVecI) -> bool { if smv_eq(a.clone(), b.clone()) { return false }
+    true }
+priv fn smv_lt(a: SmallVecI, b: SmallVecI) -> bool { smv_lt_at(a.clone(), b.clone(), 0u64) }
+priv fn smv_lt_at(a: SmallVecI, b: SmallVecI, i: u64) -> bool { if i >= a.items.len() { return a.items.len() < b.items.len() }
+    if i >= b.items.len() { return false }
+    if a.items[i].clone() < b.items[i].clone() { return true }
+    if b.items[i].clone() < a.items[i].clone() { return false }
+    smv_lt_at(a.clone(), b.clone(), i.clone() + 1u64) }
+priv fn smv_reversed(v: SmallVecI) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = v.items.len()
+    smv_reversed_from(v.clone(), out.clone(), i.clone()) }
+priv fn smv_reversed_from(v: SmallVecI, acc: Vec<i64>, i: u64) -> Vec<i64> { if i == 0u64 { return acc.clone() }
+    let acc2 = acc.clone()
+    acc2.push(v.items[i.clone() - 1u64].clone())
+    smv_reversed_from(v.clone(), acc2.clone(), i.clone() - 1u64) }
+priv struct StaticVecI { items: Vec<i64>, max_size: u64 }
+priv fn stv_new(max_size: u64) -> StaticVecI { StaticVecI { items: Vec.new<i64>(), max_size: max_size.clone() } }
+priv fn stv_maximum(v: StaticVecI) -> u64 { v.max_size.clone() }
+priv fn stv_size(v: StaticVecI) -> u64 { v.items.len().clone() }
+priv fn stv_empty(v: StaticVecI) -> bool { v.items.len() == 0u64 }
+priv fn stv_at(v: StaticVecI, i: u64) -> Option<i64> { if i.clone() >= v.items.len() { return .None }
+    .Some(v.items[i.clone()].clone()) }
+priv fn stv_get(v: StaticVecI, i: u64) -> i64 { let a = stv_at(v.clone(), i.clone())
+    if a is .Some(x) { return x.clone() }
+    0i64 }
+priv fn stv_set(v0: StaticVecI, i: u64, x: i64) -> StaticVecI { let items = v0.items.clone()
+    if i.clone() < items.len() { items[i.clone()] = x.clone() }
+    StaticVecI { items: items, max_size: v0.max_size.clone() } }
+priv fn stv_push_back(v0: StaticVecI, x: i64) -> (StaticVecI, bool) { if v0.items.len() + 1u64 > v0.max_size.clone() { return (v0.clone(), false) }
+    let items = v0.items.clone()
+    items.push(x.clone())
+    (StaticVecI { items: items, max_size: v0.max_size.clone() }, true) }
+priv fn stv_pop_back(v0: StaticVecI) -> (StaticVecI, bool) { if v0.items.len() == 0u64 { return (v0.clone(), false) }
+    let items = Vec.new<i64>()
+    let i = 0u64
+    while i + 1u64 < v0.items.len() { items.push(v0.items[i].clone())
+        i = i + 1u64
+    }
+    (StaticVecI { items: items, max_size: v0.max_size.clone() }, true) }
+priv fn stv_resize_fill(v0: StaticVecI, size: u64, fill: i64) -> (StaticVecI, bool) { if size.clone() > v0.max_size.clone() { return (v0.clone(), false) }
+    let items = Vec.new<i64>()
+    let i = 0u64
+    while i < size.clone() { if i < v0.items.len() { items.push(v0.items[i].clone()) } else { items.push(fill.clone()) }
+        i = i + 1u64
+    }
+    (StaticVecI { items: items, max_size: v0.max_size.clone() }, true) }
+priv fn stv_resize(v0: StaticVecI, size: u64) -> (StaticVecI, bool) { stv_resize_fill(v0.clone(), size.clone(), 0i64) }
+priv fn stv_resize_rejected_msg_arg(v: StaticVecI, size: u64) -> u64 { v.items.len() + size.clone() }
+priv fn stv_insert_at(v0: StaticVecI, pos: u64, x: i64) -> (StaticVecI, bool) { let p = stv_push_back(v0.clone(), 0i64)
+    if p.1.clone() == false { return (v0.clone(), false) }
+    let items = p.0.clone().items.clone()
+    let shifted = stv_shift_down(items.clone(), pos.clone())
+    shifted[pos.clone()] = x.clone()
+    (StaticVecI { items: shifted, max_size: v0.max_size.clone() }, true) }
+priv fn stv_shift_down(items0: Vec<i64>, pos: u64) -> Vec<i64> { let items = items0.clone()
+    let cur = items.len() - 1u64
+    let _c = cur
+    stv_shift_down_from(items.clone(), pos.clone(), items.len() - 1u64) }
+priv fn stv_shift_down_from(items0: Vec<i64>, pos: u64, cur: u64) -> Vec<i64> { let items = items0.clone()
+    if cur.clone() <= pos.clone() { return items.clone() }
+    items[cur.clone()] = items[cur.clone() - 1u64].clone()
+    stv_shift_down_from(items.clone(), pos.clone(), cur.clone() - 1u64) }
+priv fn stv_insert_range(v0: StaticVecI, pos: u64, xs: Vec<i64>) -> (StaticVecI, bool) { let need = v0.items.len() + xs.len()
+    if need.clone() > v0.max_size.clone() { return (v0.clone(), false) }
+    let r = stv_resize_fill(v0.clone(), need.clone(), 0i64)
+    if r.1.clone() == false { return (v0.clone(), false) }
+    let v1 = stv_insert_range_fill(r.0.clone(), pos.clone(), xs.clone(), 0u64)
+    (v1.clone(), true) }
+priv fn stv_insert_range_fill(v0: StaticVecI, pos: u64, xs: Vec<i64>, k: u64) -> StaticVecI { if k >= xs.len() { return v0.clone() }
+    let v1 = stv_set(v0.clone(), pos.clone() + k.clone(), xs[k.clone()].clone())
+    stv_insert_range_fill(v1.clone(), pos.clone(), xs.clone(), k.clone() + 1u64) }
+priv fn stv_erase_range(v0: StaticVecI, first: u64, last: u64) -> StaticVecI { let to_remove = last.clone() - first.clone()
+    let kept = stv_prefix(v0.clone(), first.clone())
+    let tail = stv_suffix(v0.clone(), last.clone())
+    let items = smv_concat_i64(kept.clone(), tail.clone())
+    StaticVecI { items: items, max_size: v0.max_size.clone() } }
+priv fn stv_erase_at(v0: StaticVecI, pos: u64) -> StaticVecI { stv_erase_range(v0.clone(), pos.clone(), pos.clone() + 1u64) }
+priv fn stv_prefix(v: StaticVecI, n: u64) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = 0u64
+    while i < n.clone() && i < v.items.len() { out.push(v.items[i].clone())
+        i = i + 1u64
+    }
+    out }
+priv fn stv_suffix(v: StaticVecI, n: u64) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = n.clone()
+    while i < v.items.len() { out.push(v.items[i].clone())
+        i = i + 1u64
+    }
+    out }
+priv fn stv_clear(v0: StaticVecI) -> StaticVecI { StaticVecI { items: Vec.new<i64>(), max_size: v0.max_size.clone() } }
+priv fn stv_from_vec(max_size: u64, xs: Vec<i64>) -> (StaticVecI, bool) { let v0 = stv_new(max_size.clone())
+    stv_push_all(v0.clone(), xs.clone(), 0u64) }
+priv fn stv_push_all(v0: StaticVecI, xs: Vec<i64>, i: u64) -> (StaticVecI, bool) { if i >= xs.len() { return (v0.clone(), true) }
+    let p = stv_push_back(v0.clone(), xs[i].clone())
+    if p.1.clone() == false { return (v0.clone(), false) }
+    stv_push_all(p.0.clone(), xs.clone(), i.clone() + 1u64) }
+priv fn stv_assign_from(v0: StaticVecI, other: StaticVecI) -> (StaticVecI, bool) { let r = stv_resize(v0.clone(), other.items.len())
+    if r.1.clone() == false { return (v0.clone(), false) }
+    let v1 = stv_copy_items(r.0.clone(), other.clone(), 0u64)
+    (v1.clone(), true) }
+priv fn stv_copy_items(v0: StaticVecI, other: StaticVecI, i: u64) -> StaticVecI { if i >= other.items.len() { return v0.clone() }
+    let v1 = stv_set(v0.clone(), i.clone(), other.items[i].clone())
+    stv_copy_items(v1.clone(), other.clone(), i.clone() + 1u64) }
+priv fn stvec_eq(a: StaticVecI, b: StaticVecI) -> bool { if a.items.len() != b.items.len() { return false }
+    stvec_eq_at(a.clone(), b.clone(), 0u64) }
+priv fn stvec_eq_at(a: StaticVecI, b: StaticVecI, i: u64) -> bool { if i >= a.items.len() { return true }
+    if a.items[i].clone() != b.items[i].clone() { return false }
+    stvec_eq_at(a.clone(), b.clone(), i.clone() + 1u64) }
+priv fn stv_ne(a: StaticVecI, b: StaticVecI) -> bool { if stvec_eq(a.clone(), b.clone()) { return false }
+    true }
+priv fn stv_lt(a: StaticVecI, b: StaticVecI) -> bool { stv_lt_at(a.clone(), b.clone(), 0u64) }
+priv fn stv_lt_at(a: StaticVecI, b: StaticVecI, i: u64) -> bool { if i >= a.items.len() { return a.items.len() < b.items.len() }
+    if i >= b.items.len() { return false }
+    if a.items[i].clone() < b.items[i].clone() { return true }
+    if b.items[i].clone() < a.items[i].clone() { return false }
+    stv_lt_at(a.clone(), b.clone(), i.clone() + 1u64) }
+priv fn stv_reversed(v: StaticVecI) -> Vec<i64> { let out = Vec.new<i64>()
+    smv_reversed_from(SmallVecI { items: v.items.clone(), capacity: 0u64, max_stack: 0u64 }, out.clone(), v.items.len()) }
+test "E143 small/static vector model" {
+    let s0 = smv_new(2u64)
+    assert smv_empty(s0.clone()) && smv_size(s0.clone()) == 0u64
+    assert smv_capacity(s0.clone()) == 2u64 && smv_is_heap(s0.clone()) == false
+    let s1 = smv_push_back(s0.clone(), 10i64)
+    let s2 = smv_push_back(s1.clone(), 20i64)
+    assert smv_is_heap(s2.clone()) == false && smv_capacity(s2.clone()) == 2u64
+    let s3 = smv_push_back(s2.clone(), 30i64)
+    assert smv_is_heap(s3.clone()) && smv_capacity(s3.clone()) == 4u64
+    assert smv_at(s3.clone(), 5u64) is .None && smv_get(s3.clone(), 1u64) == 20i64
+    let s3s = smv_set(s3.clone(), 0u64, 11i64)
+    assert smv_get(s3s.clone(), 0u64) == 11i64
+    let pop = smv_pop_back(s3s.clone())
+    assert pop.1 && smv_size(pop.0.clone()) == 2u64
+
+    let e0 = smv_pop_back(smv_new(2u64).clone())
+    assert e0.1 == false
+    let rz = smv_resize(s3s.clone(), 5u64)
+    assert smv_size(rz.clone()) == 5u64 && smv_get(rz.clone(), 4u64) == 0i64
+    let rzf = smv_resize_fill(s3s.clone(), 6u64, 99i64)
+    assert smv_get(rzf.clone(), 5u64) == 99i64
+    let rsz = smv_resize(s3s.clone(), 1u64)
+    assert smv_size(rsz.clone()) == 1u64
+    let ins = smv_insert_at(s3s.clone(), 1u64, 55i64)
+    assert smv_size(ins.clone()) == 4u64 && smv_get(ins.clone(), 1u64) == 55i64 && smv_get(ins.clone(), 2u64) == 20i64
+    let xs = Vec.new<i64>()
+    xs.push(7i64)
+    xs.push(8i64)
+    let ir = smv_insert_range(s1.clone(), 1u64, xs.clone())
+    assert smv_size(ir.clone()) == 3u64 && smv_get(ir.clone(), 1u64) == 7i64 && smv_get(ir.clone(), 2u64) == 8i64
+    let er = smv_erase_at(s3s.clone(), 0u64)
+    assert smv_size(er.clone()) == 2u64 && smv_get(er.clone(), 0u64) == 20i64
+    let err = smv_erase_range(rz.clone(), 1u64, 3u64)
+    assert smv_size(err.clone()) == 3u64
+    let fv = smv_from_vec(2u64, xs.clone())
+    assert smv_size(fv.clone()) == 2u64 && smv_get(fv.clone(), 1u64) == 8i64
+    let cp = smv_copy_from(s3s.clone())
+    assert smv_size(cp.clone()) == 3u64 && smv_get(cp.clone(), 0u64) == 11i64
+    let asg = smv_assign_from(smv_new(2u64).clone(), s3s.clone())
+    assert smv_eq(asg.clone(), s3s.clone()) && smv_ne(asg.clone(), s1.clone())
+    let lt1 = smv_from_vec(4u64, xs.clone())
+    let ys = Vec.new<i64>()
+    ys.push(7i64)
+    ys.push(9i64)
+    let lt2 = smv_from_vec(4u64, ys.clone())
+    assert smv_lt(lt1.clone(), lt2.clone()) && smv_lt(s1.clone(), s2.clone())
+    assert smv_lt(lt2.clone(), lt1.clone()) == false
+    let rev = smv_reversed(s3s.clone())
+    assert rev.len() == 3u64 && rev[0].clone() == 30i64
+    let cl = smv_clear(s3s.clone())
+    assert smv_empty(cl.clone()) && smv_capacity(cl.clone()) == 4u64
+    let t0 = stv_new(3u64)
+    assert stv_empty(t0.clone()) && stv_maximum(t0.clone()) == 3u64
+    let tp1 = stv_push_back(t0.clone(), 1i64)
+    assert tp1.1 && stv_size(tp1.0.clone()) == 1u64
+    let t3 = stv_push_back(stv_push_back(tp1.0.clone(), 2i64).0.clone(), 3i64)
+    assert t3.1 && stv_size(t3.0.clone()) == 3u64
+    let t4 = stv_push_back(t3.0.clone(), 4i64)
+    assert t4.1 == false && stv_size(t4.0.clone()) == 3u64
+    assert stv_at(t3.0.clone(), 9u64) is .None && stv_get(t3.0.clone(), 2u64) == 3i64
+    let t3s = stv_set(t3.0.clone(), 0u64, 42i64)
+    assert stv_get(t3s.clone(), 0u64) == 42i64
+    let tpop = stv_pop_back(t3s.clone())
+    assert tpop.1 && stv_size(tpop.0.clone()) == 2u64
+    let epop = stv_pop_back(t0.clone())
+    assert epop.1 == false
+    let trz = stv_resize(t0.clone(), 5u64)
+    assert trz.1 == false && stv_size(trz.0.clone()) == 0u64
+    assert stv_resize_rejected_msg_arg(t3.0.clone(), 5u64) == 8u64
+    let trzf = stv_resize_fill(t0.clone(), 2u64, 9i64)
+    assert trzf.1 && stv_get(trzf.0.clone(), 1u64) == 9i64
+    let tins = stv_insert_at(t3s.clone(), 1u64, 55i64)
+    assert tins.1 == false
+    let t2v = stv_new(10u64)
+    let tins2 = stv_insert_at(stv_push_back(t2v.clone(), 5i64).0.clone(), 0u64, 6i64)
+    assert tins2.1 && stv_get(tins2.0.clone(), 0u64) == 6i64 && stv_get(tins2.0.clone(), 1u64) == 5i64
+    let tir = stv_insert_range(tp1.0.clone(), 1u64, xs.clone())
+    assert tir.1 && stv_size(tir.0.clone()) == 3u64 && stv_get(tir.0.clone(), 2u64) == 8i64
+    let ter = stv_erase_at(t3s.clone(), 0u64)
+    assert stv_size(ter.clone()) == 2u64 && stv_get(ter.clone(), 0u64) == 2i64
+    let terr = stv_erase_range(t3s.clone(), 0u64, 2u64)
+    assert stv_size(terr.clone()) == 1u64 && stv_get(terr.clone(), 0u64) == 3i64
+    let tfv = stv_from_vec(4u64, xs.clone())
+    assert tfv.1 && stv_size(tfv.0.clone()) == 2u64
+    let tfvx = stv_from_vec(1u64, xs.clone())
+    assert tfvx.1 == false
+    let tasg = stv_assign_from(t0.clone(), t3s.clone())
+    assert tasg.1 && stvec_eq(tasg.0.clone(), t3s.clone())
+    let trev = stv_reversed(t3s.clone())
+    assert trev.len() == 3u64 && trev[0].clone() == 3i64
+    let tcl = stv_clear(t3s.clone())
+    assert stv_empty(tcl.clone())
+    let tlt1 = stv_from_vec(4u64, xs.clone()).0.clone()
+    let tlt2 = stv_from_vec(4u64, ys.clone()).0.clone()
+    assert stv_lt(tlt1.clone(), tlt2.clone()) && stv_ne(tlt1.clone(), tlt2.clone())
+}
