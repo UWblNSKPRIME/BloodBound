@@ -217,3 +217,4 @@
 - E64 M22k: NetElementGroup static ordered group + NetElementSyncGroup wrapper (coded/indexed deltas, recent-changes needLoad/needStore outcomes) - wiki/m22k-netelement-group.md
 - E65 M22l: NetElementTop wrapper (writeNetState/readNetState version counter over NetSync) - wiki/m22l-netelement-top.md
 - E66 M22m: NetElementOverride subset (injected store/load/delta hooks over NetGroup) - wiki/m22m-netelement-override.md
+- E67 M22n: NetElementFloating f64 (fixed-point VLQ, delayed interp points, step/linear interpolate) - wiki/m22n-netfloating.md

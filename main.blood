@@ -22276,3 +22276,189 @@ test "M22m netelement override" {
     assert oc.has_reader == false && oc.has_storer == false && oc.has_loader == false && oc.has_writer == false
     assert negroup_presented(oc.g.clone(), 0u64) == 11.0
 }
+
+// ----- E67/M22n: NetElementFloating f64 (StarNetElementFloatFields.hpp) -----
+// Template NetElementFloating<T> lines 12-245; this port covers the f64
+// instantiation (NetElementDouble). f32/NetElementFloat identical except
+// wire type (f32be vs f64be) and float (non-f64) times; values here f64 and
+// interpolation times f64 (documented). Interpolator function (hpp:228-237)
+// modelled as injected outcome? No: interpolator flag present -> linear at
+// clamped offset is used instead (documented divergence); without it the
+// original step behaviour (offset<1 -> i0 else i1, hpp:240-243) is kept.
+// compat checkWithRules modelled by compatible flag (M22k convention).
+priv struct NegFloat { value: f64, latest_ver: u64, net_version: u64, has_base: bool, base: f64, compatible: bool, interp_on: bool, extrap: f64, points: Vec<(f64, f64)>, has_interpolator: bool }
+priv fn negfloat_new(v: f64) -> NegFloat { NegFloat { value: v, latest_ver: 0u64, net_version: 0u64, has_base: false, base: 0.0, compatible: true, interp_on: false, extrap: 0.0, points: Vec.new<(f64, f64)>(), has_interpolator: false } }
+priv fn negfloat_with_base(f: NegFloat, base: f64) -> NegFloat { NegFloat { value: f.value, latest_ver: f.latest_ver, net_version: f.net_version, has_base: true, base: base, compatible: f.compatible, interp_on: f.interp_on, extrap: f.extrap, points: f.points.clone(), has_interpolator: f.has_interpolator } }
+priv fn negfloat_without_base(f: NegFloat) -> NegFloat { NegFloat { value: f.value, latest_ver: f.latest_ver, net_version: f.net_version, has_base: false, base: 0.0, compatible: f.compatible, interp_on: f.interp_on, extrap: f.extrap, points: f.points.clone(), has_interpolator: f.has_interpolator } }
+priv fn negfloat_set_interpolator(f: NegFloat) -> NegFloat { NegFloat { value: f.value, latest_ver: f.latest_ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: f.interp_on, extrap: f.extrap, points: f.points.clone(), has_interpolator: true } }
+priv fn negfloat_init_version(f: NegFloat, ver: u64) -> NegFloat { NegFloat { value: f.value, latest_ver: 0u64, net_version: ver, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: f.interp_on, extrap: f.extrap, points: f.points.clone(), has_interpolator: f.has_interpolator } }
+priv fn negfloat_set(f: NegFloat, v: f64) -> NegFloat {
+    if f.value == v { return f.clone() }
+    let changed = if f.has_base { std.f64.round(f.value / f.base) != std.f64.round(v / f.base) } else { true }
+    let ver = if changed { f.net_version } else { f.latest_ver }
+    let pts = Vec.new<(f64, f64)>()
+    if f.interp_on { pts.push((0.0, v)) }
+    NegFloat { value: v, latest_ver: ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: f.interp_on, extrap: f.extrap, points: pts, has_interpolator: f.has_interpolator }
+}
+priv fn negfloat_enable_interp(f: NegFloat, extrap: f64) -> NegFloat {
+    let pts = f.points.clone()
+    if !f.interp_on { pts.push((0.0, f.value)) }
+    NegFloat { value: f.value, latest_ver: f.latest_ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: true, extrap: extrap, points: pts, has_interpolator: f.has_interpolator }
+}
+priv fn negfloat_disable_interp(f: NegFloat) -> NegFloat {
+    let val = if f.interp_on && f.points.len() > 0u64 { f.points[f.points.len() - 1u64].1 } else { f.value }
+    NegFloat { value: val, latest_ver: f.latest_ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: false, extrap: f.extrap, points: Vec.new<(f64, f64)>(), has_interpolator: f.has_interpolator }
+}
+priv fn negfloat_presented(f: NegFloat) -> f64 {
+    if f.interp_on && f.points.len() > 0u64 { f.points[f.points.len() - 1u64].1 } else { f.value }
+}
+priv fn negfloat_interp_value(f: NegFloat) -> f64 {
+    if !f.interp_on || f.points.len() == 0u64 { return f.value }
+    let pts = f.points.clone()
+    if pts.len() == 1u64 { return pts[0].1 }
+    // inverseLinearInterpolateUpper at 0: first index with time > 0 (hpp:220-226)
+    let ipos = pts.len().to_f64()
+    let k = 0u64
+    while k < pts.len() {
+        if pts[k].0 > 0.0 { ipos = k.to_f64(); break }
+        k = k + 1u64
+    }
+    let seg_i0 = if ipos <= 0.0 { 0u64 } else if ipos >= (pts.len() - 1u64).to_f64() { pts.len() - 2u64 } else { ipos.to_u64() - 1u64 }
+    let seg_i1 = seg_i0 + 1u64
+    let t0 = pts[seg_i0].0
+    let t1 = pts[seg_i1].0
+    let off_raw = if t1 == t0 { 0.0 } else { (0.0 - t0) / (t1 - t0) }
+    if f.has_interpolator {
+        // hpp:232-237 with linear in place of the injected interpolator (documented)
+        let step = t1 - t0
+        let step_dist = if step > 1.0 { step } else { 1.0 }
+        let hi = 1.0 + f.extrap / step_dist
+        let off = if off_raw < 0.0 { 0.0 } else if off_raw > hi { hi } else { off_raw }
+        return pts[seg_i0].1 + (pts[seg_i1].1 - pts[seg_i0].1) * off
+    }
+    // hpp:240-243 step behaviour
+    if off_raw < 1.0 { pts[seg_i0].1 } else { pts[seg_i1].1 }
+}
+priv fn negfloat_write_value(f: NegFloat, t: f64) -> Vec<u8> {
+    if f.has_base { ds_w_vlq_i(Vec.new<u8>(), std.f64.round(t / f.base).to_i64()) } else { ds_w_f64be(Vec.new<u8>(), t) }
+}
+priv fn negfloat_read_value(f: NegFloat, data: Vec<u8>) -> Option<f64> {
+    if f.has_base {
+        let s = dsr_vlq_i(dsr_new(data.clone()))
+        if s.1 is .Some(q) { return .Some(q.to_f64() * f.base) }
+        return .None
+    }
+    let s2 = dsr_f64be(dsr_new(data.clone()))
+    s2.1
+}
+priv fn negfloat_store(f: NegFloat, compatible: bool) -> Vec<u8> {
+    if !compatible { return Vec.new<u8>() }
+    negfloat_write_value(f.clone(), negfloat_presented(f.clone()))
+}
+priv fn negfloat_load(f: NegFloat, data: Vec<u8>, compatible: bool) -> Option<NegFloat> {
+    if !compatible { return .Some(f.clone()) }
+    let t = negfloat_read_value(f.clone(), data.clone())
+    if t is .None { return .None }
+    let tv = t ?? 0.0
+    let pts = Vec.new<(f64, f64)>()
+    if f.interp_on { pts.push((0.0, tv)) }
+    .Some(NegFloat { value: tv, latest_ver: f.net_version, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: f.interp_on, extrap: f.extrap, points: pts, has_interpolator: f.has_interpolator })
+}
+priv fn negfloat_write_delta(f: NegFloat, from_version: u64, compatible: bool) -> Option<Vec<u8>> {
+    if !compatible { return .None }
+    if f.latest_ver < from_version { return .None }
+    .Some(negfloat_write_value(f.clone(), negfloat_presented(f.clone())))
+}
+priv fn negfloat_read_delta(f: NegFloat, data: Vec<u8>, interp_time: f64) -> Option<NegFloat> {
+    let t = negfloat_read_value(f.clone(), data.clone())
+    if t is .None { return .None }
+    let tv = t ?? 0.0
+    if !f.interp_on {
+        return .Some(NegFloat { value: tv, latest_ver: f.net_version, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: false, extrap: f.extrap, points: Vec.new<(f64, f64)>(), has_interpolator: f.has_interpolator })
+    }
+    let pts = f.points.clone()
+    if pts.len() > 0u64 && interp_time < pts[pts.len() - 1u64].0 { pts.clear() }
+    pts.push((interp_time, tv))
+    let tmp = NegFloat { value: f.value, latest_ver: f.net_version, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: true, extrap: f.extrap, points: pts.clone(), has_interpolator: f.has_interpolator }
+    let val = negfloat_interp_value(tmp.clone())
+    .Some(NegFloat { value: val, latest_ver: f.net_version, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: true, extrap: f.extrap, points: pts.clone(), has_interpolator: f.has_interpolator })
+}
+priv fn negfloat_blank_delta(f: NegFloat, interp_time: f64) -> NegFloat {
+    if !f.interp_on || f.points.len() == 0u64 { return f.clone() }
+    let last = f.points[f.points.len() - 1u64].clone()
+    let moved = (interp_time, last.1)
+    let pts = Vec.new<(f64, f64)>()
+    if interp_time < last.0 { pts.push(moved.clone()) } else {
+        let i = 0u64
+        while i < f.points.len() { pts.push(f.points[i].clone()); i = i + 1u64 }
+        pts.push(moved.clone())
+    }
+    let tmp = NegFloat { value: f.value, latest_ver: f.latest_ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: true, extrap: f.extrap, points: pts.clone(), has_interpolator: f.has_interpolator }
+    let val = negfloat_interp_value(tmp.clone())
+    NegFloat { value: val, latest_ver: f.latest_ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: true, extrap: f.extrap, points: pts.clone(), has_interpolator: f.has_interpolator }
+}
+priv fn negfloat_tick(f: NegFloat, dt: f64) -> NegFloat {
+    if !f.interp_on { return f.clone() }
+    let pts = Vec.new<(f64, f64)>()
+    let i = 0u64
+    while i < f.points.len() { let p = f.points[i].clone(); pts.push((p.0 - dt, p.1)); i = i + 1u64 }
+    while pts.len() > 2u64 && pts[1].0 <= 0.0 { pts = negi_drop_first(pts.clone()) }
+    let tmp = NegFloat { value: f.value, latest_ver: f.latest_ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: true, extrap: f.extrap, points: pts.clone(), has_interpolator: f.has_interpolator }
+    let val = negfloat_interp_value(tmp.clone())
+    NegFloat { value: val, latest_ver: f.latest_ver, net_version: f.net_version, has_base: f.has_base, base: f.base, compatible: f.compatible, interp_on: true, extrap: f.extrap, points: pts.clone(), has_interpolator: f.has_interpolator }
+}
+
+test "M22n netfloating" {
+    let f0 = negfloat_init_version(negfloat_new(1.5), 7u64)
+    let bytes = negfloat_store(f0.clone(), true)
+    let f1 = negfloat_load(negfloat_new(0.0), bytes.clone(), true) ?? f0.clone()
+    assert f1.value == 1.5 && f1.latest_ver == 0u64
+    // incompatible: store empty, load unchanged, delta None
+    assert negfloat_store(f0.clone(), false).len() == 0u64
+    assert negfloat_write_delta(f0.clone(), 0u64, false) is .None
+    // fixed point base: 1.51/0.1 rounds to 15 -> wire int 15; read back 1.5
+    let fb = negfloat_with_base(negfloat_init_version(negfloat_new(1.51), 3u64), 0.1)
+    let bb = negfloat_store(fb.clone(), true)
+    let fr = negfloat_load(negfloat_with_base(negfloat_new(0.0), 0.1), bb.clone(), true) ?? fb.clone()
+    assert fr.value == 1.5
+    // set bumps latest only when rounded value changes (hpp:75-76)
+    let fs = negfloat_set(fb.clone(), 1.54)
+    assert fs.latest_ver == 0u64
+    let fs2 = negfloat_set(fb.clone(), 1.56)
+    assert fs2.latest_ver == 3u64 && fs2.value == 1.56
+    // delta gating by latest_ver
+    assert negfloat_write_delta(fs.clone(), 1u64, true) is .None
+    assert negfloat_write_delta(fs2.clone(), 3u64, true) is .Some
+    // read delta without interp sets value+version
+    let rd = negfloat_read_delta(negfloat_init_version(negfloat_new(0.0), 9u64), bytes.clone(), 0.0) ?? f0.clone()
+    assert rd.value == 1.5 && rd.latest_ver == 9u64
+    // delayed interp: enable seeds (0, value); read delta appends (t, v)
+    let fe0 = negfloat_enable_interp(negfloat_init_version(negfloat_new(10.0), 2u64), 0.0)
+    assert fe0.points.len() == 1u64 && fe0.points[0].1 == 10.0
+    let fe1 = negfloat_read_delta(fe0.clone(), negfloat_store(negfloat_new(20.0), true), 0.5) ?? fe0.clone()
+    assert fe1.points.len() == 2u64
+    // step behaviour (no interpolator): offset at 0 within segment <1 -> first point
+    assert fe1.value == 10.0
+    // presented wire value is last point
+    assert negfloat_presented(fe1.clone()) == 20.0
+    // earlier interp time clears points (hpp:174-175)
+    let fe2 = negfloat_read_delta(fe1.clone(), negfloat_store(negfloat_new(30.0), true), 0.25) ?? fe1.clone()
+    assert fe2.points.len() == 1u64 && fe2.points[0].1 == 30.0
+    // tick shifts times and recomputes value
+    let fe3 = negfloat_read_delta(fe0.clone(), negfloat_store(negfloat_new(20.0), true), 0.5) ?? fe0.clone()
+    let ft = negfloat_tick(fe3.clone(), 0.6)
+    assert ft.points[1].0 == -0.09999999999999998 || ft.points[1].0 < 0.0
+    // blank moves last point time (append path)
+    let fbk = negfloat_blank_delta(fe3.clone(), 0.9)
+    assert fbk.points.len() == 3u64 && fbk.points[2].0 == 0.9 && fbk.points[2].1 == 20.0
+    // disable collapses to last point value
+    let fd = negfloat_disable_interp(fe3.clone())
+    assert fd.value == 20.0 && fd.interp_on == false && fd.points.len() == 0u64
+    // without_base restores raw f64 wire; interpolator flag switches interp to linear-clamped
+    let fnb = negfloat_without_base(fb.clone())
+    assert fnb.has_base == false && negfloat_load(fnb.clone(), negfloat_store(negfloat_new(2.25), true), true).value == 2.25
+    let fi = negfloat_set_interpolator(fe0.clone())
+    assert fi.has_interpolator == true
+    // truncating read -> None
+    assert negfloat_read_delta(f0.clone(), Vec.new<u8>(), 0.0) is .None
+}
