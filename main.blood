@@ -13623,3 +13623,231 @@ test "M25d tcp poll loop (sim)" {
         assert tcp_poll_listen_roundtrip(tcp_listen_localhost(0u16))
     }
 }
+
+// ----- E16/M08b: SAT intersection, directional SAT, convexHull, containsEpsilon -----
+// Original: StarPoly.hpp:162-189 convexHull (monotone chain, cross <= 0 pops
+// collinear points), :545-606 satIntersection accumSeparator (my low vs target
+// high projection per side-normal axis, shortest overlap wins), :608-697
+// directionalSatIntersection (only separates along given direction; chooseSign
+// picks absolute projOverlap), StarRect.hpp:775-788 containsEpsilon (inside
+// AND not nearEqual to any bound, epsilons default 2). DataType here is f64
+// via existing PolyD/V2 (original tests use PolyF; values chosen exact in f64).
+priv struct SatHit { intersects: bool, overlap: V2 }
+priv fn poly_proj_low(p: PolyD, axis: V2) -> f64 {
+    let best = 1.7976931348623157e308
+    let i = 0u64
+    while i < p.verts.len() {
+        let v = p.verts[i]
+        let d = axis.x * v.x + axis.y * v.y
+        if d < best { best = d }
+        i = i + 1u64
+    }
+    best
+}
+priv fn poly_proj_high(p: PolyD, axis: V2) -> f64 {
+    let best = -1.7976931348623157e308
+    let i = 0u64
+    while i < p.verts.len() {
+        let v = p.verts[i]
+        let d = axis.x * v.x + axis.y * v.y
+        if d > best { best = d }
+        i = i + 1u64
+    }
+    best
+}
+priv fn poly_sat_intersection(a: PolyD, b: PolyD) -> SatHit {
+    let overlap = 1.7976931348623157e308
+    let sep = V2 { x: 0.0, y: 0.0 }
+    if a.verts.len() > 0u64 {
+        let pv = a.verts[a.verts.len() - 1u64].clone()
+        let i = 0u64
+        while i < a.verts.len() {
+            let v = a.verts[i].clone()
+            let sn = v2_sub(pv.clone(), v.clone())
+            if sn.x != 0.0 || sn.y != 0.0 {
+                let axis = v2_neg(v2_normalized(v2_rot90(sn)))
+                let ov = poly_proj_high(b.clone(), axis) - poly_proj_low(a.clone(), axis)
+                if ov < overlap { overlap = ov; sep = axis.clone() }
+            }
+            pv = v.clone()
+            i = i + 1u64
+        }
+    }
+    if b.verts.len() > 0u64 {
+        let pv = b.verts[b.verts.len() - 1u64].clone()
+        let i = 0u64
+        while i < b.verts.len() {
+            let v = b.verts[i].clone()
+            let sn = v2_sub(pv.clone(), v.clone())
+            if sn.x != 0.0 || sn.y != 0.0 {
+                let axis = v2_normalized(v2_rot90(sn))
+                let ov = poly_proj_high(b.clone(), axis) - poly_proj_low(a.clone(), axis)
+                if ov < overlap { overlap = ov; sep = axis.clone() }
+            }
+            pv = v.clone()
+            i = i + 1u64
+        }
+    }
+    SatHit { intersects: overlap > 0.0, overlap: v2_scale(sep.clone(), overlap) }
+}
+priv fn poly_directional_sat(a: PolyD, b: PolyD, dir: V2, choose_sign: bool) -> SatHit {
+    let overlap = 1.7976931348623157e308
+    let sep = V2 { x: 0.0, y: 0.0 }
+    let sides = 2u64
+    let si = 0u64
+    while si < sides {
+        let src = if si == 0u64 { a.clone() } else { b.clone() }
+        if src.verts.len() > 0u64 {
+            let pv = src.verts[src.verts.len() - 1u64].clone()
+            let i = 0u64
+            while i < src.verts.len() {
+                let v = src.verts[i].clone()
+                let sn = v2_sub(pv.clone(), v.clone())
+                if sn.x != 0.0 || sn.y != 0.0 {
+                    let axis = v2_normalized(v2_rot90(sn))
+                    if si == 0u64 { axis = v2_neg(axis) }
+                    let ov = poly_proj_high(b.clone(), axis) - poly_proj_low(a.clone(), axis)
+                    if ov <= 0.0 {
+                        if ov < overlap { overlap = ov; sep = axis.clone() }
+                    } else {
+                        let axis_dot = v2_dot(dir.clone(), axis.clone())
+                        if axis_dot != 0.0 {
+                            let proj = ov / axis_dot
+                            if choose_sign {
+                                let abs_proj = if proj >= 0.0 { proj } else { -proj }
+                                if abs_proj < overlap {
+                                    overlap = abs_proj
+                                    sep = v2_scale(dir.clone(), proj / abs_proj)
+                                }
+                            } else if proj >= 0.0 {
+                                if proj < overlap { overlap = proj; sep = dir.clone() }
+                            }
+                        }
+                    }
+                }
+                pv = v.clone()
+                i = i + 1u64
+            }
+        }
+        si = si + 1u64
+    }
+    SatHit { intersects: overlap > 0.0, overlap: v2_scale(sep.clone(), overlap) }
+}
+priv fn poly_drop_last(v: Vec<V2>) -> Vec<V2> {
+    let out = Vec.new<V2>()
+    let i = 0u64
+    while i + 1u64 < v.len() { out.push(v[i].clone()); i = i + 1u64 }
+    out
+}
+priv fn poly_sort_points(param: Vec<V2>) -> Vec<V2> {
+    let pts = param.clone()
+    let i = 1u64
+    while i < pts.len() {
+        let key = pts[i].clone()
+        let j = i
+        while j > 0u64 && v2_lex_lt(key.clone(), pts[j - 1u64]) {
+            pts[j] = pts[j - 1u64].clone()
+            j = j - 1u64
+        }
+        pts[j] = key.clone()
+        i = i + 1u64
+    }
+    pts
+}
+priv fn poly_hull_cross(o: V2, a: V2, b: V2) -> f64 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+priv fn poly_convex_hull(points: Vec<V2>) -> PolyD {
+    if points.len() == 0u64 { return PolyD { verts: Vec.new<V2>() } }
+    let pts = poly_sort_points(points.clone())
+    let lower = Vec.new<V2>()
+    let i = 0u64
+    while i < pts.len() {
+        let p = pts[i].clone()
+        while lower.len() >= 2u64 && poly_hull_cross(lower.clone()[lower.len() - 2u64], lower.clone()[lower.len() - 1u64], p.clone()) <= 0.0 { lower = poly_drop_last(lower.clone()) }
+        lower.push(p.clone())
+        i = i + 1u64
+    }
+    let upper = Vec.new<V2>()
+    let ri = pts.len()
+    while ri > 0u64 {
+        let p = pts[ri - 1u64].clone()
+        while upper.len() >= 2u64 && poly_hull_cross(upper.clone()[upper.len() - 2u64], upper.clone()[upper.len() - 1u64], p.clone()) <= 0.0 { upper = poly_drop_last(upper.clone()) }
+        upper.push(p.clone())
+        ri = ri - 1u64
+    }
+    upper = poly_drop_last(upper.clone())
+    lower = poly_drop_last(lower.clone())
+    let j = 0u64
+    while j < upper.len() { lower.push(upper[j].clone()); j = j + 1u64 }
+    PolyD { verts: lower }
+}
+priv fn rect_contains_epsilon_pt(r: RectD, p: V2, eps: u64) -> bool {
+    if p.x < r.mn.x || p.x > r.mx.x || p.y < r.mn.y || p.y > r.mx.y { return false }
+    if mc_near_equal_f64(p.x, r.mn.x, eps) || mc_near_equal_f64(p.x, r.mx.x, eps) { return false }
+    if mc_near_equal_f64(p.y, r.mn.y, eps) || mc_near_equal_f64(p.y, r.mx.y, eps) { return false }
+    true
+}
+priv fn rect_contains_epsilon_box(r: RectD, b: RectD, eps: u64) -> bool {
+    rect_contains_epsilon_pt(r.clone(), b.mn.clone(), eps) && rect_contains_epsilon_pt(r.clone(), b.mx.clone(), eps)
+}
+test "M08b sat hull containsEpsilon" {
+    let sqv = Vec.new<V2>()
+    sqv.push(V2 { x: -1.0, y: -1.0 })
+    sqv.push(V2 { x: 1.0, y: -1.0 })
+    sqv.push(V2 { x: 1.0, y: 1.0 })
+    sqv.push(V2 { x: -1.0, y: 1.0 })
+    let ovv = Vec.new<V2>()
+    ovv.push(V2 { x: 0.5, y: -1.0 })
+    ovv.push(V2 { x: 2.5, y: -1.0 })
+    ovv.push(V2 { x: 2.5, y: 1.0 })
+    ovv.push(V2 { x: 0.5, y: 1.0 })
+    let fav = Vec.new<V2>()
+    fav.push(V2 { x: 3.0, y: -1.0 })
+    fav.push(V2 { x: 5.0, y: -1.0 })
+    fav.push(V2 { x: 5.0, y: 1.0 })
+    fav.push(V2 { x: 3.0, y: 1.0 })
+    let abv = Vec.new<V2>()
+    abv.push(V2 { x: -1.0, y: 0.5 })
+    abv.push(V2 { x: 1.0, y: 0.5 })
+    abv.push(V2 { x: 1.0, y: 2.5 })
+    abv.push(V2 { x: -1.0, y: 2.5 })
+    let pts = Vec.new<V2>()
+    pts.push(V2 { x: -1.0, y: -1.0 })
+    pts.push(V2 { x: 1.0, y: -1.0 })
+    pts.push(V2 { x: 1.0, y: 1.0 })
+    pts.push(V2 { x: -1.0, y: 1.0 })
+    pts.push(V2 { x: 0.0, y: 1.0 })
+    pts.push(V2 { x: 0.0, y: -1.0 })
+    pts.push(V2 { x: 1.0, y: 0.0 })
+    pts.push(V2 { x: -1.0, y: 0.0 })
+    pts.push(V2 { x: 0.0, y: 0.0 })
+    let sq = PolyD { verts: sqv }
+    let overl = PolyD { verts: ovv }
+    let hit = poly_sat_intersection(sq.clone(), overl.clone())
+    assert hit.intersects
+    assert hit.overlap.y == 0.0
+    assert hit.overlap.x == 0.5 || hit.overlap.x == -0.5
+    let far = PolyD { verts: fav }
+    let miss = poly_sat_intersection(sq.clone(), far.clone())
+    assert miss.intersects == false
+    let above = PolyD { verts: abv }
+    let dhit = poly_directional_sat(sq.clone(), above.clone(), V2 { x: 0.0, y: 1.0 }, false)
+    assert dhit.intersects
+    assert dhit.overlap.x == 0.0 && dhit.overlap.y == 3.5
+    let dhit2 = poly_directional_sat(sq.clone(), above.clone(), V2 { x: 0.0, y: 1.0 }, true)
+    assert dhit2.intersects && dhit2.overlap.y == -0.5
+    let hull = poly_convex_hull(pts.clone())
+    assert hull.verts.len() == 4u64
+    assert poly_convex_area(hull.clone()) == 4.0 || poly_convex_area(hull.clone()) == -4.0
+    assert poly_contains(hull.clone(), V2 { x: 0.0, y: 0.0 })
+    assert poly_convex_hull(Vec.new<V2>()).verts.len() == 0u64
+    let r = RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 10.0, y: 10.0 } }
+    assert rect_contains_epsilon_pt(r.clone(), V2 { x: 5.0, y: 5.0 }, 2u64)
+    assert rect_contains_epsilon_pt(r.clone(), V2 { x: 0.0, y: 5.0 }, 2u64) == false
+    assert rect_contains_epsilon_pt(r.clone(), V2 { x: 10.0, y: 5.0 }, 2u64) == false
+    assert rect_contains_epsilon_pt(r.clone(), V2 { x: -1.0, y: 5.0 }, 2u64) == false
+    assert rect_contains_epsilon_box(r.clone(), RectD { mn: V2 { x: 2.0, y: 2.0 }, mx: V2 { x: 3.0, y: 3.0 } }, 2u64)
+    assert rect_contains_epsilon_box(r.clone(), RectD { mn: V2 { x: 0.0, y: 2.0 }, mx: V2 { x: 3.0, y: 3.0 } }, 2u64) == false
+
+}

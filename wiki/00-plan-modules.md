@@ -130,3 +130,5 @@
 - E14 `M25c`: xxhash64 целиком, проверка zstd content-checksum в декодере, `zstd_compress` (Raw-блоки, single-segment, FCS, опц. checksum) — `wiki/m25c-xxhash-zstd-encode.md`. Compressed-блоки типа 2 и zstd-сжатие по-прежнему отложены.
 
 - E15 `M25d`: неблокирующий Poll-цикл на std.sys.Poll (wait_readable, poll_pump, set_nonblocking, accept_nonblocking), тест на sim — `wiki/m25d-tcp-poll.md`.
+
+- E16 `M08b`: SAT/directional SAT, convexHull (monotone chain), Rect containsEpsilon — `wiki/m08b-sat-hull.md`.
