@@ -196,3 +196,5 @@
 - E49 M24c: logf fmt subset (StarFormat strf + Logger::logf) — wiki/m24c-logf-fmt.md
 
 - E50 M21c: FlowLayout alignment modes (documented extension; original has none) — wiki/m21c-flow-alignment.md
+
+- E51 M20c: WirePane swing / WireConnector (nearest-node pick, arm/connect/mismatch/protected, disconnect) — wiki/m20c-wire-swing.md

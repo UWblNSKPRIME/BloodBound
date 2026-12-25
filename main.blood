@@ -9604,8 +9604,95 @@ priv fn WireLoadState.load_all(mut s: WireLoadState) {
         if wire_count_network_loaded(s.clone()) == old_size { break }
     }
 }
+// ----- E51/M20c: WirePane swing (WireConnector) -----
+// Original frontend/StarWireInterface.cpp:204-330 WirePane::swing +
+// connecting(); StarWiring.hpp:48-66 WireConnector::SwingResult
+// {Connect=0,Mismatch=1,Protected=2,Nothing=3}. Primary fire:
+// nearest node (input scanned before output per entity) whose node
+// rect contains pos (rectContains); first click arms (connecting,
+// source direction/connector), second click on opposite direction
+// and different entity connects (output side leads connectWire),
+// same direction or same entity -> Mismatch. Secondary fire:
+// nearest CONNECTED node -> disconnect all its wires (Connect) +
+// cancels arming. Protected tile -> Protected + clears arming.
+// No match -> Nothing (secondary also disarms). bestDist starts at
+// 10000 (squared) but a containing node always wins the first slot.
+// World queries injected: entities with tile positions + node
+// offsets, protected set, node size, world width wrap.
+priv struct WireSwingEnt { tile: V2, ins: Vec<V2>, outs: Vec<V2>, in_conns: Vec<u64>, out_conns: Vec<u64> }
+priv struct WireSwingState { connecting: bool, src_dir: i64, src_ent: i64, src_node: u64 }
+priv fn wire_swing_new() -> WireSwingState { WireSwingState { connecting: false, src_dir: 0i64, src_ent: -1i64, src_node: 0u64 } }
+priv fn wire_center_of_tile(p: V2) -> V2 { V2 { x: p.x + 0.5, y: p.y + 0.5 } }
+priv fn wire_node_center(e: WireSwingEnt, off: V2) -> V2 { wire_center_of_tile(V2 { x: e.tile.x + off.x, y: e.tile.y + off.y }) }
+priv fn wire_node_contains(g: WorldGeom, e: WireSwingEnt, off: V2, node_size: V2, pos: V2) -> bool {
+    let c = wire_node_center(e.clone(), off.clone())
+    let r = RectD { mn: V2 { x: c.x - node_size.x / 2.0, y: c.y - node_size.y / 2.0 }, mx: V2 { x: c.x + node_size.x / 2.0, y: c.y + node_size.y / 2.0 } }
+    rect_contains_pt(r.clone(), pos.clone(), true)
+}
+priv fn wire_node_dist2(g: WorldGeom, e: WireSwingEnt, off: V2, pos: V2) -> f64 {
+    let d = wg_point_diff(g.clone(), wire_node_center(e.clone(), off.clone()), pos.clone())
+    d.x * d.x + d.y * d.y
+}
+priv fn wire_best_node(g: WorldGeom, ents: Vec<WireSwingEnt>, pos: V2, node_size: V2, connected_only: bool) -> (i64, i64, u64) {
+    let best_ent: i64 = -1i64
+    let best_dir: i64 = 0i64
+    let best_node = 0u64
+    let best_d = 10000.0
+    let ei = 0u64
+    while ei < ents.len() {
+        let e = ents[ei].clone()
+        let ii = 0u64
+        while ii < e.ins.len() {
+            let ok_conn = connected_only == false || e.in_conns[ii] > 0u64
+            if ok_conn && wire_node_contains(g.clone(), e.clone(), e.ins[ii].clone(), node_size.clone(), pos.clone()) {
+                let dd = wire_node_dist2(g.clone(), e.clone(), e.ins[ii].clone(), pos.clone())
+                if best_ent < 0i64 || dd < best_d { best_ent = ei.to_i64(); best_dir = 0i64; best_node = ii; best_d = dd }
+            }
+            ii = ii + 1u64
+        }
+        let oi = 0u64
+        while oi < e.outs.len() {
+            let ok_conn = connected_only == false || e.out_conns[oi] > 0u64
+            if ok_conn && wire_node_contains(g.clone(), e.clone(), e.outs[oi].clone(), node_size.clone(), pos.clone()) {
+                let dd = wire_node_dist2(g.clone(), e.clone(), e.outs[oi].clone(), pos.clone())
+                if best_ent < 0i64 || dd < best_d { best_ent = ei.to_i64(); best_dir = 1i64; best_node = oi; best_d = dd }
+            }
+            oi = oi + 1u64
+        }
+        ei = ei + 1u64
+    }
+    (best_ent, best_dir, best_node)
+}
+// result code + new state + connect pair (from_ent,from_node,to_ent,to_node) or (-1..) + disconnect target (ent,dir,node)
+priv fn wire_swing(g: WorldGeom, ents: Vec<WireSwingEnt>, protected_tiles: Vec<V2>, node_size: V2, st: WireSwingState, pos0: V2, primary: bool) -> (i64, WireSwingState, (i64, u64, i64, u64), (i64, i64, u64)) {
+    let pos = V2 { x: wg_xwrap(g.clone(), pos0.x), y: pos0.y }
+    let dis = (-1i64, 0i64, 0u64)
+    let conn = (-1i64, 0u64, -1i64, 0u64)
+    let tile = V2 { x: pos.x.trunc(), y: pos.y.trunc() }
+    if wq_has(protected_tiles.clone(), tile.clone()) {
+        return (2i64, wire_swing_new(), conn, dis)
+    }
+    if primary {
+        let m = wire_best_node(g.clone(), ents.clone(), pos.clone(), node_size.clone(), false)
+        if m.0 < 0i64 { return (3i64, st.clone(), conn, dis) }
+        if st.connecting {
+            if st.src_dir == m.1 { return (1i64, st.clone(), conn, dis) }
+            if st.src_ent == m.0 { return (1i64, st.clone(), conn, dis) }
+            let pair = if m.1 == 1i64 { (m.0, m.2, st.src_ent, st.src_node) } else { (st.src_ent, st.src_node, m.0, m.2) }
+            return (0i64, st.clone(), pair, dis)
+        }
+        let ns = WireSwingState { connecting: true, src_dir: m.1, src_ent: m.0, src_node: m.2 }
+        return (0i64, ns, conn, dis)
+    }
+    let cleared = wire_swing_new()
+    let m = wire_best_node(g.clone(), ents.clone(), pos.clone(), node_size.clone(), true)
+    if m.0 < 0i64 { return (3i64, cleared, conn, dis) }
+    (0i64, cleared, conn, (m.0, m.1, m.2))
+}
 priv fn vec_i64_row(a: i64) -> Vec<i64> { let o = Vec.new<i64>(); o.push(a); o }
 priv fn vec_rows1(a: Vec<i64>) -> Vec<Vec<i64>> { let o = Vec.new<Vec<i64>>(); o.push(a.clone()); o }
+priv fn vec_new_v2(x: f64, y: f64) -> Vec<V2> { let o = Vec.new<V2>(); o.push(V2 { x: x, y: y }); o }
+priv fn vec_new_u64(a: u64) -> Vec<u64> { let o = Vec.new<u64>(); o.push(a); o }
 priv fn vec_rows_none() -> Vec<Vec<i64>> { Vec.new<Vec<i64>>() }
 test "M20b wire loadnetwork" {
     let secs = Vec.new<WireSector>()
@@ -20175,4 +20262,39 @@ test "M21c flow layout alignment" {
     let cont12 = V2 { x: 12.0, y: 20.0 }
     let aw = layout_flow_aligned(sizes.clone(), cont12.clone(), sp.clone(), true, 2i64, 0i64)
     assert aw[1].x == 8.0 && aw[2].x == 4.0
+}
+
+test "M20c wire swing" {
+    let g = WorldGeom { w: 0.0, h: 0.0 }
+    let ns = V2 { x: 0.5, y: 0.5 }
+    let e0 = WireSwingEnt { tile: V2 { x: 0.0, y: 0.0 }, ins: Vec.new<V2>(), outs: vec_new_v2(0.25, 0.25), in_conns: Vec.new<u64>(), out_conns: vec_new_u64(0u64) }
+    let e1 = WireSwingEnt { tile: V2 { x: 2.0, y: 0.0 }, ins: vec_new_v2(0.25, 0.25), outs: Vec.new<V2>(), in_conns: vec_new_u64(1u64), out_conns: Vec.new<u64>() }
+    let ents = Vec.new<WireSwingEnt>()
+    ents.push(e0.clone()); ents.push(e1.clone())
+    let prot = Vec.new<V2>()
+    prot.push(V2 { x: 5.0, y: 5.0 })
+    let st = wire_swing_new()
+    assert st.connecting == false
+    // primary on e0 output node (center ~(0.75,0.75)): arms, Connect
+    let r1 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), st.clone(), V2 { x: 0.75, y: 0.75 }, true)
+    assert r1.0 == 0i64 && r1.1.connecting && r1.1.src_dir == 1i64 && r1.1.src_ent == 0i64
+    // primary on e1 input (center ~(2.75,0.75)): Connect, output leads
+    let r2 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), r1.1.clone(), V2 { x: 2.75, y: 0.75 }, true)
+    assert r2.0 == 0i64 && r2.2.0 == 0i64 && r2.2.2 == 1i64
+    // primary again on same-direction node while armed -> Mismatch (1)
+    let st2 = WireSwingState { connecting: true, src_dir: 1i64, src_ent: 0i64, src_node: 0u64 }
+    let r3 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), st2.clone(), V2 { x: 0.75, y: 0.75 }, true)
+    assert r3.0 == 1i64 && r3.1.connecting
+    // secondary on connected input -> Connect + disconnect target, disarmed
+    let r4 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), st2.clone(), V2 { x: 2.75, y: 0.75 }, false)
+    assert r4.0 == 0i64 && r4.3.0 == 1i64 && r4.3.1 == 0i64 && r4.1.connecting == false
+    // secondary on unconnected output (0 conns) -> Nothing (3)
+    let r5 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), st.clone(), V2 { x: 0.75, y: 0.75 }, false)
+    assert r5.0 == 3i64
+    // protected tile -> Protected (2), arming cleared
+    let r6 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), st2.clone(), V2 { x: 5.25, y: 5.25 }, true)
+    assert r6.0 == 2i64 && r6.1.connecting == false
+    // primary miss -> Nothing (3)
+    let r7 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), st.clone(), V2 { x: 9.0, y: 9.0 }, true)
+    assert r7.0 == 3i64
 }
