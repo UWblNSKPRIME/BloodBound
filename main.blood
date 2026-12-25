@@ -19029,3 +19029,587 @@ test "M02c polar helpers" {
     let round = v2_to_cartesian(v2_to_polar(V2 { x: 3.0, y: 4.0 }).clone())
     assert (round.x - 4.0).abs() < 0.000000001 && (round.y - 3.0).abs() < 0.000000001
 }
+
+// ----- E47/M15c: A* search + PlatformerAStar PathFinder neighbors -----
+// Sources: core/StarAStar.hpp:121-270 (Search::start/explore/reconstructPath,
+// early-exploration shortcut kept), game/StarPlatformerAStar.cpp:78-157
+// (initAStar/goal/neighbor branch), :159-452 (neighbor generators, arc
+// simulation with peak velocity choices), :454-537 (valid/onGround/inLiquid,
+// boundBox with 0.99 rounding shrink, groundCollisionRect, roundToNode,
+// distance). World queries (rectTileCollision, liquidLevel, gravity,
+// collision-block slope scan) are injected as boolean/level callbacks over
+// a caller-owned context value; closures cannot be stored in Blood, so a
+// WorldQueries struct of flags + a (x,y,kind)->bool lookup list is used:
+//   valids/on_grounds/on_solids/liquids: explicit (x,y) point lists treated
+//   as membership sets; collided positions are resolved by the same lists.
+// Slope up/down detection (cpp:187-205 collision polys) is injected via
+// slope_up/slope_down flags on the node query.
+priv struct StarNode { pos: V2, vel: Option<V2> }
+priv fn snode_new(x: f64, y: f64) -> StarNode { StarNode { pos: V2 { x: x, y: y }, vel: .None } }
+priv fn snode_eq(a: StarNode, b: StarNode) -> bool {
+    if a.pos.x != b.pos.x || a.pos.y != b.pos.y { return false }
+    if a.vel is .Some(av) {
+        if b.vel is .Some(bv) { return av.x == bv.x && av.y == bv.y }
+        return false
+    }
+    b.vel is .None
+}
+priv fn snode_with_vel(n: StarNode, v: V2) -> StarNode { StarNode { pos: n.pos.clone(), vel: .Some(v) } }
+priv struct StarEdge { cost: f64, action: i64, jump_vel: V2, src: StarNode, tgt: StarNode }
+priv struct PFParams {
+    max_distance: Option<f64>, return_best: bool, must_end_ground: bool,
+    walk_jumps: bool, vert_air_ctrl: bool,
+    swim_cost: Option<f64>, jump_cost: Option<f64>, liquid_jump_cost: Option<f64>, drop_cost: Option<f64>,
+    bound_box: Option<RectD>, standing_box: Option<RectD>, dropping_box: Option<RectD>,
+    small_jump_mult: Option<f64>, jump_drop_x_mult: Option<f64>,
+    max_fscore: Option<f64>, max_nodes: Option<u64>, max_land_vel: Option<f64>
+}
+priv fn pf_params_default() -> PFParams {
+    PFParams { max_distance: .None, return_best: false, must_end_ground: false, walk_jumps: false, vert_air_ctrl: false, swim_cost: .None, jump_cost: .None, liquid_jump_cost: .None, drop_cost: .None, bound_box: .None, standing_box: .None, dropping_box: .None, small_jump_mult: .None, jump_drop_x_mult: .None, max_fscore: .None, max_nodes: .None, max_land_vel: .None }
+}
+priv fn pf_param_eq(a: PFParams, b: PFParams) -> bool {
+    a.return_best == b.return_best && a.must_end_ground == b.must_end_ground && a.walk_jumps == b.walk_jumps && a.vert_air_ctrl == b.vert_air_ctrl
+    && a.max_distance == b.max_distance && a.swim_cost == b.swim_cost && a.jump_cost == b.jump_cost && a.liquid_jump_cost == b.liquid_jump_cost && a.drop_cost == b.drop_cost
+    && a.small_jump_mult == b.small_jump_mult && a.jump_drop_x_mult == b.jump_drop_x_mult && a.max_fscore == b.max_fscore && a.max_nodes == b.max_nodes && a.max_land_vel == b.max_land_vel
+}
+priv struct WorldQ {
+    valids: Vec<V2>, on_grounds: Vec<V2>, on_solids: Vec<V2>, liquids: Vec<V2>, slope_ups: Vec<V2>, slope_downs: Vec<V2>,
+    gravity: f64, liquid_level: f64, min_liquid_pct: f64
+}
+priv fn wq_new() -> WorldQ { WorldQ { valids: Vec.new<V2>(), on_grounds: Vec.new<V2>(), on_solids: Vec.new<V2>(), liquids: Vec.new<V2>(), slope_ups: Vec.new<V2>(), slope_downs: Vec.new<V2>(), gravity: 0.0, liquid_level: 0.0, min_liquid_pct: 0.5 } }
+priv fn wq_has(list: Vec<V2>, p: V2) -> bool {
+    let i = 0u64
+    while i < list.len() { if list[i].x == p.x && list[i].y == p.y { return true }; i = i + 1u64 }
+    false
+}
+priv fn pf_bound_box(pos: V2, kind: i64, sp: PFParams, mp: ActorParams) -> RectD {
+    let zero = RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } }
+    let fb: RectD = if sp.bound_box is .Some(b) { b } else {
+        let poly = mp.standing_poly ?? PolyD { verts: Vec.new<V2>() }
+        poly_bound_box(poly.clone())
+    }
+    let bb: RectD = if kind == 2i64 && sp.dropping_box is .Some(db) { db } else if kind == 1i64 && sp.standing_box is .Some(sb) { sb } else { fb }
+    let _ = zero
+    let cx = (bb.mn.x + bb.mx.x) / 2.0
+    let cy = (bb.mn.y + bb.mx.y) / 2.0
+    let hw = (bb.mx.x - bb.mn.x) * 0.99 / 2.0
+    let hh = (bb.mx.y - bb.mn.y) / 2.0 * 0.99
+    RectD { mn: V2 { x: pos.x + cx - hw, y: pos.y + cy - hh }, mx: V2 { x: pos.x + cx + hw, y: pos.y + cy + hh } }
+}
+priv fn pf_round_to_node(pos: V2, sp: PFParams, mp: ActorParams) -> V2 {
+    let bottom = if sp.bound_box is .Some(b) { b.mn.y } else {
+        let poly = mp.standing_poly ?? PolyD { verts: Vec.new<V2>() }
+        poly_bound_box(poly.clone()).mn.y
+    }
+    let x = (pos.x).round()
+    let y = ((pos.y + bottom).round() - bottom)
+    V2 { x: x, y: y }
+}
+priv fn pf_distance(a: V2, b: V2) -> f64 { v2_mag(v2_sub(b.clone(), a.clone())) }
+priv fn pf_heuristic(from_p: V2, to_p: V2) -> f64 { 2.0 * (v2_sub(to_p.clone(), from_p.clone()).x.abs() + v2_sub(to_p.clone(), from_p.clone()).y.abs()) }
+priv fn pf_acceleration(pos: V2, wq: WorldQ, mp: ActorParams) -> V2 {
+    let grav_mult = mp.gravity_mult ?? 1.0
+    let gravity = wq.gravity * grav_mult
+    if (mp.grav_enabled ?? true) == false { gravity = 0.0 }
+    if (mp.mass ?? 0.0) == 0.0 { gravity = 0.0 }
+    let buoyancy = mp.air_buoy ?? 0.0
+    V2 { x: 0.0, y: -gravity * (1.0 - buoyancy) }
+}
+priv fn pf_valid(wq: WorldQ, p: V2) -> bool { wq_has(wq.valids.clone(), p.clone()) }
+priv fn pf_on_ground(wq: WorldQ, p: V2) -> bool { wq_has(wq.on_grounds.clone(), p.clone()) }
+priv fn pf_on_solid(wq: WorldQ, p: V2) -> bool { wq_has(wq.on_solids.clone(), p.clone()) }
+priv fn pf_in_liquid(wq: WorldQ, p: V2) -> bool { wq_has(wq.liquids.clone(), p.clone()) }
+priv fn pf_default_edge(action: i64, src: StarNode, tgt: StarNode) -> StarEdge {
+    StarEdge { cost: pf_distance(src.pos.clone(), tgt.pos.clone()), action: action, jump_vel: V2 { x: 0.0, y: 0.0 }, src: src.clone(), tgt: tgt.clone() }
+}
+priv fn pf_arc_velocities(y_vel: f64, sp: PFParams, mp: ActorParams) -> Vec<V2> {
+    let out = Vec.new<V2>()
+    out.push(V2 { x: 0.0, y: y_vel })
+    if sp.walk_jumps {
+        if mp.walk_speed is .Some(ws) { out.push(V2 { x: ws, y: y_vel }); out.push(V2 { x: -ws, y: y_vel }) }
+    }
+    if mp.run_speed is .Some(rs) { out.push(V2 { x: rs, y: y_vel }); out.push(V2 { x: -rs, y: y_vel }) }
+    out
+}
+priv struct ArcOut { nodes: Vec<StarNode>, landed: Vec<bool> }
+priv fn pf_simulate_arc_collision(pos: V2, vel: V2, dt: f64, wq: WorldQ) -> (V2, bool, bool) {
+    let np = V2 { x: pos.x + vel.x * dt, y: pos.y + vel.y * dt }
+    if pf_valid(wq.clone(), np.clone()) { return (np, false, false) }
+    let on_ground_before = pf_on_ground(wq.clone(), pos.clone())
+    let cx = true
+    let cy = true
+    let p = pos.clone()
+    if pf_valid(wq.clone(), V2 { x: np.x, y: pos.y }) { cx = false; p.x = np.x }
+    else if pf_valid(wq.clone(), V2 { x: pos.x, y: np.y }) { cy = false; p.y = np.y }
+    let _ = on_ground_before
+    (p, cx, cy)
+}
+priv fn pf_simulate_arc(node: StarNode, sp: PFParams, mp: ActorParams, wq: WorldQ) -> ArcOut {
+    let outnodes = Vec.new<StarNode>()
+    let outlanded = Vec.new<bool>()
+    let vel0 = node.vel ?? V2 { x: 0.0, y: 0.0 }
+    let position = node.pos.clone()
+    let velocity = vel0.clone()
+    let jumping = velocity.y > 0.0
+    let max_land = sp.max_land_vel ?? -5.0
+    let acc = pf_acceleration(position.clone(), wq.clone(), mp.clone())
+    if acc.y == 0.0 { return ArcOut { nodes: outnodes, landed: outlanded } }
+    let start = pf_round_to_node(position.clone(), sp.clone(), mp.clone())
+    let rounded = start.clone()
+    while rounded.x == start.x && rounded.y == start.y {
+        let speed = v2_mag(velocity.clone())
+        let dt = 0.2
+        if speed != 0.0 {
+            let cand = 0.5 / speed
+            if cand < dt { dt = cand }
+        } else {
+            let cand = (0.5 * 2.0 * acc.y.abs()).sqrt()
+            if cand < dt { dt = cand }
+        }
+        let r = pf_simulate_arc_collision(position.clone(), velocity.clone(), dt, wq.clone())
+        position = r.0.clone()
+        let collided_x = r.1
+        let collided_y = r.2
+        rounded = pf_round_to_node(position.clone(), sp.clone(), mp.clone())
+        if collided_y {
+            if jumping == false {
+                if velocity.y < max_land { outnodes.push(StarNode { pos: rounded.clone(), vel: .Some(velocity.clone()) }); outlanded.push(true) }
+                return ArcOut { nodes: outnodes, landed: outlanded }
+            } else if pf_on_ground(wq.clone(), rounded.clone()) {
+                outnodes.push(StarNode { pos: rounded.clone(), vel: .Some(velocity.clone()) }); outlanded.push(true)
+                return ArcOut { nodes: outnodes, landed: outlanded }
+            }
+            velocity.y = 0.0
+        } else if collided_x {
+            velocity.x = 0.0
+            if jumping { velocity.y = 0.0; jumping = false }
+        }
+        velocity.x = velocity.x + acc.x * dt
+        velocity.y = velocity.y + acc.y * dt
+        if jumping && velocity.y <= 0.0 {
+            let node_vx = vel0.x
+            if node_vx != 0.0 || sp.vert_air_ctrl {
+                if mp.run_speed is .Some(rs) { outnodes.push(StarNode { pos: position.clone(), vel: .Some(V2 { x: std.f64.copysign(rs, velocity.x), y: 0.0 }) }); outlanded.push(false) }
+                if sp.walk_jumps {
+                    if mp.walk_speed is .Some(ws) {
+                        outnodes.push(StarNode { pos: position.clone(), vel: .Some(V2 { x: std.f64.copysign(ws, velocity.x), y: 0.0 }) }); outlanded.push(false)
+                        let crawl = sp.jump_drop_x_mult ?? 0.125
+                        outnodes.push(StarNode { pos: position.clone(), vel: .Some(V2 { x: std.f64.copysign(ws * crawl, velocity.x), y: 0.0 }) }); outlanded.push(false)
+                    }
+                }
+            }
+            if node_vx == 0.0 { outnodes.push(StarNode { pos: position.clone(), vel: .Some(V2 { x: 0.0, y: 0.0 }) }); outlanded.push(false) }
+            return ArcOut { nodes: outnodes, landed: outlanded }
+        }
+    }
+    if jumping == false {
+        if velocity.y < max_land {
+            if pf_on_ground(wq.clone(), rounded.clone()) || pf_in_liquid(wq.clone(), rounded.clone()) {
+                outnodes.push(StarNode { pos: rounded.clone(), vel: .Some(velocity.clone()) }); outlanded.push(true)
+                return ArcOut { nodes: outnodes, landed: outlanded }
+            }
+        }
+    }
+    outnodes.push(StarNode { pos: position.clone(), vel: .Some(velocity.clone()) }); outlanded.push(false)
+    ArcOut { nodes: outnodes, landed: outlanded }
+}
+priv fn pf_arc_neighbors(from: StarNode, outs: ArcOut) -> Vec<StarEdge> {
+    let out = Vec.new<StarEdge>()
+    let i = 0u64
+    while i < outs.nodes.len() {
+        let tnode = outs.nodes[i].clone()
+        out.push(pf_default_edge(2i64, from.clone(), tnode.clone()))
+        if outs.landed[i] { out.push(pf_default_edge(6i64, StarNode { pos: tnode.pos.clone(), vel: tnode.vel.clone() }, StarNode { pos: tnode.pos.clone(), vel: .None })) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn pf_falling_neighbors(node: StarNode, sp: PFParams, mp: ActorParams, wq: WorldQ) -> Vec<StarEdge> {
+    let out = Vec.new<StarEdge>()
+    let vels = pf_arc_velocities(0.0, sp.clone(), mp.clone())
+    let i = 0u64
+    while i < vels.len() {
+        let start_node = StarNode { pos: pf_round_to_node(node.pos.clone(), sp.clone(), mp.clone()), vel: .Some(vels[i].clone()) }
+        let outs = pf_simulate_arc(start_node.clone(), sp.clone(), mp.clone(), wq.clone())
+        let es = pf_arc_neighbors(start_node.clone(), outs)
+        let j = 0u64
+        while j < es.len() { out.push(es[j].clone()); j = j + 1u64 }
+        i = i + 1u64
+    }
+    out
+}
+priv fn pf_jumping_neighbors(node: StarNode, sp: PFParams, mp: ActorParams, wq: WorldQ) -> Vec<StarEdge> {
+    let out = Vec.new<StarEdge>()
+    if mp.air_jump.speed is .Some(js) {
+        let jump_cost = sp.jump_cost ?? 3.0
+        if pf_in_liquid(wq.clone(), node.pos.clone()) { jump_cost = sp.liquid_jump_cost ?? 10.0 }
+        let small = sp.small_jump_mult ?? 0.75
+        let vels1 = pf_arc_velocities(js, sp.clone(), mp.clone())
+        let vels2 = pf_arc_velocities(js * small, sp.clone(), mp.clone())
+        let i = 0u64
+        while i < vels1.len() + vels2.len() {
+            let vel = if i < vels1.len() { vels1[i].clone() } else { vels2[i - vels1.len()].clone() }
+            out.push(StarEdge { cost: jump_cost, action: 1i64, jump_vel: vel.clone(), src: node.clone(), tgt: snode_with_vel(node.clone(), vel.clone()) })
+            i = i + 1u64
+        }
+    }
+    out
+}
+priv fn pf_walking_dir(node: StarNode, direction: f64, mp: ActorParams, wq: WorldQ, sp: PFParams) -> Vec<StarEdge> {
+    let out = Vec.new<StarEdge>()
+    let fwd = V2 { x: node.pos.x + direction, y: node.pos.y }
+    let fwd_up = V2 { x: node.pos.x + direction, y: node.pos.y + 1.0 }
+    let fwd_down = V2 { x: node.pos.x + direction, y: node.pos.y - 1.0 }
+    let slope_up = wq_has(wq.slope_ups.clone(), node.pos.clone())
+    let slope_down = wq_has(wq.slope_downs.clone(), node.pos.clone())
+    if slope_up && pf_on_ground(wq.clone(), fwd_up.clone()) && pf_valid(wq.clone(), fwd_up.clone()) {
+        out.push(pf_default_edge(0i64, node.clone(), snode_new(fwd_up.x, fwd_up.y)))
+        return out
+    }
+    if pf_valid(wq.clone(), fwd.clone()) && pf_on_ground(wq.clone(), fwd.clone()) {
+        out.push(pf_default_edge(0i64, node.clone(), snode_new(fwd.x, fwd.y)))
+        return out
+    }
+    if slope_down && pf_valid(wq.clone(), fwd.clone()) && pf_valid(wq.clone(), fwd_down.clone()) && pf_on_ground(wq.clone(), fwd_down.clone()) {
+        out.push(pf_default_edge(0i64, node.clone(), snode_new(fwd.x, fwd_down.y)))
+        return out
+    }
+    if pf_valid(wq.clone(), fwd.clone()) {
+        let poly = mp.standing_poly ?? PolyD { verts: Vec.new<V2>() }
+        let bb = poly_bound_box(poly.clone())
+        let back = if direction > 0.0 { bb.mn.x } else { bb.mx.x }
+        let fx = fwd.x - (1.0 - back.abs() % 1.0) * direction
+        let fp = V2 { x: fx, y: fwd.y }
+        if mp.walk_speed is .Some(ws) { out.push(pf_default_edge(0i64, node.clone(), StarNode { pos: fp.clone(), vel: .Some(V2 { x: std.f64.copysign(ws, direction), y: 0.0 }) })) }
+        if mp.run_speed is .Some(rs) { out.push(pf_default_edge(0i64, node.clone(), StarNode { pos: fp.clone(), vel: .Some(V2 { x: std.f64.copysign(rs, direction), y: 0.0 }) })) }
+    }
+    out
+}
+priv fn pf_flying_neighbors(node: StarNode, sp: PFParams, mp: ActorParams, wq: WorldQ) -> Vec<StarEdge> {
+    let out = Vec.new<StarEdge>()
+    let rp = pf_round_to_node(node.pos.clone(), sp.clone(), mp.clone())
+    let dxs = Vec.new<f64>()
+    dxs.push(-1.0); dxs.push(0.0); dxs.push(1.0)
+    let di = 0u64
+    while di < 3u64 {
+        let dyi = 0u64
+        while dyi < 3u64 {
+            let dx = dxs[di]
+            let dy = dxs[dyi]
+            let np = V2 { x: rp.x + dx * 1.0, y: rp.y + dy * 1.0 }
+            if pf_valid(wq.clone(), np.clone()) { out.push(pf_default_edge(5i64, node.clone(), snode_new(np.x, np.y))) }
+            dyi = dyi + 1u64
+        }
+        di = di + 1u64
+    }
+    out
+}
+priv fn pf_drop_neighbors(node: StarNode, sp: PFParams, mp: ActorParams, wq: WorldQ) -> Vec<StarEdge> {
+    let out = Vec.new<StarEdge>()
+    let drop_pos = V2 { x: node.pos.x, y: node.pos.y - 1.0 }
+    if pf_on_solid(wq.clone(), drop_pos.clone()) == false {
+        let drop_cost = sp.drop_cost ?? 3.0
+        let acc = pf_acceleration(node.pos.clone(), wq.clone(), mp.clone())
+        let drop_speed = acc.y * (2.0 / acc.y.abs()).sqrt()
+        out.push(StarEdge { cost: drop_cost, action: 3i64, jump_vel: V2 { x: 0.0, y: 0.0 }, src: node.clone(), tgt: StarNode { pos: drop_pos, vel: .Some(V2 { x: 0.0, y: drop_speed }) } })
+    }
+    out
+}
+priv fn pf_neighbors(node: StarNode, sp: PFParams, mp: ActorParams, wq: WorldQ) -> Vec<StarEdge> {
+    let out = Vec.new<StarEdge>()
+    if node.vel is .Some(_) {
+        let outs = pf_simulate_arc(node.clone(), sp.clone(), mp.clone(), wq.clone())
+        let es = pf_arc_neighbors(node.clone(), outs)
+        let i = 0u64
+        while i < es.len() { out.push(es[i].clone()); i = i + 1u64 }
+        return out
+    }
+    if pf_in_liquid(wq.clone(), node.pos.clone()) {
+        let fly = pf_flying_neighbors(node.clone(), sp.clone(), mp.clone(), wq.clone())
+        let jump_es = pf_jumping_neighbors(node.clone(), sp.clone(), mp.clone(), wq.clone())
+        let i = 0u64
+        while i < fly.len() { out.push(fly[i].clone()); i = i + 1u64 }
+        let acc = pf_acceleration(node.pos.clone(), wq.clone(), mp.clone())
+        if acc.y != 0.0 && wq.liquid_level < 1.0 {
+            let j = 0u64
+            while j < jump_es.len() { out.push(jump_es[j].clone()); j = j + 1u64 }
+        }
+        let filtered = Vec.new<StarEdge>()
+        let k = 0u64
+        while k < out.len() {
+            let e = out[k].clone()
+            let ne = e.clone()
+            if pf_in_liquid(wq.clone(), e.tgt.pos.clone()) {
+                if ne.action == 5i64 { ne.action = 4i64 }
+                ne.cost = ne.cost * (sp.swim_cost ?? 40.0)
+                filtered.push(ne)
+            }
+            k = k + 1u64
+        }
+        return filtered
+    }
+    let acc = pf_acceleration(node.pos.clone(), wq.clone(), mp.clone())
+    if acc.y == 0.0 {
+        let es = pf_flying_neighbors(node.clone(), sp.clone(), mp.clone(), wq.clone())
+        let i = 0u64
+        while i < es.len() { out.push(es[i].clone()); i = i + 1u64 }
+        return out
+    }
+    if pf_on_ground(wq.clone(), node.pos.clone()) {
+        let es1 = pf_walking_dir(node.clone(), 1.0, mp.clone(), wq.clone(), sp.clone())
+        let es2 = pf_walking_dir(node.clone(), -1.0, mp.clone(), wq.clone(), sp.clone())
+        let i = 0u64
+        while i < es1.len() { out.push(es1[i].clone()); i = i + 1u64 }
+        let j = 0u64
+        while j < es2.len() { out.push(es2[j].clone()); j = j + 1u64 }
+        if pf_on_solid(wq.clone(), node.pos.clone()) == false {
+            let es3 = pf_drop_neighbors(node.clone(), sp.clone(), mp.clone(), wq.clone())
+            let k = 0u64
+            while k < es3.len() { out.push(es3[k].clone()); k = k + 1u64 }
+        }
+        let es4 = pf_jumping_neighbors(node.clone(), sp.clone(), mp.clone(), wq.clone())
+        let l = 0u64
+        while l < es4.len() { out.push(es4[l].clone()); l = l + 1u64 }
+        return out
+    }
+    let es = pf_falling_neighbors(node.clone(), sp.clone(), mp.clone(), wq.clone())
+    let i = 0u64
+    while i < es.len() { out.push(es[i].clone()); i = i + 1u64 }
+    out
+}
+priv struct AstarMeta { g: f64, h: f64, came: Option<StarEdge> }
+priv fn pf_goal_reached(node: StarNode, target_pos: V2, must_ground: bool, wq: WorldQ) -> bool {
+    if must_ground {
+        if pf_on_ground(wq.clone(), node.pos.clone()) == false { return false }
+        if node.vel is .Some(_) { return false }
+    }
+    pf_distance(node.pos.clone(), target_pos.clone()) < 1.0
+}
+priv fn pf_validate_end(e: StarEdge, must_ground: bool, wq: WorldQ) -> bool {
+    if must_ground == false { return true }
+    pf_on_ground(wq.clone(), e.tgt.pos.clone()) && e.action != 1i64
+}
+priv fn pf_find_path(from_p: V2, to_p: V2, mp: ActorParams, sp: PFParams, wq: WorldQ) -> Option<Vec<StarEdge>> {
+    let start = StarNode { pos: pf_round_to_node(from_p.clone(), sp.clone(), mp.clone()), vel: .None }
+    let goal = StarNode { pos: pf_round_to_node(to_p.clone(), sp.clone(), mp.clone()), vel: .None }
+    let max_dist = sp.max_distance ?? 50.0
+    // open/closed/meta as parallel Vecs (linear scans; nodes are small here)
+    let open_nodes = Vec.new<StarNode>()
+    let open_f = Vec.new<f64>()
+    open_nodes.push(start.clone()); open_f.push(pf_heuristic(start.pos.clone(), goal.pos.clone()))
+    let closed = Vec.new<StarNode>()
+    let meta_nodes = Vec.new<StarNode>()
+    let meta_g = Vec.new<f64>()
+    let meta_came = Vec.new<Option<StarEdge>>()
+    meta_nodes.push(start.clone()); meta_g.push(0.0); meta_came.push(.None)
+    let early: Option<(StarNode, f64, f64)> = .None
+    let best_node: Option<StarNode> = .None
+    let best_h = 1.7976931348623157e308
+    let result: Option<Vec<StarEdge>> = .None
+    let finished = false
+    let steps = 0u64
+    while finished == false {
+        if (sp.max_nodes is .Some(mn) && closed.len() > mn) || (open_nodes.len() == 0u64 && early is .None) {
+            finished = true
+            if sp.return_best {
+                let i = 0u64
+                while i < meta_nodes.len() {
+                    // closed membership
+                    let is_closed = false
+                    let j = 0u64
+                    while j < closed.len() { if snode_eq(closed[j].clone(), meta_nodes[i].clone()) { is_closed = true }; j = j + 1u64 }
+                    if is_closed && meta_came[i] is .Some(ce) {
+                        if pf_validate_end(ce.clone(), sp.must_end_ground, wq.clone()) {
+                            let h = pf_heuristic(meta_nodes[i].pos.clone(), goal.pos.clone())
+                            if h < best_h { best_h = h; best_node = .Some(meta_nodes[i].clone()) }
+                        }
+                    }
+                    i = i + 1u64
+                }
+                if best_node is .Some(bn) {
+                    result = .Some(pf_reconstruct(meta_nodes.clone(), meta_came.clone(), bn))
+                }
+            }
+            break
+        }
+        steps = steps + 1u64
+        if steps > 100000u64 { finished = true; break }
+        let cur: StarNode = start.clone()
+        let cur_f: f64 = 0.0
+        let cur_g: f64 = 0.0
+        if early is .Some(ev) {
+            cur = ev.0.clone(); cur_f = ev.1; cur_g = ev.2
+            early = .None
+        } else {
+            // pop min-f from open (priority queue semantics; ties: first inserted)
+            let bi = 0u64
+            let bf = open_f[0]
+            let i = 1u64
+            while i < open_f.len() { if open_f[i] < bf { bf = open_f[i]; bi = i }; i = i + 1u64 }
+            let kept_nodes = Vec.new<StarNode>()
+            let kept_f = Vec.new<f64>()
+            let j = 0u64
+            while j < open_nodes.len() {
+                if j != bi { kept_nodes.push(open_nodes[j].clone()); kept_f.push(open_f[j].clone()) }
+                j = j + 1u64
+            }
+            cur = open_nodes[bi].clone(); cur_f = bf
+            // g from meta
+            let cg = 0.0
+            let k = 0u64
+            while k < meta_nodes.len() { if snode_eq(meta_nodes[k].clone(), cur.clone()) { cg = meta_g[k] }; k = k + 1u64 }
+            cur_g = cg
+            open_nodes = kept_nodes
+            open_f = kept_f
+        }
+        if pf_goal_reached(cur.clone(), goal.pos.clone(), sp.must_end_ground, wq.clone()) {
+            finished = true
+            result = .Some(pf_reconstruct(meta_nodes.clone(), meta_came.clone(), cur.clone()))
+            break
+        }
+        closed.push(cur.clone())
+        let nbs = pf_neighbors(cur.clone(), sp.clone(), mp.clone(), wq.clone())
+        // maxDistance filter on edge source (cpp:88-90)
+        let filtered = Vec.new<StarEdge>()
+        let fi = 0u64
+        while fi < nbs.len() {
+            if pf_distance(nbs[fi].src.pos.clone(), from_p.clone()) <= max_dist { filtered.push(nbs[fi].clone()) }
+            fi = fi + 1u64
+        }
+        nbs = filtered
+        let ei = 0u64
+        while ei < nbs.len() {
+            let e = nbs[ei].clone()
+            let eclosed = false
+            let cj = 0u64
+            while cj < closed.len() { if snode_eq(closed[cj].clone(), e.tgt.clone()) { eclosed = true }; cj = cj + 1u64 }
+            if eclosed == false {
+                let meta_idx: i64 = -1i64
+                let mi = 0u64
+                while mi < meta_nodes.len() { if snode_eq(meta_nodes[mi].clone(), e.tgt.clone()) { meta_idx = mi.to_i64() }; mi = mi + 1u64 }
+                if meta_idx < 0i64 {
+                    let ng = cur_g + e.cost
+                    let h = pf_heuristic(e.tgt.pos.clone(), goal.pos.clone())
+                    let f = ng + h
+                    if sp.max_fscore is .Some(mf) {
+                        if f > mf {
+                            ei = ei + 1u64
+                            continue
+                        }
+                    }
+                    meta_nodes.push(e.tgt.clone()); meta_g.push(ng); meta_came.push(.Some(e.clone()))
+                    if f <= cur_f {
+                        if early is .None {
+                            early = .Some((e.tgt.clone(), f, ng))
+                        } else {
+                            let ev = early ?? (e.tgt.clone(), f, ng)
+                            if ev.1 > f {
+                                open_nodes.push(ev.0.clone()); open_f.push(ev.1)
+                                early = .Some((e.tgt.clone(), f, ng))
+                            }
+                        }
+                    } else {
+                        open_nodes.push(e.tgt.clone()); open_f.push(f)
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+    result
+}
+priv fn pf_reconstruct(meta_nodes: Vec<StarNode>, meta_came: Vec<Option<StarEdge>>, cur0: StarNode) -> Vec<StarEdge> {
+    let out_rev = Vec.new<StarEdge>()
+    let cur = cur0.clone()
+    let guard = 0u64
+    while guard < 100000u64 {
+        guard = guard + 1u64
+        let idx: i64 = -1i64
+        let mi = 0u64
+        while mi < meta_nodes.len() { if snode_eq(meta_nodes[mi].clone(), cur.clone()) { idx = mi.to_i64() }; mi = mi + 1u64 }
+        if idx < 0i64 { break }
+        let came = meta_came[idx.to_u64()].clone()
+        if came is .None { break }
+        let ce = came ?? StarEdge { cost: 0.0, action: 0i64, jump_vel: V2 { x: 0.0, y: 0.0 }, src: cur.clone(), tgt: cur.clone() }
+        let nw = Vec.new<StarEdge>()
+        nw.push(ce.clone())
+        let j = 0u64
+        while j < out_rev.len() { nw.push(out_rev[j].clone()); j = j + 1u64 }
+        out_rev = nw
+        cur = ce.src.clone()
+    }
+    out_rev
+}
+
+test "M15c platformer astar" {
+    // flat walk world: standing box 0.8x1.8 standing on y=10 ground row
+    let mp = ap_empty()
+    let poly = PolyD { verts: Vec.new<V2>() }
+    poly.verts.push(V2 { x: -0.4, y: 0.0 }); poly.verts.push(V2 { x: 0.4, y: 0.0 }); poly.verts.push(V2 { x: 0.4, y: 1.8 }); poly.verts.push(V2 { x: -0.4, y: 1.8 })
+    mp.standing_poly = .Some(poly.clone())
+    mp.mass = .Some(1.0)
+    mp.walk_speed = .Some(5.0); mp.run_speed = .Some(9.0)
+    mp.air_jump = jp_empty(); mp.air_jump.speed = .Some(10.0)
+    let sp = pf_params_default()
+    let wq = wq_new()
+    wq.gravity = 30.0
+    let x = -2i64
+    // valid wide band y in [9..12], x in [-3..10]; ground at y=10 row
+    let xi = -4i64
+    while xi <= 12i64 {
+        let yi = 9i64
+        while yi <= 13i64 {
+            wq.valids.push(V2 { x: xi.to_f64(), y: yi.to_f64() })
+            yi = yi + 1i64
+        }
+        wq.on_grounds.push(V2 { x: xi.to_f64(), y: 10.0 })
+        xi = xi + 1i64
+    }
+    // heuristic + params equality
+    assert pf_heuristic(V2 { x: 0.0, y: 0.0 }, V2 { x: 3.0, y: 4.0 }) == 14.0
+    assert pf_param_eq(sp.clone(), sp.clone())
+    let bb = pf_bound_box(V2 { x: 0.0, y: 10.0 }, 0i64, sp.clone(), mp.clone())
+    assert (bb.mx.x - bb.mn.x - 0.792).abs() < 0.000000001 && (bb.mx.y - bb.mn.y - 1.782).abs() < 0.000000001
+    let rn = pf_round_to_node(V2 { x: 2.4, y: 10.2 }, sp.clone(), mp.clone())
+    assert rn.x == 2.0 && rn.y == 10.0
+    // walking neighbors at (0,10)
+    let node = snode_new(0.0, 10.0)
+    let nbs = pf_neighbors(node.clone(), sp.clone(), mp.clone(), wq.clone())
+    let has_walk_r = false
+    let has_walk_l = false
+    let i = 0u64
+    while i < nbs.len() {
+        if nbs[i].action == 0i64 && nbs[i].tgt.pos.x == 1.0 { has_walk_r = true }
+        if nbs[i].action == 0i64 && nbs[i].tgt.pos.x == -1.0 { has_walk_l = true }
+        i = i + 1u64
+    }
+    assert has_walk_r && has_walk_l
+    // findPath on flat ground: walk edges to (3,10)
+    let path = pf_find_path(V2 { x: 0.0, y: 10.0 }, V2 { x: 3.0, y: 10.0 }, mp.clone(), sp.clone(), wq.clone())
+    assert path is .Some(_)
+    let p = path ?? Vec.new<StarEdge>()
+    let all_walk = true
+    let j = 0u64
+    while j < p.len() { if p[j].action != 0i64 { all_walk = false }; j = j + 1u64 }
+    assert all_walk && p.len() >= 2u64
+    // unreachable target with returnBest -> Some best path; without -> None (bounded)
+    let sp_best = pf_params_default()
+    sp_best.return_best = true
+    sp_best.max_nodes = .Some(3u64)
+    let p2 = pf_find_path(V2 { x: 0.0, y: 10.0 }, V2 { x: 100.0, y: 10.0 }, mp.clone(), sp_best.clone(), wq.clone())
+    assert p2 is .Some(_)
+    // gravity zero -> flying neighbors 8-dir
+    let wq0 = wq_new()
+    let xi2 = -2i64
+    while xi2 <= 2i64 {
+        let yi2 = 8i64
+        while yi2 <= 12i64 { wq0.valids.push(V2 { x: xi2.to_f64(), y: yi2.to_f64() }); yi2 = yi2 + 1i64 }
+        xi2 = xi2 + 1i64
+    }
+    wq0.gravity = 0.0
+    let fnbs = pf_neighbors(snode_new(0.0, 10.0), sp.clone(), mp.clone(), wq0.clone())
+    let all_fly = true
+    let k = 0u64
+    while k < fnbs.len() { if fnbs[k].action != 5i64 { all_fly = false }; k = k + 1u64 }
+    assert all_fly && fnbs.len() == 9u64
+}
