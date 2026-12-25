@@ -3425,6 +3425,1045 @@ test "M18 damage teams status projectiles" {
     assert (sq.mn.x - 0.95).abs() < 0.000000001 && (rect_size(sq).x - 0.1).abs() < 0.000000001
 }
 
+
+// M19: LuaValue host model + converter rules (StarLua.hpp:38-47, StarLuaConverters).
+// Table payload is 1-based sequence of LuaVal (Vec). No lua_State, no closures.
+priv struct LuaVal { tag: i64, b: bool, i: i64, f: f64, s: str, t: Vec<LuaVal> }
+priv fn lua_nil() -> LuaVal { LuaVal { tag: 0i64, b: false, i: 0i64, f: 0.0, s: "".clone(), t: Vec.new<LuaVal>() } }
+priv fn lua_bool(v: bool) -> LuaVal { LuaVal { tag: 1i64, b: v, i: 0i64, f: 0.0, s: "".clone(), t: Vec.new<LuaVal>() } }
+priv fn lua_int(v: i64) -> LuaVal { LuaVal { tag: 2i64, b: false, i: v, f: 0.0, s: "".clone(), t: Vec.new<LuaVal>() } }
+priv fn lua_float(v: f64) -> LuaVal { LuaVal { tag: 3i64, b: false, i: 0i64, f: v, s: "".clone(), t: Vec.new<LuaVal>() } }
+priv fn lua_str(v: str) -> LuaVal { LuaVal { tag: 4i64, b: false, i: 0i64, f: 0.0, s: v.clone(), t: Vec.new<LuaVal>() } }
+priv fn lua_table(items: Vec<LuaVal>) -> LuaVal { LuaVal { tag: 5i64, b: false, i: 0i64, f: 0.0, s: "".clone(), t: items.clone() } }
+priv fn num_i64_str(n: i64) -> str { std.json.Value.encode(std.json.Value.from_i64(n)) }
+priv fn num_f64_str(n: f64) -> str { std.json.Value.encode(std.json.Value.from_f64(n)) }
+priv fn lua_parse_f64(s: str) -> Option<f64> {
+    let r: std.Option<f64> = try { .Some(std.num.parse_f64(s.clone())?) } catch { std.Malformed { .. } => .None }
+    r
+}
+priv fn lua_to_bool(v: LuaVal) -> bool { v.tag != 0i64 }
+priv fn lua_to_i64(v: LuaVal) -> Option<i64> {
+    if v.tag == 2i64 { return .Some(v.i) }
+    if v.tag == 3i64 { return .Some(v.f.to_i64()) }
+    if v.tag == 4i64 { return sj_parse_i64_manual(v.s.clone()) }
+    .None
+}
+priv fn lua_to_f64(v: LuaVal) -> Option<f64> {
+    if v.tag == 3i64 { return .Some(v.f) }
+    if v.tag == 2i64 { return .Some(v.i.to_f64()) }
+    if v.tag == 4i64 {
+        let pf = lua_parse_f64(v.s.clone())
+        if pf is .Some(x) { return .Some(x) }
+        let pi = sj_parse_i64_manual(v.s.clone())
+        if pi is .Some(n) { return .Some(n.to_f64()) }
+        return .None
+    }
+    .None
+}
+priv fn lua_to_str(v: LuaVal) -> Option<str> {
+    if v.tag == 4i64 { return .Some(v.s.clone()) }
+    if v.tag == 2i64 { return .Some(num_i64_str(v.i)) }
+    if v.tag == 3i64 { return .Some(num_f64_str(v.f)) }
+    .None
+}
+priv fn lua_opt_f64_or(v: LuaVal, d: f64) -> f64 { let r = lua_to_f64(v); if r is .Some(x) { x } else { d } }
+priv fn lua_table_f64s(v: LuaVal) -> Option<Vec<f64>> {
+    if v.tag != 5i64 { return .None }
+    let out = Vec.new<f64>()
+    let i = 0u64
+    while i < v.t.len() {
+        let r = lua_to_f64(v.t[i].clone())
+        if r is .Some(x) { out.push(x) } else { return .None }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+priv fn lua_vec2(v: LuaVal) -> Option<V2> {
+    let fs = lua_table_f64s(v)
+    if fs is .Some(xs) { if xs.len() == 2u64 { return .Some(V2 { x: xs[0], y: xs[1] }) } }
+    .None
+}
+priv fn lua_vec3(v: LuaVal) -> Option<V3> {
+    let fs = lua_table_f64s(v)
+    if fs is .Some(xs) { if xs.len() == 3u64 { return .Some(V3 { x: xs[0], y: xs[1], z: xs[2] }) } }
+    .None
+}
+priv fn lua_rect_from(v: LuaVal) -> Option<RectD> {
+    if v.tag == 0i64 { return .Some(rect_null()) }
+    let fs = lua_table_f64s(v)
+    if fs is .Some(xs) { if xs.len() == 4u64 { return .Some(RectD { mn: V2 { x: xs[0], y: xs[1] }, mx: V2 { x: xs[2], y: xs[3] } }) } }
+    .None
+}
+priv fn lua_rect_to(v: RectD) -> LuaVal {
+    if rect_is_null(v.clone()) { return lua_nil() }
+    let items = Vec.new<LuaVal>()
+    items.push(lua_float(v.mn.x)); items.push(lua_float(v.mn.y)); items.push(lua_float(v.mx.x)); items.push(lua_float(v.mx.y))
+    lua_table(items)
+}
+priv fn lua_color_byte(x: f64) -> u8 {
+    let n = std.f64.round(x).to_i64()
+    let c = if n < 0i64 { 0i64 } else if n > 255i64 { 255i64 } else { n }
+    c.to_u8()
+}
+priv fn lua_color_to_table(c: StarColor) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    items.push(lua_float(color_red(c.clone()).to_f64()))
+    items.push(lua_float(color_green(c.clone()).to_f64()))
+    items.push(lua_float(color_blue(c.clone()).to_f64()))
+    if color_alpha(c.clone()) != 255u8 { items.push(lua_float(color_alpha(c.clone()).to_f64())) }
+    lua_table(items)
+}
+priv fn lua_color_from(v: LuaVal) -> Option<StarColor> {
+    if v.tag == 4i64 { return color_from_hex(v.s.clone()) }
+    let fs = lua_table_f64s(v)
+    if fs is .Some(xs) {
+        if xs.len() == 3u64 { return .Some(color_rgba_bytes(lua_color_byte(xs[0]), lua_color_byte(xs[1]), lua_color_byte(xs[2]), 255u8)) }
+        if xs.len() == 4u64 { return .Some(color_rgba_bytes(lua_color_byte(xs[0]), lua_color_byte(xs[1]), lua_color_byte(xs[2]), lua_color_byte(xs[3]))) }
+    }
+    .None
+}
+priv fn json_is_int_exact(v: std.json.Value) -> bool {
+    let ai = v.as_i64()
+    if ai is .Some(n) { return std.json.Value.encode(std.json.Value.from_i64(n)) == std.json.Value.encode(v.clone()) }
+    false
+}
+priv fn lua_json_to_lua(v: std.json.Value) -> LuaVal {
+    if v is .Null { return lua_nil() }
+    if json_is_int_exact(v.clone()) { let ai = v.as_i64(); if ai is .Some(n) { return lua_int(n) } }
+    let af = v.as_f64()
+    if af is .Some(x) { return lua_float(x) }
+    if v is .Bool { let bb = v.as_bool(); if bb is .Some(bv) { return lua_bool(bv) } }
+    if v is .Str { let ss = v.as_str(); if ss is .Some(sv) { return lua_str(sv) } }
+    if v is .List { items } {
+        let out = Vec.new<LuaVal>()
+        let i = 0u64
+        while i < items.len() { out.push(lua_json_to_lua(items[i].clone())); i = i + 1u64 }
+        return lua_table(out)
+    }
+    if v is .Object { values } {
+        let out = Vec.new<LuaVal>()
+        let i = 0u64
+        while i < values.len() { out.push(lua_json_to_lua(values[i].clone())); i = i + 1u64 }
+        return lua_table(out)
+    }
+    lua_nil()
+}
+priv fn vec_lua3() -> Vec<LuaVal> { let o = Vec.new<LuaVal>(); o.push(lua_float(1.0)); o.push(lua_float(2.0)); o.push(lua_float(3.0)); o }
+priv fn vec_lua_mixed() -> Vec<LuaVal> { let o = Vec.new<LuaVal>(); o.push(lua_float(1.0)); o.push(lua_str("a")); o }
+test "M19 lua converters" {
+    assert lua_to_bool(lua_nil()) == false
+    assert lua_to_bool(lua_int(0i64)) == true
+    assert lua_to_bool(lua_bool(false)) == true
+    assert lua_to_i64(lua_float(3.9)) == .Some(3i64)
+    assert lua_to_i64(lua_float(-3.9)) == .Some(-3i64)
+    assert lua_to_i64(lua_str("42")) == .Some(42i64)
+    assert lua_to_i64(lua_str("4.5")) is .None
+    assert lua_to_i64(lua_bool(true)) is .None
+    assert lua_parse_f64("4.5") == .Some(4.5)
+    assert lua_to_f64(lua_int(7i64)) == .Some(7.0)
+    assert lua_to_f64(lua_str("2.5")) == .Some(2.5)
+    assert lua_to_str(lua_int(42i64)) == .Some("42")
+    assert lua_to_str(lua_bool(true)) is .None
+    assert lua_opt_f64_or(lua_nil(), 9.0) == 9.0
+    let t123 = lua_table(vec_lua3())
+    assert lua_vec2(t123.clone()) is .None
+    if lua_vec3(t123.clone()) is .Some(vv) { assert vv.x == 1.0 && vv.z == 3.0 } else { assert false }
+    assert lua_table_f64s(lua_table(vec_lua_mixed())) is .None
+    if lua_rect_from(lua_nil()) is .Some(rr) { assert rect_is_null(rr.clone()) } else { assert false }
+    let rect = RectD { mn: V2 { x: 1.0, y: 2.0 }, mx: V2 { x: 3.0, y: 4.0 } }
+    let rt = lua_rect_to(rect.clone())
+    assert rt.tag == 5i64 && rt.t.len() == 4u64
+    if lua_rect_from(rt.clone()) is .Some(br) { assert br.mn.x == 1.0 && br.mx.y == 4.0 } else { assert false }
+    assert lua_rect_to(rect_null()).tag == 0i64
+    let red = color_rgba_bytes(255u8, 0u8, 0u8, 255u8)
+    let ct = lua_color_to_table(red.clone())
+    assert ct.t.len() == 3u64 && ct.t[0].f == 255.0
+    let semi = color_rgba_bytes(1u8, 2u8, 3u8, 128u8)
+    assert lua_color_to_table(semi.clone()).t.len() == 4u64
+    if lua_color_from(ct.clone()) is .Some(cc) { assert color_eq(cc.clone(), red.clone()) } else { assert false }
+    if lua_color_from(lua_str("ff0000")) is .Some(ch) { assert color_red(ch.clone()) == 255u8 } else { assert false }
+    let jl = lua_json_to_lua(std.json.Value.from_i64(5i64))
+    assert jl.tag == 2i64 && jl.i == 5i64
+    let jf = lua_json_to_lua(std.json.Value.from_f64(2.5))
+    assert jf.tag == 3i64 && jf.f == 2.5
+}
+// M20: WireProcessor snapshot semantics (StarWireProcessor.cpp:13-63).
+// INVARIANT: inputs see outputs as of tick start (snapshot) => order-independent.
+priv struct WireProc { outs: Vec<Vec<bool>> }
+priv fn wire_other_dir(d: i64) -> i64 { if d == 0i64 { 1i64 } else { 0i64 } }
+priv fn wire_new(nnode: u64, outs_per: u64) -> WireProc {
+    let outs = Vec.new<Vec<bool>>()
+    let i = 0u64
+    while i < nnode {
+        let row = Vec.new<bool>()
+        let j = 0u64
+        while j < outs_per { row.push(false); j = j + 1u64 }
+        outs.push(row)
+        i = i + 1u64
+    }
+    WireProc { outs: outs }
+}
+priv fn wire_read_snapshot(snap: Vec<Vec<bool>>, src_node: u64, out_idx: u64) -> bool {
+    if src_node < snap.len() { let row = snap[src_node].clone(); if out_idx < row.len() { return row[out_idx] } }
+    false
+}
+priv fn wire_set_output(p: WireProc, node: u64, idx: u64, v: bool) -> WireProc {
+    let np = p.clone()
+    if node < np.outs.len() { let row = np.outs[node].clone(); if idx < row.len() { row[idx] = v; np.outs[node] = row } }
+    np
+}
+priv fn wire_get_output(p: WireProc, node: u64, idx: u64) -> bool { wire_read_snapshot(p.outs.clone(), node, idx) }
+priv fn wire_tick(p: WireProc, link_src: Vec<i64>, link_idx: Vec<u64>) -> WireProc {
+    let snap = p.outs.clone()
+    let cur = p.clone()
+    let i = 0u64
+    while i < cur.outs.len() {
+        if i < link_src.len() {
+            let src = link_src[i]
+            let val = if src < 0i64 { false } else { wire_read_snapshot(snap.clone(), src.to_u64(), link_idx[i]) }
+            let row = cur.outs[i].clone()
+            if row.len() > 0u64 { row[0] = val; cur.outs[i] = row }
+        }
+        i = i + 1u64
+    }
+    cur
+}
+priv fn vec_i64_2(a: i64, b: i64) -> Vec<i64> { let o = Vec.new<i64>(); o.push(a); o.push(b); o }
+priv fn vec_u64_2(a: u64, b: u64) -> Vec<u64> { let o = Vec.new<u64>(); o.push(a); o.push(b); o }
+test "M20 wire snapshot" {
+    assert wire_other_dir(0i64) == 1i64 && wire_other_dir(1i64) == 0i64
+    let p0 = wire_new(2u64, 1u64)
+    assert wire_get_output(p0.clone(), 0u64, 0u64) == false
+    assert wire_read_snapshot(p0.outs.clone(), 9u64, 0u64) == false
+    let p1 = wire_set_output(p0.clone(), 0u64, 0u64, true)
+    assert wire_get_output(p1.clone(), 0u64, 0u64) == true
+    let src = vec_i64_2(0i64, 0i64)
+    let idx = vec_u64_2(0u64, 0u64)
+    let p2 = wire_tick(p1.clone(), src.clone(), idx.clone())
+    assert wire_get_output(p2.clone(), 1u64, 0u64) == true
+    let p3 = wire_set_output(p2.clone(), 0u64, 0u64, false)
+    let p4 = wire_tick(p3.clone(), src.clone(), idx.clone())
+    assert wire_get_output(p4.clone(), 1u64, 0u64) == false
+    let selfsrc = vec_i64_2(-1i64, 1i64)
+    let ps = wire_tick(p1.clone(), selfsrc.clone(), idx.clone())
+    assert wire_get_output(ps.clone(), 0u64, 0u64) == false
+    assert wire_get_output(ps.clone(), 1u64, 0u64) == false
+}
+// M21: headless layout math (FlowLayout, VerticalLayout, ListWidget, ItemGrid, Progress, Pane anchors). Y-up.
+priv fn layout_flow(sizes: Vec<V2>, cont: V2, spacing: V2) -> Vec<V2> {
+    let out = Vec.new<V2>()
+    let consumed_w = 0.0
+    let row_top = cont.y
+    let row_h = 0.0
+    let i = 0u64
+    while i < sizes.len() {
+        let sz = sizes[i].clone()
+        if consumed_w + sz.x > cont.x && consumed_w != 0.0 {
+            row_top = row_top - row_h - spacing.y
+            consumed_w = 0.0
+            row_h = 0.0
+        }
+        out.push(V2 { x: consumed_w, y: row_top - sz.y })
+        consumed_w = consumed_w + sz.x + spacing.x
+        if sz.y > row_h { row_h = sz.y }
+        i = i + 1u64
+    }
+    out
+}
+priv fn layout_flow_height(sizes: Vec<V2>, cont: V2, spacing: V2) -> f64 {
+    let pos = layout_flow(sizes.clone(), cont.clone(), spacing.clone())
+    let h = 0.0
+    let i = 0u64
+    while i < pos.len() { let bottom = cont.y - (pos[i].y + sizes[i].y); if bottom > h { h = bottom }; i = i + 1u64 }
+    h
+}
+priv fn vertical_size(sizes: Vec<V2>, spacing_y: f64) -> V2 {
+    let mw = 0.0
+    let sh = 0.0
+    let i = 0u64
+    while i < sizes.len() { if sizes[i].x > mw { mw = sizes[i].x }; sh = sh + sizes[i].y; i = i + 1u64 }
+    let extra = if sizes.len() > 1u64 { spacing_y * (sizes.len().to_f64() - 1.0) } else { 0.0 }
+    V2 { x: mw, y: sh + extra }
+}
+priv fn vertical_positions(sizes: Vec<V2>, spacing_y: f64) -> Vec<V2> {
+    let total = vertical_size(sizes.clone(), spacing_y)
+    let out = Vec.new<V2>()
+    let acc = 0.0
+    let i = 0u64
+    while i < sizes.len() {
+        out.push(V2 { x: 0.0, y: total.y - acc - sizes[i].y })
+        acc = acc + sizes[i].y + spacing_y
+        i = i + 1u64
+    }
+    out
+}
+priv fn list_rows(n: u64, cols: u64) -> u64 { if cols == 0u64 { 0u64 } else { (n + cols - 1u64) / cols } }
+priv fn list_size(n: u64, cols: u64, member: V2, spacing: V2, fill_down: bool) -> V2 {
+    let rows = list_rows(n, cols)
+    let w = cols.to_f64() * (member.x + spacing.x)
+    let mh = rows.to_f64() * member.y
+    let sp = if rows > 1u64 { spacing.y * (rows.to_f64() - 1.0) } else { 0.0 }
+    let quirk = if fill_down { 0.0 } else { spacing.y }
+    V2 { x: w, y: mh + sp + quirk }
+}
+priv fn list_pos(i: u64, cols: u64, n: u64, member: V2, spacing: V2, fill_down: bool) -> V2 {
+    let rows = list_rows(n, cols)
+    let row = rows - (i / cols) - 1u64
+    let col = i % cols
+    let quirk = if fill_down { 0.0 } else { spacing.y }
+    V2 { x: col.to_f64() * (member.x + spacing.x), y: row.to_f64() * (member.y + spacing.y) + quirk }
+}
+priv fn widget_screen_pos(parent: V2, child: V2) -> V2 { v2_add(parent, child) }
+priv fn widget_relative_bound(pos: V2, size: V2) -> RectD { rect_with_size(pos, size) }
+priv fn pane_position(win: V2, pane: V2, off: V2, anchor: i64) -> V2 {
+    if anchor == 1i64 { return V2 { x: win.x - pane.x + off.x, y: win.y - pane.y + off.y } }
+    if anchor == 2i64 { return V2 { x: (win.x - pane.x) / 2.0 + off.x, y: (win.y - pane.y) / 2.0 + off.y } }
+    V2 { x: off.x, y: off.y }
+}
+priv fn progress_fraction(level: f64, max_level: f64) -> f64 { if max_level > 0.0 { level / max_level } else { 1.0 } }
+priv fn progress_end_x(level: f64, max_level: f64, x0: f64, x1: f64) -> f64 { x0 + progress_fraction(level, max_level) * (x1 - x0) }
+priv fn itemgrid_pos(index: u64, cols: u64, rows: u64, row_spacing: V2, col_spacing: V2) -> V2 {
+    if cols == 0u64 || rows == 0u64 { return V2 { x: 0.0, y: 0.0 } }
+    let col = index % cols
+    let row_from_top = index / cols
+    let row = rows - 1u64 - row_from_top
+    V2 { x: col.to_f64() * row_spacing.x, y: row.to_f64() * col_spacing.y }
+}
+priv fn vec_v2_2(a: V2, b: V2) -> Vec<V2> { let o = Vec.new<V2>(); o.push(a.clone()); o.push(b.clone()); o }
+priv fn vec_v2_3(a: V2, b: V2, c: V2) -> Vec<V2> { let o = Vec.new<V2>(); o.push(a.clone()); o.push(b.clone()); o.push(c.clone()); o }
+test "M21 layout math" {
+    let sizes = vec_v2_3(V2 { x: 30.0, y: 10.0 }, V2 { x: 30.0, y: 12.0 }, V2 { x: 50.0, y: 8.0 })
+    let cont = V2 { x: 100.0, y: 50.0 }
+    let sp = V2 { x: 5.0, y: 3.0 }
+    let pos = layout_flow(sizes.clone(), cont.clone(), sp.clone())
+    assert pos.len() == 3u64
+    assert pos[0].x == 0.0 && pos[0].y == 40.0
+    assert pos[1].x == 35.0 && pos[1].y == 38.0
+    assert pos[2].x == 0.0 && pos[2].y == 27.0
+    assert (layout_flow_height(sizes.clone(), cont.clone(), sp.clone()) - 15.0).abs() < 0.000000001
+    let vsizes = vec_v2_2(V2 { x: 10.0, y: 10.0 }, V2 { x: 20.0, y: 20.0 })
+    let vsz = vertical_size(vsizes.clone(), 5.0)
+    assert vsz.x == 20.0 && vsz.y == 35.0
+    let vpos = vertical_positions(vsizes.clone(), 5.0)
+    assert vpos[0].y == 25.0 && vpos[1].y == 0.0
+    let member = V2 { x: 20.0, y: 10.0 }
+    let lsp = V2 { x: 2.0, y: 3.0 }
+    let ls = list_size(5u64, 2u64, member.clone(), lsp.clone(), false)
+    assert ls.x == 44.0 && ls.y == 39.0
+    assert list_rows(5u64, 2u64) == 3u64 && list_rows(4u64, 2u64) == 2u64
+    let lp0 = list_pos(0u64, 2u64, 5u64, member.clone(), lsp.clone(), false)
+    let lp4 = list_pos(4u64, 2u64, 5u64, member.clone(), lsp.clone(), false)
+    assert lp0.x == 0.0 && lp0.y == 29.0
+    assert lp4.x == 0.0 && lp4.y == 3.0
+    let wp = widget_screen_pos(V2 { x: 100.0, y: 50.0 }, V2 { x: 10.0, y: 5.0 })
+    assert wp.x == 110.0 && wp.y == 55.0
+    let rb = widget_relative_bound(V2 { x: 1.0, y: 2.0 }, V2 { x: 3.0, y: 4.0 })
+    assert rb.mx.x == 4.0 && rb.mx.y == 6.0
+    let win = V2 { x: 800.0, y: 600.0 }
+    let pane = V2 { x: 200.0, y: 100.0 }
+    let off = V2 { x: 10.0, y: 20.0 }
+    let tr = pane_position(win.clone(), pane.clone(), off.clone(), 1i64)
+    assert tr.x == 610.0 && tr.y == 520.0
+    let ce = pane_position(win.clone(), pane.clone(), off.clone(), 2i64)
+    assert ce.x == 310.0 && ce.y == 270.0
+    let bl = pane_position(win.clone(), pane.clone(), off.clone(), 0i64)
+    assert bl.x == 10.0 && bl.y == 20.0
+    assert progress_fraction(30.0, 120.0) == 0.25 && progress_fraction(5.0, 0.0) == 1.0
+    assert progress_end_x(30.0, 120.0, 10.0, 110.0) == 35.0
+    let g5 = itemgrid_pos(5u64, 4u64, 3u64, V2 { x: 16.0, y: 0.0 }, V2 { x: 0.0, y: 16.0 })
+    let g0 = itemgrid_pos(0u64, 4u64, 3u64, V2 { x: 16.0, y: 0.0 }, V2 { x: 0.0, y: 16.0 })
+    let g11 = itemgrid_pos(11u64, 4u64, 3u64, V2 { x: 16.0, y: 0.0 }, V2 { x: 0.0, y: 16.0 })
+    assert g5.x == 16.0 && g5.y == 16.0
+    assert g0.x == 0.0 && g0.y == 32.0
+    assert g11.x == 48.0 && g11.y == 0.0
+}
+// M22a: DataStream BE primitives, VLQ framing, Uuid, protocol request, NetElement deltas. BE default, version 21.
+priv fn ds_w_u8(data: Vec<u8>, v: u8) -> Vec<u8> { let o = data.clone(); o.push(v); o }
+priv fn ds_w_bool(data: Vec<u8>, v: bool) -> Vec<u8> { ds_w_u8(data.clone(), if v { 1u8 } else { 0u8 }) }
+priv fn ds_w_u16be(data: Vec<u8>, v: u16) -> Vec<u8> { ds_w_u8(ds_w_u8(data.clone(), ((v >> 8u16) & 255u16).to_u8()), (v & 255u16).to_u8()) }
+priv fn ds_w_u32be(data: Vec<u8>, v: u32) -> Vec<u8> {
+    let o = ds_w_u8(data.clone(), ((v >> 24u32) & 255u32).to_u8())
+    let o2 = ds_w_u8(o, ((v >> 16u32) & 255u32).to_u8())
+    let o3 = ds_w_u8(o2, ((v >> 8u32) & 255u32).to_u8())
+    ds_w_u8(o3, (v & 255u32).to_u8())
+}
+priv fn ds_w_u64be(data: Vec<u8>, v: u64) -> Vec<u8> {
+    let hi = (v >> 32u64).to_u32()
+    let lo = (v & 4294967295u64).to_u32()
+    ds_w_u32be(ds_w_u32be(data.clone(), hi), lo)
+}
+priv fn ds_w_f64be(data: Vec<u8>, v: f64) -> Vec<u8> { ds_w_u64be(data.clone(), v.to_bits()) }
+priv fn ds_w_f32be(data: Vec<u8>, v: f32) -> Vec<u8> { ds_w_u32be(data.clone(), v.to_bits()) }
+priv fn ds_append(data: Vec<u8>, part: Vec<u8>) -> Vec<u8> {
+    let o = data.clone()
+    let i = 0u64
+    while i < part.len() { o.push(part[i]); i = i + 1u64 }
+    o
+}
+priv fn ds_w_vlq_u(data: Vec<u8>, v: u64) -> Vec<u8> { ds_append(data.clone(), star_write_vlq_u(v)) }
+priv fn ds_w_vlq_i(data: Vec<u8>, v: i64) -> Vec<u8> { ds_append(data.clone(), star_write_vlq_i(v)) }
+priv fn bytes_of_str(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+priv fn ds_w_str_vlq(data: Vec<u8>, s: str) -> Vec<u8> { ds_append(ds_w_vlq_u(data.clone(), bytes_of_str(s.clone()).len()), bytes_of_str(s.clone())) }
+priv fn ds_w_str_null(data: Vec<u8>, s: str) -> Vec<u8> { ds_w_u8(ds_append(data.clone(), bytes_of_str(s.clone())), 0u8) }
+priv fn ds_w_bytes_vlq(data: Vec<u8>, bs: Vec<u8>) -> Vec<u8> { ds_append(ds_w_vlq_u(data.clone(), bs.len()), bs.clone()) }
+priv fn ds_w_vlq_s(data: Vec<u8>, v: Option<u64>) -> Vec<u8> {
+    if v is .Some(n) { ds_w_vlq_u(data.clone(), n + 1u64) } else { ds_w_vlq_u(data.clone(), 0u64) }
+}
+priv struct DsR { data: Vec<u8>, pos: u64 }
+priv fn dsr_new(data: Vec<u8>) -> DsR { DsR { data: data.clone(), pos: 0u64 } }
+priv fn dsr_remaining(r: DsR) -> u64 { if r.pos < r.data.len() { r.data.len() - r.pos } else { 0u64 } }
+priv fn dsr_u8(mr: DsR) -> (DsR, Option<u8>) {
+    if mr.pos < mr.data.len() { let v = mr.data[mr.pos]; return (DsR { data: mr.data.clone(), pos: mr.pos + 1u64 }, .Some(v)) }
+    (mr.clone(), .None)
+}
+priv fn dsr_u16be(mr: DsR) -> (DsR, Option<u16>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(a) { let s2 = dsr_u8(s1.0.clone()); if s2.1 is .Some(b) { return (s2.0.clone(), .Some(((a.to_u16()) << 8u16) | b.to_u16())) } }
+    (mr.clone(), .None)
+}
+priv fn dsr_u32be(mr: DsR) -> (DsR, Option<u32>) {
+    let s1 = dsr_u16be(mr.clone())
+    if s1.1 is .Some(h) { let s2 = dsr_u16be(s1.0.clone()); if s2.1 is .Some(l) { return (s2.0.clone(), .Some((h.to_u32() << 16u32) | l.to_u32())) } }
+    (mr.clone(), .None)
+}
+priv fn dsr_u64be(mr: DsR) -> (DsR, Option<u64>) {
+    let s1 = dsr_u32be(mr.clone())
+    if s1.1 is .Some(h) { let s2 = dsr_u32be(s1.0.clone()); if s2.1 is .Some(l) { return (s2.0.clone(), .Some((h.to_u64() << 32u64) | l.to_u64())) } }
+    (mr.clone(), .None)
+}
+priv fn dsr_f64be(mr: DsR) -> (DsR, Option<f64>) {
+    let s = dsr_u64be(mr.clone())
+    if s.1 is .Some(bits) { return (s.0.clone(), .Some(std.f64.from_bits(bits))) }
+    (mr.clone(), .None)
+}
+priv fn dsr_f32be(mr: DsR) -> (DsR, Option<f32>) {
+    let s = dsr_u32be(mr.clone())
+    if s.1 is .Some(bits) { return (s.0.clone(), .Some(std.f32.from_bits(bits))) }
+    (mr.clone(), .None)
+}
+priv fn dsr_vlq_u(mr: DsR) -> (DsR, Option<u64>) {
+    let r = star_read_vlq_u(mr.data.clone(), mr.pos, 10u64)
+    if r is .Some(t) { return (DsR { data: mr.data.clone(), pos: mr.pos + t.read }, .Some(t.value)) }
+    (mr.clone(), .None)
+}
+priv fn dsr_vlq_i(mr: DsR) -> (DsR, Option<i64>) {
+    let r = star_read_vlq_i(mr.data.clone(), mr.pos, 10u64)
+    if r is .Some(t) { return (DsR { data: mr.data.clone(), pos: mr.pos + t.read }, .Some(t.value)) }
+    (mr.clone(), .None)
+}
+priv fn dsr_vlq_s(mr: DsR) -> (DsR, Option<u64>) {
+    let s = dsr_vlq_u(mr.clone())
+    if s.1 is .Some(n) { if n == 0u64 { return (s.0.clone(), .None) }; return (s.0.clone(), .Some(n - 1u64)) }
+    (mr.clone(), .None)
+}
+priv fn ds_frame(ptype: u8, payload: Vec<u8>) -> Vec<u8> {
+    let o = ds_w_u8(Vec.new<u8>(), ptype)
+    let o2 = ds_w_vlq_i(o, payload.len().to_i64())
+    ds_append(o2, payload.clone())
+}
+priv fn ds_unframe(data: Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    let r0 = dsr_new(data.clone())
+    let s1 = dsr_u8(r0.clone())
+    if s1.1 is .Some(pt) {
+        let s2 = dsr_vlq_i(s1.0.clone())
+        if s2.1 is .Some(ln) {
+            if ln < 0i64 { return .None }
+            let n = ln.to_u64()
+            if dsr_remaining(s2.0.clone()) < n { return .None }
+            let pay = Vec.new<u8>()
+            let r = s2.0.clone()
+            let i = 0u64
+            while i < n { pay.push(r.data[r.pos + i]); i = i + 1u64 }
+            return .Some((pt, pay))
+        }
+    }
+    .None
+}
+priv fn protocol_version() -> u32 { 747u32 }
+priv fn packet_protocol_request() -> Vec<u8> { ds_w_u32be(Vec.new<u8>(), protocol_version()) }
+priv fn uuid_hex_digit(d: u64) -> str {
+    if d == 0u64 { return "0" }
+    if d == 1u64 { return "1" }
+    if d == 2u64 { return "2" }
+    if d == 3u64 { return "3" }
+    if d == 4u64 { return "4" }
+    if d == 5u64 { return "5" }
+    if d == 6u64 { return "6" }
+    if d == 7u64 { return "7" }
+    if d == 8u64 { return "8" }
+    if d == 9u64 { return "9" }
+    if d == 10u64 { return "a" }
+    if d == 11u64 { return "b" }
+    if d == 12u64 { return "c" }
+    if d == 13u64 { return "d" }
+    if d == 14u64 { return "e" }
+    "f"
+}
+priv fn uuid_to_hex(bs: Vec<u8>) -> str {
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < bs.len() { let b = bs[i].to_u64(); out.push_str(uuid_hex_digit(b / 16u64)); out.push_str(uuid_hex_digit(b % 16u64)); i = i + 1u64 }
+    out.finish()
+}
+priv fn uuid_from_bytes(bs: Vec<u8>) -> Option<Vec<u8>> { if bs.len() == 16u64 { .Some(bs.clone()) } else { .None } }
+priv struct NetElD { version: i64, value: f64, base: f64 }
+priv fn netel_new(value: f64, base: f64) -> NetElD { NetElD { version: 0i64, value: value, base: base } }
+priv fn netel_rounded(e: NetElD, v: f64) -> f64 { if e.base == 0.0 { v } else { std.f64.round(v / e.base) * e.base } }
+priv fn netel_set(e: NetElD, v: f64) -> (NetElD, bool) {
+    let r = netel_rounded(e.clone(), v)
+    if r != e.value { (NetElD { version: e.version + 1i64, value: r, base: e.base }, true) }
+    else { (e.clone(), false) }
+}
+priv fn netel_write_delta(e: NetElD, from_version: i64) -> Option<Vec<u8>> {
+    if e.version >= from_version {
+        let q = if e.base == 0.0 { e.value } else { std.f64.round(e.value / e.base) }
+        return .Some(ds_w_vlq_i(Vec.new<u8>(), q.to_i64()))
+    }
+    .None
+}
+priv fn netel_group_delta(els: Vec<NetElD>, from_version: i64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < els.len() {
+        let d = netel_write_delta(els[i].clone(), from_version)
+        if d is .Some(payload) {
+            out = ds_w_vlq_u(out.clone(), i + 1u64)
+            out = ds_append(out.clone(), payload.clone())
+        }
+        i = i + 1u64
+    }
+    ds_w_vlq_u(out, 0u64)
+}
+priv fn vec_u8_3() -> Vec<u8> { let o = Vec.new<u8>(); o.push(1u8); o.push(2u8); o.push(3u8); o }
+priv fn vec_u8_1() -> Vec<u8> { let o = Vec.new<u8>(); o.push(9u8); o }
+priv fn vec_u8_16() -> Vec<u8> { let o = Vec.new<u8>(); let i = 0u64; while i < 16u64 { o.push(0u8); i = i + 1u64 }; o }
+priv fn vec_netel4(a: NetElD, b: NetElD, c: NetElD, d: NetElD) -> Vec<NetElD> { let o = Vec.new<NetElD>(); o.push(a.clone()); o.push(b.clone()); o.push(c.clone()); o.push(d.clone()); o }
+test "M22a datastream framing netelement" {
+    let b0 = ds_w_u32be(Vec.new<u8>(), 747u32)
+    assert b0.len() == 4u64 && b0[0] == 0u8 && b0[1] == 0u8 && b0[2] == 2u8 && b0[3] == 235u8
+    let pr = packet_protocol_request()
+    assert pr.len() == 4u64 && pr[3] == 235u8 && protocol_version() == 747u32
+    let w16 = ds_w_u16be(Vec.new<u8>(), 4660u16)
+    assert w16[0] == 18u8 && w16[1] == 52u8
+    assert dsr_u16be(dsr_new(w16.clone())).1 == .Some(4660u16)
+    let w64 = ds_w_u64be(Vec.new<u8>(), 18446744073709551615u64)
+    assert dsr_u64be(dsr_new(w64.clone())).1 == .Some(18446744073709551615u64)
+    let wf = ds_w_f64be(Vec.new<u8>(), 2.5)
+    if dsr_f64be(dsr_new(wf.clone())).1 is .Some(fv) { assert fv == 2.5 } else { assert false }
+    let wf32 = ds_w_f32be(Vec.new<u8>(), 1.5f32)
+    if dsr_f32be(dsr_new(wf32.clone())).1 is .Some(fv) { assert fv == 1.5f32 } else { assert false }
+    let wb = ds_w_bool(Vec.new<u8>(), true)
+    assert dsr_u8(dsr_new(wb.clone())).1 == .Some(1u8)
+    let ws = ds_w_str_vlq(Vec.new<u8>(), "hi")
+    assert ws.len() == 3u64 && ws[0] == 2u8
+    let wn = ds_w_str_null(Vec.new<u8>(), "ab")
+    assert wn.len() == 3u64 && wn[2] == 0u8
+    assert ds_w_bytes_vlq(Vec.new<u8>(), vec_u8_3()).len() == 4u64
+    assert dsr_vlq_u(dsr_new(ds_w_vlq_u(Vec.new<u8>(), 300u64))).1 == .Some(300u64)
+    assert dsr_vlq_i(dsr_new(ds_w_vlq_i(Vec.new<u8>(), -42i64))).1 == .Some(-42i64)
+    assert dsr_vlq_s(dsr_new(ds_w_vlq_s(Vec.new<u8>(), .Some(4u64)))).1 == .Some(4u64)
+    assert dsr_vlq_s(dsr_new(ds_w_vlq_s(Vec.new<u8>(), .None))).1 is .None
+    let framed = ds_frame(7u8, vec_u8_3())
+    if ds_unframe(framed.clone()) is .Some(p) { assert p.0 == 7u8 && p.1.len() == 3u64 } else { assert false }
+    assert ds_unframe(vec_u8_1()) is .None
+    assert uuid_from_bytes(vec_u8_16()) is .Some(_)
+    assert uuid_to_hex(vec_u8_3()).len() == 6u64
+    assert uuid_from_bytes(vec_u8_3()) is .None
+    let e0 = netel_new(0.0, 0.1)
+    let s1 = netel_set(e0.clone(), 2.1999)
+    assert s1.1 && (s1.0.value - 2.2).abs() < 0.000000001 && s1.0.version == 1i64
+    let s2 = netel_set(s1.0.clone(), 2.155)
+    assert s2.1 == false && s2.0.version == 1i64
+    assert netel_set(s1.0.clone(), 2.24).1 == false
+    let s4 = netel_set(s1.0.clone(), 99.96)
+    assert s4.1 && (s4.0.value - 100.0).abs() < 0.000000001
+    assert dsr_remaining(dsr_new(vec_u8_3())) == 3u64
+    let els = vec_netel4(netel_new(1.0, 1.0), netel_new(2.0, 1.0), netel_new(3.0, 1.0), netel_new(4.0, 1.0))
+    assert netel_group_delta(els.clone(), 0i64).len() == 9u64
+    let ch = netel_set(els[0].clone(), 50.0)
+    let els2 = vec_netel4(ch.0.clone(), els[1].clone(), els[2].clone(), els[3].clone())
+    assert netel_group_delta(els2.clone(), 1i64).len() == 3u64
+    assert netel_write_delta(els[0].clone(), 5i64) is .None
+}
+// M22b: TickRateMonitor + Approacher (shared with M24), Periodic, HostAddress, duration formatting.
+priv struct Trm { window: f64, ticks: f64, last: f64 }
+priv fn trm_new(window: f64) -> Trm { Trm { window: window, ticks: 0.0, last: 0.0 } }
+priv fn trm_tick(m: Trm, count: f64, now: f64) -> Trm {
+    if now < m.last { return Trm { window: m.window, ticks: count, last: now - m.window } }
+    let decay = if m.window == 0.0 { 0.0 } else { (now - m.last) * m.ticks / m.window }
+    let t2 = m.ticks - decay
+    Trm { window: m.window, ticks: (if t2 < 0.0 { 0.0 } else { t2 }) + count, last: now }
+}
+priv fn trm_rate(m: Trm, now: f64) -> (Trm, f64) {
+    let m2 = trm_tick(m.clone(), 0.0, now)
+    let r = if m2.window == 0.0 { 0.0 } else { m2.ticks / m2.window }
+    (m2, r)
+}
+priv struct RateApproach { target: f64, window: f64, rate: f64 }
+priv fn approach_ticks_behind(a: RateApproach) -> f64 { (a.target - a.rate) * a.window }
+priv fn approach_spare_time(a: RateApproach) -> f64 {
+    if a.target == 0.0 { 0.0 } else { ((a.rate - a.target) * a.window) / a.target }
+}
+priv fn ticks_per_ms(freq: u64) -> u64 { (freq + 500u64) / 1000u64 }
+priv fn dur_plural(n: u64, one: str, many: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(num_i64_str(n.to_i64()))
+    b.push_str(" ")
+    if n == 1u64 { b.push_str(one.clone()) } else { b.push_str(many.clone()) }
+    b.finish()
+}
+priv fn format_duration_ms(ms: u64) -> str {
+    if ms == 0u64 { return "0 milliseconds" }
+    let total_s = ms / 1000u64
+    let rem_ms = ms % 1000u64
+    let h = total_s / 3600u64
+    let min = (total_s % 3600u64) / 60u64
+    let sec = total_s % 60u64
+    let out = std.text.Builder.new()
+    let first = true
+    if h > 0u64 { out.push_str(dur_plural(h, "hour", "hours")); first = false }
+    if min > 0u64 { if !first { out.push_str(", ") }; out.push_str(dur_plural(min, "minute", "minutes")); first = false }
+    if sec > 0u64 { if !first { out.push_str(", ") }; out.push_str(dur_plural(sec, "second", "seconds")); first = false }
+    if rem_ms > 0u64 { if !first { out.push_str(", ") }; out.push_str(dur_plural(rem_ms, "millisecond", "milliseconds")) }
+    out.finish()
+}
+priv fn timer_time_left(start: f64, now: f64, limit: f64, allow_negative: bool) -> f64 {
+    let left = limit - (now - start)
+    if allow_negative { left } else if left < 0.0 { 0.0 } else { left }
+}
+priv fn periodic_value(every: u64, step: u64) -> bool {
+    if every == 0u64 { return false }
+    (step / every) % 2u64 == 0u64
+}
+priv fn periodic_clamp_step(step: u64, every: u64) -> u64 {
+    if every == 0u64 { return 0u64 }
+    if step > every - 1u64 { every - 1u64 } else { step }
+}
+priv struct RatePer { acc: f64 }
+priv fn rateper_new() -> RatePer { RatePer { acc: 0.0 } }
+priv fn rateper_update(rp: RatePer, dt: f64, period: f64) -> (RatePer, Vec<f64>) {
+    let times = Vec.new<f64>()
+    let acc = rp.acc + dt
+    while period > 0.0 && acc >= period { times.push(period); acc = acc - period }
+    (RatePer { acc: acc }, times)
+}
+priv fn utf8_or_empty(bs: Vec<u8>) -> str {
+    let r: std.Result<str, std.Malformed> = try { .Ok(std.text.from_utf8_slice(bs.view_of())?) } catch { e => .Err(e) }
+    if r is .Ok(sv) { sv } else { "".clone() }
+}
+priv fn slice_str(s: str, lo: u64, hi: u64) -> str {
+    let bs = bytes_of_str(s.clone())
+    let outb = Vec.new<u8>()
+    let i = lo
+    while i < hi && i < bs.len() { outb.push(bs[i]); i = i + 1u64 }
+    utf8_or_empty(outb.clone())
+}
+priv fn starts_with_str(s: str, p: str) -> bool {
+    if s.len() < p.len() { return false }
+    slice_str(s.clone(), 0u64, p.len()) == p
+}
+priv fn ends_with_str(s: str, p: str) -> bool {
+    if s.len() < p.len() { return false }
+    slice_str(s.clone(), s.len() - p.len(), s.len()) == p
+}
+priv fn contains_str(s: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    let i = 0u64
+    while i + needle.len() <= s.len() {
+        if slice_str(s.clone(), i, i + needle.len()) == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn host_split_port(s: str) -> (str, Option<u64>) {
+    let bs = bytes_of_str(s.clone())
+    let colon: i64 = -1i64
+    let i = 0u64
+    while i < bs.len() { if bs[i] == 58u8 { colon = i.to_i64() }; i = i + 1u64 }
+    if colon < 0i64 { return (s.clone(), .None) }
+    let ci = colon.to_u64()
+    let suffix_start = ci + 1u64
+    if suffix_start >= bs.len() { return (s.clone(), .None) }
+    let all_digit = true
+    let j = suffix_start
+    while j < bs.len() { let c = bs[j]; if c < 48u8 || c > 57u8 { all_digit = false }; j = j + 1u64 }
+    if !all_digit { return (s.clone(), .None) }
+    let host_s = utf8_or_empty(slice_bytes(bs.clone(), 0u64, ci))
+    let port_s = utf8_or_empty(slice_bytes(bs.clone(), suffix_start, bs.len()))
+    let port_n = sj_parse_i64_manual(port_s.clone())
+    if port_n is .Some(pn) { return (host_s, .Some(pn.to_u64())) }
+    (s.clone(), .None)
+}
+priv fn slice_bytes(bs: Vec<u8>, lo: u64, hi: u64) -> Vec<u8> {
+    let o = Vec.new<u8>()
+    let i = lo
+    while i < hi && i < bs.len() { o.push(bs[i]); i = i + 1u64 }
+    o
+}
+priv fn host_is_digits_dots(s: str) -> bool {
+    let bs = bytes_of_str(s.clone())
+    let i = 0u64
+    while i < bs.len() { let c = bs[i]; if !((c >= 48u8 && c <= 57u8) || c == 46u8) { return false }; i = i + 1u64 }
+    bs.len() > 0u64
+}
+priv fn host_strip_brackets(s: str) -> str {
+    if starts_with_str(s.clone(), "[") && ends_with_str(s.clone(), "]") { return slice_str(s.clone(), 1u64, s.len() - 1u64) }
+    s.clone()
+}
+priv struct HostAddr { kind: i64, text: str }
+priv fn host_parse(s: str) -> HostAddr {
+    let sp = host_split_port(s.clone())
+    let h = host_strip_brackets(sp.0.clone())
+    if h == "*" || h == "0.0.0.0" { return HostAddr { kind: 0i64, text: "0.0.0.0" } }
+    if h == "::" { return HostAddr { kind: 1i64, text: "::" } }
+    if host_is_digits_dots(h.clone()) { return HostAddr { kind: 0i64, text: h.clone() } }
+    if contains_str(h.clone(), ":") { return HostAddr { kind: 1i64, text: h.clone() } }
+    HostAddr { kind: 2i64, text: h.clone() }
+}
+test "M22b time periodic host trm" {
+    assert ticks_per_ms(1000000u64) == 1000u64
+    assert ticks_per_ms(999500u64) == 1000u64
+    assert ticks_per_ms(999499u64) == 999u64
+    assert format_duration_ms(0u64) == "0 milliseconds"
+    assert format_duration_ms(3661500u64) == "1 hour, 1 minute, 1 second, 500 milliseconds"
+    assert format_duration_ms(2000u64) == "2 seconds"
+    assert format_duration_ms(60000u64) == "1 minute"
+    assert timer_time_left(10.0, 12.0, 5.0, false) == 3.0
+    assert timer_time_left(10.0, 20.0, 5.0, false) == 0.0
+    assert timer_time_left(10.0, 20.0, 5.0, true) == -5.0
+    assert periodic_value(0u64, 5u64) == false
+    assert periodic_value(2u64, 0u64) && periodic_value(2u64, 1u64)
+    assert periodic_value(2u64, 2u64) == false && periodic_value(2u64, 3u64) == false
+    assert periodic_value(2u64, 4u64) == true
+    assert periodic_clamp_step(9u64, 2u64) == 1u64 && periodic_clamp_step(0u64, 2u64) == 0u64
+    assert periodic_clamp_step(3u64, 0u64) == 0u64
+    let rp1 = rateper_update(rateper_new(), 2.5, 1.0)
+    assert rp1.1.len() == 2u64 && rp1.1[0] == 1.0 && (rp1.0.acc - 0.5).abs() < 0.000000001
+    assert rateper_update(rp1.0.clone(), 0.4, 1.0).1.len() == 0u64
+    assert host_parse("*").kind == 0i64 && host_parse("*").text == "0.0.0.0"
+    assert host_parse("::").kind == 1i64
+    assert host_parse("127.0.0.1").kind == 0i64 && host_parse("127.0.0.1").text == "127.0.0.1"
+    assert host_parse("[::1]:7777").kind == 1i64 && host_parse("[::1]:7777").text == "::1"
+    assert host_parse("example.com").kind == 2i64
+    let sp1 = host_split_port("example.com:7777")
+    assert sp1.0 == "example.com" && sp1.1 == .Some(7777u64)
+    assert host_split_port("example.com").1 is .None
+    assert host_is_digits_dots("1.2.3.4") && host_is_digits_dots("1a") == false
+    assert contains_str("hello", "ell") && contains_str("hello", "z") == false
+    assert starts_with_str("abc", "ab") && ends_with_str("abc", "bc")
+    assert slice_str("abcdef", 1u64, 4u64) == "bcd"
+    assert utf8_or_empty(bytes_of_str("abc")) == "abc"
+    let m1 = trm_tick(trm_new(2.0), 10.0, 0.0)
+    assert (trm_rate(m1.clone(), 1.0).1 - 2.5).abs() < 0.000000001
+    let back = trm_tick(m1.clone(), 1.0, -10.0)
+    assert back.ticks == 1.0 && back.last == -12.0
+    let ap = RateApproach { target: 60.0, window: 1.0, rate: 50.0 }
+    assert approach_ticks_behind(ap.clone()) == 10.0
+    assert (approach_spare_time(ap.clone()) + 1.0 / 6.0).abs() < 0.000000001
+}
+// M23: Configuration (StarConfiguration.cpp:7-64 headless subset) + OptionParser.
+// get returns CURRENT only; set Null = erase; configurationVersion guard. Json paths deferred (M06e).
+priv struct StarConfig { keys: Vec<str>, defs: Vec<std.json.Value>, curs: Vec<Option<std.json.Value>> }
+priv fn cfg_new() -> StarConfig { StarConfig { keys: Vec.new<str>(), defs: Vec.new<std.json.Value>(), curs: Vec.new<Option<std.json.Value>>() } }
+priv fn cfg_find(c: StarConfig, key: str) -> i64 {
+    let i = 0u64
+    while i < c.keys.len() { if c.keys[i] == key { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn cfg_register(c: StarConfig, key: str, def: std.json.Value) -> StarConfig {
+    if cfg_find(c.clone(), key.clone()) >= 0i64 { return c.clone() }
+    let nc = c.clone()
+    nc.keys.push(key.clone()); nc.defs.push(def.clone()); nc.curs.push(.None)
+    nc
+}
+priv fn cfg_get(c: StarConfig, key: str, def: std.json.Value) -> std.json.Value {
+    let idx = cfg_find(c.clone(), key.clone())
+    if idx < 0i64 { return def.clone() }
+    let cur = c.curs[idx.to_u64()].clone()
+    if cur is .Some(v) { v } else { def.clone() }
+}
+priv fn cfg_get_default(c: StarConfig, key: str) -> Option<std.json.Value> {
+    let idx = cfg_find(c.clone(), key.clone())
+    if idx < 0i64 { return .None }
+    .Some(c.defs[idx.to_u64()].clone())
+}
+priv fn cfg_set(c: StarConfig, key: str, v: std.json.Value) -> (StarConfig, bool) {
+    if key == "configurationVersion" { return (c.clone(), false) }
+    let idx = cfg_find(c.clone(), key.clone())
+    if idx < 0i64 { return (c.clone(), false) }
+    let nc = c.clone()
+    let u = idx.to_u64()
+    if v is .Null { nc.curs[u] = .None } else { nc.curs[u] = .Some(v.clone()) }
+    (nc, true)
+}
+priv fn cfg_erase(c: StarConfig, key: str) -> StarConfig {
+    let idx = cfg_find(c.clone(), key.clone())
+    if idx < 0i64 { return c.clone() }
+    let nc = c.clone()
+    nc.curs[idx.to_u64()] = .None
+    nc
+}
+priv fn cfg_has(c: StarConfig, key: str) -> bool {
+    let idx = cfg_find(c.clone(), key.clone())
+    if idx < 0i64 { return false }
+    c.curs[idx.to_u64()] is .Some(_)
+}
+priv fn join3_str(a: str, b: str, c: str) -> str {
+    let bd = std.text.Builder.new()
+    bd.push_str(a.clone()); bd.push_str(b.clone()); bd.push_str(c.clone())
+    bd.finish()
+}
+priv struct OptSpec { name: str, kind: i64 }
+priv struct OptResult { err: str, keys: Vec<str>, vals: Vec<str>, switches: Vec<str>, pos: Vec<str> }
+priv fn opt_spec(name: str, kind: i64) -> OptSpec { OptSpec { name: name.clone(), kind: kind } }
+priv fn opt_find(specs: Vec<OptSpec>, name: str) -> i64 {
+    let i = 0u64
+    while i < specs.len() { if specs[i].name == name { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn opt_result_new() -> OptResult { OptResult { err: "".clone(), keys: Vec.new<str>(), vals: Vec.new<str>(), switches: Vec.new<str>(), pos: Vec.new<str>() } }
+priv fn opt_has_param(r: OptResult, name: str) -> bool {
+    let i = 0u64
+    while i < r.keys.len() { if r.keys[i] == name { return true }; i = i + 1u64 }
+    false
+}
+priv fn opt_switches_contains(r: OptResult, name: str) -> bool {
+    let i = 0u64
+    while i < r.switches.len() { if r.switches[i] == name { return true }; i = i + 1u64 }
+    false
+}
+priv fn opt_parse(args: Vec<str>, specs: Vec<OptSpec>, min_pos: u64, max_pos: u64) -> OptResult {
+    let res = opt_result_new()
+    let flags_done = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if flags_done { res.pos.push(a.clone()); i = i + 1u64; continue }
+        if a == "--" { flags_done = true; i = i + 1u64; continue }
+        if starts_with_str(a.clone(), "-") && a.len() > 1u64 {
+            let name = slice_str(a.clone(), 1u64, a.len())
+            let si = opt_find(specs.clone(), name.clone())
+            if si < 0i64 { res.err = join3_str("No such option '-", name.clone(), "'"); return res }
+            let spec = specs[si.to_u64()].clone()
+            if spec.kind == 0i64 {
+                res.switches.push(name.clone())
+                i = i + 1u64
+                continue
+            }
+            if spec.kind != 3i64 && opt_has_param(res.clone(), name.clone()) {
+                res.err = join3_str("Option with argument '-", name.clone(), "' specified multiple times")
+                return res
+            }
+            if i + 1u64 >= args.len() {
+                res.err = join3_str("Option '-", name.clone(), "' must be followed by an argument")
+                return res
+            }
+            res.keys.push(name.clone())
+            res.vals.push(args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        res.pos.push(a.clone())
+        i = i + 1u64
+    }
+    let s = 0u64
+    while s < specs.len() {
+        if specs[s].kind == 2i64 && !opt_has_param(res.clone(), specs[s].name.clone()) {
+            res.err = join3_str("Missing required flag with argument '-", specs[s].name.clone(), "'")
+            return res
+        }
+        s = s + 1u64
+    }
+    if res.pos.len() < min_pos { res.err = "Too few positional arguments" }
+    if res.pos.len() > max_pos { res.err = "Too many positional arguments" }
+    res
+}
+priv fn opt_help(s: OptSpec) -> str {
+    if s.kind == 0i64 { return join3_str("[-", s.name.clone(), "]") }
+    if s.kind == 1i64 { return join3_str("[-", s.name.clone(), " <arg>]") }
+    if s.kind == 2i64 { return join3_str("-", s.name.clone(), " <arg>") }
+    join3_str("[-", s.name.clone(), " <arg>]...")
+}
+priv fn app_steps_behind(ticks_behind: f64, max_frame_skip: i64) -> i64 {
+    let r = std.f64.round(ticks_behind).to_i64()
+    let hi = max_frame_skip + 1i64
+    if r < 1i64 { 1i64 } else if r > hi { hi } else { r }
+}
+priv fn window_mode_name(m: i64) -> str {
+    if m == 1i64 { return "Maximized" }
+    if m == 2i64 { return "Fullscreen" }
+    if m == 3i64 { return "Borderless" }
+    "Normal"
+}
+priv struct AudioFormatInfo { sample_rate: u32, channels: u32 }
+priv fn audio_format_new(rate: u32, ch: u32) -> AudioFormatInfo { AudioFormatInfo { sample_rate: rate, channels: ch } }
+priv fn vec_str0() -> Vec<str> { Vec.new<str>() }
+priv fn vec_str1(a: str) -> Vec<str> { let o = Vec.new<str>(); o.push(a.clone()); o }
+priv fn vec_str3(a: str, b: str, c: str) -> Vec<str> { let o = Vec.new<str>(); o.push(a.clone()); o.push(b.clone()); o.push(c.clone()); o }
+priv fn vec_str4(a: str, b: str, c: str, d: str) -> Vec<str> { let o = Vec.new<str>(); o.push(a.clone()); o.push(b.clone()); o.push(c.clone()); o.push(d.clone()); o }
+priv fn vec_specs3() -> Vec<OptSpec> { let o = Vec.new<OptSpec>(); o.push(opt_spec("v", 0i64)); o.push(opt_spec("out", 1i64)); o.push(opt_spec("req", 2i64)); o }
+test "M23 config optionparser" {
+    let c0 = cfg_register(cfg_new(), "a", std.json.Value.from_i64(1i64))
+    let c0b = cfg_register(c0.clone(), "a", std.json.Value.from_i64(99i64))
+    assert c0b.keys.len() == 1u64
+    assert star_json_opt_int(cfg_get(c0.clone(), "a", std.json.Value.from_i64(7i64))) == .Some(7i64)
+    if cfg_get_default(c0.clone(), "a") is .Some(gv) { assert star_json_opt_int(gv.clone()) == .Some(1i64) } else { assert false }
+    assert star_json_opt_int(cfg_get(c0.clone(), "missing", std.json.Value.from_i64(3i64))) == .Some(3i64)
+    assert cfg_has(c0.clone(), "a") == false
+    let cs = cfg_set(c0.clone(), "a", std.json.Value.from_i64(42i64))
+    assert cs.1 && cfg_has(cs.0.clone(), "a") && star_json_opt_int(cfg_get(cs.0.clone(), "a", std.json.Value.Null)) == .Some(42i64)
+    let ce = cfg_set(cs.0.clone(), "a", std.json.Value.Null)
+    assert ce.1 && cfg_has(ce.0.clone(), "a") == false
+    assert cfg_set(c0.clone(), "configurationVersion", std.json.Value.from_i64(1i64)).1 == false
+    assert cfg_set(c0.clone(), "nope", std.json.Value.from_i64(1i64)).1 == false
+    assert cfg_has(cfg_erase(cs.0.clone(), "a"), "a") == false
+    assert cfg_get_default(c0.clone(), "zzz") is .None
+    let specs = vec_specs3()
+    let r = opt_parse(vec_str4("-v", "-out", "f", "-req"), specs.clone(), 0u64, 9u64)
+    assert r.err == "Option '-req' must be followed by an argument"
+    let args = vec_str4("-v", "-out", "f", "pos1")
+    let r2 = opt_parse(args.clone(), specs.clone(), 1u64, 1u64)
+    assert opt_switches_contains(r2.clone(), "v")
+    assert opt_has_param(r2.clone(), "out") && r2.vals[0] == "f" && r2.pos[0] == "pos1"
+    assert opt_parse(vec_str1("-zz"), specs.clone(), 0u64, 9u64).err == "No such option '-zz'"
+    assert opt_parse(vec_str1("-out"), specs.clone(), 0u64, 9u64).err == "Option '-out' must be followed by an argument"
+    assert opt_parse(vec_str4("-out", "a", "-out", "b"), specs.clone(), 0u64, 9u64).err == "Option with argument '-out' specified multiple times"
+    assert opt_parse(vec_str0(), specs.clone(), 0u64, 9u64).err == "Missing required flag with argument '-req'"
+    assert opt_parse(vec_str4("-req", "v", "x", "y"), specs.clone(), 1u64, 1u64).err == "Too many positional arguments"
+    assert opt_parse(vec_str3("-req", "v", "x"), specs.clone(), 2u64, 9u64).err == "Too few positional arguments"
+    let rend = opt_parse(vec_str3("--", "-v", "x"), specs.clone(), 0u64, 9u64)
+    assert opt_switches_contains(rend.clone(), "v") == false && rend.pos.len() == 2u64
+    assert opt_help(opt_spec("v", 0i64)) == "[-v]"
+    assert opt_help(opt_spec("out", 1i64)) == "[-out <arg>]"
+    assert opt_help(opt_spec("req", 2i64)) == "-req <arg>"
+    assert opt_help(opt_spec("tag", 3i64)) == "[-tag <arg>]..."
+    assert app_steps_behind(100.0, 5i64) == 6i64
+    assert app_steps_behind(-3.0, 5i64) == 1i64
+    assert app_steps_behind(2.6, 5i64) == 3i64
+    assert window_mode_name(0i64) == "Normal" && window_mode_name(2i64) == "Fullscreen"
+    let af = audio_format_new(44100u32, 2u32)
+    assert af.sample_rate == 44100u32 && af.channels == 2u32
+}
+// M24: logging levels/sinks cache, LogMap, SpatialLogger caps (headless). Tick core shared with M22b (Trm).
+priv fn log_level_name(l: i64) -> str {
+    if l == 1i64 { return "Info" }
+    if l == 2i64 { return "Warn" }
+    if l == 3i64 { return "Error" }
+    "Debug"
+}
+priv fn log_lvl_debug() -> i64 { 0i64 }
+priv fn log_lvl_info() -> i64 { 1i64 }
+priv fn log_lvl_warn() -> i64 { 2i64 }
+priv fn log_lvl_error() -> i64 { 3i64 }
+priv fn loggable_for_levels(sink_levels: Vec<i64>) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    let lvl = 0i64
+    while lvl < 4i64 {
+        let ok = false
+        let i = 0u64
+        while i < sink_levels.len() { if sink_levels[i] <= lvl { ok = true }; i = i + 1u64 }
+        out.push(ok)
+        lvl = lvl + 1i64
+    }
+    out
+}
+priv fn vec_i64_1(a: i64) -> Vec<i64> { let o = Vec.new<i64>(); o.push(a); o }
+priv fn log_default_loggable() -> Vec<bool> { loggable_for_levels(vec_i64_1(1i64)) }
+priv fn log_is_enabled(ltab: Vec<bool>, lvl: i64) -> bool {
+    if lvl < 0i64 || lvl >= 4i64 { return false }
+    ltab[lvl.to_u64()]
+}
+priv struct LogMapE { keys: Vec<str>, vals: Vec<str> }
+priv fn logmap_new() -> LogMapE { LogMapE { keys: Vec.new<str>(), vals: Vec.new<str>() } }
+priv fn logmap_find(m: LogMapE, k: str) -> i64 {
+    let i = 0u64
+    while i < m.keys.len() { if m.keys[i] == k { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn logmap_set(m: LogMapE, k: str, v: str) -> LogMapE {
+    let idx = logmap_find(m.clone(), k.clone())
+    let nm = m.clone()
+    if idx >= 0i64 { nm.vals[idx.to_u64()] = v.clone() } else { nm.keys.push(k.clone()); nm.vals.push(v.clone()) }
+    nm
+}
+priv fn logmap_set_i64(m: LogMapE, k: str, v: i64) -> LogMapE { logmap_set(m.clone(), k.clone(), num_i64_str(v)) }
+priv fn logmap_get(m: LogMapE, k: str) -> Option<str> {
+    let idx = logmap_find(m.clone(), k.clone())
+    if idx < 0i64 { return .None }
+    .Some(m.vals[idx.to_u64()].clone())
+}
+priv fn logmap_clear(m: LogMapE) -> LogMapE { LogMapE { keys: Vec.new<str>(), vals: Vec.new<str>() } }
+priv struct SpatialLog { pts: Vec<V2>, lines: Vec<V2>, observed: bool }
+priv fn spatial_new(observed: bool) -> SpatialLog { SpatialLog { pts: Vec.new<V2>(), lines: Vec.new<V2>(), observed: observed } }
+priv fn vec_drop_first_v2(v: Vec<V2>) -> Vec<V2> {
+    let o = Vec.new<V2>()
+    let i = 1u64
+    while i < v.len() { o.push(v[i].clone()); i = i + 1u64 }
+    o
+}
+priv fn spatial_add_point(s: SpatialLog, p: V2, cap: u64) -> SpatialLog {
+    if !s.observed { return s.clone() }
+    let ns = s.clone()
+    ns.pts.push(p.clone())
+    while ns.pts.len() > cap { ns.pts = vec_drop_first_v2(ns.pts.clone()) }
+    ns
+}
+priv fn spatial_add_line(s: SpatialLog, a: V2, b: V2, cap: u64) -> SpatialLog {
+    if !s.observed { return s.clone() }
+    let ns = s.clone()
+    ns.lines.push(a.clone())
+    ns.lines.push(b.clone())
+    while ns.lines.len() > cap * 2u64 { ns.lines = vec_drop_first_v2(vec_drop_first_v2(ns.lines.clone())) }
+    ns
+}
+priv fn spatial_add_poly(s: SpatialLog, verts: Vec<V2>, cap: u64) -> SpatialLog {
+    let cur = s.clone()
+    let n = verts.len()
+    if n < 2u64 { return cur }
+    let i = 0u64
+    while i < n {
+        let a = verts[i].clone()
+        let b = verts[(i + 1u64) % n].clone()
+        cur = spatial_add_line(cur.clone(), a, b, cap)
+        i = i + 1u64
+    }
+    cur
+}
+priv fn spatial_point_cap_default() -> u64 { 200000u64 }
+priv fn spatial_text_cap_default() -> u64 { 10000u64 }
+test "M24 logging spatial" {
+    assert log_level_name(log_lvl_debug()) == "Debug"
+    assert log_level_name(log_lvl_info()) == "Info"
+    assert log_level_name(log_lvl_warn()) == "Warn"
+    assert log_level_name(log_lvl_error()) == "Error"
+    let dflt = log_default_loggable()
+    assert dflt.len() == 4u64 && dflt[0] == false && dflt[1] && dflt[2] && dflt[3]
+    let warntab = loggable_for_levels(vec_i64_1(2i64))
+    assert warntab[0] == false && warntab[1] == false && warntab[2] && warntab[3]
+    assert log_is_enabled(dflt.clone(), 1i64) && log_is_enabled(dflt.clone(), 0i64) == false
+    assert log_is_enabled(dflt.clone(), 9i64) == false
+    let m1 = logmap_set(logmap_set(logmap_new(), "hp", "10"), "hp", "20")
+    assert logmap_get(m1.clone(), "hp") == .Some("20")
+    assert m1.keys.len() == 1u64
+    let m2 = logmap_set_i64(m1.clone(), "mp", 42i64)
+    assert logmap_get(m2.clone(), "mp") == .Some("42")
+    assert logmap_get(m2.clone(), "zz") is .None
+    assert logmap_clear(m2.clone()).keys.len() == 0u64
+    assert spatial_point_cap_default() == 200000u64 && spatial_text_cap_default() == 10000u64
+    let s5 = spatial_add_point(spatial_add_point(spatial_add_point(spatial_add_point(spatial_add_point(spatial_new(true), V2 { x: 1.0, y: 1.0 }, 3u64), V2 { x: 2.0, y: 2.0 }, 3u64), V2 { x: 3.0, y: 3.0 }, 3u64), V2 { x: 4.0, y: 4.0 }, 3u64), V2 { x: 5.0, y: 5.0 }, 3u64)
+    assert s5.pts.len() == 3u64 && s5.pts[0].x == 3.0 && s5.pts[2].x == 5.0
+    assert spatial_add_point(spatial_new(false), V2 { x: 9.0, y: 9.0 }, 3u64).pts.len() == 0u64
+    let l1 = spatial_add_line(spatial_new(true), V2 { x: 0.0, y: 0.0 }, V2 { x: 1.0, y: 1.0 }, 2u64)
+    assert l1.lines.len() == 2u64
+    assert spatial_add_line(l1.clone(), V2 { x: 2.0, y: 2.0 }, V2 { x: 3.0, y: 3.0 }, 2u64).lines.len() == 4u64
+    let tri = vec_v2_3(V2 { x: 0.0, y: 0.0 }, V2 { x: 1.0, y: 0.0 }, V2 { x: 0.0, y: 1.0 })
+    assert spatial_add_poly(spatial_new(true), tri.clone(), 100u64).lines.len() == 6u64
+    let df = vec_drop_first_v2(tri.clone())
+    assert df.len() == 2u64 && df[0].x == 1.0
+    let mm1 = trm_tick(trm_new(2.0), 10.0, 0.0)
+    assert (trm_rate(mm1.clone(), 1.0).1 - 2.5).abs() < 0.000000001
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
 }
