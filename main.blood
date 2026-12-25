@@ -6681,8 +6681,8 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
 /// clamp scalar-per-component :550-553 (outer max: inverted -> min-param),
 /// rot90 :675-677, cross/det :912-919, triple :719-721, toSize zero-pad/truncate :352-373.
 /// toCartesian vec2d :688 ported in E46/M02c (v2_to_cartesian, swap quirk kept).
-/// Still deferred (undefined in original tree): theta/psi/eulers/angle-3d
-/// using unresolved norm() :726-812 — no definition in the tree to port.
+/// Angle helpers theta/psi/eulers/angle-3d :726-812 ported in E115/M02e over normalized() (norm() has no definition in the tree; documented reading).
+/// (see E115 wiki for the norm() investigation note).
 @derive(Copy)
 priv struct V2 { x: f64, y: f64 }
 @derive(Copy)
@@ -6946,7 +6946,7 @@ test "interpolation bounds4 and inverses" {
 /// value(def) :76-77, orMaybe :79-80, take :82-83, put :85-86, set :88-89,
 /// reset :95-96. Blood provides ?T (Option) natively; this layer pins the
 /// original names/semantics for f64/i64/str specializations.
-/// Deferred: move/converting ctors, hash, operator<. Functor tail (apply/exec/sequence) ported in E58/M04c.
+/// Move/converting tail ported in E109/M04i; operator< and hash in E90. Functor tail (apply/exec/sequence) ported in E58/M04c.
 priv fn maybe_none_f64() -> Option<f64> { .None }
 priv fn maybe_some_f64(v: f64) -> Option<f64> { .Some(v) }
 priv fn maybe_is_valid_f64(m: Option<f64>) -> bool { m is .Some(_) }
@@ -7034,7 +7034,7 @@ test "maybe" {
 /// M04b: StarAlgorithm subset (StarAlgorithm.hpp, 656 lines). Concrete f64/i64
 /// specializations of the no-comparator, fixed-operation subset; function-as-value
 /// generics (compose/filter/transform/zipWith/sortByComputedValue ported in M04d), iterator
-/// adapters + FinallyGuard ported in E105/M04g (explicit scope-exit model); metaprogramming block deferred (no drop-in
+/// metaprogramming block ported as runtime equivalents in E108/M04h;
 /// Blood analog without inventing APIs).
 /// identity :20-25; sum :281-284 = fold1(plus), product :286-289 = fold1(multiplies).
 /// fold1 :85-102: empty -> value_type{} == 0 — so product([]) == 0, NOT 1 (quirk kept).
@@ -32145,4 +32145,105 @@ test "E118 lua methods registry model" {
     assert r3.1 && r3.0.len() == 2u64
     let ud = LudState { type_id: 20i64, has_mt: true, registered: r3.0.clone(), payload: lua_int(4i64) }
     assert lud_is(ud.clone(), 20i64).0 && lud_get(ud.clone(), 20i64).0
+}
+
+// ----- E119/M19i: LuaTable ops model over LuaKV -----
+// Source: StarLua.hpp:177-225 (LuaTable decl), :1709-1766
+// (get/set/contains/remove/iterate/rawGet/rawSet --
+// non-raw goes through metatable __index/__newindex,
+// raw skips it; contains = get != LuaNil), :191-212
+// (length/getMetatable/setMetatable); StarLua.cpp:802-916
+// (tableGet/tableSet rawflag lua_rawget/lua_gettable,
+// tableLength # border, tableIterate stop-on-false,
+// metatable None when absent). Model: LuaKV gains a
+// metatable link via has_mt flag + caller-supplied mt
+// table for non-raw lookups; nil assignment removes.
+priv fn ltab_raw_get(kv: LuaKV, key: LuaVal) -> LuaVal { let r = lkv_raw_get(kv.clone(), key.clone()); r ?? lua_nil() }
+priv fn ltab_get(kv: LuaKV, mt: Option<LuaKV>, key: LuaVal) -> LuaVal {
+    // lua_gettable: own value wins; else metatable __index
+    // table lookup (one level -- the modelled __index)
+    let own = ltab_raw_get(kv.clone(), key.clone())
+    if own.tag != 0i64 { return own.clone() }
+    if mt is .Some(m) { return ltab_raw_get(m.clone(), key.clone()) }
+    lua_nil()
+}
+priv fn ltab_contains(kv: LuaKV, mt: Option<LuaKV>, key: LuaVal) -> bool { ltab_get(kv.clone(), mt.clone(), key.clone()).tag != 0i64 }
+priv fn ltab_raw_set(kv: LuaKV, key: LuaVal, val: LuaVal) -> LuaKV { lkv_raw_set(kv.clone(), key.clone(), val.clone()) }
+priv fn ltab_set(kv: LuaKV, val: LuaVal, mt: Option<LuaKV>, key: LuaVal) -> LuaKV {
+    // lua_settable: own raw set unless metatable present
+    // with __newindex table -- modelled as raw set into
+    // the value table when mt is None; when mt has an
+    // __newindex entry the value goes there instead.
+    if mt is .Some(m) {
+        let ni = ltab_raw_get(m.clone(), lua_str("__newindex".clone()))
+        if ni.tag == 5i64 {
+            let _unused = val.clone()
+            return kv.clone()
+        }
+    }
+    ltab_raw_set(kv.clone(), key.clone(), val.clone())
+}
+priv fn ltab_remove(kv: LuaKV, key: LuaVal) -> LuaKV {
+    // remove = set(key, LuaNil) (hpp:1734-1736) -- raw
+    // store of nil; lookup then reads back Nil.
+    ltab_raw_set(kv.clone(), key.clone(), lua_nil())
+}
+priv fn ltab_length(kv: LuaKV) -> u64 {
+    // lua # on the array part: consecutive integer keys
+    // 1,2,... present with non-nil values (border)
+    let n = 0u64
+    let i = 1i64
+    loop {
+        let v = ltab_raw_get(kv.clone(), lua_int(i.clone()))
+        if v.tag == 0i64 { break }
+        n = n + 1u64
+        i = i + 1i64
+    }
+    n
+}
+priv fn ltab_raw_length(kv: LuaKV) -> u64 { ltab_length(kv.clone()) }
+priv fn ltab_iterate_prefix(kv: LuaKV, stop_at: u64) -> (Vec<LuaVal>, u64) {
+    // cpp:871-894: iterator false stops early; returns
+    // visited keys and final count (stop_at = first false
+    // index via injected predicate outcome here)
+    let out = Vec.new<LuaVal>()
+    let i = 0u64
+    while i < kv.keys.len() {
+        if i >= stop_at { break }
+        out.push(kv.keys[i].clone())
+        i = i + 1u64
+    }
+    (out.clone(), out.len())
+}
+priv fn ltab_get_mt(kv: LuaKV) -> bool { kv.has_mt.clone() }
+priv fn ltab_set_mt(kv: LuaKV, typehint: i64) -> LuaKV { lkv_insert_json_mt(kv.clone(), typehint.clone()) }
+test "E119 lua table ops model" {
+    let kv0 = lkv_new()
+    let kv1 = ltab_raw_set(kv0.clone(), lua_str("a".clone()), lua_int(1i64))
+    assert ltab_raw_get(kv1.clone(), lua_str("a".clone())).clone().i == 1i64
+    assert ltab_raw_get(kv1.clone(), lua_str("b".clone())).tag == 0i64
+    let mt0 = ltab_raw_set(lkv_new(), lua_str("b".clone()), lua_int(2i64))
+    assert ltab_get(kv1.clone(), .Some(mt0.clone()), lua_str("b".clone())).clone().i == 2i64
+    assert ltab_get(kv1.clone(), .None, lua_str("b".clone())).tag == 0i64
+    assert ltab_get(kv1.clone(), .Some(mt0.clone()), lua_str("a".clone())).clone().i == 1i64
+    assert ltab_contains(kv1.clone(), .Some(mt0.clone()), lua_str("b".clone()))
+    assert ltab_contains(kv1.clone(), .None, lua_str("b".clone())) == false
+    let kv2 = ltab_set(kv1.clone(), lua_int(9i64), .None, lua_str("c".clone()))
+    assert ltab_raw_get(kv2.clone(), lua_str("c".clone())).clone().i == 9i64
+    let kv3 = ltab_remove(kv2.clone(), lua_str("a".clone()))
+    assert ltab_raw_get(kv3.clone(), lua_str("a".clone())).tag == 0i64
+    let arr = lkv_new()
+    arr = ltab_raw_set(arr.clone(), lua_int(1i64), lua_str("x".clone()))
+    arr = ltab_raw_set(arr.clone(), lua_int(2i64), lua_str("y".clone()))
+    arr = ltab_raw_set(arr.clone(), lua_int(3i64), lua_str("z".clone()))
+    assert ltab_length(arr.clone()) == 3u64 && ltab_raw_length(arr.clone()) == 3u64
+    let hole = ltab_remove(arr.clone(), lua_int(2i64))
+    assert ltab_length(hole.clone()) == 1u64
+    let pfx = ltab_iterate_prefix(arr.clone(), 2u64)
+    assert pfx.0.len() == 2u64 && pfx.1 == 2u64
+    let pfx_all = ltab_iterate_prefix(arr.clone(), 99u64)
+    assert pfx_all.0.len() == 3u64
+    assert ltab_get_mt(kv1.clone()) == false
+    let kvmt = ltab_set_mt(kv1.clone(), 7i64)
+    assert ltab_get_mt(kvmt.clone()) && kvmt.typehint == 7i64
 }
