@@ -40577,3 +40577,196 @@ test "E161 buffer model" {
     let mv = buf_move_from_pair(d0.clone(), dss_buffer_new())
     assert mv.1.clone().data.len() == 3u64 && mv.0.clone().data.len() == 0u64 && mv.0.clone().pos.clone() == 0i64
 }
+
+// ----- E162/M04at: TickRateMonitor + Socket -----
+// Sources read in full: StarTickRateMonitor.hpp:1-76 +
+// StarTickRateMonitor.cpp:1-88; StarSocket.hpp:1-96 +
+// StarSocket.cpp:1-273. Time is injected (original calls
+// Time::monotonicTime); OS socket calls are injected outcome
+// flags. M22b Trm is a simplified twin (no reset(now), cached
+// rate in RateApproach); this block transcribes the original
+// formulas exactly, incl. two shipped quirks:
+// TickRateApproacher::reset() is a no-op (setWindow(window())
+// sees an equal window), and poll() tv_sec gets milliseconds.
+priv struct TickmMon { window: f64, last: f64, ticks: f64 }
+priv struct TickmAp { mon: TickmMon, target: f64 }
+priv struct Sockm { mode: i64, netmode: i64, desc: i64, local: str, timeout_ms: i64, nonblocking: bool }
+priv struct SockmPoll { has: bool, code: i64, msg: str, eff_timeout: i64, r: Vec<bool>, w: Vec<bool>, exc: Vec<bool>, shut: Vec<bool> }
+priv fn tickm_reset(m: TickmMon, now: f64) -> TickmMon { TickmMon { window: m.window.clone(), last: now.clone() - m.window.clone(), ticks: 0.0 } }
+priv fn tickm_new(window: f64, now: f64) -> TickmMon { tickm_reset(TickmMon { window: window.clone(), last: 0.0, ticks: 0.0 }, now.clone()) }
+priv fn tickm_tick(m: TickmMon, count: f64, now: f64) -> (TickmMon, f64) { let last = m.last.clone()
+    let ticks = m.ticks.clone()
+    if last.clone() > now.clone() { let m2 = TickmMon { window: m.window.clone(), last: now.clone() - m.window.clone(), ticks: count.clone() }
+        return (m2.clone(), count.clone() / m.window.clone()) }
+    if last.clone() < now.clone() { let time_past = now.clone() - last.clone()
+        let rate = ticks.clone() / m.window.clone()
+        let decayed = ticks.clone() - time_past.clone() * rate.clone()
+        let nticks = if decayed.clone() < 0.0 { 0.0 } else { decayed.clone() } + count.clone()
+        let m3 = TickmMon { window: m.window.clone(), last: now.clone(), ticks: nticks.clone() }
+        return (m3.clone(), nticks.clone() / m.window.clone()) }
+    let nticks2 = ticks.clone() + count.clone()
+    let m4 = TickmMon { window: m.window.clone(), last: last.clone(), ticks: nticks2.clone() }
+    (m4.clone(), nticks2.clone() / m.window.clone()) }
+priv fn tickm_rate(m: TickmMon, now: f64) -> (TickmMon, f64) { tickm_tick(m.clone(), 0.0, now.clone()) }
+priv fn tickm_ap_new(target: f64, window: f64, now: f64) -> TickmAp { TickmAp { mon: tickm_new(window.clone(), now.clone()), target: target.clone() } }
+priv fn tickm_ap_set_window(a: TickmAp, window: f64, now: f64) -> TickmAp { if window.clone() != a.mon.window.clone() { let fr = tickm_new(window.clone(), now.clone())
+        let filled = tickm_tick(fr.clone(), a.target.clone() * window.clone(), now.clone())
+        return TickmAp { mon: filled.0.clone(), target: a.target.clone() } }
+    a.clone() }
+priv fn tickm_ap_reset(a: TickmAp, now: f64) -> TickmAp { tickm_ap_set_window(a.clone(), a.mon.window.clone(), now.clone()) }
+priv fn tickm_ap_tick(a: TickmAp, count: f64, now: f64) -> (TickmAp, f64) { let rt = tickm_tick(a.mon.clone(), count.clone(), now.clone())
+    (TickmAp { mon: rt.0.clone(), target: a.target.clone() }, rt.1.clone()) }
+priv fn tickm_ap_rate(a: TickmAp, now: f64) -> (TickmAp, f64) { let rt = tickm_rate(a.mon.clone(), now.clone())
+    (TickmAp { mon: rt.0.clone(), target: a.target.clone() }, rt.1.clone()) }
+priv fn tickm_ap_ticks_behind(a: TickmAp, now: f64) -> f64 { let rt = tickm_rate(a.mon.clone(), now.clone())
+    (a.target.clone() - rt.1.clone()) * a.mon.window.clone() }
+priv fn tickm_ap_ticks_ahead(a: TickmAp, now: f64) -> f64 { -tickm_ap_ticks_behind(a.clone(), now.clone()) }
+priv fn tickm_ap_spare_time(a: TickmAp, now: f64) -> f64 { tickm_ap_ticks_ahead(a.clone(), now.clone()) / a.target.clone() }
+priv fn sockm_new(netmode: i64, desc: i64, create_ok: bool, err: str) -> (i64, str, Sockm) { if create_ok.clone() == false { let m = "cannot create socket: ".clone()
+        m.push(err.clone())
+        return (-1i64, m.clone(), Sockm { mode: 0i64, netmode: netmode.clone(), desc: -1i64, local: "".clone(), timeout_ms: 0i64, nonblocking: false }) }
+    (0i64, "".clone(), Sockm { mode: 1i64, netmode: netmode.clone(), desc: desc.clone(), local: "".clone(), timeout_ms: 60000i64, nonblocking: false }) }
+priv fn sockm_is_active(mode: i64) -> bool { mode.clone() > 1i64 }
+priv fn sockm_is_open(mode: i64) -> bool { mode.clone() != 0i64 }
+priv fn sockm_check_open(mode: i64, method: str) -> (i64, str) { if mode.clone() == 0i64 { let m = "Socket not open in ".clone()
+        m.push(method.clone())
+        return (-1i64, m.clone()) }
+    (0i64, "".clone()) }
+priv fn sockm_bind(s: Sockm, addr_mode: i64, addr: str, bind_ok: bool, err: str) -> (i64, str, Sockm) { let co = sockm_check_open(s.mode.clone(), "Socket::bind".clone())
+    if co.0.clone() != 0i64 { return (co.0.clone(), co.1.clone(), s.clone()) }
+    if addr_mode.clone() != s.netmode.clone() { return (-1i64, "Bind address does not match socket mode".clone(), s.clone()) }
+    if bind_ok.clone() == false { let m = "Cannot bind socket to ".clone()
+        m.push(addr.clone())
+        m.push(": ".clone())
+        m.push(err.clone())
+        return (-1i64, m.clone(), s.clone()) }
+    let s2 = s.clone()
+    s2.mode = 2i64; s2.local = addr.clone()
+    (0i64, "".clone(), s2.clone()) }
+priv fn sockm_listen(s: Sockm, listen_ok: bool, err: str) -> (i64, str) { if listen_ok.clone() == false { let m = "Could not listen on socket: '".clone()
+        m.push(err.clone())
+        m.push("'".clone())
+        return (-1i64, m.clone()) }
+    (0i64, "".clone()) }
+priv fn sockm_set_timeout(s: Sockm, millis: i64) -> (i64, str, Sockm) { let co = sockm_check_open(s.mode.clone(), "Socket::setTimeout".clone())
+    if co.0.clone() != 0i64 { return (co.0.clone(), co.1.clone(), s.clone()) }
+    let s2 = s.clone()
+    s2.timeout_ms = millis.clone()
+    (0i64, "".clone(), s2.clone()) }
+priv fn sockm_set_nonblocking(s: Sockm, nb: bool, ok: bool, err: str) -> (i64, str, Sockm) { let co = sockm_check_open(s.mode.clone(), "Socket::setNonBlocking".clone())
+    if co.0.clone() != 0i64 { return (co.0.clone(), co.1.clone(), s.clone()) }
+    if ok.clone() == false { let m = "Cannot set socket non-blocking mode: ".clone()
+        m.push(err.clone())
+        return (-1i64, m.clone(), s.clone()) }
+    let s2 = s.clone()
+    s2.nonblocking = nb.clone()
+    (0i64, "".clone(), s2.clone()) }
+priv fn sockm_do_shutdown(s: Sockm) -> Sockm { if s.mode.clone() <= 1i64 { return s.clone() }
+    let s2 = s.clone()
+    s2.mode = 1i64
+    s2.clone() }
+priv fn sockm_do_close(s: Sockm) -> Sockm { if s.mode.clone() == 0i64 { return s.clone() }
+    let s2 = s.clone()
+    s2.mode = 0i64
+    if s2.desc.clone() > 0i64 { s2.desc = 0i64 }
+    s2.clone() }
+priv fn sockm_close(s: Sockm) -> Sockm { sockm_do_close(sockm_do_shutdown(s.clone())) }
+priv fn sockm_poll_timeval(timeout_ms: i64) -> (i64, i64) { ((timeout_ms.clone() - (timeout_ms.clone() % 1000i64)).clone(), (timeout_ms.clone() % 1000i64) * 1000i64) }
+priv fn sockm_poll(modes: Vec<i64>, in_r: Vec<bool>, in_w: Vec<bool>, in_exc: Vec<bool>, poll_ret: i64, err: str, timeout_ms: i64) -> SockmPoll { let n = modes.len()
+    let rs = Vec.new<bool>()
+    let ws = Vec.new<bool>()
+    let es = Vec.new<bool>()
+    let shuts = Vec.new<bool>()
+    let i = 0u64
+    while i < n.clone() { rs.push(false); ws.push(false); es.push(false); shuts.push(false)
+        i = i + 1u64 }
+    if n.clone() == 0u64 { return SockmPoll { has: false, code: 0i64, msg: "".clone(), eff_timeout: timeout_ms.clone(), r: rs.clone(), w: ws.clone(), exc: es.clone(), shut: shuts.clone() } }
+    let eff = timeout_ms.clone()
+    let j = 0u64
+    while j < n.clone() { if modes[j.clone()].clone() == 0i64 { es[j.clone()] = true; eff = 0i64 }
+        j = j + 1u64 }
+    if poll_ret.clone() < 0i64 { let m = "Error during call to select, '".clone()
+        m.push(err.clone())
+        m.push("'".clone())
+        return SockmPoll { has: false, code: -1i64, msg: m.clone(), eff_timeout: eff.clone(), r: rs.clone(), w: ws.clone(), exc: es.clone(), shut: shuts.clone() } }
+    if poll_ret.clone() == 0i64 { return SockmPoll { has: false, code: 0i64, msg: "".clone(), eff_timeout: eff.clone(), r: rs.clone(), w: ws.clone(), exc: es.clone(), shut: shuts.clone() } }
+    let k = 0u64
+    while k < n.clone() { if modes[k.clone()].clone() != 0i64 { rs[k.clone()] = in_r[k.clone()].clone(); ws[k.clone()] = in_w[k.clone()].clone(); es[k.clone()] = in_exc[k.clone()].clone()
+        if in_exc[k.clone()].clone() { shuts[k.clone()] = true } }
+        k = k + 1u64 }
+    SockmPoll { has: true, code: 0i64, msg: "".clone(), eff_timeout: eff.clone(), r: rs.clone(), w: ws.clone(), exc: es.clone(), shut: shuts.clone() } }
+
+test "E162 tickrate socket model" {
+    let m0 = tickm_new(2.0, 10.0)
+    assert m0.last.clone() == 8.0 && m0.ticks.clone() == 0.0 && m0.window.clone() == 2.0
+    let t1 = tickm_tick(m0.clone(), 4.0, 10.0)
+    assert t1.1.clone() == 2.0 && t1.0.clone().ticks.clone() == 4.0
+    let t2 = tickm_tick(t1.0.clone(), 4.0, 11.0)
+    assert t2.0.clone().ticks.clone() == 6.0 && t2.1.clone() == 3.0
+    let t3 = tickm_tick(t2.0.clone(), 0.0, 11.0)
+    assert t3.0.clone().ticks.clone() == 6.0 && t3.1.clone() == 3.0
+    let t4 = tickm_tick(t2.0.clone(), 0.0, 12.0)
+    assert t4.0.clone().ticks.clone() == 3.0 && t4.1.clone() == 1.5
+    let t5 = tickm_tick(t2.0.clone(), 0.0, 20.0)
+    assert t5.0.clone().ticks.clone() == 0.0 && t5.1.clone() == 0.0
+    let t6 = tickm_tick(t2.0.clone(), 2.0, 5.0)
+    assert t6.0.clone().last.clone() == 3.0 && t6.0.clone().ticks.clone() == 2.0 && t6.1.clone() == 1.0
+    let rr = tickm_rate(t2.0.clone(), 12.0)
+    assert rr.1.clone() == 1.5 && rr.0.clone().ticks.clone() == 3.0
+    let mres = tickm_reset(t2.0.clone(), 100.0)
+    assert mres.last.clone() == 98.0 && mres.ticks.clone() == 0.0
+    let ap0 = tickm_ap_new(3.0, 2.0, 10.0)
+    let ap1 = tickm_ap_tick(ap0.clone(), 6.0, 10.0)
+    assert tickm_ap_ticks_behind(ap1.0.clone(), 10.0) == 0.0 && tickm_ap_ticks_ahead(ap1.0.clone(), 10.0) == 0.0 && tickm_ap_spare_time(ap1.0.clone(), 10.0) == 0.0
+    let ap2 = tickm_ap_tick(ap1.0.clone(), 4.0, 11.0)
+    assert tickm_ap_rate(ap2.0.clone(), 11.0).1.clone() == 3.5
+    assert tickm_ap_ticks_behind(ap2.0.clone(), 11.0) == -1.0 && tickm_ap_ticks_ahead(ap2.0.clone(), 11.0) == 1.0
+    let spare = tickm_ap_spare_time(ap2.0.clone(), 11.0)
+    assert (spare - (1.0 / 3.0)).abs() < 0.000000001
+    let ap3 = tickm_ap_reset(ap2.0.clone(), 11.0)
+    assert tickm_ap_rate(ap3.clone(), 11.0).1.clone() == 3.5 && ap3.mon.window.clone() == 2.0
+    let ap4 = tickm_ap_set_window(ap2.0.clone(), 4.0, 11.0)
+    assert ap4.mon.window.clone() == 4.0 && ap4.mon.ticks.clone() == 12.0 && tickm_ap_rate(ap4.clone(), 11.0).1.clone() == 3.0
+    let ap5 = tickm_ap_set_window(ap2.0.clone(), 2.0, 11.0)
+    assert ap5.mon.ticks.clone() == 7.0 && ap5.mon.window.clone() == 2.0
+    let s0 = sockm_new(0i64, 7i64, true, "".clone())
+    assert s0.0 == 0i64 && s0.2.clone().mode.clone() == 1i64 && s0.2.clone().timeout_ms.clone() == 60000i64 && s0.2.clone().nonblocking.clone() == false && sockm_is_open(s0.2.clone().mode.clone()) && sockm_is_active(s0.2.clone().mode.clone()) == false
+    let s0b = sockm_new(1i64, -1i64, false, "bad".clone())
+    assert s0b.0 == -1i64 && s0b.1.clone() == "cannot create socket: bad".clone()
+    let b0 = sockm_bind(s0.2.clone(), 1i64, "1.2.3.4:1".clone(), true, "".clone())
+    assert b0.0 == -1i64 && b0.1.clone() == "Bind address does not match socket mode".clone() && b0.2.clone().mode.clone() == 1i64
+    let b1 = sockm_bind(s0.2.clone(), 0i64, "1.2.3.4:1".clone(), false, "addr in use".clone())
+    assert b1.0 == -1i64 && b1.1.clone() == "Cannot bind socket to 1.2.3.4:1: addr in use".clone()
+    let b2 = sockm_bind(s0.2.clone(), 0i64, "1.2.3.4:1".clone(), true, "".clone())
+    assert b2.0 == 0i64 && b2.2.clone().mode.clone() == 2i64 && b2.2.clone().local.clone() == "1.2.3.4:1".clone() && sockm_is_active(b2.2.clone().mode.clone())
+    let co = sockm_check_open(0i64, "Socket::bind".clone())
+    assert co.0 == -1i64 && co.1.clone() == "Socket not open in Socket::bind".clone()
+    assert sockm_check_open(1i64, "Socket::setTimeout".clone()).0 == 0i64 && sockm_is_open(0i64) == false && sockm_is_active(3i64) && sockm_is_open(1i64)
+    let ls1 = sockm_listen(b2.2.clone(), false, "nope".clone())
+    assert ls1.0 == -1i64 && ls1.1.clone() == "Could not listen on socket: 'nope'".clone() && sockm_listen(b2.2.clone(), true, "".clone()).0 == 0i64
+    let to1 = sockm_set_timeout(sockm_do_close(s0.2.clone()), 5i64)
+    assert to1.0 == -1i64 && to1.1.clone() == "Socket not open in Socket::setTimeout".clone()
+    let to2 = sockm_set_timeout(s0.2.clone(), 250i64)
+    assert to2.0 == 0i64 && to2.2.clone().timeout_ms.clone() == 250i64
+    let nb1 = sockm_set_nonblocking(s0.2.clone(), true, false, "ioctl fail".clone())
+    assert nb1.0 == -1i64 && nb1.1.clone() == "Cannot set socket non-blocking mode: ioctl fail".clone()
+    let nb2 = sockm_set_nonblocking(s0.2.clone(), true, true, "".clone())
+    assert nb2.0 == 0i64 && nb2.2.clone().nonblocking.clone()
+    assert sockm_do_shutdown(sockm_do_shutdown(b2.2.clone())).mode.clone() == 1i64 && sockm_do_shutdown(s0.2.clone()).mode.clone() == 1i64
+    let cl1 = sockm_close(b2.2.clone())
+    assert cl1.mode.clone() == 0i64 && cl1.desc.clone() == 0i64 && sockm_do_close(cl1.clone()).mode.clone() == 0i64
+    let cl2 = sockm_do_close(s0.2.clone())
+    assert cl2.desc.clone() == 0i64 && cl2.mode.clone() == 0i64
+    let tv = sockm_poll_timeval(60000i64)
+    assert tv.0 == 60000i64 && tv.1 == 0i64
+    let tv2 = sockm_poll_timeval(12345i64)
+    assert tv2.0 == 12000i64 && tv2.1 == 345000i64
+    let p0 = sockm_poll(Vec.new<i64>(), Vec.new<bool>(), Vec.new<bool>(), Vec.new<bool>(), 1i64, "".clone(), 5000i64)
+    assert p0.has.clone() == false && p0.code.clone() == 0i64 && p0.eff_timeout.clone() == 5000i64
+    let p1 = sockm_poll([3i64], [true], [false], [false], 0i64, "".clone(), 5000i64)
+    assert p1.has.clone() == false && p1.eff_timeout.clone() == 5000i64
+    let p2 = sockm_poll([0i64, 3i64], [true, true], [false, true], [false, true], 1i64, "".clone(), 5000i64)
+    assert p2.has.clone() == true && p2.eff_timeout.clone() == 0i64 && p2.exc.len() == 2u64 && p2.r[1].clone() && p2.shut[1].clone() && p2.shut[0].clone() == false
+    let p3 = sockm_poll([3i64], [true], [false], [false], -1i64, "eperm".clone(), 5000i64)
+    assert p3.code.clone() == -1i64 && p3.msg.clone() == "Error during call to select, 'eperm'".clone()
+}
