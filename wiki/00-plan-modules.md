@@ -210,3 +210,4 @@
 - E57 M23c: Configuration document key variants (get/getDefault/set/printConfiguration over StarConfigDoc) - wiki/m23c-config-doc-keys.md
 - E58 M04c: Maybe functor tail (apply=map, sequence=bind, exec) for f64/i64/str specializations - wiki/m04c-maybe-functors.md
 - E59 M04d: StarAlgorithm function-as-value tail (fold/filtered/eraseWhere/transform/zipWith/compose/sortByComputedValue) - wiki/m04d-algorithm-tail.md
+- E60 M13d: M13b f32 Perlin wrappers delegate to true all-f32 PerlinF (M13c) instead of f64 round-trip - wiki/m13d-perlinf-delegation.md
