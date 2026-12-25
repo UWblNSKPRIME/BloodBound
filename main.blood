@@ -2925,6 +2925,506 @@ test "M16 stat set" {
     assert ss_effective_value(grp.clone(), "hp") == 100.0
 }
 
+
+// M17: Item stack math + ItemBag (StarItem.cpp:81-149, StarItemBag.cpp:147-380).
+// Parameters are a stable canonical key string (JSON equality in original).
+// Slots are Option<SItem>; count==0 normalized to empty slot.
+priv struct SItem { name: str, params: str, count: u64, max_stack: u64, price: u64 }
+priv struct SDesc { name: str, params: str, count: u64 }
+priv fn item_new(name: str, params: str, count: u64, max_stack: u64) -> SItem { SItem { name: name.clone(), params: params.clone(), count: count, max_stack: max_stack, price: 0u64 } }
+priv fn item_with_price(it: SItem, price: u64) -> SItem { SItem { name: it.name.clone(), params: it.params.clone(), count: it.count, max_stack: it.max_stack, price: price } }
+priv fn item_price_total(it: SItem) -> u64 { it.price * it.count }
+priv fn item_empty(it: SItem) -> bool { it.count == 0u64 }
+priv fn item_set_count(it: SItem, count: u64, overfill: bool) -> (SItem, u64) {
+    let nc = if overfill { count } else if count < it.max_stack { count } else { it.max_stack }
+    (SItem { name: it.name.clone(), params: it.params.clone(), count: nc, max_stack: it.max_stack, price: it.price }, count - nc)
+}
+priv fn item_stackable(a: SItem, b: SItem) -> bool { a.name == b.name && a.params == b.params }
+priv fn item_could_stack(a: SItem, b: SItem) -> u64 {
+    if item_stackable(a.clone(), b.clone()) && a.count < a.max_stack {
+        let take = a.max_stack - a.count
+        if take < b.count { take } else { b.count }
+    } else { 0u64 }
+}
+priv fn item_consume(it: SItem, n: u64) -> (SItem, bool) {
+    if it.count >= n { (SItem { name: it.name.clone(), params: it.params.clone(), count: it.count - n, max_stack: it.max_stack, price: it.price }, true) }
+    else { (it.clone(), false) }
+}
+priv fn item_stack_with(a: SItem, b: SItem) -> (SItem, SItem, bool) {
+    let take = item_could_stack(a.clone(), b.clone())
+    if take == 0u64 { return (a.clone(), b.clone(), false) }
+    let cr = item_consume(b.clone(), take)
+    if cr.1 { (SItem { name: a.name.clone(), params: a.params.clone(), count: a.count + take, max_stack: a.max_stack, price: a.price }, cr.0, true) }
+    else { (a.clone(), b.clone(), false) }
+}
+priv fn item_take(it: SItem, max_take: u64) -> (SItem, Option<SItem>) {
+    let take = if it.count < max_take { it.count } else { max_take }
+    if take == 0u64 { return (it.clone(), .None) }
+    (SItem { name: it.name.clone(), params: it.params.clone(), count: it.count - take, max_stack: it.max_stack, price: it.price },
+     .Some(SItem { name: it.name.clone(), params: it.params.clone(), count: take, max_stack: it.max_stack, price: it.price }))
+}
+priv fn item_matches_desc(it: SItem, d: SDesc, exact: bool) -> bool { d.name == it.name && (!exact || d.params == it.params) }
+priv fn item_matches_item(it: SItem, o: SItem, exact: bool) -> bool { o.name == it.name && (!exact || o.params == it.params) }
+priv fn item_descriptor(it: SItem, dcount: u64) -> SDesc { SDesc { name: it.name.clone(), params: it.params.clone(), count: dcount } }
+priv struct ItemBag { slots: Vec<Option<SItem>> }
+priv fn bag_new(n: u64) -> ItemBag {
+    let s = Vec.new<Option<SItem>>()
+    let i = 0u64
+    while i < n { s.push(.None); i = i + 1u64 }
+    ItemBag { slots: s }
+}
+priv fn bag_normalize_slot(s: Option<SItem>) -> Option<SItem> {
+    if s is .Some(it) { if it.count == 0u64 { .None } else { .Some(it.clone()) } } else { .None }
+}
+priv fn bag_cleanup(b: ItemBag) -> ItemBag {
+    let s = Vec.new<Option<SItem>>()
+    let i = 0u64
+    while i < b.slots.len() { s.push(bag_normalize_slot(b.slots[i].clone())); i = i + 1u64 }
+    ItemBag { slots: s }
+}
+priv fn bag_at(b: ItemBag, i: u64) -> Option<SItem> { if i < b.slots.len() { b.slots[i].clone() } else { .None } }
+priv fn bag_stack_transfer(to: Option<SItem>, from: Option<SItem>) -> u64 {
+    if from is .None { return 0u64 }
+    let f = from ?? item_new("", "", 0u64, 0u64)
+    if to is .None { return f.count }
+    let t = to ?? item_new("", "", 0u64, 0u64)
+    if !item_stackable(t.clone(), f.clone()) { return 0u64 }
+    if t.max_stack >= t.count { let room = t.max_stack - t.count; if room < f.count { room } else { f.count } } else { 0u64 }
+}
+priv fn bag_best_slot(b: ItemBag, item: SItem, stacks_only: bool) -> i64 {
+    let i = 0u64
+    while i < b.slots.len() {
+        if b.slots[i] is .Some(st) && bag_stack_transfer(.Some(st.clone()), .Some(item.clone())) != 0u64 { return i.to_i64() }
+        i = i + 1u64
+    }
+    if !stacks_only {
+        let j = 0u64
+        while j < b.slots.len() {
+            if bag_normalize_slot(b.slots[j].clone()) is .None { return j.to_i64() }
+            j = j + 1u64
+        }
+    }
+    -1i64
+}
+priv fn bag_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    let i = 0u64
+    while i < v.len() { if v[i] == x { return true }; i = i + 1u64 }
+    false
+}
+priv fn bag_best_slot_excluding(b: ItemBag, item: SItem, stacks_only: bool, taken: Vec<u64>) -> i64 {
+    let i = 0u64
+    while i < b.slots.len() {
+        if !bag_contains_u64(taken.clone(), i) && b.slots[i] is .Some(st) && bag_stack_transfer(.Some(st.clone()), .Some(item.clone())) != 0u64 { return i.to_i64() }
+        i = i + 1u64
+    }
+    if !stacks_only {
+        let j = 0u64
+        while j < b.slots.len() {
+            if !bag_contains_u64(taken.clone(), j) && bag_normalize_slot(b.slots[j].clone()) is .None { return j.to_i64() }
+            j = j + 1u64
+        }
+    }
+    -1i64
+}
+priv fn bag_with_slot(b: ItemBag, idx: u64, v: Option<SItem>) -> ItemBag {
+    let s = b.slots.clone()
+    s[idx] = bag_normalize_slot(v)
+    bag_cleanup(ItemBag { slots: s })
+}
+priv fn bag_add_items(b: ItemBag, item: SItem) -> (ItemBag, Option<SItem>) {
+    let cur = b.clone()
+    let left = item.clone()
+    let steps = 0u64
+    while steps < 4096u64 {
+        if left.count == 0u64 { return (bag_cleanup(cur.clone()), .None) }
+        let slot = bag_best_slot(cur.clone(), left.clone(), false)
+        if slot == -1i64 { return (bag_cleanup(cur.clone()), .Some(left.clone())) }
+        let u = slot.to_u64()
+        let stored = bag_at(cur.clone(), u)
+        if stored is .Some(st) {
+            let r = item_stack_with(st.clone(), left.clone())
+            let cur2 = bag_with_slot(cur.clone(), u, .Some(r.0.clone()))
+            let left2 = r.1.clone()
+            if left2.count == 0u64 { return (cur2, .None) }
+            return bag_add_items(cur2, left2)
+        } else {
+            return (bag_with_slot(cur.clone(), u, .Some(left.clone())), .None)
+        }
+        steps = steps + 1u64
+    }
+    (bag_cleanup(cur.clone()), .Some(left.clone()))
+}
+priv fn bag_swap(b: ItemBag, pos: u64, items: Option<SItem>, try_combine: bool) -> (ItemBag, Option<SItem>) {
+    let empty_item = item_new("", "", 0u64, 0u64)
+    let incoming = items ?? empty_item.clone()
+    let stored = bag_at(b.clone(), pos)
+    if items is .None || incoming.count == 0u64 {
+        return (bag_with_slot(b.clone(), pos, .None), stored)
+    }
+    if stored is .Some(st) {
+        if try_combine {
+            let r = item_stack_with(st.clone(), incoming.clone())
+            if r.2 {
+                let left: Option<SItem> = if r.1.count == 0u64 { .None } else { .Some(r.1.clone()) }
+                return (bag_with_slot(b.clone(), pos, .Some(r.0.clone())), left)
+            }
+        }
+        return (bag_with_slot(b.clone(), pos, .Some(incoming.clone())), .Some(st.clone()))
+    }
+    (bag_with_slot(b.clone(), pos, .Some(incoming.clone())), .None)
+}
+priv fn bag_available(b: ItemBag, d: SDesc, exact: bool) -> u64 {
+    if d.count == 0u64 { return 0u64 }
+    let sum = 0u64
+    let i = 0u64
+    while i < b.slots.len() {
+        if b.slots[i] is .Some(it) {
+            if item_matches_desc(it.clone(), d.clone(), exact) { sum = sum + it.count }
+        }
+        i = i + 1u64
+    }
+    sum / d.count
+}
+priv fn bag_consume_desc(b: ItemBag, d: SDesc, exact: bool) -> (ItemBag, bool) {
+    if d.count == 0u64 { return (b.clone(), true) }
+    let total = bag_available(b.clone(), d.clone(), exact)
+    if total == 0u64 { return (b.clone(), false) }
+    let cur = b.clone()
+    let left = d.count
+    let i = 0u64
+    while i < cur.slots.len() && left > 0u64 {
+        let slot = bag_at(cur.clone(), i)
+        if slot is .Some(it) {
+            if item_matches_desc(it.clone(), d.clone(), exact) {
+                let take = if it.count < left { it.count } else { left }
+                cur.slots[i] = bag_normalize_slot(.Some(SItem { name: it.name.clone(), params: it.params.clone(), count: it.count - take, max_stack: it.max_stack, price: it.price }))
+                left = left - take
+            }
+        }
+        i = i + 1u64
+    }
+    (bag_cleanup(cur.clone()), left == 0u64)
+}
+priv fn bag_items_fit_where(b: ItemBag, item: SItem, max_take: u64) -> (u64, Vec<u64>) {
+    let slots = Vec.new<u64>()
+    if item.count == 0u64 { return (0u64, slots) }
+    let count = if item.count < max_take { item.count } else { max_take }
+    let taken = Vec.new<u64>()
+    let remaining = count
+    let steps = 0u64
+    while steps < 4096u64 {
+        if remaining == 0u64 { break }
+        let slot = bag_best_slot_excluding(b.clone(), item.clone(), false, taken.clone())
+        if slot == -1i64 { break }
+        let u = slot.to_u64()
+        taken.push(u)
+        slots.push(u)
+        let avail = bag_stack_transfer(bag_at(b.clone(), u), .Some(item.clone()))
+        if avail == 0u64 { break }
+        remaining = remaining - (if avail < remaining { avail } else { remaining })
+        steps = steps + 1u64
+    }
+    (remaining, slots)
+}
+priv fn bag_items_can_fit(b: ItemBag, item: SItem) -> u64 {
+    let r = bag_items_fit_where(b.clone(), item.clone(), 18446744073709551615u64)
+    item.count - r.0
+}
+priv fn bag_items_can_stack(b: ItemBag, item: SItem) -> u64 {
+    let r = bag_items_fit_where(b.clone(), item.clone(), 18446744073709551615u64)
+    let sum = 0u64
+    let i = 0u64
+    while i < r.1.len() {
+        let sl = r.1[i]
+        if bag_at(b.clone(), sl) is .Some(_) { sum = sum + bag_stack_transfer(bag_at(b.clone(), sl), .Some(item.clone())) }
+        i = i + 1u64
+    }
+    sum
+}
+priv fn bag_condense(b: ItemBag) -> ItemBag {
+    let cur = b.clone()
+    let n = cur.slots.len()
+    if n <= 1u64 { return bag_cleanup(cur.clone()) }
+    let i = n - 1u64
+    while i > 0u64 {
+        let src = bag_at(cur.clone(), i)
+        if src is .Some(sit) {
+            let mut_item = sit.clone()
+            let j = 0u64
+            while j < i {
+                let dst = bag_at(cur.clone(), j)
+                if dst is .Some(dit) {
+                    let r = item_stack_with(dit.clone(), mut_item.clone())
+                    if r.2 {
+                        cur.slots[j] = bag_normalize_slot(.Some(r.0.clone()))
+                        cur.slots[i] = bag_normalize_slot(.Some(r.1.clone()))
+                        mut_item.name = r.1.name.clone(); mut_item.params = r.1.params.clone(); mut_item.count = r.1.count; mut_item.max_stack = r.1.max_stack; mut_item.price = r.1.price
+                    }
+                }
+                if mut_item.count == 0u64 { break }
+                j = j + 1u64
+            }
+            cur.slots[i] = bag_normalize_slot(.Some(mut_item.clone()))
+        }
+        i = i - 1u64
+    }
+    bag_cleanup(cur.clone())
+}
+priv fn currency_add(cur: u64, player_max: u64, amt: u64) -> u64 {
+    let room = if player_max > cur { player_max - cur } else { 0u64 }
+    cur + (if amt < room { amt } else { room })
+}
+priv fn currency_consume(cur: u64, amt: u64) -> (u64, bool) {
+    if cur >= amt { (cur - amt, true) } else { (cur.clone(), false) }
+}
+priv fn opt_count_is(o: Option<SItem>, n: u64) -> bool {
+    if o is .Some(it) { it.count == n } else { false }
+}
+test "M17 item and bag" {
+    let a0 = item_new("stone", "{}", 70u64, 100u64)
+    let sc = item_set_count(a0.clone(), 150u64, false)
+    assert sc.0.count == 100u64 && sc.1 == 50u64
+    let sc2 = item_set_count(a0.clone(), 150u64, true)
+    assert sc2.0.count == 150u64 && sc2.1 == 0u64
+    let b0 = item_new("stone", "{}", 50u64, 100u64)
+    assert item_could_stack(a0.clone(), b0.clone()) == 30u64
+    let sw = item_stack_with(a0.clone(), b0.clone())
+    assert sw.0.count == 100u64 && sw.1.count == 20u64 && sw.2
+    let other = item_new("dirt", "{}", 50u64, 100u64)
+    assert item_could_stack(a0.clone(), other.clone()) == 0u64 && !item_stackable(a0.clone(), other.clone())
+    let tk = item_take(sw.0.clone(), 30u64)
+    assert tk.0.count == 70u64 && opt_count_is(tk.1.clone(), 30u64)
+    let tk2 = item_take(sw.0.clone(), 0u64)
+    assert tk2.1 is .None
+    let cn = item_consume(a0.clone(), 71u64)
+    assert !cn.1 && cn.0.count == 70u64
+    let cn2 = item_consume(a0.clone(), 70u64)
+    assert cn2.1 && cn2.0.count == 0u64 && item_empty(cn2.0.clone())
+    let desc = item_descriptor(a0.clone(), 2u64)
+    assert item_matches_desc(a0.clone(), desc.clone(), true) && item_matches_item(a0.clone(), b0.clone(), false)
+    assert item_price_total(item_with_price(a0.clone(), 3u64)) == 210u64
+    let bag0 = bag_new(3u64)
+    let bag1 = bag_with_slot(bag0.clone(), 0u64, .Some(item_new("stone", "{}", 70u64, 100u64)))
+    let bag2 = bag_with_slot(bag1.clone(), 2u64, .Some(item_new("stone", "{}", 10u64, 100u64)))
+    let added = bag_add_items(bag2.clone(), item_new("stone", "{}", 50u64, 100u64))
+    assert bag_at(added.0.clone(), 0u64) is .Some(_) && added.1 is .None
+    let s0 = bag_at(added.0.clone(), 0u64) ?? item_new("", "", 0u64, 0u64)
+    let s2 = bag_at(added.0.clone(), 2u64) ?? item_new("", "", 0u64, 0u64)
+    assert s0.count == 100u64 && s2.count == 30u64
+    let d7 = SDesc { name: "stone", params: "{}", count: 2u64 }
+    assert bag_available(bag2.clone(), d7.clone(), true) == 40u64
+    let sw1 = bag_swap(bag2.clone(), 0u64, .Some(item_new("stone", "{}", 25u64, 100u64)), true)
+    let sw1s = bag_at(sw1.0.clone(), 0u64) ?? item_new("", "", 0u64, 0u64)
+    let back = sw1.1 ?? item_new("", "", 0u64, 0u64)
+    assert sw1s.count == 95u64 && back.count == 0u64
+    let full = bag_with_slot(bag_new(1u64), 0u64, .Some(item_new("stone", "{}", 90u64, 100u64)))
+    let sw2 = bag_swap(full.clone(), 0u64, .Some(item_new("stone", "{}", 25u64, 100u64)), true)
+    let sw2s = bag_at(sw2.0.clone(), 0u64) ?? item_new("", "", 0u64, 0u64)
+    let back2 = sw2.1 ?? item_new("", "", 0u64, 0u64)
+    assert sw2s.count == 100u64 && back2.count == 15u64
+    let sw3 = bag_swap(full.clone(), 0u64, .None, true)
+    assert bag_at(sw3.0.clone(), 0u64) is .None && sw3.1 is .Some(_)
+    let cons = bag_consume_desc(bag2.clone(), SDesc { name: "stone", params: "{}", count: 75u64 }, true)
+    assert cons.1
+    let cons2 = bag_consume_desc(bag2.clone(), SDesc { name: "stone", params: "{}", count: 81u64 }, true)
+    assert !cons2.1 && bag_available(cons2.0.clone(), SDesc { name: "stone", params: "{}", count: 1u64 }, true) == 80u64
+    let fit = bag_items_fit_where(bag2.clone(), item_new("stone", "{}", 50u64, 100u64), 18446744073709551615u64)
+    assert fit.0 == 0u64 && bag_items_can_fit(bag2.clone(), item_new("stone", "{}", 50u64, 100u64)) == 50u64
+    assert bag_items_can_stack(bag2.clone(), item_new("stone", "{}", 50u64, 100u64)) == 80u64
+    let cond = bag_condense(bag2.clone())
+    let cs0 = bag_at(cond.clone(), 0u64) ?? item_new("", "", 0u64, 0u64)
+    assert cs0.count == 80u64
+    assert currency_add(90u64, 100u64, 50u64) == 100u64 && currency_add(10u64, 100u64, 5u64) == 15u64
+    let cu = currency_consume(10u64, 20u64)
+    assert !cu.1 && cu.0 == 10u64
+    let cu2 = currency_consume(10u64, 10u64)
+    assert cu2.1 && cu2.0 == 0u64
+}
+
+
+// M18: damage teams, knockback, status bookkeeping, projectile math.
+// NO damage-vs-protection formula exists in C++ (applyDamageRequest delegates
+// to Lua, StarStatusController.cpp:373-380) — none invented here.
+priv struct DmgTeam { typ: i64, team: u64 }
+priv fn team_new(typ: i64, team: u64) -> DmgTeam { DmgTeam { typ: typ, team: team } }
+priv fn team_type_name(t: i64) -> str {
+    if t == 1i64 { return "Friendly" }
+    if t == 2i64 { return "Enemy" }
+    if t == 3i64 { return "PVP" }
+    if t == 4i64 { return "Passive" }
+    if t == 5i64 { return "Ghostly" }
+    if t == 6i64 { return "Environment" }
+    if t == 7i64 { return "Indiscriminate" }
+    if t == 8i64 { return "Assistant" }
+    "Null"
+}
+priv fn team_type_from_name(s: str) -> i64 {
+    if s == "Friendly" { return 1i64 }
+    if s == "Enemy" { return 2i64 }
+    if s == "PVP" { return 3i64 }
+    if s == "Passive" { return 4i64 }
+    if s == "Ghostly" { return 5i64 }
+    if s == "Environment" { return 6i64 }
+    if s == "Indiscriminate" { return 7i64 }
+    if s == "Assistant" { return 8i64 }
+    0i64
+}
+priv fn team_eq(a: DmgTeam, b: DmgTeam) -> bool { a.typ == b.typ && a.team == b.team }
+/// canDamage table (StarDamageTypes.cpp:42-78). Note PVP->Friendly is FALSE.
+priv fn team_can_damage(a: DmgTeam, victim: DmgTeam, victim_is_self: bool) -> bool {
+    if victim_is_self { return a.typ == 7i64 }
+    if a.typ == 1i64 { return victim.typ == 2i64 || victim.typ == 4i64 || victim.typ == 6i64 || victim.typ == 7i64 }
+    if a.typ == 2i64 {
+        if victim.typ == 1i64 || victim.typ == 3i64 || victim.typ == 7i64 { return true }
+        return victim.typ == 2i64 && a.team != victim.team
+    }
+    if a.typ == 3i64 {
+        if victim.typ == 2i64 || victim.typ == 4i64 || victim.typ == 6i64 || victim.typ == 7i64 { return true }
+        return victim.typ == 3i64 && (a.team == 0u64 || a.team != victim.team)
+    }
+    if a.typ == 6i64 { return victim.typ == 1i64 || victim.typ == 3i64 || victim.typ == 7i64 }
+    if a.typ == 7i64 { return victim.typ == 1i64 || victim.typ == 2i64 || victim.typ == 3i64 || victim.typ == 4i64 || victim.typ == 6i64 || victim.typ == 7i64 }
+    if a.typ == 8i64 { return victim.typ == 2i64 || victim.typ == 4i64 || victim.typ == 6i64 || victim.typ == 7i64 }
+    false
+}
+priv fn damage_type_name(t: i64) -> str {
+    if t == 1i64 { return "Damage" }
+    if t == 2i64 { return "IgnoresDef" }
+    if t == 3i64 { return "Knockback" }
+    if t == 4i64 { return "Environment" }
+    if t == 5i64 { return "Status" }
+    "NoDamage"
+}
+priv fn hit_type_name(t: i64) -> str {
+    if t == 1i64 { return "StrongHit" }
+    if t == 2i64 { return "WeakHit" }
+    if t == 3i64 { return "ShieldHit" }
+    if t == 4i64 { return "Kill" }
+    "Hit"
+}
+/// knockbackMomentum (StarDamage.cpp:113-126): vec as-is; scalar s!=0 poly->
+/// normalize(targetCenter-polyCenter)*s; line->normalize(diff)*s; else (0,0).
+/// area_kind: 0 none, 1 poly (center), 2 line (mn,mx). worldGeometry.diff ->
+/// plain subtraction in Blood (documented).
+priv fn knockback_momentum(kb_vec: Option<V2>, kb_scalar: Option<f64>, area_kind: i64, poly_center: V2, line_mn: V2, line_mx: V2, target_center: V2) -> V2 {
+    if kb_vec is .Some(v) { return v.clone() }
+    if kb_scalar is .Some(s) {
+        if s != 0.0 {
+            if area_kind == 1i64 { return v2_scale(v2_normalized(v2_sub(target_center, poly_center)), s) }
+            if area_kind == 2i64 { return v2_scale(v2_normalized(v2_sub(line_mx, line_mn)), s) }
+        }
+    }
+    V2 { x: 0.0, y: 0.0 }
+}
+priv fn dmg_area_translate_poly(center: V2, d: V2) -> V2 { v2_add(center, d) }
+priv fn dmg_area_translate_line(mn: V2, mx: V2, d: V2) -> (V2, V2) { (v2_add(mn, d), v2_add(mx, d)) }
+/// Status bookkeeping (StarStatusController.cpp:295-354,524-539 map essentials):
+/// refresh applies new duration only if > remaining; source overwritten only on
+/// extend; maxDuration=max always; tick removes at <=0; summary pct.
+priv struct StatusFx { name: str, duration: f64, max_duration: f64, source_id: i64, infinite: bool }
+priv fn status_new(name: str, duration: f64, source_id: i64) -> StatusFx {
+    StatusFx { name: name.clone(), duration: duration, max_duration: duration, source_id: source_id, infinite: duration < 0.0 }
+}
+priv fn status_refresh(fx: StatusFx, new_duration: f64, new_source: i64) -> (StatusFx, bool) {
+    let nd = if fx.infinite { -1.0 } else { new_duration }
+    if nd > fx.duration || fx.infinite {
+        let md = if new_duration > fx.max_duration { new_duration } else { fx.max_duration }
+        (StatusFx { name: fx.name.clone(), duration: nd, max_duration: md, source_id: new_source, infinite: fx.infinite }, true)
+    } else {
+        let md = if new_duration > fx.max_duration { new_duration } else { fx.max_duration }
+        (StatusFx { name: fx.name.clone(), duration: fx.duration, max_duration: md, source_id: fx.source_id, infinite: fx.infinite }, false)
+    }
+}
+priv fn status_tick(fx: StatusFx, dt: f64, immune: bool) -> (StatusFx, bool) {
+    if fx.infinite { return (fx.clone(), false) }
+    if immune { return (StatusFx { name: fx.name.clone(), duration: fx.duration, max_duration: fx.max_duration, source_id: fx.source_id, infinite: false }, false) }
+    let nd = fx.duration - dt
+    (StatusFx { name: fx.name.clone(), duration: nd, max_duration: fx.max_duration, source_id: fx.source_id, infinite: false }, nd <= 0.0)
+}
+priv fn status_percent(fx: StatusFx) -> f64 {
+    if fx.infinite { return 1.0 }
+    if fx.max_duration == 0.0 { 0.0 } else { fx.duration / fx.max_duration }
+}
+/// Ephemeral {uniqueEffect, Maybe<duration>} (StarStatusTypes.hpp:74-79).
+priv struct EphemeralFx { name: str, duration: Option<f64> }
+priv fn ephemeral_new(name: str, duration: Option<f64>) -> EphemeralFx { EphemeralFx { name: name.clone(), duration: duration } }
+priv fn ephemeral_eq(a: EphemeralFx, b: EphemeralFx) -> bool { a.name == b.name && maybe_eq_f64(a.duration.clone(), b.duration.clone()) }
+/// Projectile math (:216 power*mult; :269-271 TTL clamp>=0; :279 accelerate
+/// along normalized velocity; area shift>=0.1 segment else 0.1 square :220-239 map).
+priv fn projectile_damage(power: f64, mult: f64) -> f64 { power * mult }
+priv fn projectile_ttl_tick(ttl: f64, dt: f64) -> f64 { let v = ttl - dt; if v < 0.0 { 0.0 } else { v } }
+priv fn projectile_accelerate(vel: V2, accel: f64, dt: f64) -> V2 {
+    let n = v2_normalized(vel)
+    v2_add(vel, v2_scale(n, accel * dt))
+}
+priv fn projectile_area_is_segment(prev: V2, cur: V2) -> bool { v2_mag(v2_sub(cur, prev)) >= 0.1 }
+priv fn projectile_area_square(center: V2) -> RectD {
+    rect_with_size(V2 { x: center.x - 0.05, y: center.y - 0.05 }, V2 { x: 0.1, y: 0.1 })
+}
+test "M18 damage teams status projectiles" {
+    assert team_type_from_name("PVP") == 3i64 && team_type_name(7i64) == "Indiscriminate" && team_type_name(0i64) == "Null"
+    assert team_eq(team_new(2i64, 1u64), team_new(2i64, 1u64)) && !team_eq(team_new(2i64, 1u64), team_new(2i64, 2u64))
+    assert team_can_damage(team_new(1i64, 0u64), team_new(2i64, 0u64), false)
+    assert !team_can_damage(team_new(1i64, 0u64), team_new(1i64, 0u64), false)
+    assert !team_can_damage(team_new(1i64, 0u64), team_new(1i64, 0u64), true)
+    assert team_can_damage(team_new(7i64, 0u64), team_new(7i64, 0u64), true)
+    assert team_can_damage(team_new(2i64, 1u64), team_new(2i64, 2u64), false)
+    assert !team_can_damage(team_new(2i64, 1u64), team_new(2i64, 1u64), false)
+    assert team_can_damage(team_new(3i64, 0u64), team_new(3i64, 5u64), false)
+    assert team_can_damage(team_new(3i64, 5u64), team_new(3i64, 9u64), false)
+    assert !team_can_damage(team_new(3i64, 5u64), team_new(3i64, 5u64), false)
+    assert !team_can_damage(team_new(3i64, 0u64), team_new(1i64, 0u64), false)
+    assert !team_can_damage(team_new(7i64, 0u64), team_new(5i64, 0u64), false)
+    assert !team_can_damage(team_new(7i64, 0u64), team_new(8i64, 0u64), false)
+    assert !team_can_damage(team_new(4i64, 0u64), team_new(2i64, 0u64), false)
+    assert !team_can_damage(team_new(5i64, 0u64), team_new(2i64, 0u64), false)
+    assert team_can_damage(team_new(6i64, 0u64), team_new(1i64, 0u64), false)
+    assert !team_can_damage(team_new(8i64, 0u64), team_new(3i64, 0u64), false)
+    assert team_can_damage(team_new(8i64, 0u64), team_new(2i64, 0u64), false)
+    assert damage_type_name(2i64) == "IgnoresDef" && damage_type_name(0i64) == "NoDamage"
+    assert hit_type_name(4i64) == "Kill" && hit_type_name(0i64) == "Hit"
+    let kbv = knockback_momentum(.Some(V2 { x: 3.0, y: 4.0 }), .Some(10.0), 1i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 9.0, y: 9.0 })
+    assert kbv.x == 3.0 && kbv.y == 4.0
+    let kbp = knockback_momentum(.None, .Some(10.0), 1i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 3.0, y: 4.0 })
+    assert kbp.x == 6.0 && kbp.y == 8.0
+    let kbl = knockback_momentum(.None, .Some(2.0), 2i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 3.0, y: 4.0 }, V2 { x: 0.0, y: 0.0 })
+    assert kbl.x == 1.2 && kbl.y == 1.6
+    let kb0 = knockback_momentum(.None, .Some(0.0), 1i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 1.0, y: 1.0 }, V2 { x: 3.0, y: 4.0 })
+    assert kb0.x == 0.0 && kb0.y == 0.0
+    let tr = dmg_area_translate_poly(V2 { x: 1.0, y: 2.0 }, V2 { x: 10.0, y: -1.0 })
+    assert tr.x == 11.0 && tr.y == 1.0
+    let trl = dmg_area_translate_line(V2 { x: 0.0, y: 0.0 }, V2 { x: 1.0, y: 1.0 }, V2 { x: 5.0, y: 5.0 })
+    assert trl.0.x == 5.0 && trl.1.y == 6.0
+    let fx0 = status_new("burn", 5.0, 1i64)
+    assert !fx0.infinite && fx0.max_duration == 5.0
+    let fx1 = status_tick(fx0.clone(), 3.0, false)
+    assert !fx1.1 && fx1.0.duration == 2.0
+    let fx2 = status_refresh(fx1.0.clone(), 1.0, 2i64)
+    assert !fx2.1 && fx2.0.duration == 2.0 && fx2.0.source_id == 1i64
+    let fx3 = status_refresh(fx1.0.clone(), 3.0, 2i64)
+    assert fx3.1 && fx3.0.duration == 3.0 && fx3.0.source_id == 2i64 && fx3.0.max_duration == 5.0
+    assert (status_percent(fx3.0.clone()) - 0.6).abs() < 0.000000001
+    let fx4 = status_tick(fx3.0.clone(), 3.0, false)
+    assert fx4.1
+    let fx5 = status_tick(fx1.0.clone(), 3.0, true)
+    assert !fx5.1 && fx5.0.duration == 2.0
+    let inf = status_new("perm", -1.0, 0i64)
+    assert status_percent(inf.clone()) == 1.0
+    let inf2 = status_tick(inf.clone(), 100.0, false)
+    assert !inf2.1
+    assert ephemeral_eq(ephemeral_new("x", .Some(2.0)), ephemeral_new("x", .Some(2.0)))
+    assert !ephemeral_eq(ephemeral_new("x", .Some(2.0)), ephemeral_new("x", .None))
+    assert projectile_damage(12.0, 1.5) == 18.0
+    let ttl = projectile_ttl_tick(projectile_ttl_tick(projectile_ttl_tick(0.05, 1.0 / 60.0), 1.0 / 60.0), 1.0 / 60.0)
+    assert ttl < 0.000000001
+    let acc = projectile_accelerate(V2 { x: 3.0, y: 4.0 }, 10.0, 1.0)
+    assert acc.x == 9.0 && acc.y == 12.0
+    assert projectile_area_is_segment(V2 { x: 0.0, y: 0.0 }, V2 { x: 0.05, y: 0.0 }) == false
+    assert projectile_area_is_segment(V2 { x: 0.0, y: 0.0 }, V2 { x: 0.2, y: 0.0 })
+    let sq = projectile_area_square(V2 { x: 1.0, y: 1.0 })
+    assert (sq.mn.x - 0.95).abs() < 0.000000001 && (rect_size(sq).x - 0.1).abs() < 0.000000001
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
 }
