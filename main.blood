@@ -19977,7 +19977,7 @@ priv fn vec_new_img(x: StarImage) -> Vec<StarImage> { let v = Vec.new<StarImage>
 // (liquid profile in liquid, air otherwise; multiJump from profile).
 // Jump sub-logic itself was ported as M14c; here only the profile/modifier
 // selection (liquid profile speed scaled by (1-imp), :852-859) is provided so
-// jump_apply can consume it. Path following (:749-811) NOT ported.
+// jump_apply can consume it. Path following (:749-811) ported in E43/M14g.
 // M14f:
 priv struct ActorCtrl {
     move_dir: i64, run: bool, crouch: bool, down: bool, jump: bool, jump_anyway: bool,
@@ -23612,4 +23612,115 @@ test "M18c status tail" {
     let ab_none = stc_animator_store(.None, false, 21u64, Vec.new<u8>())
     let al_none = stc_animator_load(ab_none.clone(), 21u64)
     assert al_none.0 is .None && al_none.1 == false
+}
+// ----- E75/M19e: LuaContext path ops (StarLua.hpp:306-388, StarLua.cpp:87-116,1016-1081) -----
+// A context is a LuaKV table; nested tables are LuaVal tables whose
+// entries alternate key,value in t[] (modelled storage).
+priv fn lua_kv_from_val(v: LuaVal) -> LuaKV {
+    let out = lkv_new()
+    let i = 0u64
+    while i + 1u64 < v.t.len() {
+        out = lkv_raw_set(out.clone(), v.t[i].clone(), v.t[i + 1u64].clone())
+        i = i + 2u64
+    }
+    out
+}
+priv fn lua_val_from_kv(kv: LuaKV) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    let i = 0u64
+    while i < kv.keys.len() { items.push(kv.keys[i].clone()); items.push(kv.vals[i].clone()); i = i + 1u64 }
+    lua_table(items.clone())
+}
+priv fn lctx_split_path(path: str) -> Vec<str> {
+    let b = bytes_of_str(path.clone())
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 46u8 { out.push(bytes_to_str(cur.clone())); cur.clear() } else { cur.push(b[i]) }
+        i = i + 1u64
+    }
+    out.push(bytes_to_str(cur.clone()))
+    out.clone()
+}
+priv fn lctx_get_path(kv: LuaKV, path: str) -> LuaVal {
+    let segs = lctx_split_path(path.clone())
+    let cur = kv.clone()
+    let i = 0u64
+    while i + 1u64 < segs.len() {
+        let v = lkv_raw_get(cur.clone(), lua_str(segs[i].clone()))
+        if v is .None { return lua_nil() }
+        let vv = v ?? lua_nil()
+        if vv.tag != 5i64 { return lua_nil() }
+        cur = lua_kv_from_val(vv.clone())
+        i = i + 1u64
+    }
+    let last = lkv_raw_get(cur.clone(), lua_str(segs[segs.len() - 1u64].clone()))
+    last ?? lua_nil()
+}
+priv fn lctx_contains_path(kv: LuaKV, path: str) -> bool { lctx_get_path(kv.clone(), path.clone()).tag != 0i64 }
+priv fn lctx_set_path(kv: LuaKV, path: str, val: LuaVal) -> (LuaKV, bool) {
+    let segs = lctx_split_path(path.clone())
+    if segs.len() == 1u64 { return (lkv_raw_set(kv.clone(), lua_str(segs[0].clone()), val.clone()), true) }
+    let lvl = lctx_set_path_inner(kv.clone(), segs.clone(), 0u64, val.clone())
+    if lvl.1 { (lua_kv_from_val(lvl.0.clone()), true) } else { (kv.clone(), false) }
+}
+priv fn lctx_set_path_inner(cur: LuaKV, segs: Vec<str>, depth: u64, val: LuaVal) -> (LuaVal, bool) {
+    if depth + 1u64 >= segs.len() { return (lua_val_from_kv(lkv_raw_set(cur.clone(), lua_str(segs[depth].clone()), val.clone())), true) }
+    let seg = lua_str(segs[depth].clone())
+    let existing = lkv_raw_get(cur.clone(), seg.clone())
+    if existing is .None {
+        let sub = lctx_set_path_inner(lkv_new(), segs.clone(), depth + 1u64, val.clone())
+        if sub.1 == false { return (lua_table(Vec.new<LuaVal>()), false) }
+        return (lua_val_from_kv(lkv_raw_set(cur.clone(), seg.clone(), sub.0.clone())), true)
+    }
+    let ev = existing ?? lua_nil()
+    if ev.tag == 0i64 {
+        let sub = lctx_set_path_inner(lkv_new(), segs.clone(), depth + 1u64, val.clone())
+        if sub.1 == false { return (lua_table(Vec.new<LuaVal>()), false) }
+        return (lua_val_from_kv(lkv_raw_set(cur.clone(), seg.clone(), sub.0.clone())), true)
+    }
+    if ev.tag != 5i64 { return (lua_table(Vec.new<LuaVal>()), false) }
+    let sub = lctx_set_path_inner(lua_kv_from_val(ev.clone()), segs.clone(), depth + 1u64, val.clone())
+    if sub.1 == false { return (lua_table(Vec.new<LuaVal>()), false) }
+    (lua_val_from_kv(lkv_raw_set(cur.clone(), seg.clone(), sub.0.clone())), true)
+}
+priv fn lua_function(tagval: i64) -> LuaVal { LuaVal { tag: 6i64, b: false, i: tagval, f: 0.0, s: "".clone(), t: Vec.new<LuaVal>() } }
+priv fn lctx_is_function_at(kv: LuaKV, path: str) -> bool { lctx_get_path(kv.clone(), path.clone()).tag == 6i64 }
+priv fn lctx_invoke_path_guard(kv: LuaKV, path: str) -> bool { lctx_is_function_at(kv.clone(), path.clone()) }
+// M19e lua context paths
+test "M19e lua context paths" {
+    let root0 = lkv_new()
+    // setPath creates intermediate tables (cpp:1061-1066)
+    let s1 = lctx_set_path(root0.clone(), "a.b.c".clone(), lua_int(42i64))
+    assert s1.1
+    let g1 = lctx_get_path(s1.0.clone(), "a.b.c".clone())
+    assert g1.tag == 2i64 && g1.i == 42i64
+    assert lctx_contains_path(s1.0.clone(), "a.b.c".clone())
+    assert lctx_contains_path(s1.0.clone(), "a.b".clone())
+    assert lctx_contains_path(s1.0.clone(), "a.x".clone()) == false
+    // getPath through a non-table intermediate returns Nil (cpp:1032-1034)
+    let s2 = lctx_set_path(root0.clone(), "n".clone(), lua_int(7i64))
+    let g2 = lctx_get_path(s2.0.clone(), "n.x".clone())
+    assert g2.tag == 0i64
+    // setPath through a non-table intermediate fails (cpp:1071 throw modelled)
+    let s3 = lctx_set_path(s2.0.clone(), "n.x".clone(), lua_int(1i64))
+    assert s3.1 == false
+    let g3 = lctx_get_path(s3.0.clone(), "n".clone())
+    assert g3.i == 7i64
+    // single segment set/get
+    let s4 = lctx_set_path(root0.clone(), "top".clone(), lua_str("v".clone()))
+    assert lctx_get_path(s4.0.clone(), "top".clone()).s == "v".clone()
+    // overwrite deep leaf keeps siblings
+    let s5 = lctx_set_path(s1.0.clone(), "a.b.d".clone(), lua_int(9i64))
+    assert lctx_get_path(s5.0.clone(), "a.b.c".clone()).i == 42i64
+    assert lctx_get_path(s5.0.clone(), "a.b.d".clone()).i == 9i64
+    // invokePath guard: function tag 6 passes, value fails (hpp:1847-1852)
+    let s6 = lctx_set_path(root0.clone(), "cb.fn".clone(), lua_function(11i64))
+    assert lctx_invoke_path_guard(s6.0.clone(), "cb.fn".clone())
+    assert lctx_invoke_path_guard(s2.0.clone(), "n".clone()) == false
+    assert lctx_is_function_at(s6.0.clone(), "missing.deep".clone()) == false
+    // split sanity: dotted empty segment preserved like C++ scan
+    let segs = lctx_split_path("a..b".clone())
+    assert segs.len() == 3u64 && segs[1] == "".clone()
 }
