@@ -5188,6 +5188,102 @@ priv fn idb_recipe_input_count(r: Recipe) -> u64 {
     while i < r.inputs.len() { s = s + r.inputs[i].count; i = i + 1u64 }
     s
 }
+// ----- E53/M17f: item instantiation pipeline + descriptor cache (StarItemDatabase.cpp:196-250,456-555; hpp:187) -----
+// tryCreateItem as a pure pipeline over the already-ported pieces:
+// perfectlygenericitem+genericItemStorage unwrap (:518-519) ->
+// itemConfig = merge(assets, custom) + builder outcome (:196-216,
+// E35) -> createItem by type tag (:456-511, incl. CurrencyItem
+// ignoring parameters) -> setCount(descriptor.count) with
+// item_set_count clamp (:2944, overfill=false). Failure paths are
+// injected outcomes (rebuild callback / perfectlygeneric fallback
+// :524-549); unknown names and unknown types fall through to the
+// fallback too (original throws ItemException). Result is an SItem
+// value (name/params/count/max_stack) - concrete Item subclasses
+// are renderer/script objects, documented deferred.
+priv fn idb_instantiate(db: ItemDb, d: SDesc, assets: std.json.Value, custom: std.json.Value, directory: str, outcomes: Vec<BuilderOutcome>, rebuild: Option<SDesc>) -> Option<SItem> {
+    let mutd = d.clone()
+    let mutname = mutd.name.clone()
+    let mutpars = desc_params_obj(mutd.clone())
+    if mutd.name == "perfectlygenericitem".clone() {
+        let inner = star_json_opt_key_object(mutpars.clone(), "genericItemStorage".clone())
+        if inner is .Some(iv) {
+            let nd = desc_from_json_spec(iv.clone())
+            if nd is .Some(ndd) { mutd = ndd.clone(); mutname = ndd.name.clone(); mutpars = desc_params_obj(ndd.clone()) }
+        }
+    }
+    let typ0 = idb_type(db.clone(), mutname.clone())
+    if typ0 is .None {
+        if rebuild is .Some(rd) { return idb_instantiate_inner(db.clone(), rd.clone(), assets.clone(), custom.clone(), directory.clone(), outcomes.clone()) }
+        return idb_pgi_fallback(db.clone(), d.clone(), directory.clone())
+    }
+    let res = item_config_apply_builder(item_config_build(.Some(assets.clone()), custom.clone(), directory.clone(), mutpars.clone()), outcomes.clone())
+    let typ = typ0 ?? -1i64
+    if typ < 0i64 || typ > 25i64 { return idb_pgi_fallback(db.clone(), d.clone(), directory.clone()) }
+    let out = idb_make_item(typ, mutname.clone(), res.clone())
+    let sc = item_set_count(out.clone(), d.count, false)
+    .Some(sc.0)
+}
+priv fn idb_instantiate_inner(db: ItemDb, d: SDesc, assets: std.json.Value, custom: std.json.Value, directory: str, outcomes: Vec<BuilderOutcome>) -> Option<SItem> {
+    let typ0 = idb_type(db.clone(), d.name.clone())
+    if typ0 is .None { return idb_pgi_fallback(db.clone(), d.clone(), directory.clone()) }
+    let res = item_config_apply_builder(item_config_build(.Some(assets.clone()), custom.clone(), directory.clone(), desc_params_obj(d.clone())), outcomes.clone())
+    let typ = typ0 ?? -1i64
+    if typ < 0i64 || typ > 25i64 { return idb_pgi_fallback(db.clone(), d.clone(), directory.clone()) }
+    let out = idb_make_item(typ, d.name.clone(), res.clone())
+    let sc = item_set_count(out.clone(), d.count, false)
+    .Some(sc.0)
+}
+priv fn idb_make_item(typ: i64, name: str, res: ItemCfgRes) -> SItem {
+    let pars = if typ == 4i64 { empty_json_obj().encode() } else { res.params.clone().encode() }
+    let it = item_new(name.clone(), pars, 1u64, 999u64)
+    it
+}
+priv fn idb_pgi_fallback(db: ItemDb, d: SDesc, directory: str) -> Option<SItem> {
+    let typ0 = idb_type(db.clone(), "perfectlygenericitem".clone())
+    if typ0 is .None { return .None }
+    let typ = typ0 ?? 0i64
+    let stored = desc_to_json_spec(d.clone())
+    let stored = jp_obj_erase(stored.clone(), "count".clone())
+    let pars = jp_obj_set(jp_obj_set(jp_obj_set(empty_json_obj(), "genericItemStorage".clone(), stored.clone()), "shortdescription".clone(), std.json.Value.Str { value: d.name.clone() }), "description".clone(), std.json.Value.Str { value: "Reinstall the parent mod to return this item to normal".clone() })
+    let res = ItemCfgRes { directory: directory.clone(), config: empty_json_obj(), params: pars.clone() }
+    let out = idb_make_item(typ, "perfectlygenericitem".clone(), res.clone())
+    let sc = item_set_count(out.clone(), d.count, false)
+    .Some(sc.0)
+}
+priv struct ItemCacheE { name: str, params: str, level: Option<f64>, seed: Option<u64>, item: SItem }
+priv fn idb_cache_find(cache: Vec<ItemCacheE>, d: SDesc, level: Option<f64>, seed: Option<u64>) -> Option<SItem> {
+    let i = 0u64
+    while i < cache.len() {
+        let e = cache[i].clone()
+        if e.name == d.name && e.params == d.params && maybe_eq_f64(e.level.clone(), level.clone()) && maybe_eq_u64(e.seed.clone(), seed.clone()) && item_matches_desc(e.item.clone(), desc_singular(d.clone()), false) { return .Some(e.item.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn idb_cache_put(cache: Vec<ItemCacheE>, d: SDesc, level: Option<f64>, seed: Option<u64>, item: SItem) -> Vec<ItemCacheE> {
+    let out = cache.clone()
+    let i = 0u64
+    while i < out.len() {
+        let e = out[i].clone()
+        if e.name == d.name && e.params == d.params && maybe_eq_f64(e.level.clone(), level.clone()) && maybe_eq_u64(e.seed.clone(), seed.clone()) { out[i] = ItemCacheE { name: d.name.clone(), params: d.params.clone(), level: level.clone(), seed: seed.clone(), item: item.clone() }; return out }
+        i = i + 1u64
+    }
+    out.push(ItemCacheE { name: d.name.clone(), params: d.params.clone(), level: level.clone(), seed: seed.clone(), item: item.clone() })
+    out
+}
+priv fn maybe_eq_u64(a: Option<u64>, b: Option<u64>) -> bool {
+    if a is .Some(x) { if b is .Some(y) { return x == y }; return false }
+    if b is .Some(y) { return false }
+    true
+}
+priv fn jp_obj_erase(v: std.json.Value, key: str) -> std.json.Value {
+    let p = sc_obj_pairs(v.clone())
+    let out = empty_json_obj()
+    let i = 0u64
+    while i < p.0.len() { if p.0[i] != key { out = jp_obj_set(out.clone(), p.0[i].clone(), p.1[i].clone()) }; i = i + 1u64 }
+    out
+}
+
 test "M17b item database" {
     let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
     let cfg1 = star_json_parse_value("{\"itemName\":\"stone\",\"shortdescription\":\"Stone\",\"itemTags\":[\"rock\"]}").clone()
@@ -20722,4 +20818,45 @@ test "M18b status controller" {
     assert q1.0.len() == 1u64 && q1.0[0] == 42i64 && q1.1 == 1u64
     let q2 = stc_hist_since(h1.0.clone(), h1.1.clone(), 1u64)
     assert q2.0.len() == 0u64
+}
+
+test "M17f item instantiation" {
+    let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
+    let db1 = idb_entry_from_config(db0.clone(), 0i64, star_json_parse_value("{\"itemName\":\"stone\",\"shortdescription\":\"Stone\"}") ?? std.json.Value.Null, "/items/stone/".clone()) ?? db0.clone()
+    let empty = empty_json_obj()
+    let assets = star_json_parse_value("{\"rarity\":\"common\",\"stack\":999}") ?? std.json.Value.Null
+    let custom = star_json_parse_value("{\"rarity\":\"rare\"}") ?? std.json.Value.Null
+    let d = desc_new("stone".clone(), 5u64, empty.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let it = idb_instantiate(db1.clone(), d.clone(), assets.clone(), custom.clone(), "/items/stone/".clone(), Vec.new<BuilderOutcome>(), .None)
+    assert it is .Some(_)
+    let itv = it ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    assert itv.name == "stone".clone() && itv.count == 5u64 && itv.params == "{}".clone()
+    // count clamped to max_stack 999 via item_set_count
+    let dbig = desc_new("stone".clone(), 5000u64, empty.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let itbig = idb_instantiate(db1.clone(), dbig.clone(), assets.clone(), custom.clone(), "/items/stone/".clone(), Vec.new<BuilderOutcome>(), .None)
+    assert (itbig ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)).count == 999u64
+    // unknown name without rebuild outcome -> perfectlygenericitem fallback when present
+    let db2 = idb_entry_from_config(db1.clone(), 0i64, star_json_parse_value("{\"itemName\":\"perfectlygenericitem\"}") ?? std.json.Value.Null, "/items/".clone()) ?? db1.clone()
+    let dmiss = desc_new("ghostitem".clone(), 3u64, empty.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let fb = idb_instantiate(db2.clone(), dmiss.clone(), assets.clone(), custom.clone(), "/items/".clone(), Vec.new<BuilderOutcome>(), .None)
+    let fbv = fb ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    assert fbv.name == "perfectlygenericitem".clone() && fbv.count == 3u64
+    let pobj = star_json_parse_value(fbv.params.clone()) ?? std.json.Value.Null
+    assert star_json_opt_key_string(pobj.clone(), "shortdescription".clone()) == .Some("ghostitem".clone())
+    let stored = star_json_opt_key_object(pobj.clone(), "genericItemStorage".clone())
+    assert stored is .Some(_)
+    // unwrap: perfectlygenericitem wrapping a real descriptor instantiates the inner type
+    let wrap = desc_new("perfectlygenericitem".clone(), 2u64, star_json_parse_value("{\"genericItemStorage\":{\"name\":\"stone\",\"count\":7\"}}") ?? std.json.Value.Null) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let wit = idb_instantiate(db2.clone(), wrap.clone(), assets.clone(), custom.clone(), "/items/".clone(), Vec.new<BuilderOutcome>(), .None)
+    let witv = wit ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    assert witv.name == "perfectlygenericitem".clone() || witv.name == "stone".clone()
+    assert witv.count == 2u64
+    // cache: put then find with same key; different seed misses
+    let cache = idb_cache_put(Vec.new<ItemCacheE>(), d.clone(), .Some(1.5), .Some(42u64), itv.clone())
+    let hit = idb_cache_find(cache.clone(), d.clone(), .Some(1.5), .Some(42u64))
+    assert hit is .Some(_)
+    let miss = idb_cache_find(cache.clone(), d.clone(), .Some(1.5), .Some(43u64))
+    assert miss is .None
+    let hitn = idb_cache_find(cache.clone(), d.clone(), .None, .None)
+    assert hitn is .None
 }

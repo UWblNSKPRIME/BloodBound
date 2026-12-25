@@ -31,3 +31,5 @@ Enum order Generic=0..AugmentItem (cpp enum has 26 entries incl. GrapplingHook; 
 
 ## Tests
 stone material entry (tags rock, friendly Stone, file path); duplicate rejected; itemTypeName/tag round-trip + unknown; pixel currency entry; recipe parse folds 3 pixels x5 + explicit 10 = 25, stone input kept, duration 1.5, group plumbing; hasRecipeToMake + recipesForOutput; normalizeBag count; canMake false at 20, true at 25; maxCraftable 1; subset filters by allowed type; precise recipe found for group plumbing, None for unknown group; gui filter; sc_stat_positive coverage.
+
+Instantiation pipeline + cache ported in M17f (wiki/m17f-item-instantiation.md); concrete Item subclasses/script init/Rebuilder storage/filesystem scan remain deferred.

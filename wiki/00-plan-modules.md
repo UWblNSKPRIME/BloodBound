@@ -200,3 +200,5 @@
 - E51 M20c: WirePane swing / WireConnector (nearest-node pick, arm/connect/mismatch/protected, disconnect) — wiki/m20c-wire-swing.md
 
 - E52 M18b: StatusController core (persistent categories over StatCollection groups, ephemeral refresh/blocking/tick, stepped history, diskStore/Load) - wiki/m18b-status-controller.md
+
+- E53 M17f: item instantiation pipeline (tryCreateItem unwrap/merge/builder/dispatch/setCount, perfectlygenericitem fallback, rebuild injection) + descriptor cache key - wiki/m17f-item-instantiation.md
