@@ -136,3 +136,5 @@
 - E17 `M12b`: Matrix3 rotate/translate/scale (global), orthogonalize (Gram-Schmidt), trace, eq/scalar ops — `wiki/m12b-mat3-ops.md`.
 
 - E18 `M06i`: FormattedJson whitespace-style detection on insert (detectWhitespace + styled set/prepend/array insert/append) — `wiki/m06i-formatted-json-ws.md`.
+
+- E19 `M08c`: Rect subtract (полосы left/right/bottom/top, quirk с x-диапазоном вычитаемого) — `wiki/m08c-rect-subtract.md`.
