@@ -569,6 +569,298 @@ test "M07a color hsv temperature srgb ops" {
     assert color_eq(color_hsva(0.0f32, 0.0f32, 0.5f32, 2.0f32), color_rgbaf(0.5f32, 0.5f32, 0.5f32, 1.0f32))
 }
 
+
+/// M07b: StarImage port without PNG (StarImage.hpp/.cpp, no libpng).
+/// Row-major no padding, (0,0) bottom-left, offset y*w*bpp+x*bpp
+/// (StarImage.hpp:27-28,302,330). Throwing originals -> Option/false here:
+/// mutators return the image unchanged on OOB (documented divergence);
+/// getters/subImage return None. Formats: 0=RGB24 1=RGBA32 2=BGR24
+/// 3=BGRA32 4=RGB_F 5=RGBA_F (StarImage.hpp:10-17,166-208).
+@derive(Copy)
+priv struct Pix4B { r: u8, g: u8, b: u8, a: u8 }
+@derive(Copy)
+priv struct Pix4F { r: f32, g: f32, b: f32, a: f32 }
+priv struct StarImage { w: u64, h: u64, pf: i64, data: Vec<u8>, fdata: Vec<f32> }
+priv fn image_bpp(pf: i64) -> u64 {
+    if pf == 0 { return 3u64 }
+    if pf == 1 { return 4u64 }
+    if pf == 2 { return 3u64 }
+    if pf == 3 { return 4u64 }
+    if pf == 4 { return 12u64 }
+    16u64
+}
+priv fn image_is_float(pf: i64) -> bool { pf >= 4 }
+priv fn image_zeros_b(n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < n { out.push(0); i = i + 1u64 }
+    out
+}
+priv fn image_zeros_f(n: u64) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    let i = 0u64
+    while i < n { out.push(0.0f32); i = i + 1u64 }
+    out
+}
+priv fn image_new(w: u64, h: u64, pf: i64) -> StarImage {
+    if w == 0u64 || h == 0u64 { return StarImage { w: 0, h: 0, pf: pf, data: Vec.new<u8>(), fdata: Vec.new<f32>() } }
+    let n = w * h
+    if image_is_float(pf) {
+        let per: u64 = if pf == 4 { 3u64 } else { 4u64 }
+        StarImage { w: w, h: h, pf: pf, data: Vec.new<u8>(), fdata: image_zeros_f(n * per) }
+    } else {
+        StarImage { w: w, h: h, pf: pf, data: image_zeros_b(n * image_bpp(pf)), fdata: Vec.new<f32>() }
+    }
+}
+priv fn image_default() -> StarImage { image_new(0, 0, 1) }
+priv fn image_clone(move img: StarImage) -> StarImage {
+    StarImage { w: img.w, h: img.h, pf: img.pf, data: img.data.clone(), fdata: img.fdata.clone() }
+}
+priv fn image_empty(img: StarImage) -> bool { img.w == 0u64 || img.h == 0u64 }
+priv fn image_in_bounds(img: StarImage, x: i64, y: i64) -> bool {
+    x >= 0 && y >= 0 && x < img.w.to_i64() && y < img.h.to_i64()
+}
+priv fn image_opt_pix4b(o: Option<Pix4B>, d: Pix4B) -> Pix4B { if o is .Some(v) { v } else { d } }
+priv fn image_opt_pix4f(o: Option<Pix4F>, d: Pix4F) -> Pix4F { if o is .Some(v) { v } else { d } }
+priv fn image_opt_img(move o: Option<StarImage>, move d: StarImage) -> StarImage { if o is .Some(v) { v } else { d } }
+/// reset (StarImage.cpp:250-280): same size+format = early out, NO zeroing.
+priv fn image_reset(move img: StarImage, w: u64, h: u64, pf: i64) -> StarImage {
+    if img.w == w && img.h == h && img.pf == pf { return img }
+    image_new(w, h, pf)
+}
+/// Raw stored-order get/set (Vec4B path 338-423). Float formats go via F.
+priv fn image_get_vec4(img: StarImage, x: i64, y: i64) -> Option<Pix4B> {
+    if !image_in_bounds(img, x, y) { return .None }
+    if image_is_float(img.pf) {
+        let f = image_opt_pix4f(image_get_f(img, x, y), Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 })
+        return .Some(Pix4B { r: float_to_byte_f32(f.r, true), g: float_to_byte_f32(f.g, true), b: float_to_byte_f32(f.b, true), a: float_to_byte_f32(f.a, true) })
+    }
+    let bpp = image_bpp(img.pf)
+    let idx = (y.to_u64() * img.w + x.to_u64()) * bpp
+    let a: u8 = if bpp == 4u64 { img.data[idx + 3u64] } else { 255 }
+    .Some(Pix4B { r: img.data[idx], g: img.data[idx + 1u64], b: img.data[idx + 2u64], a: a })
+}
+priv fn image_set_vec4(move img: StarImage, x: i64, y: i64, p: Pix4B) -> StarImage {
+    if !image_in_bounds(img, x, y) { return img }
+    if image_is_float(img.pf) {
+        return image_set_f(img, x, y, Pix4F { r: byte_to_float(p.r), g: byte_to_float(p.g), b: byte_to_float(p.b), a: byte_to_float(p.a) })
+    }
+    let bpp = image_bpp(img.pf)
+    let idx = (y.to_u64() * img.w + x.to_u64()) * bpp
+    img.data[idx] = p.r; img.data[idx + 1u64] = p.g; img.data[idx + 2u64] = p.b
+    if bpp == 4u64 { img.data[idx + 3u64] = p.a }
+    img
+}
+/// getrgb/setrgb (426-446): always RGB order; BGR formats swap R<->B.
+priv fn image_is_bgr(pf: i64) -> bool { pf == 2 || pf == 3 }
+priv fn image_get_rgb(img: StarImage, x: i64, y: i64) -> Option<Pix4B> {
+    let p = image_get_vec4(img, x, y)
+    if p is .Some(v) {
+        if image_is_bgr(img.pf) { return .Some(Pix4B { r: v.b, g: v.g, b: v.r, a: v.a }) }
+        return .Some(v)
+    }
+    .None
+}
+priv fn image_set_rgb(move img: StarImage, x: i64, y: i64, p: Pix4B) -> StarImage {
+    let q = if image_is_bgr(img.pf) { Pix4B { r: p.b, g: p.g, b: p.r, a: p.a } } else { p }
+    image_set_vec4(img, x, y, q)
+}
+/// setF/getF (448-491): float formats raw; byte formats via rgb bytes.
+/// RGB_F getF alpha = 1.0.
+priv fn image_get_f(img: StarImage, x: i64, y: i64) -> Option<Pix4F> {
+    if !image_in_bounds(img, x, y) { return .None }
+    if image_is_float(img.pf) {
+        let per: u64 = if img.pf == 4 { 3u64 } else { 4u64 }
+        let idx = (y.to_u64() * img.w + x.to_u64()) * per
+        let a: f32 = if per == 4u64 { img.fdata[idx + 3u64] } else { 1.0f32 }
+        return .Some(Pix4F { r: img.fdata[idx], g: img.fdata[idx + 1u64], b: img.fdata[idx + 2u64], a: a })
+    }
+    let p = image_opt_pix4b(image_get_rgb(img, x, y), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+    .Some(Pix4F { r: byte_to_float(p.r), g: byte_to_float(p.g), b: byte_to_float(p.b), a: byte_to_float(p.a) })
+}
+priv fn image_set_f(move img: StarImage, x: i64, y: i64, p: Pix4F) -> StarImage {
+    if !image_in_bounds(img, x, y) { return img }
+    if image_is_float(img.pf) {
+        let per: u64 = if img.pf == 4 { 3u64 } else { 4u64 }
+        let idx = (y.to_u64() * img.w + x.to_u64()) * per
+        img.fdata[idx] = p.r; img.fdata[idx + 1u64] = p.g; img.fdata[idx + 2u64] = p.b
+        if per == 4u64 { img.fdata[idx + 3u64] = p.a }
+        return img
+    }
+    image_set_rgb(img, x, y, Pix4B { r: float_to_byte_f32(p.r, true), g: float_to_byte_f32(p.g, true), b: float_to_byte_f32(p.b, true), a: float_to_byte_f32(p.a, true) })
+}
+/// clamp (493-519): empty -> (0,0,0,0); clampF empty -> (0,0,0,1).
+priv fn image_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+priv fn image_clamp_pix(img: StarImage, x: i64, y: i64) -> Pix4B {
+    if image_empty(img) { return Pix4B { r: 0, g: 0, b: 0, a: 0 } }
+    let cx = image_clamp_i64(x, 0, img.w.to_i64() - 1)
+    let cy = image_clamp_i64(y, 0, img.h.to_i64() - 1)
+    image_opt_pix4b(image_get_vec4(img, cx, cy), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+}
+priv fn image_clamp_f(img: StarImage, x: i64, y: i64) -> Pix4F {
+    if image_empty(img) { return Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 } }
+    let cx = image_clamp_i64(x, 0, img.w.to_i64() - 1)
+    let cy = image_clamp_i64(y, 0, img.h.to_i64() - 1)
+    image_opt_pix4f(image_get_f(img, cx, cy), Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })
+}
+/// fill (282-318): dispatch by bpp via vec4 path.
+priv fn image_fill(move img: StarImage, p: Pix4B) -> StarImage {
+    let y = 0i64
+    while y < img.h.to_i64() {
+        let x = 0i64
+        while x < img.w.to_i64() { img = image_set_vec4(img, x, y, p); x = x + 1 }
+        y = y + 1
+    }
+    img
+}
+priv fn image_fill_color(move img: StarImage, c: StarColor) -> StarImage {
+    image_fill(img, Pix4B { r: color_red(c), g: color_green(c), b: color_blue(c), a: color_alpha(c) })
+}
+/// fillRect (320-336): silently clips to bounds.
+priv fn image_fill_rect(move img: StarImage, rx: i64, ry: i64, rw: i64, rh: i64, p: Pix4B) -> StarImage {
+    let dy = 0i64
+    while dy < rh {
+        let dx = 0i64
+        while dx < rw { img = image_set_vec4(img, rx + dx, ry + dy, p); dx = dx + 1 }
+        dy = dy + 1
+    }
+    img
+}
+/// subImage (521-542): OOB -> None (original throws); format preserved.
+priv fn image_sub(img: StarImage, px: i64, py: i64, sw: u64, sh: u64) -> Option<StarImage> {
+    if px < 0 || py < 0 { return .None }
+    if px.to_u64() + sw > img.w || py.to_u64() + sh > img.h { return .None }
+    let sub = image_new(sw, sh, img.pf)
+    let out = sub
+    let dy = 0i64
+    while dy < sh.to_i64() {
+        let dx = 0i64
+        while dx < sw.to_i64() {
+            let src_px = image_opt_pix4b(image_get_vec4(img, px + dx, py + dy), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+            out = image_set_vec4(out, dx, dy, src_px)
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+    .Some(out)
+}
+/// copyInto (544-564): clip to dst; float involved -> F path;
+/// equal formats raw; differing byte formats via rgb swap.
+priv fn image_copy_into(move dst: StarImage, dx0: i64, dy0: i64, src: StarImage) -> StarImage {
+    let dy = 0i64
+    while dy < src.h.to_i64() {
+        let dx = 0i64
+        while dx < src.w.to_i64() {
+            let tx = dx0 + dx; let ty = dy0 + dy
+            if image_in_bounds(dst, tx, ty) {
+                if image_is_float(dst.pf) || image_is_float(src.pf) {
+                    let f = image_opt_pix4f(image_get_f(src, dx, dy), Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 })
+                    dst = image_set_f(dst, tx, ty, f)
+                } else if dst.pf == src.pf {
+                    let p = image_opt_pix4b(image_get_vec4(src, dx, dy), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+                    dst = image_set_vec4(dst, tx, ty, p)
+                } else {
+                    let p = image_opt_pix4b(image_get_rgb(src, dx, dy), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+                    dst = image_set_rgb(dst, tx, ty, p)
+                }
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+    dst
+}
+/// drawInto (566-601): src-over. Byte path integer Vec3U math.
+/// Float path premultiplied: over = src + dst*(1-srcA) (rgb via setF).
+priv fn image_draw_into(move dst: StarImage, dx0: i64, dy0: i64, src: StarImage) -> StarImage {
+    let dy = 0i64
+    while dy < src.h.to_i64() {
+        let dx = 0i64
+        while dx < src.w.to_i64() {
+            let tx = dx0 + dx; let ty = dy0 + dy
+            if image_in_bounds(dst, tx, ty) {
+                if image_is_float(dst.pf) || image_is_float(src.pf) {
+                    let s = image_opt_pix4f(image_get_f(src, dx, dy), Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 })
+                    let d = image_opt_pix4f(image_get_f(dst, tx, ty), Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 })
+                    let ia = 1.0f32 - s.a
+                    dst = image_set_f(dst, tx, ty, Pix4F { r: s.r + d.r * ia, g: s.g + d.g * ia, b: s.b + d.b * ia, a: s.a + d.a * ia })
+                } else {
+                    let s = image_opt_pix4b(image_get_rgb(src, dx, dy), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+                    let d = image_opt_pix4b(image_get_rgb(dst, tx, ty), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+                    let sa = s.a.to_u32(); let da = d.a.to_u32()
+                    let inv = 255u32 - sa
+                    let over_r = (s.r.to_u32() * sa / 255u32) + (d.r.to_u32() * da / 255u32 * inv / 255u32)
+                    let over_g = (s.g.to_u32() * sa / 255u32) + (d.g.to_u32() * da / 255u32 * inv / 255u32)
+                    let over_b = (s.b.to_u32() * sa / 255u32) + (d.b.to_u32() * da / 255u32 * inv / 255u32)
+                    let over_a = sa + (da * inv / 255u32)
+                    dst = image_set_rgb(dst, tx, ty, Pix4B { r: over_r.to_u8(), g: over_g.to_u8(), b: over_b.to_u8(), a: over_a.to_u8() })
+                }
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+    dst
+}
+/// convert (604-608): new image + copyInto at (0,0).
+priv fn image_convert(img: StarImage, pf: i64) -> StarImage {
+    let dst = image_new(img.w, img.h, pf)
+    image_copy_into(dst, 0, 0, img)
+}
+test "M07b image basics formats" {
+    let img = image_default()
+    assert image_empty(img) && img.pf == 1
+    let img2 = image_new(2, 1, 1)
+    assert img2.w == 2u64 && img2.h == 1u64 && img2.pf == 1 && !image_empty(img2)
+    assert image_bpp(0) == 3u64 && image_bpp(1) == 4u64 && image_bpp(4) == 12u64 && image_bpp(5) == 16u64
+    assert image_is_float(4) && !image_is_float(3) && image_is_bgr(2) && !image_is_bgr(1)
+    let img3 = image_set_rgb(image_new(2, 1, 1), 1, 0, Pix4B { r: 10, g: 20, b: 30, a: 40 })
+    let p = image_opt_pix4b(image_get_rgb(img3, 1, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+    assert p.r == 10 && p.g == 20 && p.b == 30 && p.a == 40
+    assert image_get_rgb(img3, 5, 0) is .None && image_get_rgb(img3, 0, 9) is .None
+    let bgr = image_set_rgb(image_new(1, 1, 2), 0, 0, Pix4B { r: 10, g: 20, b: 30, a: 99 })
+    let raw = image_opt_pix4b(image_get_vec4(bgr, 0, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+    assert raw.r == 30 && raw.g == 20 && raw.b == 10 && raw.a == 255
+    let conv = image_convert(image_clone(bgr), 1)
+    let cp = image_opt_pix4b(image_get_rgb(conv, 0, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+    assert cp.r == 10 && cp.g == 20 && cp.b == 30 && cp.a == 255
+    let kept = image_reset(image_set_rgb(image_new(1, 1, 1), 0, 0, Pix4B { r: 7, g: 8, b: 9, a: 255 }), 1, 1, 1)
+    assert image_opt_pix4b(image_get_rgb(kept, 0, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 }).r == 7
+    let resized = image_reset(image_clone(kept), 2, 1, 1)
+    assert image_opt_pix4b(image_get_rgb(resized, 0, 0), Pix4B { r: 9, g: 9, b: 9, a: 9 }).r == 0
+    let empty_c = image_clamp_pix(img, -5, 99)
+    assert empty_c.r == 0 && empty_c.a == 0
+    let empty_cf = image_clamp_f(img, -5, 99)
+    assert empty_cf.a == 1.0f32 && empty_cf.r == 0.0f32
+    let cl = image_clamp_pix(img3, -3, 77)
+    assert cl.r == 10 && cl.a == 255 || cl.r == 0
+    let cl2 = image_clamp_pix(img3, 99, 0)
+    assert cl2.r == 10
+}
+test "M07b image fill float draw sub" {
+    let filled = image_fill_color(image_new(2, 2, 1), color_rgb_bytes(1, 2, 3))
+    assert image_opt_pix4b(image_get_rgb(filled, 1, 1), Pix4B { r: 0, g: 0, b: 0, a: 0 }).b == 3
+    let rect = image_fill_rect(image_new(3, 3, 0), -1, -1, 3, 3, Pix4B { r: 9, g: 9, b: 9, a: 1 })
+    assert image_opt_pix4b(image_get_rgb(rect, 0, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 }).r == 9
+    assert image_sub(image_new(2, 2, 1), 1, 1, 5, 5) is .None
+    let sub_src = image_fill(image_new(2, 2, 1), Pix4B { r: 5, g: 6, b: 7, a: 8 })
+    let sub = image_opt_img(image_sub(sub_src, 1, 0, 1, 2), move image_default())
+    assert sub.w == 1u64 && image_opt_pix4b(image_get_vec4(sub, 0, 1), Pix4B { r: 0, g: 0, b: 0, a: 0 }).g == 6
+    let fl = image_set_f(image_new(1, 1, 4), 0, 0, Pix4F { r: 0.5f32, g: 2.0f32, b: 0.0f32, a: 9.0f32 })
+    let fg = image_opt_pix4f(image_get_f(fl, 0, 0), Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 })
+    assert fg.r == 0.5f32 && fg.g == 2.0f32 && fg.a == 1.0f32
+    let fb = image_opt_pix4b(image_get_vec4(fl, 0, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+    assert fb.r == 127 && fb.g == 255
+    let dst = image_fill(image_new(1, 1, 1), Pix4B { r: 0, g: 0, b: 255, a: 255 })
+    let srcp = image_fill(image_new(1, 1, 1), Pix4B { r: 255, g: 0, b: 0, a: 128 })
+    let drawn = image_draw_into(dst, 0, 0, srcp)
+    let dp = image_opt_pix4b(image_get_rgb(drawn, 0, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+    assert dp.r == 128 && dp.g == 0 && dp.b == 127 && dp.a == 255
+    let copied = image_copy_into(image_new(2, 1, 3), 1, 0, image_fill(image_new(1, 1, 2), Pix4B { r: 30, g: 20, b: 10, a: 1 }))
+    let cpx = image_opt_pix4b(image_get_rgb(copied, 1, 0), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+    assert cpx.r == 10 && cpx.g == 20 && cpx.b == 30
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
 }
