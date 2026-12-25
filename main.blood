@@ -16355,3 +16355,274 @@ test "M08e fix inside out poly" {
     assert sp2.verts.len() == 3u64
     assert sp2.verts[0u64].x == 1.0 && sp2.verts[0u64].y == 0.0
 }
+
+// ----- E31/M22h: NetElement delayed basic fields -----
+// Original: core/StarNetElementBasicFields.hpp:11-331, .cpp:5-62.
+// Values are NEVER interpolated, only delayed: readNetDelta
+// queues (interpolationTime, value) pending entries when the
+// step is forward in time, else applies immediately and clears.
+// tick subtracts dt from all pending times, applies (in order)
+// every entry whose time <= 0, calling updated(). push/set/
+// update clear pending. netStore/writeNetDelta write the LAST
+// pending value if any, else the current value. disable takes
+// the last pending value immediately. Momdelled over i64 (Int:
+// VLQ-I) and u64 (UInt: VLQ-U); bool/size/enum/data readers
+// are the plain DS helpers already in the project (M22a); the
+// Size 0<->NPos mapping lives in ds_write_size/ds_read_size
+// below (one line each, .cpp:5-18). NetElementEvent counters
+// live in NegEvent (pull with stale-pull clamp, .cpp:28-62).
+priv struct NegFieldI { value: i64, latest_ver: u64, updated_flag: bool, pending_enabled: bool, pending: Vec<(f64, i64)> }
+priv struct NegFieldU { value: u64, latest_ver: u64, updated_flag: bool, pending_enabled: bool, pending: Vec<(f64, u64)> }
+priv struct NegEvent { field: NegFieldU, pulled: u64, ignore_on_load: bool }
+priv fn negf_i_new(v: i64) -> NegFieldI { NegFieldI { value: v, latest_ver: 0u64, updated_flag: false, pending_enabled: false, pending: Vec.new<(f64, i64)>() } }
+priv fn negf_u_new(v: u64) -> NegFieldU { NegFieldU { value: v, latest_ver: 0u64, updated_flag: false, pending_enabled: false, pending: Vec.new<(f64, u64)>() } }
+priv fn negf_i_get(f: NegFieldI) -> i64 { f.value }
+priv fn negf_u_get(f: NegFieldU) -> u64 { f.value }
+priv fn negf_i_push(f: NegFieldI, v: i64, ver: u64) -> NegFieldI {
+    NegFieldI { value: v, latest_ver: ver, updated_flag: true, pending_enabled: f.pending_enabled, pending: Vec.new<(f64, i64)>() }
+}
+priv fn negf_u_push(f: NegFieldU, v: u64, ver: u64) -> NegFieldU {
+    NegFieldU { value: v, latest_ver: ver, updated_flag: true, pending_enabled: f.pending_enabled, pending: Vec.new<(f64, u64)>() }
+}
+priv fn negf_i_set(f: NegFieldI, v: i64, ver: u64) -> NegFieldI {
+    if f.value == v { f.clone() } else { negf_i_push(f.clone(), v, ver) }
+}
+priv fn negf_u_set(f: NegFieldU, v: u64, ver: u64) -> NegFieldU {
+    if f.value == v { f.clone() } else { negf_u_push(f.clone(), v, ver) }
+}
+priv fn negf_i_pull_updated(f: NegFieldI) -> (NegFieldI, bool) {
+    let was = f.updated_flag
+    (NegFieldI { value: f.value, latest_ver: f.latest_ver, updated_flag: false, pending_enabled: f.pending_enabled, pending: f.pending.clone() }, was)
+}
+priv fn negf_u_pull_updated(f: NegFieldU) -> (NegFieldU, bool) {
+    let was = f.updated_flag
+    (NegFieldU { value: f.value, latest_ver: f.latest_ver, updated_flag: false, pending_enabled: f.pending_enabled, pending: f.pending.clone() }, was)
+}
+priv fn negf_i_enable(f: NegFieldI) -> NegFieldI {
+    NegFieldI { value: f.value, latest_ver: f.latest_ver, updated_flag: f.updated_flag, pending_enabled: true, pending: f.pending.clone() }
+}
+priv fn negf_u_enable(f: NegFieldU) -> NegFieldU {
+    NegFieldU { value: f.value, latest_ver: f.latest_ver, updated_flag: f.updated_flag, pending_enabled: true, pending: f.pending.clone() }
+}
+priv fn negf_i_disable(f: NegFieldI) -> NegFieldI {
+    let n = f.pending.len()
+    let v = if n > 0u64 { f.pending[n - 1u64].1 } else { f.value }
+    NegFieldI { value: v, latest_ver: f.latest_ver, updated_flag: f.updated_flag, pending_enabled: false, pending: Vec.new<(f64, i64)>() }
+}
+priv fn negf_u_disable(f: NegFieldU) -> NegFieldU {
+    let n = f.pending.len()
+    let v = if n > 0u64 { f.pending[n - 1u64].1 } else { f.value }
+    NegFieldU { value: v, latest_ver: f.latest_ver, updated_flag: f.updated_flag, pending_enabled: false, pending: Vec.new<(f64, u64)>() }
+}
+priv fn negf_i_tick(f: NegFieldI, dt: f64) -> NegFieldI {
+    if f.pending_enabled == false { return f.clone() }
+    let pts = Vec.new<(f64, i64)>()
+    let i = 0u64
+    while i < f.pending.len() {
+        pts.push((f.pending[i].0 - dt, f.pending[i].1))
+        i = i + 1u64
+    }
+    let cur = f.value
+    let upd = f.updated_flag
+    let out = Vec.new<(f64, i64)>()
+    let i2 = 0u64
+    while i2 < pts.len() {
+        if pts[i2].0 <= 0.0 { cur = pts[i2].1; upd = true } else { out.push(pts[i2].clone()) }
+        i2 = i2 + 1u64
+    }
+    NegFieldI { value: cur, latest_ver: f.latest_ver, updated_flag: upd, pending_enabled: true, pending: out }
+}
+priv fn negf_u_tick(f: NegFieldU, dt: f64) -> NegFieldU {
+    if f.pending_enabled == false { return f.clone() }
+    let pts = Vec.new<(f64, u64)>()
+    let i = 0u64
+    while i < f.pending.len() {
+        pts.push((f.pending[i].0 - dt, f.pending[i].1))
+        i = i + 1u64
+    }
+    let cur = f.value
+    let upd = f.updated_flag
+    let out = Vec.new<(f64, u64)>()
+    let i2 = 0u64
+    while i2 < pts.len() {
+        if pts[i2].0 <= 0.0 { cur = pts[i2].1; upd = true } else { out.push(pts[i2].clone()) }
+        i2 = i2 + 1u64
+    }
+    NegFieldU { value: cur, latest_ver: f.latest_ver, updated_flag: upd, pending_enabled: true, pending: out }
+}
+priv fn negf_i_effective(f: NegFieldI) -> i64 {
+    let n = f.pending.len()
+    if f.pending_enabled && n > 0u64 { f.pending[n - 1u64].1 } else { f.value }
+}
+priv fn negf_u_effective(f: NegFieldU) -> u64 {
+    let n = f.pending.len()
+    if f.pending_enabled && n > 0u64 { f.pending[n - 1u64].1 } else { f.value }
+}
+priv fn negf_i_read_delta(f: NegFieldI, data: Vec<u8>, time: f64, ver: u64) -> (NegFieldI, Option<u64>) {
+    let r = dsr_vlq_i(dsr_new(data.clone()))
+    if r.1 is .None { return (f.clone(), .None) }
+    let t = r.1 ?? 0i64
+    let read = dsr_remaining(dsr_new(data.clone())) - dsr_remaining(r.0.clone())
+    if f.pending_enabled {
+        let n = f.pending.len()
+        if time > 0.0 && (n == 0u64 || time >= f.pending[n - 1u64].0) {
+            let pts = f.pending.clone()
+            pts.push((time, t))
+            return (NegFieldI { value: f.value, latest_ver: ver, updated_flag: f.updated_flag, pending_enabled: true, pending: pts }, .Some(read))
+        }
+        return (NegFieldI { value: t, latest_ver: ver, updated_flag: true, pending_enabled: true, pending: Vec.new<(f64, i64)>() }, .Some(read))
+    }
+    (NegFieldI { value: t, latest_ver: ver, updated_flag: true, pending_enabled: false, pending: Vec.new<(f64, i64)>() }, .Some(read))
+}
+priv fn negf_u_read_delta(f: NegFieldU, data: Vec<u8>, time: f64, ver: u64) -> (NegFieldU, Option<u64>) {
+    let r = dsr_vlq_u(dsr_new(data.clone()))
+    if r.1 is .None { return (f.clone(), .None) }
+    let t = r.1 ?? 0u64
+    let read = dsr_remaining(dsr_new(data.clone())) - dsr_remaining(r.0.clone())
+    if f.pending_enabled {
+        let n = f.pending.len()
+        if time > 0.0 && (n == 0u64 || time >= f.pending[n - 1u64].0) {
+            let pts = f.pending.clone()
+            pts.push((time, t))
+            return (NegFieldU { value: f.value, latest_ver: ver, updated_flag: f.updated_flag, pending_enabled: true, pending: pts }, .Some(read))
+        }
+        return (NegFieldU { value: t, latest_ver: ver, updated_flag: true, pending_enabled: true, pending: Vec.new<(f64, u64)>() }, .Some(read))
+    }
+    (NegFieldU { value: t, latest_ver: ver, updated_flag: true, pending_enabled: false, pending: Vec.new<(f64, u64)>() }, .Some(read))
+}
+priv fn negf_i_write_delta(data: Vec<u8>, f: NegFieldI, from_ver: u64) -> (Vec<u8>, bool) {
+    if f.latest_ver < from_ver { return (data.clone(), false) }
+    (ds_w_vlq_i(data.clone(), negf_i_effective(f.clone())), true)
+}
+priv fn negf_u_write_delta(data: Vec<u8>, f: NegFieldU, from_ver: u64) -> (Vec<u8>, bool) {
+    if f.latest_ver < from_ver { return (data.clone(), false) }
+    (ds_w_vlq_u(data.clone(), negf_u_effective(f.clone())), true)
+}
+priv fn negf_i_load(f: NegFieldI, data: Vec<u8>, ver: u64) -> (NegFieldI, Option<u64>) {
+    let r = dsr_vlq_i(dsr_new(data.clone()))
+    if r.1 is .None { return (f.clone(), .None) }
+    let read = dsr_remaining(dsr_new(data.clone())) - dsr_remaining(r.0.clone())
+    (NegFieldI { value: r.1 ?? 0i64, latest_ver: ver, updated_flag: true, pending_enabled: f.pending_enabled, pending: Vec.new<(f64, i64)>() }, .Some(read))
+}
+priv fn negf_u_load(f: NegFieldU, data: Vec<u8>, ver: u64) -> (NegFieldU, Option<u64>) {
+    let r = dsr_vlq_u(dsr_new(data.clone()))
+    if r.1 is .None { return (f.clone(), .None) }
+    let read = dsr_remaining(dsr_new(data.clone())) - dsr_remaining(r.0.clone())
+    (NegFieldU { value: r.1 ?? 0u64, latest_ver: ver, updated_flag: true, pending_enabled: f.pending_enabled, pending: Vec.new<(f64, u64)>() }, .Some(read))
+}
+priv fn ds_write_size(data: Vec<u8>, npos: bool, v: u64) -> Vec<u8> {
+    if npos { ds_w_vlq_u(data.clone(), 0u64) } else { ds_w_vlq_u(data.clone(), v + 1u64) }
+}
+priv fn ds_read_size(mr: DsR) -> (DsR, Option<(bool, u64)>) {
+    let r = dsr_vlq_u(mr.clone())
+    if r.1 is .None { return (mr.clone(), .None) }
+    let s = r.1 ?? 0u64
+    if s == 0u64 { (r.0.clone(), .Some((true, 0u64))) } else { (r.0.clone(), .Some((false, s - 1u64))) }
+}
+priv fn nege_new() -> NegEvent { NegEvent { field: negf_u_new(0u64), pulled: 0u64, ignore_on_load: false } }
+priv fn nege_trigger(e: NegEvent) -> NegEvent {
+    let cur = negf_u_get(e.field.clone())
+    let pulled = if e.pulled > cur + 1u64 { cur + 1u64 } else { e.pulled }
+    NegEvent { field: negf_u_set(e.field.clone(), cur + 1u64, e.field.latest_ver), pulled: pulled, ignore_on_load: e.ignore_on_load }
+}
+priv fn nege_pull_occurrences(e: NegEvent) -> (NegEvent, u64) {
+    let occ = negf_u_get(e.field.clone())
+    let pulled = if e.pulled > occ { occ } else { e.pulled }
+    let diff = occ - pulled
+    (NegEvent { field: e.field.clone(), pulled: occ, ignore_on_load: e.ignore_on_load }, diff)
+}
+priv fn nege_pull_occurred(e: NegEvent) -> (NegEvent, bool) {
+    let r = nege_pull_occurrences(e.clone())
+    (r.0.clone(), r.1 != 0u64)
+}
+priv fn nege_ignore_occurrences(e: NegEvent) -> NegEvent {
+    NegEvent { field: e.field.clone(), pulled: negf_u_get(e.field.clone()), ignore_on_load: e.ignore_on_load }
+}
+priv fn nege_set_ignore_on_load(e: NegEvent, v: bool) -> NegEvent {
+    NegEvent { field: e.field.clone(), pulled: e.pulled, ignore_on_load: v }
+}
+priv fn nege_load(e: NegEvent, data: Vec<u8>, ver: u64) -> (NegEvent, Option<u64>) {
+    let r = negf_u_load(e.field.clone(), data.clone(), ver)
+    if r.1 is .None { return (e.clone(), .None) }
+    let ne = NegEvent { field: r.0.clone(), pulled: e.pulled, ignore_on_load: e.ignore_on_load }
+    if e.ignore_on_load {
+        (nege_ignore_occurrences(ne.clone()), r.1)
+    } else {
+        (ne.clone(), r.1)
+    }
+}
+
+test "M22h delayed basic fields" {
+    let f0 = negf_i_enable(negf_i_new(10i64))
+    let d1 = ds_w_vlq_i(Vec.new<u8>(), 20i64)
+    let r1 = negf_i_read_delta(f0.clone(), d1.clone(), 0.5, 1u64)
+    assert r1.1 is .Some(_)
+    assert negf_i_get(r1.0.clone()) == 10i64
+    assert negf_i_effective(r1.0.clone()) == 20i64
+    let w1 = negf_i_write_delta(Vec.new<u8>(), r1.0.clone(), 1u64)
+    assert w1.1 == true
+    assert dsr_vlq_i(dsr_new(w1.0.clone())).1 == .Some(20i64)
+    assert negf_i_write_delta(Vec.new<u8>(), r1.0.clone(), 2u64).1 == false
+    let t1 = negf_i_tick(r1.0.clone(), 0.25)
+    assert negf_i_get(t1.clone()) == 10i64
+    let t2 = negf_i_tick(t1.clone(), 0.25)
+    assert negf_i_get(t2.clone()) == 20i64
+    let pu = negf_i_pull_updated(t2.clone())
+    assert pu.1 == true
+    assert negf_i_pull_updated(pu.0.clone()).1 == false
+    let d2 = ds_w_vlq_i(Vec.new<u8>(), 30i64)
+    let r2 = negf_i_read_delta(t2.clone(), d2.clone(), 0.5, 2u64)
+    assert negf_i_get(r2.0.clone()) == 20i64
+    assert negf_i_effective(r2.0.clone()) == 30i64
+    let d3 = ds_w_vlq_i(Vec.new<u8>(), 40i64)
+    let r3 = negf_i_read_delta(f0.clone(), d3.clone(), 0.0, 1u64)
+    assert negf_i_get(r3.0.clone()) == 40i64
+    let r4 = negf_i_read_delta(r1.0.clone(), ds_w_vlq_i(Vec.new<u8>(), 50i64), 0.4, 1u64)
+    assert negf_i_get(r4.0.clone()) == 50i64
+    let dis = negf_i_disable(r1.0.clone())
+    assert negf_i_get(dis.clone()) == 20i64
+    assert negf_i_effective(dis.clone()) == 20i64
+    let pushed = negf_i_push(r1.0.clone(), 99i64, 5u64)
+    assert negf_i_effective(pushed.clone()) == 99i64
+    let kept = negf_i_set(negf_i_new(7i64), 7i64, 3u64)
+    assert kept.latest_ver == 0u64 && kept.updated_flag == false
+    let setf = negf_i_set(negf_i_new(7i64), 8i64, 3u64)
+    assert setf.latest_ver == 3u64 && setf.updated_flag == true
+    let lm = negf_i_load(r1.0.clone(), ds_w_vlq_i(Vec.new<u8>(), 77i64), 9u64)
+    assert negf_i_get(lm.0.clone()) == 77i64
+    assert lm.0.latest_ver == 9u64
+    assert negf_i_effective(lm.0.clone()) == 77i64
+    let fu = negf_u_enable(negf_u_new(100u64))
+    let ru = negf_u_read_delta(fu.clone(), ds_w_vlq_u(Vec.new<u8>(), 200u64), 0.5, 1u64)
+    assert negf_u_get(ru.0.clone()) == 100u64
+    assert negf_u_effective(ru.0.clone()) == 200u64
+    let tu = negf_u_tick(ru.0.clone(), 0.5)
+    assert negf_u_get(tu.clone()) == 200u64
+    assert negf_u_pull_updated(tu.clone()).1 == true
+    assert negf_u_pull_updated(tu.clone()).0.updated_flag == false
+    let wu = negf_u_write_delta(Vec.new<u8>(), ru.0.clone(), 1u64)
+    assert dsr_vlq_u(dsr_new(wu.0.clone())).1 == .Some(200u64)
+    assert negf_u_get(negf_u_disable(ru.0.clone())) == 200u64
+    assert negf_u_set(negf_u_new(3u64), 3u64, 1u64).latest_ver == 0u64
+    let sw = ds_read_size(dsr_new(ds_write_size(Vec.new<u8>(), true, 0u64)))
+    assert sw.1 == .Some((true, 0u64))
+    let sw2 = ds_read_size(dsr_new(ds_write_size(Vec.new<u8>(), false, 41u64)))
+    assert sw2.1 == .Some((false, 41u64))
+    let e0 = nege_new()
+    let e1 = nege_trigger(nege_trigger(e0.clone()))
+    assert negf_u_get(e1.field.clone()) == 2u64
+    let p1 = nege_pull_occurrences(e1.clone())
+    assert p1.1 == 2u64
+    assert nege_pull_occurrences(p1.0.clone()).1 == 0u64
+    let po = nege_pull_occurred(e1.clone())
+    assert po.1 == true
+    assert nege_pull_occurred(po.0.clone()).1 == false
+    let e2 = nege_ignore_occurrences(e1.clone())
+    assert nege_pull_occurrences(e2.clone()).1 == 0u64
+    let e3 = nege_set_ignore_on_load(e0.clone(), true)
+    let el = nege_load(e3.clone(), ds_w_vlq_u(Vec.new<u8>(), 5u64), 1u64)
+    assert negf_u_get(el.0.field.clone()) == 5u64
+    assert nege_pull_occurrences(el.0.clone()).1 == 0u64
+    let e4 = nege_load(e0.clone(), ds_w_vlq_u(Vec.new<u8>(), 5u64), 1u64)
+    assert nege_pull_occurrences(e4.0.clone()).1 == 5u64
+}

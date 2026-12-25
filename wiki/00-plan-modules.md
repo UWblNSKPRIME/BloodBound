@@ -160,3 +160,5 @@
 - E29 `M14e`: Actor params/jump-profile/modifiers DS serialization (Maybe form, groundMovement omitted like original) — `wiki/m14e-actor-params-ds.md`.
 
 - E30 `M08e`: fixInsideOutPoly (orientation fix on JSON poly load, wired into M14d) — `wiki/m08e-fix-inside-out.md`.
+
+- E31 `M22h`: NetElement delayed basic fields (Int/UInt pending machine, Size NPos mapping, Event counters) — `wiki/m22h-delayed-fields.md`.
