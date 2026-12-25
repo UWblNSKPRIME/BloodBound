@@ -208,3 +208,4 @@
 - E55 M17h: item aging (ageItem + agingScripts relativization) + applyAugment as injected Lua outcomes - wiki/m17h-aging-augment.md
 - E56 M08b: line_intersection epsilon semantics via M01b mc_near_zero/near_equal (stale M08 deferred note closed) - wiki/m08b-line-epsilon.md
 - E57 M23c: Configuration document key variants (get/getDefault/set/printConfiguration over StarConfigDoc) - wiki/m23c-config-doc-keys.md
+- E58 M04c: Maybe functor tail (apply=map, sequence=bind, exec) for f64/i64/str specializations - wiki/m04c-maybe-functors.md
