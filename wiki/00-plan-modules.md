@@ -294,3 +294,4 @@
 - E141/M04y FlatHashTable/Map/Set model (Robin Hood probing, backward-shift erase, growth at 0.7 fill, xxHash64 keys): done, gate 204/204.
 - E142/M04z BlockAllocator model (block pool + freelist, family Data per type tag, empty-block eviction, multi fallback): done, gate 205/205.
 - E143/M04aa SmallVector/StaticVector models (stack/heap capacity growth max(old*2,need), StaticVectorSizeException as ok=false, resize message quirk m_size+size): done, gate 206/206.
+- E144/M04ab MultiArray model (row-major storageIndex, resize/copy overlap via subCopy, checked at/set as Option/flag, setResize growth, print): done, gate 207/207.
