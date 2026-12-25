@@ -774,6 +774,174 @@ test "star strings" {
     assert opt_u32_or(star_hex_to_utf32("de00", .Some(0xD83Du32)), 0u32) == 0x1F600u32
     assert star_hex_to_utf32("0000000000", .None) is .None
 }
+/// M05b: StarVlqEncoding.hpp + StarEncode divergences.
+/// VLQ-U (StarVlqEncoding.hpp:17-25): 7-bit chunks, most-significant first,
+/// continuation bit 0x80 on all but the last octet; size scans bits
+/// (127 << i*7) for i=9..1 (vlqUSize :27-35). VLQ-I (:52-62): sign in the LSB,
+/// negatives encode ((-(v+1))<<1)|1 so -2^63 is representable; decode undo
+/// :86-91. Read caps at min(10, maxBytes) and returns failure (NPos in the
+/// original, -1 here) when no terminator is found (:41-50, :76-83).
+/// Encodes go to Vec<u8>; decodes take (bytes, offset, max_bytes) and return
+/// (value, bytes_read) boxed in Option.
+@derive(Copy)
+priv struct StarVlqReadU { value: u64, read: u64 }
+@derive(Copy)
+priv struct StarVlqReadI { value: i64, read: u64 }
+priv fn star_vlq_u_len(x: u64) -> u64 {
+    let i: u64 = 9u64
+    while i > 0u64 {
+        if (x & (127u64 << (i * 7u64))) != 0u64 { break }
+        i = i - 1u64
+    }
+    i + 1u64
+}
+priv fn star_write_vlq_u(x: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = star_vlq_u_len(x) - 1u64
+    for j in 0..i {
+        let shift = (i - j) * 7u64
+        out.push((((x >> shift) & 127u64).to_u8()) | 128u8)
+    }
+    out.push((x & 127u64).to_u8())
+    out
+}
+priv fn star_read_vlq_u(bs: Vec<u8>, offset: u64, max_bytes: u64) -> Option<StarVlqReadU> {
+    let limit = if max_bytes < 10u64 { max_bytes } else { 10u64 }
+    let value: u64 = 0u64
+    let idx = offset
+    for k in 0..limit {
+        if idx + k >= bs.len() { return .None }
+        let oct = bs[idx + k].to_u64()
+        value = (value << 7u64) | (oct & 127u64)
+        if (oct & 128u64) == 0u64 { return .Some(StarVlqReadU { value: value, read: k + 1u64 }) }
+    }
+    .None
+}
+priv fn star_vlq_i_target(v: i64) -> u64 {
+    if v < 0i64 { (((-(v + 1i64)).to_u64()) << 1u64) | 1u64 } else { v.to_u64() << 1u64 }
+}
+priv fn star_write_vlq_i(v: i64) -> Vec<u8> { star_write_vlq_u(star_vlq_i_target(v)) }
+priv fn star_vlq_i_len(v: i64) -> u64 { star_vlq_u_len(star_vlq_i_target(v)) }
+@overflow(wrap)
+priv fn star_read_vlq_i(bs: Vec<u8>, offset: u64, max_bytes: u64) -> Option<StarVlqReadI> {
+    let r = star_read_vlq_u(bs, offset, max_bytes)
+    if r is .Some(t) {
+        let source = t.value
+        let v: i64 = if (source & 1u64) != 0u64 {
+            (-((source >> 1u64).to_i64())) - 1i64
+        } else { (source >> 1u64).to_i64() }
+        return .Some(StarVlqReadI { value: v, read: t.read })
+    }
+    .None
+}
+/// Star base64 (StarEncode.cpp:71-197): alphabet std or url; decode stops at
+/// '=' or any non-alphabet char, decodes both alphabets, and a trailing
+/// partial group of 2/3 chars yields 1/2 bytes. Blood std base64 is strict
+/// (fails on malformed), so the lenient Star semantics are ported here over
+/// Vec<u8> for hex/base64 encode via std.enc (lowercase hex, StarEncode.cpp:5-15).
+priv fn star_b64_value(c: u32) -> Option<u32> {
+    if c == 45u32 { return .Some(62u32) }
+    if c == 95u32 { return .Some(63u32) }
+    if c >= 65u32 && c <= 90u32 { return .Some(c - 65u32) }
+    if c >= 97u32 && c <= 122u32 { return .Some(c - 71u32) }
+    if c >= 48u32 && c <= 57u32 { return .Some(c + 4u32) }
+    if c == 43u32 { return .Some(62u32) }
+    if c == 47u32 { return .Some(63u32) }
+    .None
+}
+priv fn star_b64_is_alphabet(c: u32) -> bool {
+    if star_b64_value(c) is .Some(_) { true } else { false }
+}
+priv fn star_base64_decode_lenient(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let cs = star_chars_vec(s)
+    let n = cs.len()
+    let group = Vec.new<u32>()
+    let idx = 0u64
+    while idx < n {
+        let c = cs[idx]
+        idx = idx + 1u64
+        if c == 61u32 { break }
+        if !star_b64_is_alphabet(c) { break }
+        group.push(opt_u32_or(star_b64_value(c), 0u32))
+        if group.len() == 4u64 {
+            let a = group[0]; let b = group[1]; let cc = group[2]; let d = group[3]
+            out.push((((a << 2u32) + ((b & 48u32) >> 4u32)) & 255u32).to_u8())
+            let b1 = (((b & 15u32) << 4u32) + ((cc & 60u32) >> 2u32)) & 255u32
+            out.push(b1.to_u8()); out.push(((((cc & 15u32) << 6u32) + d) & 255u32).to_u8())
+            group.clear()
+        }
+    }
+    let m = group.len()
+    if m == 2u64 || m == 3u64 {
+        let a = group[0]; let b = group[1]
+        out.push((((a << 2u32) + ((b & 48u32) >> 4u32)) & 255u32).to_u8())
+        if m == 3u64 {
+            let cc = group[2]
+            out.push(((((b & 15u32) << 4u32) + ((cc & 60u32) >> 2u32)) & 255u32).to_u8())
+        }
+    }
+    out
+}
+priv fn star_hex_encode_lossy_nibbles(s: str) -> Vec<u8> {
+    let cs = star_chars_vec(s)
+    let pairs = cs.len() / 2u64
+    let out = Vec.new<u8>()
+    for i in 0..pairs {
+        out.push((((star_hex_nibble(cs[2u64 * i]) << 4u32) + star_hex_nibble(cs[2u64 * i + 1u64])) & 255u32).to_u8())
+    }
+    out
+}
+priv fn vlq_u_read_or(r: Option<StarVlqReadU>) -> u64 { if r is .Some(t) { t.value } else { 0u64 } }
+priv fn vlq_u_len_or(r: Option<StarVlqReadU>) -> u64 { if r is .Some(t) { t.read } else { 0u64 } }
+priv fn vlq_i_read_or(r: Option<StarVlqReadI>) -> i64 { if r is .Some(t) { t.value } else { 0i64 } }
+priv fn vlq_i_len_or(r: Option<StarVlqReadI>) -> u64 { if r is .Some(t) { t.read } else { 0u64 } }
+
+test "star vlq and lenient base64" {
+    let e0 = star_write_vlq_u(0u64)
+    assert e0.len() == 1u64 && e0[0] == 0u8
+    let e127 = star_write_vlq_u(127u64)
+    assert e127.len() == 1u64 && e127[0] == 127u8
+    let e128 = star_write_vlq_u(128u64)
+    assert e128.len() == 2u64 && e128[0] == 129u8 && e128[1] == 0u8
+    let ebig = star_write_vlq_u(0xFFFFFFFFFFFFFFFFu64)
+    assert ebig.len() == 10u64 && ebig[9] == 127u8
+    assert star_vlq_u_len(0u64) == 1u64 && star_vlq_u_len(128u64) == 2u64
+    assert star_vlq_u_len(0xFFFFFFFFFFFFFFFFu64) == 10u64
+    assert vlq_u_read_or(star_read_vlq_u(e128.clone(), 0u64, 10u64)) == 128u64
+    assert vlq_u_len_or(star_read_vlq_u(e128.clone(), 0u64, 10u64)) == 2u64
+    assert vlq_u_read_or(star_read_vlq_u(ebig, 0u64, 10u64)) == 0xFFFFFFFFFFFFFFFFu64
+    let junk: Vec<u8> = [128u8, 128u8, 128u8]
+    assert star_read_vlq_u(junk.clone(), 0u64, 10u64) is .None
+    let capped: Vec<u8> = [129u8, 0u8]
+    assert star_read_vlq_u(capped.clone(), 0u64, 1u64) is .None
+    assert vlq_u_read_or(star_read_vlq_u(capped.clone(), 0u64, 2u64)) == 128u64
+    let i0 = star_write_vlq_i(0i64)
+    assert i0.len() == 1u64 && i0[0] == 0u8
+    let i1 = star_write_vlq_i(-1i64)
+    assert i1.len() == 1u64 && i1[0] == 1u8
+    let i2 = star_write_vlq_i(1i64)
+    assert i2.len() == 1u64 && i2[0] == 2u8
+    let ineg = star_write_vlq_i(-64i64)
+    assert ineg.len() == 1u64 && ineg[0] == 127u8
+    assert vlq_i_read_or(star_read_vlq_i(ineg.clone(), 0u64, 10u64)) == -64i64
+    assert vlq_i_len_or(star_read_vlq_i(ineg.clone(), 0u64, 10u64)) == 1u64
+    let ib = star_write_vlq_i(-9223372036854775807i64 - 1i64)
+    assert vlq_i_read_or(star_read_vlq_i(ib.clone(), 0u64, 10u64)) == -9223372036854775807i64 - 1i64
+    assert star_vlq_i_len(1i64) == 1u64
+    let dec = star_base64_decode_lenient("TWFu")
+    assert dec.len() == 3u64 && dec[0] == 77u8 && dec[1] == 97u8 && dec[2] == 110u8
+    let dec_pad = star_base64_decode_lenient("TWE=")
+    assert dec_pad.len() == 2u64 && dec_pad[0] == 77u8 && dec_pad[1] == 97u8
+    let dec_1 = star_base64_decode_lenient("TQ==")
+    assert dec_1.len() == 1u64 && dec_1[0] == 77u8
+    let dec_stop = star_base64_decode_lenient("TWFu!extra")
+    assert dec_stop.len() == 3u64
+    let dec_url = star_base64_decode_lenient("-_8=")
+    assert dec_url.len() == 2u64 && dec_url[0] == 251u8 && dec_url[1] == 255u8
+    let hb = star_hex_encode_lossy_nibbles("0a0Azz1")
+    assert hb.len() == 3u64 && hb[0] == 10u8 && hb[1] == 10u8 && hb[2] == 0u8
+}
 test "vectors" {
     let a = v2_new(1.0, 2.0)
     let b = v2_new(3.0, 4.0)
