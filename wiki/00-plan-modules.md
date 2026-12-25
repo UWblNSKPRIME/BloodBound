@@ -229,3 +229,4 @@
 - E76 M20d: AnimatedPartSet core (ctor/update/finish/freshen/transforms) + NetworkedAnimator state facade (setState/net load-store/mergeIncludes) - wiki/m20d-animated-part-set.md
 - E77 M15d: PathController (findPath/move/validateEdge over the E47 A* search) - wiki/m15d-path-controller.md
 - E78 M20b: WorldStorage sector loading core (wiki/m20b-world-storage.md) — geometry over WsSector, xxh32 seed 0 per extern/xxhash.h, chunk DB + entity/tile/unique/metadata codecs, ws_load_to/gen_to/activate/tick/sync/unload cycle, unique index; BTree IO, ServerTile codec and generator facade deferred (injected outcomes).
+- E79 M20e: ServerTile codec (wiki/m20e-servertile-codec.md) — field-order write/read (ser. v418, gate 416..418), collision combine, zlib sector container; NetTile/RenderTile wire ops deferred.

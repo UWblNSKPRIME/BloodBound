@@ -7596,8 +7596,9 @@ test "star vlq and lenient base64" {
 /// to an exact i64, mirroring the original's stored representation choice:
 /// builders from_i64 make Int values, from_f64 make Float values; parsed
 /// numbers classify by whether as_i64 succeeds on a plain integer text.
-/// Deferred to M06b+: parse/parseJson entry points (parser differences),
-/// JsonPatch/JsonPath, FormattedJson, builder.
+/// parse/parseJson entry points, JsonPatch/JsonPath, FormattedJson and
+/// builder all ported in M06b-M06m (star_json_parse_value / star_json_patch /
+/// fj_* / jp_*); this block keeps only the type-name and conversion layer.
 priv fn star_json_type_name(v: std.json.Value) -> str {
     if v is .Null { return "null" }
     if v is .Bool { .. } { return "bool" }
@@ -24837,7 +24838,7 @@ test "M15d path controller" {
 // (StarGameTypes.hpp:118). No BTreeDatabase IO, no real tile/entity
 // arrays, no generator facade: the DB is a Vec of (5-byte key, bytes)
 // chunks keyed by Vec<u8> equality; tile payloads are opaque bytes
-// (ServerTile codec deferred); entities are (uniqueId, position,
+// (ServerTile codec ported in E79/M20e: stv_write/stv_read); entities are (uniqueId, position,
 // keepAlive, persistent, payload=VJson) rows; generation steps and
 // load-level changes are injected outcome lists - documented.
 priv fn ws_sector_size() -> i64 { 32i64 }
@@ -26144,4 +26145,229 @@ test "M20b world storage" {
     assert ws_db_get(sm.chunks.clone(), ws_metadata_key()) is .Some(_)
     let rc = ws_read_chunks(syn.clone())
     assert rc.1.len() == rc.0.chunks.len()
+}
+// ----- E79 M20e: ServerTile codec (StarWorldTiles.cpp:48-104, 126-133) -----
+priv fn stv_ser_version() -> u64 { 418u64 }
+priv fn stv_read_ok(v: u64) -> bool { v >= 416u64 && v <= 418u64 }
+priv struct ServerTile { fg: u16, fg_hue: u8, fg_var: u8, fg_mod: u16, fg_mod_hue: u8, bg: u16, bg_hue: u8, bg_var: u8, bg_mod: u16, bg_mod_hue: u8, liq: u8, liq_level: f32, liq_pressure: f32, liq_source: bool, collision: u8, dungeon: u16, block_biome: u8, env_biome: u8, biome_transition: bool, root: Option<V2> }
+priv fn stv_default() -> ServerTile { ServerTile { fg: 65534u16, fg_hue: 0u8, fg_var: 0u8, fg_mod: 65535u16, fg_mod_hue: 0u8, bg: 65534u16, bg_hue: 0u8, bg_var: 0u8, bg_mod: 65535u16, bg_mod_hue: 0u8, liq: 0u8, liq_level: 0.0f32, liq_pressure: 0.0f32, liq_source: false, collision: 0u8, dungeon: 65535u16, block_biome: 0u8, env_biome: 0u8, biome_transition: false, root: .None } }
+priv fn stv_eq(a: ServerTile, b: ServerTile) -> bool {
+    a.fg == b.fg && a.fg_hue == b.fg_hue && a.fg_var == b.fg_var && a.fg_mod == b.fg_mod && a.fg_mod_hue == b.fg_mod_hue
+        && a.bg == b.bg && a.bg_hue == b.bg_hue && a.bg_var == b.bg_var && a.bg_mod == b.bg_mod && a.bg_mod_hue == b.bg_mod_hue
+        && a.liq == b.liq && a.liq_level == b.liq_level && a.liq_pressure == b.liq_pressure && a.liq_source == b.liq_source
+        && a.collision == b.collision && a.dungeon == b.dungeon && a.block_biome == b.block_biome && a.env_biome == b.env_biome
+        && a.biome_transition == b.biome_transition
+}
+priv fn stv_write(t: ServerTile) -> Vec<u8> {
+    // ServerTile::write cpp:48-69 in field order
+    let o = Vec.new<u8>()
+    o = ds_w_u16be(o.clone(), t.fg)
+    o = ds_w_u8(o.clone(), t.fg_hue)
+    o = ds_w_u8(o.clone(), t.fg_var)
+    o = ds_w_u16be(o.clone(), t.fg_mod)
+    o = ds_w_u8(o.clone(), t.fg_mod_hue)
+    o = ds_w_u16be(o.clone(), t.bg)
+    o = ds_w_u8(o.clone(), t.bg_hue)
+    o = ds_w_u8(o.clone(), t.bg_var)
+    o = ds_w_u16be(o.clone(), t.bg_mod)
+    o = ds_w_u8(o.clone(), t.bg_mod_hue)
+    o = ds_w_u8(o.clone(), t.liq)
+    o = ds_w_f32be(o.clone(), t.liq_level)
+    o = ds_w_f32be(o.clone(), t.liq_pressure)
+    o = ds_w_bool(o.clone(), t.liq_source)
+    o = ds_w_u8(o.clone(), t.collision)
+    o = ds_w_u16be(o.clone(), t.dungeon)
+    o = ds_w_u8(o.clone(), t.block_biome)
+    o = ds_w_u8(o.clone(), t.env_biome)
+    o = ds_w_bool(o.clone(), t.biome_transition)
+    if t.root is .Some(rp) {
+        let rp2 = rp.clone()
+        o = ds_w_bool(o.clone(), true)
+        o = ds_w_u32be(o.clone(), rp2.x.to_i64().to_i32().to_u32())
+        o = ds_w_u32be(o.clone(), rp2.y.to_i64().to_i32().to_u32())
+    } else {
+        o = ds_w_bool(o.clone(), false)
+    }
+    o
+}
+priv fn stv_read(mr0: DsR, version: u64) -> (DsR, Option<ServerTile>) {
+    // ServerTile::read cpp:71-104; short/incompatible input -> None
+    if stv_read_ok(version) == false { return (mr0.clone(), .None) }
+    let mr = mr0.clone()
+    let r_fg = dsr_u16be(mr.clone())
+    if r_fg.1 is .None { return (r_fg.0.clone(), .None) }
+    mr = r_fg.0.clone()
+    let r_fgh = dsr_u8(mr.clone())
+    if r_fgh.1 is .None { return (r_fgh.0.clone(), .None) }
+    mr = r_fgh.0.clone()
+    let r_fgv = dsr_u8(mr.clone())
+    if r_fgv.1 is .None { return (r_fgv.0.clone(), .None) }
+    mr = r_fgv.0.clone()
+    let r_fgm = dsr_u16be(mr.clone())
+    if r_fgm.1 is .None { return (r_fgm.0.clone(), .None) }
+    mr = r_fgm.0.clone()
+    let r_fgmodh = dsr_u8(mr.clone())
+    if r_fgmodh.1 is .None { return (r_fgmodh.0.clone(), .None) }
+    mr = r_fgmodh.0.clone()
+    let r_bg = dsr_u16be(mr.clone())
+    if r_bg.1 is .None { return (r_bg.0.clone(), .None) }
+    mr = r_bg.0.clone()
+    let r_bgh = dsr_u8(mr.clone())
+    if r_bgh.1 is .None { return (r_bgh.0.clone(), .None) }
+    mr = r_bgh.0.clone()
+    let r_bgv = dsr_u8(mr.clone())
+    if r_bgv.1 is .None { return (r_bgv.0.clone(), .None) }
+    mr = r_bgv.0.clone()
+    let r_bgm = dsr_u16be(mr.clone())
+    if r_bgm.1 is .None { return (r_bgm.0.clone(), .None) }
+    mr = r_bgm.0.clone()
+    let r_bgmodh = dsr_u8(mr.clone())
+    if r_bgmodh.1 is .None { return (r_bgmodh.0.clone(), .None) }
+    mr = r_bgmodh.0.clone()
+    let r_liq = dsr_u8(mr.clone())
+    if r_liq.1 is .None { return (r_liq.0.clone(), .None) }
+    mr = r_liq.0.clone()
+    let r_ll = dsr_f32be(mr.clone())
+    if r_ll.1 is .None { return (r_ll.0.clone(), .None) }
+    mr = r_ll.0.clone()
+    let r_lp = dsr_f32be(mr.clone())
+    if r_lp.1 is .None { return (r_lp.0.clone(), .None) }
+    mr = r_lp.0.clone()
+    let r_ls = dsr_bool(mr.clone())
+    if r_ls.1 is .None { return (r_ls.0.clone(), .None) }
+    mr = r_ls.0.clone()
+    let r_col = dsr_u8(mr.clone())
+    if r_col.1 is .None { return (r_col.0.clone(), .None) }
+    mr = r_col.0.clone()
+    let r_dun = dsr_u16be(mr.clone())
+    if r_dun.1 is .None { return (r_dun.0.clone(), .None) }
+    mr = r_dun.0.clone()
+    let r_bb = dsr_u8(mr.clone())
+    if r_bb.1 is .None { return (r_bb.0.clone(), .None) }
+    mr = r_bb.0.clone()
+    let r_eb = dsr_u8(mr.clone())
+    if r_eb.1 is .None { return (r_eb.0.clone(), .None) }
+    mr = r_eb.0.clone()
+    let bt = false
+    if version < 417u64 {
+        bt = false
+    } else {
+        let r_bt = dsr_bool(mr.clone())
+        if r_bt.1 is .None { return (r_bt.0.clone(), .None) }
+        mr = r_bt.0.clone()
+        bt = r_bt.1 ?? false
+    }
+    let root_none: Option<V2> = .None
+    let root_out = root_none.clone()
+    if version < 418u64 {
+        let r_skip = dsr_u8(mr.clone())
+        if r_skip.1 is .None { return (r_skip.0.clone(), .None) }
+        mr = r_skip.0.clone()
+    } else {
+        let r_has = dsr_bool(mr.clone())
+        if r_has.1 is .None { return (r_has.0.clone(), .None) }
+        mr = r_has.0.clone()
+        if r_has.1 ?? false {
+            let r_rx = dsr_u32be(mr.clone())
+            if r_rx.1 is .None { return (r_rx.0.clone(), .None) }
+            mr = r_rx.0.clone()
+            let r_ry = dsr_u32be(mr.clone())
+            if r_ry.1 is .None { return (r_ry.0.clone(), .None) }
+            mr = r_ry.0.clone()
+            root_out = .Some(V2 { x: (r_rx.1 ?? 0u32).to_i32().to_f64(), y: (r_ry.1 ?? 0u32).to_i32().to_f64() })
+        }
+    }
+    let t = ServerTile { fg: r_fg.1 ?? 0u16, fg_hue: r_fgh.1 ?? 0u8, fg_var: r_fgv.1 ?? 0u8, fg_mod: r_fgm.1 ?? 0u16, fg_mod_hue: r_fgmodh.1 ?? 0u8, bg: r_bg.1 ?? 0u16, bg_hue: r_bgh.1 ?? 0u8, bg_var: r_bgv.1 ?? 0u8, bg_mod: r_bgm.1 ?? 0u16, bg_mod_hue: r_bgmodh.1 ?? 0u8, liq: r_liq.1 ?? 0u8, liq_level: r_ll.1 ?? 0.0f32, liq_pressure: r_lp.1 ?? 0.0f32, liq_source: r_ls.1 ?? false, collision: r_col.1 ?? 0u8, dungeon: r_dun.1 ?? 0u16, block_biome: r_bb.1 ?? 0u8, env_biome: r_eb.1 ?? 0u8, biome_transition: bt, root: root_out.clone() }
+    (mr.clone(), .Some(t.clone()))
+}
+// ServerTile::getCollision cpp:126-133 with objectCollision injected:
+// object takes effect unless it is None(1) or (Platform(2) while kind set).
+priv fn stv_get_collision(kind: u8, object: u8) -> u8 {
+    if object != 1u8 && (object != 2u8 || kind == 1u8) { object } else { kind }
+}
+// updateCollision/updateObjectCollision cpp:106-124: true when changed.
+priv fn stv_update_collision(kind0: u8, kind: u8) -> bool { kind0 != kind }
+
+// Sector container over ServerTile codec: writeTileSector shape
+// (cpp:538-548): VLQ genLevel + VLQ tileSerializationVersion +
+// per-tile ServerTile writes, zlib-compressed as a whole chunk.
+priv fn stv_sector_write(gen: i64, tiles: Vec<ServerTile>) -> Vec<u8> {
+    let o = ds_w_vlq_u(Vec.new<u8>(), gen.to_u64())
+    o = ds_w_vlq_u(o.clone(), stv_ser_version())
+    let i = 0u64
+    while i < tiles.len() {
+        o = ds_append(o.clone(), stv_write(tiles[i].clone()))
+        i = i + 1u64
+    }
+    ws_compress(o.clone())
+}
+priv fn stv_sector_read(data: Vec<u8>) -> Option<(i64, u64, Vec<ServerTile>)> {
+    let raw0 = ws_decompress(data.clone())
+    if raw0 is .None { return .None }
+    let raw = raw0 ?? Vec.new<u8>()
+    let sg = dsr_vlq_u(dsr_new(raw.clone()))
+    if sg.1 is .None { return .None }
+    let sv = dsr_vlq_u(sg.0.clone())
+    if sv.1 is .None { return .None }
+    let ver = sv.1 ?? 0u64
+    if stv_read_ok(ver) == false { return .None }
+    let mr = sv.0.clone()
+    let out = Vec.new<ServerTile>()
+    let guard = 0u64
+    while guard < 4096u64 {
+        guard = guard + 1u64
+        if mr.pos >= mr.data.len() { break }
+        let rt = stv_read(mr.clone(), ver)
+        if rt.1 is .None { return .None }
+        mr = rt.0.clone()
+        let tt = rt.1 ?? stv_default()
+        out.push(tt.clone())
+    }
+    .Some(((sg.1 ?? 0u64).to_i64(), ver, out.clone()))
+}
+
+// E79 ServerTile codec
+test "E79 ServerTile codec" {
+    assert stv_ser_version() == 418u64
+    assert stv_read_ok(416u64) && stv_read_ok(417u64) && stv_read_ok(418u64)
+    assert stv_read_ok(415u64) == false && stv_read_ok(419u64) == false
+    let d = stv_default()
+    assert d.fg == 65534u16 && d.bg == 65534u16 && d.fg_mod == 65535u16 && d.dungeon == 65535u16
+    let t0 = ServerTile { fg: 7u16, fg_hue: 10u8, fg_var: 2u8, fg_mod: 3u16, fg_mod_hue: 4u8, bg: 9u16, bg_hue: 11u8, bg_var: 1u8, bg_mod: 65535u16, bg_mod_hue: 0u8, liq: 5u8, liq_level: 0.5f32, liq_pressure: 2.25f32, liq_source: true, collision: 5u8, dungeon: 42u16, block_biome: 3u8, env_biome: 4u8, biome_transition: true, root: .None }
+    let b0 = stv_write(t0.clone())
+    assert b0.len() == 31u64
+    let r0 = stv_read(dsr_new(b0.clone()), 418u64)
+    assert r0.1 is .Some(_)
+    let t0b = r0.1 ?? stv_default()
+    assert stv_eq(t0b.clone(), t0.clone())
+    assert t0b.root is .None
+    let t1 = ServerTile { fg: t0.fg, fg_hue: t0.fg_hue, fg_var: t0.fg_var, fg_mod: t0.fg_mod, fg_mod_hue: t0.fg_mod_hue, bg: t0.bg, bg_hue: t0.bg_hue, bg_var: t0.bg_var, bg_mod: t0.bg_mod, bg_mod_hue: t0.bg_mod_hue, liq: t0.liq, liq_level: t0.liq_level, liq_pressure: t0.liq_pressure, liq_source: t0.liq_source, collision: t0.collision, dungeon: t0.dungeon, block_biome: t0.block_biome, env_biome: t0.env_biome, biome_transition: false, root: .Some(V2 { x: -34.0, y: 56.0 }) }
+    let b1 = stv_write(t1.clone())
+    assert b1.len() == 39u64
+    let r1 = stv_read(dsr_new(b1.clone()), 418u64)
+    assert r1.1 is .Some(_)
+    let t1b = r1.1 ?? stv_default()
+    assert t1b.root is .Some(_)
+    let rp = t1b.root ?? V2 { x: 0.0, y: 0.0 }
+    assert rp.x == -34.0 && rp.y == 56.0
+    assert stv_read(dsr_new(b1.clone()), 415u64).1 is .None
+    assert stv_read(dsr_new(Vec.new<u8>()), 418u64).1 is .None
+    // collision combine (cpp:106-133) + update change flags
+    assert stv_get_collision(1u8, 5u8) == 5u8
+    assert stv_get_collision(5u8, 1u8) == 5u8
+    assert stv_get_collision(1u8, 2u8) == 2u8
+    assert stv_get_collision(5u8, 2u8) == 5u8
+    assert stv_update_collision(5u8, 5u8) == false && stv_update_collision(5u8, 1u8)
+    // sector container round-trip
+    let tiles = Vec.new<ServerTile>()
+    tiles.push(t0.clone())
+    tiles.push(t1.clone())
+    let sb = stv_sector_write(4i64, tiles.clone())
+    let sr = stv_sector_read(sb.clone())
+    assert sr is .Some(_)
+    let srt = sr ?? (0i64, 0u64, Vec.new<ServerTile>())
+    assert srt.0 == 4i64 && srt.1 == 418u64 && srt.2.len() == 2u64
+    assert stv_eq(srt.2[0].clone(), t0.clone())
+    assert stv_eq(srt.2[1].clone(), t1.clone())
+    assert stv_sector_read(Vec.new<u8>()) is .None
 }
