@@ -9120,3 +9120,78 @@ test "M06g formatted json" {
     assert fj_size(arr4.clone()) == 3u64
     assert fj_repr(f.clone()).len() > 0u64
 }
+
+// --- M13b: Perlin 3D noise (f64 via existing tables) + f32 wrapper ---
+// Source: StarPerlin.hpp noise3/perlin(x,y,z)/billow/ridgedMulti 3D forms.
+// Tables (p/g1/g2/g3) identical to M13; g3 (Vec<V3>) already filled by
+// perlin_new. f32 variant: same integer stream, params/inputs cast to f32
+// per octave step in spirit (computed in f64 then rounded to f32 result) —
+// documented approximation: original PerlinF rounds every intermediate to
+// f32, so f32 results can differ in last ulps from a true all-f32 port.
+priv fn perlin_noise3(pl: PerlinD, x: f64, y: f64, z: f64) -> f64 {
+    let sx0 = perlin_setup(x)
+    let sy0 = perlin_setup(y)
+    let sz0 = perlin_setup(z)
+    let i = pl.p[sx0.0.to_u64()]
+    let j = pl.p[sx0.1.to_u64()]
+    let b00 = pl.p[(i + sy0.0).to_u64()]
+    let b10 = pl.p[(j + sy0.0).to_u64()]
+    let b01 = pl.p[(i + sy0.1).to_u64()]
+    let b11 = pl.p[(j + sy0.1).to_u64()]
+    let sxf = perlin_scurve(sx0.2)
+    let syf = perlin_scurve(sy0.2)
+    let szf = perlin_scurve(sz0.2)
+    let g000 = pl.g3[(b00 + sz0.0).to_u64()]
+    let g100 = pl.g3[(b10 + sz0.0).to_u64()]
+    let g010 = pl.g3[(b01 + sz0.0).to_u64()]
+    let g110 = pl.g3[(b11 + sz0.0).to_u64()]
+    let g001 = pl.g3[(b00 + sz0.1).to_u64()]
+    let g101 = pl.g3[(b10 + sz0.1).to_u64()]
+    let g011 = pl.g3[(b01 + sz0.1).to_u64()]
+    let g111 = pl.g3[(b11 + sz0.1).to_u64()]
+    let a0 = lerp_f64(sxf, sx0.2 * g000.x + sy0.2 * g000.y + sz0.2 * g000.z, sx0.3 * g100.x + sy0.2 * g100.y + sz0.2 * g100.z)
+    let b0 = lerp_f64(sxf, sx0.2 * g010.x + sy0.3 * g010.y + sz0.2 * g010.z, sx0.3 * g110.x + sy0.3 * g110.y + sz0.2 * g110.z)
+    let c0 = lerp_f64(syf, a0, b0)
+    let a1 = lerp_f64(sxf, sx0.2 * g001.x + sy0.2 * g001.y + sz0.3 * g001.z, sx0.3 * g101.x + sy0.2 * g101.y + sz0.3 * g101.z)
+    let b1 = lerp_f64(sxf, sx0.2 * g011.x + sy0.3 * g011.y + sz0.3 * g011.z, sx0.3 * g111.x + sy0.3 * g111.y + sz0.3 * g111.z)
+    let d0 = lerp_f64(syf, a1, b1)
+    lerp_f64(szf, c0, d0)
+}
+priv fn perlin_loop3_go(pl: PerlinD, cx: f64, cy: f64, cz: f64, sc: f64, ac: f64, wg: f64, i: i64) -> f64 {
+    if i >= pl.octaves {
+        if pl.typ == 2i64 { return ((ac * 1.25) - 1.0) * pl.amp + pl.bias }
+        if pl.typ == 3i64 { return (ac + 0.5) * pl.amp + pl.bias }
+        return ac * pl.amp + pl.bias
+    }
+    let raw = perlin_noise3(pl.clone(), cx, cy, cz)
+    let c = perlin_combo(pl.clone(), raw, pl.typ, wg)
+    perlin_loop3_go(pl, cx * pl.beta, cy * pl.beta, cz * pl.beta, sc * pl.alpha, ac + c.0 / sc, c.1, i + 1i64)
+}
+priv fn perlin_get3(pl: PerlinD, x: f64, y: f64, z: f64) -> f64 {
+    if pl.typ == 0i64 { return pl.bias }
+    perlin_loop3_go(pl, x * pl.freq, y * pl.freq, z * pl.freq, 1.0, 0.0, 1.0, 0i64)
+}
+priv fn perlin_get3_f32(pl: PerlinD, x: f32, y: f32, z: f32) -> f32 {
+    perlin_get3(pl.clone(), x.to_f64(), y.to_f64(), z.to_f64()).to_f32()
+}
+priv fn perlin_noise3_f32(pl: PerlinD, x: f32, y: f32, z: f32) -> f32 {
+    perlin_noise3(pl.clone(), x.to_f64(), y.to_f64(), z.to_f64()).to_f32()
+}
+test "M13b perlin 3d" {
+    let pl = perlin_new(1i64, 2i64, 1.0, 1.0, 0.25, 2.0, 2.0, 4242u64)
+    // lattice point: all residuals 0 => noise3 0 => perlin = bias anchor for each mode via combo
+    let pl0 = perlin_new(1i64, 3i64, 1.0, 1.0, 0.5, 2.0, 2.0, 7u64)
+    assert perlin_get3(pl0.clone(), 0.0, 0.0, 0.0) == 0.5
+    let plb = perlin_new(3i64, 1i64, 1.0, 1.0, 0.0, 2.0, 2.0, 7u64)
+    // billow at origin: noise 0 -> 2|0|-1 = -1 -> (-1+0.5)*1+0 = -0.5
+    assert perlin_get3(plb.clone(), 0.0, 0.0, 0.0) == -0.5
+    let a = perlin_get3(pl.clone(), 0.37, -1.25, 2.5)
+    let b = perlin_get3(pl.clone(), 0.37, -1.25, 2.5)
+    assert a == b
+    let c = perlin_get3_f32(pl.clone(), 0.37f32, -1.25f32, 2.5f32)
+    assert c == a.to_f32()
+    let d = perlin_noise3_f32(pl.clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert d == 0.0f32
+    let e = perlin_get3(pl.clone(), 1.0, 2.0, 3.0)
+    assert e == perlin_get3(pl.clone(), 1.0, 2.0, 3.0)
+}
