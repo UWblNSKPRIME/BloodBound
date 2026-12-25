@@ -2180,6 +2180,224 @@ test "M12 mat3 and camera" {
     assert snapped.cx == 100.0 && snapped.cy == 100.0
 }
 
+
+// M13: RandomSource (MWC, StarRandom.cpp) + Perlin noise f64 (StarPerlin.hpp).
+// Tables: p/g1/g2/g3 size 1026, tail copies at [512..1026). get() on uninitialized
+// returns bias here (original throws PerlinException; documented divergence).
+priv struct RandSrc { data: Vec<u64>, carry: u64, index: u64 }
+@overflow(wrap)
+priv fn rs_gen32(r: RandSrc) -> (u64, RandSrc) {
+    let idx = (r.index + 1u64) & 255u64
+    let t = 809430660u64 * r.data[idx] + r.carry
+    let d = r.data.clone()
+    d[idx] = t & 4294967295u64
+    (t & 4294967295u64, RandSrc { data: d, carry: t >> 32u64, index: idx })
+}
+@overflow(wrap)
+priv fn rs_new(seed: u64) -> RandSrc {
+    let d = Vec.new<u64>()
+    let i = 0u64
+    while i < 256u64 { d.push(0u64); i = i + 1u64 }
+    d[0] = seed & 4294967295u64
+    d[1] = (seed >> 32u64) & 4294967295u64
+    let j = 2u64
+    while j < 256u64 { d[j] = (69069u64 * d[j - 2u64] + 362437u64) & 4294967295u64; j = j + 1u64 }
+    let r0 = RandSrc { data: d, carry: seed % 809430660u64, index: 255u64 }
+    let s = 0u64
+    let cur = r0
+    while s < 32u64 { let g = rs_gen32(cur); cur = g.1; s = s + 1u64 }
+    cur
+}
+priv fn rs_randu64(r: RandSrc) -> (u64, RandSrc) {
+    let a = rs_gen32(r)
+    let b = rs_gen32(a.1)
+    ((a.0 << 32u64) | b.0, b.1)
+}
+priv fn rs_randuint(r: RandSrc, max: u64) -> (u64, RandSrc) {
+    let denom = 18446744073709551615u64 / (max + 1u64)
+    let a = rs_randu64(r)
+    (a.0 / denom, a.1)
+}
+priv fn rs_randint_range(r: RandSrc, lo: i64, hi: i64) -> (i64, RandSrc) {
+    let a = rs_randuint(r, (hi - lo).to_u64())
+    (a.0.to_i64() + lo, a.1)
+}
+priv struct PerlinD { typ: i64, seed: u64, octaves: i64, freq: f64, amp: f64, bias: f64, alpha: f64, beta: f64, offset: f64, gain: f64, p: Vec<i64>, g1: Vec<f64>, g2: Vec<V2>, g3: Vec<V3> }
+priv fn perlin_normalize2(x: f64, y: f64) -> V2 {
+    let s = (x * x + y * y).sqrt()
+    if s == 0.0 { V2 { x: 1.0, y: 0.0 } } else { V2 { x: x / s, y: y / s } }
+}
+priv fn perlin_normalize3(x: f64, y: f64, z: f64) -> V3 {
+    let s = (x * x + y * y + z * z).sqrt()
+    if s == 0.0 { V3 { x: 1.0, y: 0.0, z: 0.0 } } else { V3 { x: x / s, y: y / s, z: z / s } }
+}
+priv fn perlin_new(typ: i64, octaves: i64, freq: f64, amp: f64, bias: f64, alpha: f64, beta: f64, seed: u64) -> PerlinD {
+    let p = Vec.new<i64>()
+    let g1 = Vec.new<f64>()
+    let g2 = Vec.new<V2>()
+    let g3 = Vec.new<V3>()
+    let i = 0i64
+    while i < 1026i64 { p.push(0i64); g1.push(0.0); g2.push(V2 { x: 0.0, y: 0.0 }); g3.push(V3 { x: 0.0, y: 0.0, z: 0.0 }); i = i + 1i64 }
+    let r0 = rs_new(seed)
+    let r = r0
+    let k = 0i64
+    while k < 512i64 {
+        p[k.to_u64()] = k
+        let a = rs_randint_range(r, -512i64, 512i64); r = a.1; g1[k.to_u64()] = a.0.to_f64() / 512.0
+        let b1 = rs_randint_range(r, -512i64, 512i64); r = b1.1
+        let b2 = rs_randint_range(r, -512i64, 512i64); r = b2.1
+        g2[k.to_u64()] = perlin_normalize2(b1.0.to_f64() / 512.0, b2.0.to_f64() / 512.0)
+        let c1 = rs_randint_range(r, -512i64, 512i64); r = c1.1
+        let c2 = rs_randint_range(r, -512i64, 512i64); r = c2.1
+        let c3 = rs_randint_range(r, -512i64, 512i64); r = c3.1
+        g3[k.to_u64()] = perlin_normalize3(c1.0.to_f64() / 512.0, c2.0.to_f64() / 512.0, c3.0.to_f64() / 512.0)
+        k = k + 1i64
+    }
+    let s = 511i64
+    while s >= 1i64 {
+        let u = rs_randuint(r, 511u64); r = u.1
+        let j = u.0.to_i64()
+        let tmp = p[s.to_u64()]
+        p[s.to_u64()] = p[j.to_u64()]
+        p[j.to_u64()] = tmp
+        s = s - 1i64
+    }
+    let m = 0i64
+    while m < 514i64 {
+        p[(512i64 + m).to_u64()] = p[m.to_u64()]
+        g1[(512i64 + m).to_u64()] = g1[m.to_u64()]
+        g2[(512i64 + m).to_u64()] = g2[m.to_u64()]
+        g3[(512i64 + m).to_u64()] = g3[m.to_u64()]
+        m = m + 1i64
+    }
+    PerlinD { typ: typ, seed: seed, octaves: octaves, freq: freq, amp: amp, bias: bias, alpha: alpha, beta: beta, offset: 1.0, gain: 2.0, p: p, g1: g1, g2: g2, g3: g3 }
+}
+priv fn perlin_setup(v: f64) -> (i64, i64, f64, f64) {
+    let iv = std.f64.floor(v).to_i64()
+    let fv = v - iv.to_f64()
+    (iv & 511i64, (iv + 1i64) & 511i64, fv, fv - 1.0)
+}
+priv fn perlin_scurve(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+priv fn perlin_noise1(pl: PerlinD, arg: f64) -> f64 {
+    let s = perlin_setup(arg)
+    let sx = perlin_scurve(s.2)
+    let u = s.2 * pl.g1[pl.p[s.0.to_u64()].to_u64()]
+    let v = s.3 * pl.g1[pl.p[s.1.to_u64()].to_u64()]
+    lerp_f64(sx, u, v)
+}
+priv fn perlin_noise2(pl: PerlinD, x: f64, y: f64) -> f64 {
+    let sx0 = perlin_setup(x)
+    let sy0 = perlin_setup(y)
+    let i = pl.p[sx0.0.to_u64()]
+    let j = pl.p[sx0.1.to_u64()]
+    let b00 = pl.p[(i + sy0.0).to_u64()]
+    let b10 = pl.p[(j + sy0.0).to_u64()]
+    let b01 = pl.p[(i + sy0.1).to_u64()]
+    let b11 = pl.p[(j + sy0.1).to_u64()]
+    let sxf = perlin_scurve(sx0.2)
+    let syf = perlin_scurve(sy0.2)
+    let g00 = pl.g2[b00.to_u64()]
+    let g10 = pl.g2[b10.to_u64()]
+    let g01 = pl.g2[b01.to_u64()]
+    let g11 = pl.g2[b11.to_u64()]
+    let a = lerp_f64(sxf, sx0.2 * g00.x + sy0.2 * g00.y, sx0.3 * g10.x + sy0.2 * g10.y)
+    let b = lerp_f64(sxf, sx0.2 * g01.x + sy0.3 * g01.y, sx0.3 * g11.x + sy0.3 * g11.y)
+    lerp_f64(syf, a, b)
+}
+priv fn perlin_combo(pl: PerlinD, val: f64, mode: i64, weight: f64) -> (f64, f64) {
+    if mode == 2 {
+        let v = pl.offset - val.abs()
+        let vv = v * v * weight
+        (vv, clamp_f64(vv * pl.gain, 0.0, 1.0))
+    } else if mode == 3 {
+        (2.0 * val.abs() - 1.0, weight)
+    } else {
+        (val, weight)
+    }
+}
+priv fn perlin_get1(pl: PerlinD, x: f64) -> f64 {
+    if pl.typ == 0i64 { return pl.bias }
+    perlin_loop1_go(pl, x * pl.freq, 1.0, 0.0, 1.0, 0i64)
+}
+priv fn perlin_loop1_go(pl: PerlinD, pc: f64, sc: f64, ac: f64, wg: f64, i: i64) -> f64 {
+    if i >= pl.octaves {
+        if pl.typ == 2i64 { return ((ac * 1.25) - 1.0) * pl.amp + pl.bias }
+        if pl.typ == 3i64 { return (ac + 0.5) * pl.amp + pl.bias }
+        return ac * pl.amp + pl.bias
+    }
+    let raw = perlin_noise1(pl.clone(), pc)
+    let c = perlin_combo(pl.clone(), raw, pl.typ, wg)
+    perlin_loop1_go(pl, pc * pl.beta, sc * pl.alpha, ac + c.0 / sc, c.1, i + 1i64)
+}
+priv fn perlin_get2(pl: PerlinD, x: f64, y: f64) -> f64 {
+    if pl.typ == 0i64 { return pl.bias }
+    perlin_loop2_go(pl, x * pl.freq, y * pl.freq, 1.0, 0.0, 1.0, 0i64)
+}
+priv fn perlin_loop2_go(pl: PerlinD, cx: f64, cy: f64, sc: f64, ac: f64, wg: f64, i: i64) -> f64 {
+    if i >= pl.octaves {
+        if pl.typ == 2i64 { return ((ac * 1.25) - 1.0) * pl.amp + pl.bias }
+        if pl.typ == 3i64 { return (ac + 0.5) * pl.amp + pl.bias }
+        return ac * pl.amp + pl.bias
+    }
+    let raw = perlin_noise2(pl.clone(), cx, cy)
+    let c = perlin_combo(pl.clone(), raw, pl.typ, wg)
+    perlin_loop2_go(pl, cx * pl.beta, cy * pl.beta, sc * pl.alpha, ac + c.0 / sc, c.1, i + 1i64)
+}
+priv fn perlin_type_from_name(s: str) -> i64 {
+    if s == "Billow" { return 3i64 }
+    if s == "RidgedMulti" { return 2i64 }
+    if s == "Uninitialized" { return 0i64 }
+    1i64
+}
+priv fn perlin_type_name(typ: i64) -> str {
+    if typ == 3i64 { return "Billow" }
+    if typ == 2i64 { return "RidgedMulti" }
+    if typ == 0i64 { return "Uninitialized" }
+    "Perlin"
+}
+priv fn perlin_from_json(cfg: std.json.Value, seed: u64) -> PerlinD {
+    let oct = star_json_opt_key_int(cfg, "octaves")
+    let fr = star_json_opt_key_double(cfg, "frequency")
+    let am = star_json_opt_key_double(cfg, "amplitude")
+    let bi = star_json_opt_key_double(cfg, "bias")
+    let al = star_json_opt_key_double(cfg, "alpha")
+    let be = star_json_opt_key_double(cfg, "beta")
+    let ty = star_json_opt_key_string(cfg, "type")
+    let pl = perlin_new(perlin_type_from_name(ty ?? "Perlin"), oct ?? 1i64, fr ?? 1.0, am ?? 1.0, bi ?? 0.0, al ?? 2.0, be ?? 2.0, seed)
+    pl
+}
+test "M13 random source and perlin" {
+    let a = rs_new(42u64)
+    let b = rs_new(42u64)
+    let ga = rs_gen32(a)
+    let gb = rs_gen32(b)
+    assert ga.0 == gb.0
+    let c = rs_new(43u64)
+    let gc = rs_gen32(c)
+    assert gc.0 != ga.0
+    let u = rs_randuint(rs_new(7u64), 511u64)
+    assert u.0 <= 511u64
+    assert perlin_type_from_name("Billow") == 3i64 && perlin_type_name(2i64) == "RidgedMulti"
+    let pl = perlin_new(1i64, 1i64, 1.0, 1.0, 0.25, 2.0, 2.0, 123u64)
+    assert pl.p.len() == 1026u64 && pl.g1.len() == 1026u64
+    assert pl.p[512u64] == pl.p[0u64]
+    let at0 = perlin_get1(perlin_new(1i64, 3i64, 1.0, 1.0, 0.25, 2.0, 2.0, 123u64), 0.0)
+    assert at0 == 0.25
+    let v1 = perlin_get2(perlin_new(1i64, 2i64, 1.0, 1.0, 0.0, 2.0, 2.0, 99u64), 1.7, -2.3)
+    let v2 = perlin_get2(perlin_new(1i64, 2i64, 1.0, 1.0, 0.0, 2.0, 2.0, 99u64), 1.7, -2.3)
+    assert v1 == v2
+    let v3 = perlin_get2(perlin_new(1i64, 2i64, 1.0, 1.0, 0.0, 2.0, 2.0, 100u64), 1.7, -2.3)
+    assert v3 != v1
+    let bw = perlin_get2(perlin_new(3i64, 1i64, 1.0, 1.0, 0.0, 2.0, 2.0, 5u64), 0.0, 0.0)
+    assert bw == -0.5
+    let su = perlin_setup(-0.5)
+    assert su.0 == 511i64 && su.2 == 0.5 && su.3 == -0.5
+    let cfg_opt = star_json_parse_value("{\"type\":\"Billow\",\"octaves\":2,\"bias\":0.5}")
+    let cfg = cfg_opt ?? std.json.Value.Null
+    let pj = perlin_from_json(cfg, 77u64)
+    assert pj.typ == 3i64 && pj.octaves == 2i64 && pj.bias == 0.5 && pj.alpha == 2.0
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
 }
