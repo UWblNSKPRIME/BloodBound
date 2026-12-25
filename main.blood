@@ -11484,3 +11484,324 @@ test "M16b stat collection" {
     let sa = sc_set_all_groups(col0.clone(), ga.0.groups.clone())
     assert sc_stat(sa.clone(), "healthMax".clone()) == 180.0 && sc_group_ids(sa.clone()).len() == 1u64
 }
+
+// ----- M22e: NetElementDynamicGroup subset over NetElD (StarNetElementDynamicGroup.hpp) -----
+// Element store convention = netel_write_delta payload (VlqI of rounded quotient). Interpolation deferred.
+priv fn ds_w_u32le(data: Vec<u8>, v: u32) -> Vec<u8> {
+    let o = ds_w_u8(data.clone(), (v & 255u32).to_u8())
+    let o2 = ds_w_u8(o, ((v >> 8u32) & 255u32).to_u8())
+    let o3 = ds_w_u8(o2, ((v >> 16u32) & 255u32).to_u8())
+    ds_w_u8(o3, ((v >> 24u32) & 255u32).to_u8())
+}
+priv fn dsr_u32le(mr: DsR) -> (DsR, Option<u32>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .None { return (mr.clone(), .None) }
+    let s2 = dsr_u8(s1.0.clone())
+    if s2.1 is .None { return (mr.clone(), .None) }
+    let s3 = dsr_u8(s2.0.clone())
+    if s3.1 is .None { return (mr.clone(), .None) }
+    let s4 = dsr_u8(s3.0.clone())
+    if s4.1 is .None { return (mr.clone(), .None) }
+    let v = (s1.1 ?? 0u8).to_u32() | ((s2.1 ?? 0u8).to_u32() << 8u32)
+    let v2 = v | ((s3.1 ?? 0u8).to_u32() << 16u32)
+    (s4.0.clone(), .Some(v2 | ((s4.1 ?? 0u8).to_u32() << 24u32)))
+}
+priv struct DynChange { kind: i64, id: u64, payload: Vec<u8>, version: u64 }
+priv struct DynGroup { ids: Vec<u64>, els: Vec<NetElD>, changes: Vec<DynChange>, last_version: u64, version: u64, next_id: u64 }
+priv fn neg_new() -> DynGroup { DynGroup { ids: Vec.new<u64>(), els: Vec.new<NetElD>(), changes: Vec.new<DynChange>(), last_version: 0u64, version: 0u64, next_id: 1u64 } }
+priv fn neg_drop_first_change(cs: Vec<DynChange>) -> Vec<DynChange> {
+    let o = Vec.new<DynChange>()
+    let i = 1u64
+    while i < cs.len() { o.push(cs[i].clone()); i = i + 1u64 }
+    o
+}
+priv fn neg_log(g: DynGroup, kind: i64, id: u64, payload: Vec<u8>) -> DynGroup {
+    let floor_v = if g.version > 100u64 { g.version - 100u64 } else { 0u64 }
+    let chs = g.changes.clone()
+    chs.push(DynChange { kind: kind, id: id, payload: payload.clone(), version: g.version })
+    let pruned = chs.clone()
+    while pruned.len() > 0u64 && pruned[0].version < floor_v { pruned = neg_drop_first_change(pruned.clone()) }
+    DynGroup { ids: g.ids.clone(), els: g.els.clone(), changes: pruned.clone(), last_version: floor_v, version: g.version, next_id: g.next_id }
+}
+priv fn neg_find(g: DynGroup, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < g.ids.len() { if g.ids[i] == id { return .Some(i) }; i = i + 1u64 }
+    .None
+}
+priv fn neg_get(g: DynGroup, id: u64) -> Option<NetElD> {
+    let f = neg_find(g.clone(), id)
+    if f is .Some(i) { return .Some(g.els[i].clone()) }
+    .None
+}
+priv fn neg_remove_at(g: DynGroup, idx: u64) -> DynGroup {
+    let ids = Vec.new<u64>()
+    let els = Vec.new<NetElD>()
+    let i = 0u64
+    while i < g.ids.len() {
+        if i != idx { ids.push(g.ids[i]); els.push(g.els[i].clone()) }
+        i = i + 1u64
+    }
+    DynGroup { ids: ids, els: els, changes: g.changes.clone(), last_version: g.last_version, version: g.version, next_id: g.next_id }
+}
+priv fn neg_add(g: DynGroup, e: NetElD) -> (DynGroup, u64) {
+    let id = g.next_id
+    let ids = g.ids.clone()
+    ids.push(id)
+    let els = g.els.clone()
+    els.push(e.clone())
+    let base = DynGroup { ids: ids, els: els, changes: g.changes.clone(), last_version: g.last_version, version: g.version, next_id: id + 1u64 }
+    let logged = neg_log(base.clone(), 2i64, id, Vec.new<u8>())
+    (logged, id)
+}
+priv fn neg_remove(g: DynGroup, id: u64) -> DynGroup {
+    let f = neg_find(g.clone(), id)
+    let stripped = if f is .Some(i) { neg_remove_at(g.clone(), i) } else { g.clone() }
+    neg_log(stripped.clone(), 1i64, id, Vec.new<u8>())
+}
+priv fn neg_clear(g: DynGroup) -> DynGroup {
+    let out = g.clone()
+    let i = 0u64
+    while i < g.ids.len() { out = neg_remove(out.clone(), g.ids[i]); i = i + 1u64 }
+    out
+}
+priv fn neg_elem_set(g: DynGroup, id: u64, v: f64) -> (DynGroup, bool) {
+    let f = neg_find(g.clone(), id)
+    if f is .None { return (g.clone(), false) }
+    let idx = f ?? 0u64
+    let r = netel_set(g.els[idx].clone(), v)
+    let els = g.els.clone()
+    els[idx] = r.0.clone()
+    (DynGroup { ids: g.ids.clone(), els: els, changes: g.changes.clone(), last_version: g.last_version, version: g.version, next_id: g.next_id }, r.1)
+}
+priv fn neg_init_version(g: DynGroup, version: u64) -> DynGroup {
+    let stub = DynGroup { ids: Vec.new<u64>(), els: Vec.new<NetElD>(), changes: Vec.new<DynChange>(), last_version: 0u64, version: version, next_id: g.next_id }
+    let logged = neg_log(stub.clone(), 0i64, 0u64, Vec.new<u8>())
+    let out = DynGroup { ids: g.ids.clone(), els: g.els.clone(), changes: logged.changes.clone(), last_version: logged.last_version, version: version, next_id: g.next_id }
+    let i = 0u64
+    while i < g.ids.len() { out = neg_log(out.clone(), 2i64, g.ids[i], Vec.new<u8>()); i = i + 1u64 }
+    out
+}
+priv fn neg_elem_store(e: NetElD) -> Vec<u8> {
+    let q = if e.base == 0.0 { e.value } else { std.f64.round(e.value / e.base) }
+    ds_w_vlq_i(Vec.new<u8>(), q.to_i64())
+}
+priv fn neg_elem_from_payload(payload: Vec<u8>, base: f64) -> Option<NetElD> {
+    let s = dsr_vlq_i(dsr_new(payload.clone()))
+    if s.1 is .None { return .None }
+    let q = (s.1 ?? 0i64).to_f64()
+    let value = if base == 0.0 { q } else { q * base }
+    .Some(NetElD { version: 0i64, value: value, base: base })
+}
+priv fn neg_store_bytes(g: DynGroup) -> Vec<u8> {
+    let out = ds_w_vlq_u(Vec.new<u8>(), g.ids.len())
+    let i = 0u64
+    while i < g.ids.len() {
+        out = ds_w_vlq_u(out.clone(), g.ids[i])
+        out = ds_w_bytes_vlq(out.clone(), neg_elem_store(g.els[i].clone()))
+        i = i + 1u64
+    }
+    out
+}
+priv fn neg_place(g: DynGroup, id: u64, e: NetElD) -> DynGroup {
+    let f = neg_find(g.clone(), id)
+    let ids = g.ids.clone()
+    let els = g.els.clone()
+    if f is .Some(i) { els[i] = e.clone() } else { ids.push(id); els.push(e.clone()) }
+    let next_id = if id + 1u64 > g.next_id { id + 1u64 } else { g.next_id }
+    DynGroup { ids: ids, els: els, changes: g.changes.clone(), last_version: g.last_version, version: g.version, next_id: next_id }
+}
+priv fn neg_load_bytes(bytes: Vec<u8>) -> Option<DynGroup> {
+    let s0 = dsr_vlq_u(dsr_new(bytes.clone()))
+    if s0.1 is .None { return .None }
+    let count = s0.1 ?? 0u64
+    let out = neg_log(neg_new(), 0i64, 0u64, Vec.new<u8>())
+    let mr = s0.0.clone()
+    let i = 0u64
+    while i < count {
+        let s1 = dsr_vlq_u(mr.clone())
+        if s1.1 is .None { return .None }
+        let id = s1.1 ?? 0u64
+        let s2 = dsr_bytes_vlq(s1.0.clone())
+        if s2.1 is .None { return .None }
+        let payload = s2.1 ?? Vec.new<u8>()
+        let el = neg_elem_from_payload(payload.clone(), 0.0)
+        if el is .None { return .None }
+        out = neg_place(out.clone(), id, el ?? NetElD { version: 0i64, value: 0.0, base: 0.0 })
+        out = neg_log(out.clone(), 2i64, id, payload.clone())
+        mr = s2.0.clone()
+        i = i + 1u64
+    }
+    .Some(out)
+}
+priv fn neg_write_delta(g: DynGroup, from_version: u64) -> Option<Vec<u8>> {
+    if from_version < g.last_version {
+        let full = ds_w_bool(Vec.new<u8>(), true)
+        return .Some(ds_append(full.clone(), neg_store_bytes(g.clone())))
+    }
+    let out = Vec.new<u8>()
+    let written: bool = false
+    let ci = 0u64
+    while ci < g.changes.len() {
+        let ch = g.changes[ci].clone()
+        if ch.version >= from_version {
+            if ch.kind == 2i64 {
+                let el = neg_get(g.clone(), ch.id)
+                if el is .Some(e) {
+                    if written == false { out = ds_w_bool(out.clone(), false); written = true }
+                    out = ds_w_vlq_u(out.clone(), 1u64)
+                    out = ds_w_u8(out.clone(), 2u8)
+                    out = ds_w_u32le(out.clone(), ch.id.to_u32())
+                    out = ds_w_bytes_vlq(out.clone(), neg_elem_store(e.clone()))
+                }
+            } else {
+                if written == false { out = ds_w_bool(out.clone(), false); written = true }
+                out = ds_w_vlq_u(out.clone(), 1u64)
+                out = ds_w_u8(out.clone(), ch.kind.to_u8())
+                if ch.kind == 1i64 { out = ds_w_u32le(out.clone(), ch.id.to_u32()) }
+            }
+        }
+        ci = ci + 1u64
+    }
+    let ei = 0u64
+    while ei < g.ids.len() {
+        let d = netel_write_delta(g.els[ei].clone(), from_version.to_i64())
+        if d is .Some(payload) {
+            if written == false { out = ds_w_bool(out.clone(), false); written = true }
+            out = ds_w_vlq_u(out.clone(), g.ids[ei] + 1u64)
+            out = ds_append(out.clone(), payload.clone())
+        }
+        ei = ei + 1u64
+    }
+    if written == false { return .None }
+    out = ds_w_vlq_u(out.clone(), 0u64)
+    .Some(out)
+}
+priv fn neg_read_delta(g: DynGroup, bytes: Vec<u8>) -> Option<DynGroup> {
+    let s0 = dsr_u8(dsr_new(bytes.clone()))
+    if s0.1 is .None { return .None }
+    let is_full = (s0.1 ?? 0u8) != 0u8
+    let mr = s0.0.clone()
+    if is_full { return neg_load_bytes(dsr_remaining_bytes(mr.clone())) }
+    let out = g.clone()
+    let done: bool = false
+    while done == false {
+        let s1 = dsr_vlq_u(mr.clone())
+        if s1.1 is .None { return .None }
+        let code = s1.1 ?? 0u64
+        mr = s1.0.clone()
+        if code == 0u64 { done = true }
+        if code == 1u64 {
+            let s2 = dsr_u8(mr.clone())
+            if s2.1 is .None { return .None }
+            let tag = (s2.1 ?? 0u8).to_i64()
+            mr = s2.0.clone()
+            if tag == 0i64 {
+                out = neg_log(out.clone(), 0i64, 0u64, Vec.new<u8>())
+                out = DynGroup { ids: Vec.new<u64>(), els: Vec.new<NetElD>(), changes: out.changes.clone(), last_version: out.last_version, version: out.version, next_id: out.next_id }
+            }
+            if tag == 2i64 {
+                let s3 = dsr_u32le(mr.clone())
+                if s3.1 is .None { return .None }
+                let id = (s3.1 ?? 0u32).to_u64()
+                let s4 = dsr_bytes_vlq(s3.0.clone())
+                if s4.1 is .None { return .None }
+                let payload = s4.1 ?? Vec.new<u8>()
+                let el = neg_elem_from_payload(payload.clone(), 0.0)
+                if el is .None { return .None }
+                out = neg_log(out.clone(), 2i64, id, payload.clone())
+                out = neg_place(out.clone(), id, el ?? NetElD { version: 0i64, value: 0.0, base: 0.0 })
+                mr = s4.0.clone()
+            }
+            if tag == 1i64 {
+                let s3 = dsr_u32le(mr.clone())
+                if s3.1 is .None { return .None }
+                let id = (s3.1 ?? 0u32).to_u64()
+                out = neg_log(out.clone(), 1i64, id, Vec.new<u8>())
+                let f = neg_find(out.clone(), id)
+                if f is .Some(i) { out = neg_remove_at(out.clone(), i) }
+                mr = s3.0.clone()
+            }
+            if tag != 0i64 && tag != 1i64 && tag != 2i64 { return .None }
+        }
+        if code > 1u64 {
+            let id = code - 1u64
+            let s2 = dsr_vlq_i(mr.clone())
+            if s2.1 is .None { return .None }
+            let q = (s2.1 ?? 0i64).to_f64()
+            mr = s2.0.clone()
+            let f = neg_find(out.clone(), id)
+            if f is .Some(i) {
+                let idx = i
+                let old = out.els[idx].clone()
+                let value = if old.base == 0.0 { q } else { q * old.base }
+                let els = out.els.clone()
+                els[idx] = NetElD { version: old.version + 1i64, value: value, base: old.base }
+                out = DynGroup { ids: out.ids.clone(), els: els, changes: out.changes.clone(), last_version: out.last_version, version: out.version, next_id: out.next_id }
+            }
+        }
+    }
+    .Some(out)
+}
+priv fn dsr_remaining_bytes(mr: DsR) -> Vec<u8> {
+    let o = Vec.new<u8>()
+    let i = mr.pos
+    while i < mr.data.len() { o.push(mr.data[i]); i = i + 1u64 }
+    o
+}
+
+test "M22e dynamic group" {
+    let empty = neg_new()
+    let es = neg_store_bytes(empty.clone())
+    assert es.len() == 1u64 && es[0] == 0u8
+    assert neg_write_delta(empty.clone(), 0u64) is .None
+    let a1 = neg_add(empty.clone(), netel_new(1000.0, 0.0))
+    let g1 = a1.0.clone()
+    let a2 = neg_add(g1.clone(), netel_new(2000.0, 0.0))
+    let g2 = a2.0.clone()
+    assert a1.1 == 1u64 && a2.1 == 2u64
+    assert g2.ids.len() == 2u64 && g2.ids[0] == 1u64 && g2.ids[1] == 2u64
+    let loaded = neg_load_bytes(neg_store_bytes(g2.clone())) ?? neg_new()
+    assert loaded.ids.len() == 2u64
+    assert (neg_get(loaded.clone(), 1u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 1000.0
+    assert (neg_get(loaded.clone(), 2u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 2000.0
+    let delta = neg_write_delta(g2.clone(), 0u64) ?? Vec.new<u8>()
+    assert delta[0] == 0u8
+    let slave = neg_read_delta(neg_new(), delta.clone()) ?? neg_new()
+    assert slave.ids.len() == 2u64
+    assert (neg_get(slave.clone(), 1u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 1000.0
+    assert (neg_get(slave.clone(), 2u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 2000.0
+    let fwd = neg_write_delta(slave.clone(), 0u64) ?? Vec.new<u8>()
+    let slave2 = neg_read_delta(neg_new(), fwd.clone()) ?? neg_new()
+    assert slave2.ids.len() == 2u64
+    assert (neg_get(slave2.clone(), 2u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 2000.0
+    let setr = neg_elem_set(loaded.clone(), 1u64, 1500.0)
+    assert setr.1 == true
+    let m2 = setr.0.clone()
+    let d2 = neg_write_delta(m2.clone(), 1u64) ?? Vec.new<u8>()
+    let slave3 = neg_read_delta(loaded.clone(), d2.clone()) ?? neg_new()
+    assert (neg_get(slave3.clone(), 1u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 1500.0
+    assert (neg_get(slave3.clone(), 2u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 2000.0
+    let a3 = neg_add(neg_new(), netel_new(700.0, 0.0))
+    let g3 = neg_remove(a3.0.clone(), a3.1)
+    assert g3.ids.len() == 0u64
+    let d3 = neg_write_delta(g3.clone(), 0u64) ?? Vec.new<u8>()
+    let slave4 = neg_read_delta(neg_new(), d3.clone()) ?? neg_new()
+    assert slave4.ids.len() == 0u64
+    assert neg_get(slave4.clone(), 1u64) is .None
+    let gv = neg_init_version(g2.clone(), 200u64)
+    assert gv.last_version == 100u64
+    let d4 = neg_write_delta(gv.clone(), 50u64) ?? Vec.new<u8>()
+    assert d4[0] == 1u8
+    let slave5 = neg_read_delta(neg_new(), d4.clone()) ?? neg_new()
+    assert slave5.ids.len() == 2u64
+    assert (neg_get(slave5.clone(), 1u64) ?? NetElD { version: 0i64, value: 0.0, base: 0.0 }).value == 1000.0
+    let d5 = neg_write_delta(gv.clone(), 100u64) ?? Vec.new<u8>()
+    assert d5[0] == 0u8
+    let junk = neg_add(neg_new(), netel_new(5.0, 0.0))
+    let slave6 = neg_read_delta(junk.0.clone(), d5.clone()) ?? neg_new()
+    assert slave6.ids.len() == 2u64
+    assert neg_get(slave6.clone(), 99u64) is .None
+    assert neg_read_delta(neg_new(), Vec.new<u8>()) is .None
+    let cleared = neg_clear(g2.clone())
+    assert cleared.ids.len() == 0u64 && cleared.changes.len() == 4u64
+}
