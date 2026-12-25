@@ -101,3 +101,11 @@
 - E7 `d1f66cc` M07d: полный DEFLATE-inflate (fixed/dynamic Huffman) + PNG unfilter всех 5 фильтров — `wiki/m07d-png-deflate.md`.
 
 Остатки (отложено): zstd-сжатие пакетов, сокеты, decorator-корутина M15b, DEFLATE-сжатие при записи PNG (stored), проверка adler32, 16-бит PNG, LightIntensityCalc на скалярном массиве.
+
+
+## Этапы E8–E9 (коммиты)
+
+- E8 `d451d28` M07e: PNG запись с DEFLATE-сжатием (fixed Huffman + LZ77), проверка adler32 при чтении, полные трансформации типов (strip-16 старший байт, gray/palette/tRNS) — `wiki/m07e-png-deflate-write.md`.
+- E9 `49218d8` M09f+M15c: LightIntensityCalc на скалярном массиве (порог луча 0.0001, pointAdditive=false захардкожен); протокол декоратора behavior-tree init/resume таблицами dec_init/dec_succ/dec_fail — `wiki/m09f-scalar-intensity.md`, `wiki/m15c-decorator-protocol.md`.
+
+Остатки (отложено): zstd-сжатие сетевых пакетов, сокеты; CRC чанков PNG при чтенииport не сверяется (оригинал — через libpng); parallel в BT досрочный выход при пороге не портирован (статусы совпадают).
