@@ -5427,6 +5427,334 @@ test "M13c perlinf" {
     let nn = gnorm.x * gnorm.x + gnorm.y * gnorm.y
     assert nn > 0.999f32 && nn < 1.001f32
 }
+priv fn cells_s_to_c(cells: Vec<CellS>) -> Vec<CellC> {
+    let out = Vec.new<CellC>()
+    for cell in cells { out.push(CellC { light: LV3 { x: cell.light, y: cell.light, z: cell.light }, obstacle: cell.obstacle }) }
+    out
+}
+
+// ----- M09d: scalar (monochrome) cellular light array (StarCellularLightArray.hpp:140-162, .cpp scalar specialization) -----
+// beam threshold is 0.0001f here, vs 0.0f in colored (cpp:46 vs cpp:119) - the ONLY behavioral difference in point path.
+@derive(Copy)
+priv struct CellS { pub light: f32, pub obstacle: bool }
+priv struct SpreadLightS { pub pos: LV2, pub value: f32 }
+priv struct PointLightS { pub pos: LV2, pub value: f32, pub beam: f32, pub beam_angle: f32, pub beam_ambience: f32, pub as_spread: bool }
+priv struct LightArrayS {
+    pub width: u64, pub height: u64,
+    pub cells: Vec<CellS>,
+    pub spread_lights: Vec<SpreadLightS>,
+    pub point_lights: Vec<PointLightS>,
+    pub spread_passes: u64,
+    pub spread_max_air: f32, pub spread_max_obstacle: f32,
+    pub point_max_air: f32, pub point_max_obstacle: f32, pub point_obstacle_boost: f32,
+    pub point_additive: bool, pub point_max_value: f32, pub spread_max_value: f32,
+}
+priv fn LightArrayS.new() -> LightArrayS {
+    LightArrayS { width: 0, height: 0, cells: Vec.new<CellS>(), spread_lights: Vec.new<SpreadLightS>(), point_lights: Vec.new<PointLightS>(), spread_passes: 0, spread_max_air: 0.0, spread_max_obstacle: 0.0, point_max_air: 0.0, point_max_obstacle: 0.0, point_obstacle_boost: 0.0, point_additive: false, point_max_value: 0.0, spread_max_value: 0.0 }
+}
+priv fn LightArrayS.set_parameters(mut a: LightArrayS, spread_passes: u64, spread_max_air: f32, spread_max_obstacle: f32, point_max_air: f32, point_max_obstacle: f32, point_obstacle_boost: f32, point_additive: bool, point_max_value: f32, spread_max_value: f32) {
+    a.spread_passes = spread_passes
+    a.spread_max_air = spread_max_air
+    a.spread_max_obstacle = spread_max_obstacle
+    a.point_max_air = point_max_air
+    a.point_max_obstacle = point_max_obstacle
+    a.point_obstacle_boost = point_obstacle_boost
+    a.point_additive = point_additive
+    a.point_max_value = point_max_value
+    a.spread_max_value = spread_max_value
+}
+priv fn LightArrayS.begin(mut a: LightArrayS, new_width: u64, new_height: u64) {
+    a.spread_lights.clear()
+    a.point_lights.clear()
+    let need = new_width * new_height
+    if a.cells.len() != need || a.width != new_width || a.height != new_height {
+        a.width = new_width
+        a.height = new_height
+        a.cells.clear()
+        for _i in 0..need { a.cells.push(CellS { light: 0.0, obstacle: false }) }
+    } else {
+        for c in mut a.cells { c.light = 0.0; c.obstacle = false }
+    }
+}
+@inline
+priv fn LightArrayS.idx(a: LightArrayS, x: u64, y: u64) -> u64 { x * a.height + y }
+@inline
+priv fn LightArrayS.get_light(a: LightArrayS, x: u64, y: u64) -> f32 { a.cells[a.idx(x, y)].light }
+@inline
+priv fn LightArrayS.set_light(mut a: LightArrayS, x: u64, y: u64, v: f32) { a.cells[a.idx(x, y)].light = v }
+@inline
+priv fn LightArrayS.get_obstacle(a: LightArrayS, x: u64, y: u64) -> bool { a.cells[a.idx(x, y)].obstacle }
+priv fn LightArrayS.set_spread_points(mut a: LightArrayS) {
+    for light in a.spread_lights {
+        let min_x: i64 = std.f32.floor(light.pos.x - 0.5).to_i64()
+        let min_y: i64 = std.f32.floor(light.pos.y - 0.5).to_i64()
+        let max_x: i64 = min_x + 1
+        let max_y: i64 = min_y + 1
+        let xdist = light.pos.x - min_x.to_f32() - 0.5
+        let ydist = light.pos.y - min_y.to_f32() - 0.5
+        let px: i64 = std.f32.floor(light.pos.x).to_i64()
+        let py: i64 = std.f32.floor(light.pos.y).to_i64()
+        let one_block_att = 1.0 / a.spread_max_air
+        if px >= 0 && px < a.width.to_i64() && py >= 0 && py < a.height.to_i64() && a.get_obstacle(px.to_u64(), py.to_u64()) {
+            one_block_att = 1.0 / a.spread_max_obstacle
+        }
+        let w_u = a.width.to_i64()
+        let h_i = a.height.to_i64()
+        if min_x >= 0 && min_x < w_u && min_y >= 0 && min_y < h_i {
+            let ux = min_x.to_u64()
+            let uy = min_y.to_u64()
+            a.set_light(ux, uy, sc_max(a.get_light(ux, uy), sc_subtract(light.value, one_block_att * (2.0 - (1.0 - xdist) - (1.0 - ydist)))))
+        }
+        if min_x >= 0 && min_x < w_u && max_y >= 0 && max_y < h_i {
+            let ux = min_x.to_u64()
+            let uy = max_y.to_u64()
+            a.set_light(ux, uy, sc_max(a.get_light(ux, uy), sc_subtract(light.value, one_block_att * (2.0 - (1.0 - xdist) - ydist))))
+        }
+        if max_x >= 0 && max_x < w_u && min_y >= 0 && min_y < h_i {
+            let ux = max_x.to_u64()
+            let uy = min_y.to_u64()
+            a.set_light(ux, uy, sc_max(a.get_light(ux, uy), sc_subtract(light.value, one_block_att * (2.0 - xdist - (1.0 - ydist)))))
+        }
+        if max_x >= 0 && max_x < w_u && max_y >= 0 && max_y < h_i {
+            let ux = max_x.to_u64()
+            let uy = max_y.to_u64()
+            a.set_light(ux, uy, sc_max(a.get_light(ux, uy), sc_subtract(light.value, one_block_att * (2.0 - xdist - ydist))))
+        }
+    }
+}
+@overflow(wrap)
+priv fn LightArrayS.calculate_spread_full(mut a: LightArrayS, xmin0: u64, ymin0: u64, xmax0: u64, ymax0: u64) {
+    let dropoff_air = 1.0 / a.spread_max_air
+    let dropoff_obstacle = 1.0 / a.spread_max_obstacle
+    let sqrt2: f32 = 1.4142135
+    let dropoff_air_diag = dropoff_air * sqrt2
+    let dropoff_obstacle_diag = dropoff_obstacle * sqrt2
+    let band = ceil_to_u64(a.spread_max_air * a.spread_max_value)
+    let xmin = xmin0
+    let ymin = ymin0
+    let subx = lfmin(xmin.to_f32(), band.to_f32()).to_u64()
+    let suby = lfmin(ymin.to_f32(), band.to_f32()).to_u64()
+    xmin = xmin - subx
+    ymin = ymin - suby
+    let xmax = xmax0 + band
+    if xmax > a.width { xmax = a.width }
+    let ymax = ymax0 + band
+    if ymax > a.height { ymax = a.height }
+    let n = a.width * a.height
+    let cf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let cb: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let cf_count: u64 = 0
+    let cb_count: u64 = 0
+    let ix = xmin + 1
+    while ix < xmax - 1 {
+        let ii = ix * a.height + ymin + 1
+        let iend = ix * a.height + ymax - 1
+        while ii < iend {
+            cf[ii] = 1
+            cb[ii] = 1
+            cf_count = cf_count + 1
+            cb_count = cb_count + 1
+            ii = ii + 1
+        }
+        ix = ix + 1
+    }
+    for _p in 0..a.spread_passes {
+        let changed = false
+        if cf_count > 0 {
+            let x = xmin + 1
+            let row = x * a.height + ymin + 1
+            while x < xmax - 1 {
+                let y = ymin + 1
+                let ci = row
+                while y < ymax - 1 {
+                    if cf[ci] == 1 {
+                        cf[ci] = 0
+                        cf_count = cf_count - 1
+                        let cell_light = a.cells[ci].light
+                        let cell_obs = a.cells[ci].obstacle
+                        let straight = dropoff_air
+                        let diag = dropoff_air_diag
+                        if cell_obs { straight = dropoff_obstacle; diag = dropoff_obstacle_diag }
+                        let cs = cell_light - straight
+                        let cd = cell_light - diag
+                        let t = ci + a.height
+                        let dv = a.cells[t].light
+                        if cs > dv { a.cells[t].light = cs; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                        let t = ci + 1
+                        let dv = a.cells[t].light
+                        if cs > dv { a.cells[t].light = cs; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                        let t = ci + a.height + 1
+                        let dv = a.cells[t].light
+                        if cd > dv { a.cells[t].light = cd; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                        let t = ci + a.height - 1
+                        let dv = a.cells[t].light
+                        if cd > dv { a.cells[t].light = cd; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                    }
+                    ci = ci + 1
+                    y = y + 1
+                }
+                row = row + a.height
+                x = x + 1
+            }
+        }
+        if cb_count > 0 {
+            let x2lo: i64 = xmin.to_i64()
+            let x2 = (xmax - 2).to_i64()
+            let row2: i64 = x2 * a.height.to_i64() + (ymax - 2).to_i64()
+            while x2 > x2lo {
+                let y2lo: i64 = ymin.to_i64()
+                let y2 = (ymax - 2).to_i64()
+                let ci2: i64 = row2
+                while y2 > y2lo {
+                    let ci = ci2.to_u64()
+                    if cb[ci] == 1 {
+                        cb[ci] = 0
+                        cb_count = cb_count - 1
+                        let cell_light = a.cells[ci].light
+                        let cell_obs = a.cells[ci].obstacle
+                        let straight = dropoff_air
+                        let diag = dropoff_air_diag
+                        if cell_obs { straight = dropoff_obstacle; diag = dropoff_obstacle_diag }
+                        let cs = cell_light - straight
+                        let cd = cell_light - diag
+                        let t = ci - a.height
+                        let dv = a.cells[t].light
+                        if cs > dv { a.cells[t].light = cs; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                        let t = ci - 1
+                        let dv = a.cells[t].light
+                        if cs > dv { a.cells[t].light = cs; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                        let t = ci - a.height + 1
+                        let dv = a.cells[t].light
+                        if cd > dv { a.cells[t].light = cd; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                        let t = ci - a.height - 1
+                        let dv = a.cells[t].light
+                        if cd > dv { a.cells[t].light = cd; changed = true; if cf[t] == 0 { cf[t] = 1; cf_count = cf_count + 1 }; if cb[t] == 0 { cb[t] = 1; cb_count = cb_count + 1 } }
+                    }
+                    ci2 = ci2 - 1
+                    y2 = y2 - 1
+                }
+                row2 = row2 - a.height.to_i64()
+                x2 = x2 - 1
+            }
+        }
+        if !changed { break }
+    }
+}
+@inline
+priv fn LightArrayS.obstacle_at(a: LightArrayS, x: i64, y: i64) -> bool {
+    a.cells[a.idx(x.to_u64(), y.to_u64())].obstacle
+}
+priv fn LightArrayS.line_attenuation(a: LightArrayS, start: LV2, end: LV2, per_obstacle: f32, max_att: f32) -> f32 {
+    let c = LightArrayC { width: a.width, height: a.height, cells: cells_s_to_c(a.cells.clone()), spread_lights: Vec.new<SpreadLightC>(), point_lights: Vec.new<PointLightC>(), spread_passes: 0, spread_max_air: 0.0, spread_max_obstacle: 0.0, point_max_air: 0.0, point_max_obstacle: 0.0, point_obstacle_boost: 0.0, point_additive: false, point_max_value: 0.0, spread_max_value: 0.0 }
+    LightArrayC.line_attenuation(c, start, end, per_obstacle, max_att)
+}
+priv fn LightArrayS.point_lighting(mut a: LightArrayS, xmin: u64, ymin: u64, xmax: u64, ymax: u64) {
+    let point_obs_att = 1.0 / a.point_max_obstacle
+    let point_air_att = 1.0 / a.point_max_air
+    for light in a.point_lights {
+        if light.pos.x < 0.0 || light.pos.x > a.width.to_f32() - 1.0 || light.pos.y < 0.0 || light.pos.y > a.height.to_f32() - 1.0 { continue }
+        let max_intensity = sc_max_intensity(light.value)
+        let beam_dir = LV2 { x: 1.0, y: 0.0 }.rotate(light.beam_angle)
+        let per_obs = point_obs_att
+        let per_air = point_air_att
+        if light.as_spread { per_obs = 1.0 / a.spread_max_obstacle; per_air = 1.0 / a.spread_max_air }
+        let air_range = a.point_max_air
+        if light.as_spread { air_range = a.spread_max_air }
+        let max_range = max_intensity * air_range
+        let lxmin_f = lfmax(xmin.to_f32(), light.pos.x - max_range)
+        let lymin_f = lfmax(ymin.to_f32(), light.pos.y - max_range)
+        let lxmax_f = lfmin(xmax.to_f32(), light.pos.x + max_range)
+        let lymax_f = lfmin(ymax.to_f32(), light.pos.y + max_range)
+        let lxmin = std.f32.floor(lxmin_f).to_u64()
+        let lymin = std.f32.floor(lymin_f).to_u64()
+        let lxmax = std.f32.ceil(lxmax_f).to_u64()
+        let lymax = std.f32.ceil(lymax_f).to_u64()
+        let x = lxmin
+        while x < lxmax {
+            let y = lymin
+            while y < lymax {
+                let ci = x * a.height + y
+                let lvalue = a.cells[ci].light
+                let block_pos = LV2 { x: x.to_f32() + 0.5, y: y.to_f32() + 0.5 }
+                let rel = LV2 { x: block_pos.x - light.pos.x, y: block_pos.y - light.pos.y }
+                let distance = rel.magnitude()
+                if distance == 0.0 { a.cells[ci].light = light.value + lvalue } else {
+                    let attenuation = distance * per_air
+                    if attenuation < max_intensity {
+                        let dir = LV2 { x: rel.x / distance, y: rel.y / distance }
+                        if light.beam > 0.0001 {
+                            let dot = dir.x * beam_dir.x + dir.y * beam_dir.y
+                            let hi = lfmax(1.0, max_intensity)
+                            attenuation = attenuation + (1.0 - light.beam_ambience) * lfclamp(light.beam * (1.0 - dot), 0.0, hi)
+                        }
+                        if attenuation < max_intensity {
+                            let remaining = max_intensity - attenuation
+                            if remaining > 0.0 {
+                                let m = lfmax(dir.x.abs(), dir.y.abs())
+                                let circ = per_obs / m
+                                let block_att = a.line_attenuation(block_pos, light.pos, circ, remaining)
+                                attenuation = attenuation + block_att
+                                if !light.as_spread { attenuation = attenuation + lfmin(block_att, circ) * a.point_obstacle_boost }
+                                if attenuation < max_intensity {
+                                    if a.point_additive {
+                                        let nl = sc_subtract(light.value, attenuation)
+                                        if sc_max_intensity(nl) > 0.0001 {
+                                            let addv = nl
+                                            if light.as_spread { addv = sc_multiply(nl, 0.15) }
+                                            a.cells[ci].light = lvalue + addv
+                                        }
+                                    } else {
+                                        let nv = sc_subtract(light.value, attenuation)
+                                        a.cells[ci].light = sc_max(nv, lvalue)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                y = y + 1
+            }
+            x = x + 1
+        }
+    }
+}
+priv fn LightArrayS.calculate(mut a: LightArrayS, xmin: u64, ymin: u64, xmax: u64, ymax: u64) {
+    a.set_spread_points()
+    a.calculate_spread_full(xmin, ymin, xmax, ymax)
+    a.point_lighting(xmin, ymin, xmax, ymax)
+}
+priv fn scalar_close(a: f32, b: f32) -> bool { let d = a - b; d < 0.00001 && d > -0.00001 }
+
+test "M09d scalar lighting" {
+    assert sc_spread(-0.1f32, -0.5f32, 0.25f32) == -0.35f32
+    assert sc_subtract(-0.1f32, 0.05f32) == 0.0f32
+    let a = LightArrayS.new()
+    a.set_parameters(4u64, 4.0f32, 2.0f32, 4.0f32, 2.0f32, 0.0f32, false, 1.0f32, 1.0f32)
+    a.begin(9u64, 9u64)
+    a.spread_lights.push(SpreadLightS { pos: LV2 { x: 4.5, y: 4.5 }, value: 1.0 })
+    a.calculate(0u64, 0u64, 9u64, 9u64)
+    assert scalar_close(a.get_light(4u64, 4u64), 1.0f32)
+    assert scalar_close(a.get_light(5u64, 4u64), 0.75f32)
+    assert scalar_close(a.get_light(5u64, 5u64), 0.646447f32)
+    assert scalar_close(a.get_light(2u64, 2u64), 0.292893f32)
+    assert scalar_close(a.get_light(2u64, 4u64), 0.5f32)
+    assert scalar_close(a.get_light(2u64, 3u64), 0.396447f32)
+    let b = LightArrayS.new()
+    b.set_parameters(4u64, 4.0f32, 2.0f32, 4.0f32, 2.0f32, 0.0f32, false, 1.0f32, 1.0f32)
+    b.begin(9u64, 9u64)
+    b.point_lights.push(PointLightS { pos: LV2 { x: 4.5, y: 4.5 }, value: 1.0, beam: 0.0, beam_angle: 0.0, beam_ambience: 0.0, as_spread: false })
+    b.calculate(0u64, 0u64, 9u64, 9u64)
+    assert scalar_close(b.get_light(4u64, 4u64), 1.0f32)
+    assert scalar_close(b.get_light(2u64, 3u64), 0.440983f32)
+    assert scalar_close(b.get_light(2u64, 2u64), 0.292893f32)
+    assert scalar_close(b.get_light(2u64, 4u64), 0.5f32)
+    let c = LightArrayS.new()
+    c.set_parameters(4u64, 4.0f32, 2.0f32, 4.0f32, 2.0f32, 0.0f32, false, 1.0f32, 1.0f32)
+    c.begin(9u64, 9u64)
+    c.point_lights.push(PointLightS { pos: LV2 { x: 4.5, y: 4.5 }, value: 1.0, beam: 0.00005, beam_angle: 3.1415927, beam_ambience: 0.0, as_spread: false })
+    c.calculate(0u64, 0u64, 9u64, 9u64)
+    assert scalar_close(c.get_light(5u64, 4u64), 0.75f32)
+}
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
 }
