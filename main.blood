@@ -36565,3 +36565,284 @@ test "E141 flathash model" {
     assert fh_table_ne(q1.0.clone(), e1.clone())
     assert fh_is_end(fh_end_bucket().clone()) && fh_is_empty(fh_empty_bucket().clone())
 }
+
+// ----- E142/M04z: BlockAllocator model -----
+// Source: StarBlockAllocator.hpp:1-266 (read in
+// full). Template <T, BlockSize> constant-size
+// allocator (hpp:17-110): allocate(n==1) uses
+// the block pool, n!=1 falls back to
+// std::allocator (:127-155); deallocate mirrors
+// (:157-180). Data { blocks sorted by pointer,
+// unfilledBlock, multiAllocator } (:98-102);
+// family map type_index -> shared Data
+// (:104-110,:257-263): same-type copies share
+// resources, different-type copies share the
+// family but get their own Data (:39-46,
+// :112-125); operator== compares families
+// (:193-203). Block { chunks[BlockSize],
+// firstUnallocated, allocationCount }
+// (:84-96). Block::allocate (:205-223): when
+// the freelist is empty take chunk at
+// allocationCount, else pop the freelist head
+// (assert prev==Null) and fix the new head
+// prev; ++count. Block::deallocate
+// (:225-239): push chunk onto freelist head
+// (prev=Null, next=old head, old head
+// prev=idx); --count. full=count==BlockSize,
+// empty=count==0 (:241-249). allocate(1):
+// scan blocks for a non-full to become
+// unfilledBlock, else make a new Block and
+// insert it sorted by pointer; allocate
+// from unfilledBlock, clear it when full
+// (:127-155). deallocate(1): binary-search
+// the owning block (:162-167), free there;
+// if no unfilledBlock, this block becomes it;
+// else if this block is now empty and is not
+// the unfilledBlock, erase it from blocks
+// (:169-176). ChunkIndex width picks the
+// smallest unsigned type that fits BlockSize,
+// NullChunkIndex = max (:69-75).
+// Model: values are i64 payloads in a slot
+// store; a block is (block_id, payloads[],
+// prev/next freelist links, first_unalloc,
+// count); a pointer is (block_id, chunk).
+// Blocks are kept sorted by block_id because
+// the original sorts by heap address -- the
+// allocation order is identical, only the
+// identity numbering differs. Family sharing:
+// one shared pool per family id; Data per
+// type tag inside the family.
+priv struct BaBlock { id: i64, payloads: Vec<i64>, prevs: Vec<i64>, nexts: Vec<i64>, first_unalloc: i64, count: u64, block_size: u64 }
+priv struct BaData { blocks: Vec<i64>, unfilled: i64, multi_next: i64 }
+priv struct BaPool { blocks_by_id: Vec<BaBlock>, next_block_id: i64 }
+priv struct BaFamily { datas: Vec<BaData>, type_tags: Vec<i64>, pool: BaPool, next_id: i64 }
+priv struct BaPtr { block_id: i64, chunk: i64 }
+priv struct BaAlloc { fam: BaFamily, type_tag: i64 }
+priv fn ba_block_new(id: i64, block_size: u64) -> BaBlock { let ps = Vec.new<i64>()
+    let pv = Vec.new<i64>()
+    let nx = Vec.new<i64>()
+    let i = 0u64
+    while i < block_size.clone() { ps.push(0i64)
+        pv.push(-1i64)
+        nx.push(-1i64)
+        i = i + 1u64
+    }
+    BaBlock { id: id.clone(), payloads: ps, prevs: pv, nexts: nx, first_unalloc: -1i64, count: 0u64, block_size: block_size.clone() } }
+priv fn ba_block_full(b: BaBlock) -> bool { b.count.clone() == b.block_size.clone() }
+priv fn ba_block_empty(b: BaBlock) -> bool { b.count.clone() == 0u64 }
+priv fn ba_block_alloc(b0: BaBlock) -> (BaBlock, i64) { let b = b0.clone()
+    if b.first_unalloc.clone() < 0i64 { let idx = b.count.clone().to_i64()
+        let b2 = BaBlock { id: b.id.clone(), payloads: b.payloads.clone(), prevs: b.prevs.clone(), nexts: b.nexts.clone(), first_unalloc: b.first_unalloc.clone(), count: b.count.clone() + 1u64, block_size: b.block_size.clone() }
+        return (b2, idx.clone()) }
+    let head = b.first_unalloc.clone()
+    let nxt = b.nexts[head.clone().to_u64()].clone()
+    let pv = b.prevs.clone()
+    let nx = b.nexts.clone()
+    if nxt.clone() >= 0i64 { pv[nxt.clone().to_u64()] = -1i64 }
+    let b2 = BaBlock { id: b.id.clone(), payloads: b.payloads.clone(), prevs: pv, nexts: nx, first_unalloc: nxt.clone(), count: b.count.clone() + 1u64, block_size: b.block_size.clone() }
+    (b2, head.clone()) }
+priv fn ba_block_free(b0: BaBlock, chunk: i64) -> BaBlock { let pv = b0.prevs.clone()
+    let nx = b0.nexts.clone()
+    let old_head = b0.first_unalloc.clone()
+    pv[chunk.clone().to_u64()] = -1i64
+    nx[chunk.clone().to_u64()] = old_head.clone()
+    if old_head.clone() >= 0i64 { pv[old_head.clone().to_u64()] = chunk.clone() }
+    let cnt = if b0.count.clone() == 0u64 { 0u64 } else { b0.count.clone() - 1u64 }
+    BaBlock { id: b0.id.clone(), payloads: b0.payloads.clone(), prevs: pv, nexts: nx, first_unalloc: chunk.clone(), count: cnt, block_size: b0.block_size.clone() } }
+priv fn ba_pool_block_index(pool: BaPool, block_id: i64) -> i64 { let i = 0u64
+    while i < pool.blocks_by_id.len() { if pool.blocks_by_id[i].clone().id.clone() == block_id.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64 }
+priv fn ba_pool_get(pool: BaPool, block_id: i64) -> BaBlock { let i = ba_pool_block_index(pool.clone(), block_id.clone())
+    if i.clone() < 0i64 { return ba_block_new(block_id.clone(), 0u64) }
+    pool.blocks_by_id[i.clone().to_u64()].clone() }
+priv fn ba_pool_put(pool0: BaPool, b: BaBlock) -> BaPool { let bs = pool0.blocks_by_id.clone()
+    let i = ba_pool_block_index(pool0.clone(), b.id.clone())
+    if i.clone() < 0i64 { bs.push(b.clone())
+        return BaPool { blocks_by_id: bs, next_block_id: pool0.next_block_id.clone() } }
+    bs[i.clone().to_u64()] = b.clone()
+    BaPool { blocks_by_id: bs, next_block_id: pool0.next_block_id.clone() } }
+priv fn ba_pool_new_block(pool0: BaPool, block_size: u64) -> (BaPool, i64) { let bid = pool0.next_block_id.clone()
+    let pool1 = BaPool { blocks_by_id: pool0.blocks_by_id.clone(), next_block_id: bid.clone() + 1i64 }
+    let b = ba_block_new(bid.clone(), block_size.clone())
+    (ba_pool_put(pool1.clone(), b.clone()), bid.clone()) }
+priv fn ba_pool_remove(pool0: BaPool, block_id: i64) -> BaPool { let bs = Vec.new<BaBlock>()
+    let i = 0u64
+    while i < pool0.blocks_by_id.len() { if pool0.blocks_by_id[i].clone().id.clone() != block_id.clone() { bs.push(pool0.blocks_by_id[i].clone()) }
+        i = i + 1u64
+    }
+    BaPool { blocks_by_id: bs, next_block_id: pool0.next_block_id.clone() } }
+priv fn ba_data_index(fam: BaFamily, type_tag: i64) -> i64 { let i = 0u64
+    while i < fam.type_tags.len() { if fam.type_tags[i].clone() == type_tag.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64 }
+priv fn ba_family_new() -> BaFamily { BaFamily { datas: Vec.new<BaData>(), type_tags: Vec.new<i64>(), pool: BaPool { blocks_by_id: Vec.new<BaBlock>(), next_block_id: 0i64 }, next_id: 0i64 } }
+priv fn ba_family_data(fam0: BaFamily, type_tag: i64) -> (BaFamily, i64) { let i = ba_data_index(fam0.clone(), type_tag.clone())
+    if i.clone() >= 0i64 { return (fam0.clone(), i.clone()) }
+    let ds = fam0.datas.clone()
+    let ts = fam0.type_tags.clone()
+    ds.push(BaData { blocks: Vec.new<i64>(), unfilled: -1i64, multi_next: 0i64 })
+    ts.push(type_tag.clone())
+    let idx = (ds.len() - 1u64).to_i64()
+    (BaFamily { datas: ds, type_tags: ts, pool: fam0.pool.clone(), next_id: fam0.next_id.clone() }, idx.clone()) }
+priv fn ba_new_alloc(type_tag: i64) -> BaAlloc { let fam = ba_family_new()
+    let gd = ba_family_data(fam.clone(), type_tag.clone())
+    BaAlloc { fam: gd.0.clone(), type_tag: type_tag.clone() } }
+priv fn ba_copy_alloc(a: BaAlloc, new_type_tag: i64) -> (BaFamily, i64) { ba_family_data(a.fam.clone(), new_type_tag.clone()) }
+priv fn ba_eq_family(a: BaAlloc, b: BaAlloc) -> bool { a.fam.next_id.clone() == b.fam.next_id.clone() && a.fam.datas.len() == b.fam.datas.len() }
+priv fn ba_find_block_pos(blocks: Vec<i64>, block_id: i64) -> i64 { let i = 0u64
+    while i < blocks.len() { if blocks[i].clone() == block_id.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64 }
+priv fn ba_data_of(a: BaAlloc) -> BaData { let i = ba_data_index(a.fam.clone(), a.type_tag.clone())
+    if i.clone() < 0i64 { return BaData { blocks: Vec.new<i64>(), unfilled: -1i64, multi_next: 0i64 } }
+    a.fam.datas[i.clone().to_u64()].clone() }
+priv fn ba_with_data(a0: BaAlloc, d: BaData) -> BaAlloc { let ds = a0.fam.datas.clone()
+    let i = ba_data_index(a0.fam.clone(), a0.type_tag.clone())
+    if i.clone() >= 0i64 { ds[i.clone().to_u64()] = d.clone() }
+    BaAlloc { fam: BaFamily { datas: ds, type_tags: a0.fam.type_tags.clone(), pool: a0.fam.pool.clone(), next_id: a0.fam.next_id.clone() }, type_tag: a0.type_tag.clone() } }
+priv fn ba_with_pool(a0: BaAlloc, pool: BaPool) -> BaAlloc { BaAlloc { fam: BaFamily { datas: a0.fam.datas.clone(), type_tags: a0.fam.type_tags.clone(), pool: pool.clone(), next_id: a0.fam.next_id.clone() }, type_tag: a0.type_tag.clone() } }
+priv fn ba_alloc(a0: BaAlloc, n: u64, block_size: u64) -> (BaAlloc, BaPtr) { let d = ba_data_of(a0.clone())
+    if n.clone() != 1u64 { let d2 = BaData { blocks: d.blocks.clone(), unfilled: d.unfilled.clone(), multi_next: d.multi_next.clone() + 1i64 }
+        return (ba_with_data(a0.clone(), d2.clone()), BaPtr { block_id: -2i64, chunk: d.multi_next.clone() }) }
+    ba_alloc_one(a0.clone(), block_size.clone()) }
+priv fn ba_alloc_one(a0: BaAlloc, block_size: u64) -> (BaAlloc, BaPtr) { let d = ba_data_of(a0.clone())
+    if d.unfilled.clone() < 0i64 { let found = ba_find_unfilled(a0.clone(), d.clone())
+        let a1 = found.0.clone()
+        let d1 = ba_data_of(a1.clone())
+        if d1.unfilled.clone() >= 0i64 { return ba_alloc_from(a1.clone(), d1.unfilled.clone()) }
+        let nb = ba_pool_new_block(a1.fam.pool.clone(), block_size.clone())
+        let a2 = ba_insert_block_sorted(ba_with_pool(a1.clone(), nb.0.clone()), nb.1.clone())
+        let d2 = ba_data_of(a2.clone())
+        let d3 = BaData { blocks: d2.blocks.clone(), unfilled: nb.1.clone(), multi_next: d2.multi_next.clone() }
+        let a3 = ba_with_data(a2.clone(), d3.clone())
+        return ba_alloc_from(a3.clone(), nb.1.clone()) }
+    ba_alloc_from(a0.clone(), d.unfilled.clone()) }
+priv fn ba_find_unfilled(a0: BaAlloc, d: BaData) -> (BaAlloc, BaData) { let i = 0u64
+    while i < d.blocks.len() { let bid = d.blocks[i].clone()
+        let b = ba_pool_get(a0.fam.pool.clone(), bid.clone())
+        if ba_block_full(b.clone()) == false { let d2 = BaData { blocks: d.blocks.clone(), unfilled: bid.clone(), multi_next: d.multi_next.clone() }
+            return (ba_with_data(a0.clone(), d2.clone()), d2.clone()) }
+        i = i + 1u64
+    }
+    (a0.clone(), d.clone()) }
+priv fn ba_insert_block_sorted(a0: BaAlloc, block_id: i64) -> BaAlloc { let d = ba_data_of(a0.clone())
+    let bs = d.blocks.clone()
+    let pos = ba_sorted_insert_pos(bs.clone(), block_id.clone())
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < bs.len() { if i.clone().to_i64() == pos.clone() { out.push(block_id.clone()) }
+        out.push(bs[i].clone())
+        i = i + 1u64
+    }
+    if pos.clone() >= bs.len().to_i64() { out.push(block_id.clone()) }
+    ba_with_data(a0.clone(), BaData { blocks: out, unfilled: d.unfilled.clone(), multi_next: d.multi_next.clone() }) }
+priv fn ba_sorted_insert_pos(blocks: Vec<i64>, block_id: i64) -> i64 { let i = 0u64
+    while i < blocks.len() { if blocks[i].clone() > block_id.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    blocks.len().to_i64() }
+priv fn ba_alloc_from(a0: BaAlloc, block_id: i64) -> (BaAlloc, BaPtr) { let pool = a0.fam.pool.clone()
+    let b = ba_pool_get(pool.clone(), block_id.clone())
+    let r = ba_block_alloc(b.clone())
+    let pool2 = ba_pool_put(pool.clone(), r.0.clone())
+    let a1 = ba_with_pool(a0.clone(), pool2.clone())
+    let d = ba_data_of(a1.clone())
+    if ba_block_full(r.0.clone()) { let d2 = BaData { blocks: d.blocks.clone(), unfilled: -1i64, multi_next: d.multi_next.clone() }
+        return (ba_with_data(a1.clone(), d2.clone()), BaPtr { block_id: block_id.clone(), chunk: r.1.clone() }) }
+    (a1.clone(), BaPtr { block_id: block_id.clone(), chunk: r.1.clone() }) }
+priv fn ba_free(a0: BaAlloc, p: BaPtr, n: u64) -> BaAlloc { if n.clone() != 1u64 { return a0.clone() }
+    if p.block_id.clone() < 0i64 { return a0.clone() }
+    let d = ba_data_of(a0.clone())
+    let pos = ba_find_block_pos(d.blocks.clone(), p.block_id.clone())
+    if pos.clone() < 0i64 { return a0.clone() }
+    let pool = a0.fam.pool.clone()
+    let b = ba_pool_get(pool.clone(), p.block_id.clone())
+    let b2 = ba_block_free(b.clone(), p.chunk.clone())
+    let pool2 = ba_pool_put(pool.clone(), b2.clone())
+    let a1 = ba_with_pool(a0.clone(), pool2.clone())
+    let d1 = ba_data_of(a1.clone())
+    if d1.unfilled.clone() < 0i64 { let d2 = BaData { blocks: d1.blocks.clone(), unfilled: p.block_id.clone(), multi_next: d1.multi_next.clone() }
+        return ba_with_data(a1.clone(), d2.clone()) }
+    if ba_block_empty(b2.clone()) && d1.unfilled.clone() != p.block_id.clone() { let blocks2 = ba_without_block(d1.blocks.clone(), p.block_id.clone())
+        let pool3 = ba_pool_remove(a1.fam.pool.clone(), p.block_id.clone())
+        let a2 = ba_with_pool(a1.clone(), pool3.clone())
+        return ba_with_data(a2.clone(), BaData { blocks: blocks2, unfilled: d1.unfilled.clone(), multi_next: d1.multi_next.clone() }) }
+    a1.clone() }
+priv fn ba_without_block(blocks: Vec<i64>, block_id: i64) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = 0u64
+    while i < blocks.len() { if blocks[i].clone() != block_id.clone() { out.push(blocks[i].clone()) }
+        i = i + 1u64
+    }
+    out }
+priv fn ba_write(a0: BaAlloc, p: BaPtr, v: i64) -> BaAlloc { if p.block_id.clone() < 0i64 { return a0.clone() }
+    let b = ba_pool_get(a0.fam.pool.clone(), p.block_id.clone())
+    let ps = b.payloads.clone()
+    ps[p.chunk.clone().to_u64()] = v.clone()
+    let b2 = BaBlock { id: b.id.clone(), payloads: ps, prevs: b.prevs.clone(), nexts: b.nexts.clone(), first_unalloc: b.first_unalloc.clone(), count: b.count.clone(), block_size: b.block_size.clone() }
+    ba_with_pool(a0.clone(), ba_pool_put(a0.fam.pool.clone(), b2.clone())) }
+priv fn ba_read(a: BaAlloc, p: BaPtr) -> i64 { if p.block_id.clone() < 0i64 { return 0i64 }
+    let b = ba_pool_get(a.fam.pool.clone(), p.block_id.clone())
+    b.payloads[p.chunk.clone().to_u64()].clone() }
+priv fn ba_block_count(a: BaAlloc) -> u64 { ba_data_of(a.clone()).blocks.len().clone() }
+priv fn ba_live_count(a: BaAlloc) -> u64 { let d = ba_data_of(a.clone())
+    let blocks = d.blocks.clone()
+    ba_sum_counts(a.clone(), blocks.clone(), 0u64) }
+priv fn ba_sum_counts(a: BaAlloc, blocks: Vec<i64>, i: u64) -> u64 { if i >= blocks.len() { return 0u64 }
+    let b = ba_pool_get(a.fam.pool.clone(), blocks[i].clone())
+    ba_sum_counts(a.clone(), blocks.clone(), i.clone() + 1u64) + b.count.clone() }
+test "E142 blockallocator model" {
+    let a0 = ba_new_alloc(0i64)
+    let r1 = ba_alloc(a0.clone(), 1u64, 4u64)
+    let a1 = r1.0.clone()
+    assert r1.1.block_id == 0i64 && r1.1.chunk == 0i64
+    assert ba_block_count(a1.clone()) == 1u64 && ba_live_count(a1.clone()) == 1u64
+    let r2 = ba_alloc(a1.clone(), 1u64, 4u64)
+    let a2 = r2.0.clone()
+    assert r2.1.chunk == 1i64
+    let a2w = ba_write(a2.clone(), r2.1.clone(), 77i64)
+    assert ba_read(a2w.clone(), r2.1.clone()) == 77i64
+    let r3 = ba_alloc(a2w.clone(), 1u64, 4u64)
+    let a3 = r3.0.clone()
+    assert r3.1.chunk == 2i64
+    let r4 = ba_alloc(a3.clone(), 1u64, 4u64)
+    let a4 = r4.0.clone()
+    assert r4.1.chunk == 3i64 && ba_live_count(a4.clone()) == 1u64 + 3u64
+    let r5 = ba_alloc(a4.clone(), 1u64, 4u64)
+    let a5 = r5.0.clone()
+    assert r5.1.block_id == 1i64 && r5.1.chunk == 0i64
+    assert ba_block_count(a5.clone()) == 2u64
+    let a6 = ba_free(a5.clone(), r2.1.clone(), 1u64)
+    assert ba_read(a6.clone(), r2.1.clone()) == 77i64
+    let r7 = ba_alloc(a6.clone(), 1u64, 4u64)
+    let a7 = r7.0.clone()
+    assert r7.1.block_id == 1i64 && r7.1.chunk == 1i64
+    let a8 = ba_free(a7.clone(), r1.1.clone(), 1u64)
+    assert ba_block_count(a8.clone()) == 2u64
+    let a9 = ba_free(a8.clone(), r3.1.clone(), 1u64)
+    let a10 = ba_free(a9.clone(), r4.1.clone(), 1u64)
+    assert ba_block_count(a10.clone()) == 1u64
+    let a11 = ba_free(a10.clone(), r7.1.clone(), 1u64)
+    assert ba_live_count(a11.clone()) == 1u64
+    let rm = ba_alloc(a11.clone(), 5u64, 4u64)
+    assert rm.1.block_id == -2i64 && ba_block_count(rm.0.clone()) == 1u64
+    let fr = ba_free(rm.0.clone(), rm.1.clone(), 5u64)
+    assert ba_block_count(fr.clone()) >= 1u64
+    let bcopy = ba_copy_alloc(a0.clone(), 0i64)
+    assert bcopy.1 == 0i64
+    let bcopy2 = ba_copy_alloc(a0.clone(), 9i64)
+    assert bcopy2.1 == 1i64
+    assert ba_eq_family(a0.clone(), a0.clone())
+    let b0 = ba_block_new(5i64, 2u64)
+    assert ba_block_empty(b0.clone()) && ba_block_full(b0.clone()) == false
+    let ba1 = ba_block_alloc(b0.clone())
+    assert ba1.1 == 0i64
+    let ba2 = ba_block_alloc(ba1.0.clone())
+    assert ba2.1 == 1i64 && ba_block_full(ba2.0.clone())
+    let bf = ba_block_free(ba2.0.clone(), 0i64)
+    let ba3 = ba_block_alloc(bf.clone())
+    assert ba3.1 == 0i64
+}

@@ -292,3 +292,4 @@
 - E139/M04w SpatialHash2D model (str keys, i64 values, RectD rects, explicit sector map with dedup query): done, gate 202/202.
 - E140/M04x Variant/MVariant model (i64/str/f64 payloads, invalid=255, empty MVariant, operator<(T) quirk preserved): done, gate 203/203.
 - E141/M04y FlatHashTable/Map/Set model (Robin Hood probing, backward-shift erase, growth at 0.7 fill, xxHash64 keys): done, gate 204/204.
+- E142/M04z BlockAllocator model (block pool + freelist, family Data per type tag, empty-block eviction, multi fallback): done, gate 205/205.
