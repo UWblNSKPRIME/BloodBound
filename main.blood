@@ -32247,3 +32247,101 @@ test "E119 lua table ops model" {
     let kvmt = ltab_set_mt(kv1.clone(), 7i64)
     assert ltab_get_mt(kvmt.clone()) && kvmt.typehint == 7i64
 }
+
+// ----- E120/M19j: LuaValue print + reference/string eq -----
+// Source: StarLua.cpp:8-38 (operator<< for LuaValue),
+// StarLua.hpp:1618-1650 (LuaReference eq over
+// (engine, handleIndex); LuaString ptr/length/toString/
+// view), :1652-1706 (LuaString ==/!= against LuaString/
+// c-string/std::string/String -- all byte-equal views),
+// :1142-1199 (FromFunctionReturn: single->T; variadic-
+// T takes first; single fills rest with Nil in tuple;
+// none fills all Nil), :119-120 (LuaFunctionReturn =/
+// Variant<LuaValue, LuaVariadic<LuaValue>>).
+// LuaVal tags: 0 nil 1 bool 2 int 3 float 4 str
+// 5 table 6 function; thread/userdata modelled as
+// tags 7/8 carrying a registry handle in .i.
+priv fn lua_value_is(v: LuaVal, tag: i64) -> bool { v.tag.clone() == tag.clone() }
+priv fn lua_value_print(v: LuaVal) -> str {
+    if v.tag.clone() == 1i64 { if v.b.clone() { return "true".clone() }; return "false".clone() }
+    if v.tag.clone() == 2i64 { return num_i64_str(v.i.clone()) }
+    if v.tag.clone() == 3i64 { return ostream_g6(v.f.clone()) }
+    if v.tag.clone() == 4i64 { return v.s.clone() }
+    if v.tag.clone() == 5i64 {
+        let out = "{".clone()
+        let kv = lua_kv_from_val(v.clone())
+        let i = 0u64
+        while i < kv.keys.len() {
+            if i > 0u64 { out.push(", ".clone()) }
+            out.push(lua_value_print(kv.keys[i].clone()).clone())
+            out.push(": ".clone())
+            out.push(lua_value_print(kv.vals[i].clone()).clone())
+            i = i + 1u64
+        }
+        out.push("}".clone())
+        return out
+    }
+    if v.tag.clone() == 6i64 { let t = "<function reg:".clone(); t.push(num_i64_str(v.i.clone())); t.push(">".clone()); return t }
+    if v.tag.clone() == 7i64 { let t = "<thread reg:".clone(); t.push(num_i64_str(v.i.clone())); t.push(">".clone()); return t }
+    if v.tag.clone() == 8i64 { let t = "<userdata reg:".clone(); t.push(num_i64_str(v.i.clone())); t.push(">".clone()); return t }
+    "nil".clone()
+}
+priv fn lref_eq(a_engine: i64, a_handle: i64, b_engine: i64, b_handle: i64) -> bool { a_engine.clone() == b_engine.clone() && a_handle.clone() == b_handle.clone() }
+priv fn lref_ne(a_engine: i64, a_handle: i64, b_engine: i64, b_handle: i64) -> bool { lref_eq(a_engine.clone(), a_handle.clone(), b_engine.clone(), b_handle.clone()) == false }
+priv fn lstr_eq_s(a: LuaVal, b: str) -> bool { a.tag.clone() == 4i64 && a.s.clone() == b.clone() }
+priv fn lstr_ne_s(a: LuaVal, b: str) -> bool { lstr_eq_s(a.clone(), b.clone()) == false }
+priv fn lstr_len(a: LuaVal) -> u64 { if a.tag.clone() == 4i64 { a.s.clone().len() } else { 0u64 } }
+priv fn lfr_first(vals: Vec<LuaVal>) -> LuaVal {
+    // FromFunctionReturn<T>: single -> itself; variadic
+    // -> first; none -> Nil (hpp:1144-1150)
+    if vals.len() == 0u64 { return lua_nil() }
+    vals[0].clone()
+}
+priv fn lfr_wrap_single(vals: Vec<LuaVal>) -> Vec<LuaVal> {
+    // FromFunctionReturn<LuaVariadic<T>>: single ->
+    // {v}; variadic -> itself; none -> {} (hpp:1157-1165)
+    vals.clone()
+}
+priv fn lfr_tuple_pad(vals: Vec<LuaVal>, arity: u64) -> Vec<LuaVal> {
+    // FromFunctionReturn<LuaTupleReturn<...>>: single
+    // fills rest Nil; multi takes positionally (past
+    // end reads Nil); none fills all Nil (hpp:1182-1198)
+    let out = Vec.new<LuaVal>()
+    let i = 0u64
+    while i < arity {
+        if i < vals.len() { out.push(vals[i].clone()) } else { out.push(lua_nil()) }
+        i = i + 1u64
+    }
+    out
+}
+test "E120 lua value print and refs" {
+    assert lua_value_is(lua_int(1i64), 2i64) && lua_value_is(lua_int(1i64), 3i64) == false && lua_value_is(lua_nil(), 0i64)
+    assert lua_value_print(lua_nil()) == "nil".clone()
+    assert lua_value_print(lua_bool(true)) == "true".clone() && lua_value_print(lua_bool(false)) == "false".clone()
+    assert lua_value_print(lua_int(-42i64)) == "-42".clone()
+    assert lua_value_print(lua_float(2.5)) == ostream_g6(2.5)
+    assert lua_value_print(lua_str("hello".clone())) == "hello".clone()
+    let kv0 = lkv_raw_set(lkv_new(), lua_str("a".clone()), lua_int(1i64))
+    let kv1 = lkv_raw_set(kv0.clone(), lua_int(2i64), lua_str("x".clone()))
+    let tv = lua_val_from_kv(kv1.clone())
+    assert lua_value_print(tv.clone()) == "{a: 1, 2: x}".clone()
+    assert lua_value_print(lua_table(Vec.new<LuaVal>())) == "{}".clone()
+    assert lua_value_print(lua_function(9i64)) == "<function reg:9>".clone()
+    let thr = LuaVal { tag: 7i64, b: false, i: 3i64, f: 0.0, s: "".clone(), t: Vec.new<LuaVal>() }
+    assert lua_value_print(thr.clone()) == "<thread reg:3>".clone()
+    let udv = LuaVal { tag: 8i64, b: false, i: 4i64, f: 0.0, s: "".clone(), t: Vec.new<LuaVal>() }
+    assert lua_value_print(udv.clone()) == "<userdata reg:4>".clone()
+    assert lref_eq(1i64, 5i64, 1i64, 5i64) && lref_ne(1i64, 5i64, 2i64, 5i64) && lref_ne(1i64, 5i64, 1i64, 6i64)
+    let sv = lua_str("abc".clone())
+    assert lstr_eq_s(sv.clone(), "abc".clone()) && lstr_ne_s(sv.clone(), "abd".clone()) && lstr_len(sv.clone()) == 3u64
+    assert lstr_eq_s(lua_int(1i64), "1".clone()) == false && lstr_len(lua_int(1i64)) == 0u64
+    assert lfr_first(Vec.new<LuaVal>()).tag == 0i64
+    let one = Vec.new<LuaVal>()
+    one.push(lua_int(7i64))
+    assert lfr_first(one.clone()).clone().i == 7i64
+    assert lfr_wrap_single(one.clone()).len() == 1u64 && lfr_wrap_single(Vec.new<LuaVal>()).len() == 0u64
+    let pad = lfr_tuple_pad(one.clone(), 3u64)
+    assert pad.len() == 3u64 && pad[0].clone().i == 7i64 && pad[1].tag == 0i64 && pad[2].tag == 0i64
+    let pad0 = lfr_tuple_pad(Vec.new<LuaVal>(), 2u64)
+    assert pad0.len() == 2u64 && pad0[0].tag == 0i64 && pad0[1].tag == 0i64
+}
