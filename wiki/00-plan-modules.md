@@ -194,3 +194,5 @@
 - E48 M19c: LuaKV keyed tables + JSON container converters (__nils/__newindex/__typehint, interpretAsList) — wiki/m19c-lua-json-containers.md
 
 - E49 M24c: logf fmt subset (StarFormat strf + Logger::logf) — wiki/m24c-logf-fmt.md
+
+- E50 M21c: FlowLayout alignment modes (documented extension; original has none) — wiki/m21c-flow-alignment.md
