@@ -307,3 +307,4 @@
 - E154/M04al MultiArrayInterpolator + MultiTable (f64 array, generic interp2/4 recursion, piecewise descending-offset sort, uneven-range MultiTable dispatch): done, gate 217/217. See wiki/m04al-multiarray-interpolator-multitable.md.
 - E155/M04am SignalHandler + MiniDump + Curve25519 + UTF16 + Version (handler state model, SEH message/classification text, clamped-secret step, UTF-16 conversions, generated version strings): done, gate 218/218. See wiki/m04am-signalhandler-minidump-curve25519-utf16-version.md.
 - E156/M04an Font + DynamicLib + IODeviceCallbacks + Udp + HttpClient (FreeType facade state, dlopen outcome model, ogg callback arithmetic, UDP outcome classes, HTTP dispatch/error mapping): done, gate 219/219. See wiki/m04an-font-dynlib-iocallbacks-udp-http.md.
+- E157/M04ao IODevice + InputEvent (base IO device defaults, key/mouse/controller enum names, KeyMod bits, flat event structs): done, gate 220/220. See wiki/m04ao-iodevice-inputevent.md.
