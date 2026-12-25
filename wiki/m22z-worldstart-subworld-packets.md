@@ -7,10 +7,10 @@
 
 ## Ported
 - pkt_world_start_write/read with DungeonId gravity/breathable maps, protected set, clientId u16be, Vec2F pair, Json template/props, ByteArray sky/weather, permissions triple gated ver_ge20 flag (defaults true when absent, matching original default member init).
-- pkt_client_subworld_packets_write/read: u16be subWorldId + u32be count + per-packet (PacketType u8 + payload bytes). Read registry covers WorldStop(33)/ChatSend(3)/Pause(30)/Ping(87) via existing E95-E97 payload readers and captures payload byte slice; unknown/uncovered PacketType fails the read (returns None) — covers the framing exactly, extending the registry is per-packet when needed.
+- pkt_client_subworld_packets_write/read: u16be subWorldId + u32be count + per-packet (PacketType u8 + payload bytes). Read registry covers WorldStop(22)/ChatSend(18)/Pause(11)/Ping(49) via existing E95-E97 payload readers and captures payload byte slice; unknown/uncovered PacketType fails the read (returns None) — covers the framing exactly, extending the registry is per-packet when needed.
 
 ## Notes
-- PacketType ordinals counted from StarNetPackets.hpp:29 (ProtocolRequest=0): ChatSend=19? verified against enum order in source read — registry values: WorldStop=33 (0-based from hpp), ChatSend=3?? See wiki correction note below.
+- PacketType ordinals verified by parsing StarNetPackets.hpp:29-137 (82 values): WorldStop=22, ChatSend=18, Pause=11, Ping=49 (ProtocolRequest=0).
 - All packet types in StarNetPackets.hpp are now ported.
 
 ## Test
