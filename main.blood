@@ -13054,3 +13054,182 @@ test "M25a tcp packet transport (sim)" {
         tcp_close_opt(move no_server)
     }
 }
+
+// ----- M25b: zstd frame decoder subset (Raw/RLE blocks) -----
+// Original streaming path: core/StarZSTDCompression.cpp CompressionStream
+// (createCStream, LDM on, windowLog 24, init level 2) + DecompressionStream
+// (windowLogMax 25), used by P2PPacketSocket when compressionStreamEnabled
+// (StarNetPacketSocket.cpp:364-377,484-486). Real zstd is an external lib
+// (CMakeLists find_package(zstd)); Blood std has no zstd. This ports the
+// frame/block layer only: magic 0xFD2FB528 LE, Frame_Header_Descriptor
+// (FCS flag, single-segment, checksum flag, dictID flag), optional window
+// descriptor, FCS field, blocks (header 3B LE: last bit, type 0=Raw/1=RLE/
+// 2=Compressed, size<<3), optional 4B xxhash64-low32 checksum (NOT verified -
+// documented divergence, xxhash not in Blood std either).
+// Compressed blocks (type 2: literals+sequences+FSE/Huffman) -> None (deferred).
+// `limit` = max decompressed size, 0 = unlimited (original PacketSizeLimit
+// 64MiB analog; streaming path has no explicit limit - documented).
+priv fn zstd_decompress(data: Vec<u8>, limit: u64) -> Option<Vec<u8>> {
+    if data.len() < 9u64 { return .None }
+    if data[0] != 40u8 || data[1] != 181u8 || data[2] != 47u8 || data[3] != 253u8 { return .None }
+    let pos = 4u64
+    let fhd = data[pos].to_u64()
+    let single_segment = (fhd & 32u64) != 0u64
+    let checksum = (fhd & 4u64) != 0u64
+    let dictid_size = [0u64, 1u64, 2u64, 4u64][fhd & 3u64]
+    let fcs_flag = fhd >> 6u64
+    let mutp = 5u64
+    if single_segment == false {
+        if mutp >= data.len() { return .None }
+        mutp = mutp + 1u64
+    }
+    if mutp + dictid_size > data.len() { return .None }
+    mutp = mutp + dictid_size
+    let fcs_size = 0u64
+    if fcs_flag == 1u64 { fcs_size = 2u64 } else if fcs_flag == 2u64 { fcs_size = 4u64 } else if fcs_flag == 3u64 { fcs_size = 8u64 } else if single_segment { fcs_size = 1u64 }
+    if mutp + fcs_size > data.len() { return .None }
+    mutp = mutp + fcs_size
+    let out = Vec.new<u8>()
+    let done = false
+    while done == false {
+        if mutp + 3u64 > data.len() { return .None }
+        let bh = data[mutp].to_u64() | (data[mutp + 1u64].to_u64() << 8u64) | (data[mutp + 2u64].to_u64() << 16u64)
+        mutp = mutp + 3u64
+        let last = (bh & 1u64) != 0u64
+        let btype = (bh >> 1u64) & 3u64
+        let bsize = bh >> 3u64
+        if btype == 0u64 {
+            if mutp + bsize > data.len() { return .None }
+            let i = 0u64
+            while i < bsize { out.push(data[mutp + i].clone()); if limit > 0u64 && out.len() > limit { return .None }; i = i + 1u64 }
+            mutp = mutp + bsize
+        } else if btype == 1u64 {
+            if mutp >= data.len() { return .None }
+            let rep = data[mutp].clone()
+            mutp = mutp + 1u64
+            let i = 0u64
+            while i < bsize { out.push(rep.clone()); if limit > 0u64 && out.len() > limit { return .None }; i = i + 1u64 }
+        } else {
+            return .None
+        }
+        if last { done = true }
+    }
+    if checksum {
+        if mutp + 4u64 != data.len() { return .None }
+    } else if mutp != data.len() {
+        return .None
+    }
+    .Some(out.clone())
+}
+test "M25b zstd frame decode subset" {
+    assert zstd_decompress(Vec.new<u8>(), 0u64) is .None
+    let emptyf = Vec.new<u8>()
+    emptyf.push(40u8)
+    emptyf.push(181u8)
+    emptyf.push(47u8)
+    emptyf.push(253u8)
+    emptyf.push(36u8)
+    emptyf.push(0u8)
+    emptyf.push(1u8)
+    emptyf.push(0u8)
+    emptyf.push(0u8)
+    emptyf.push(153u8)
+    emptyf.push(233u8)
+    emptyf.push(216u8)
+    emptyf.push(81u8)
+    let e = zstd_decompress(emptyf.clone(), 0u64)
+    assert e is .Some(_) && (e ?? Vec.new<u8>()).len() == 0u64
+    let rawf = Vec.new<u8>()
+    rawf.push(40u8)
+    rawf.push(181u8)
+    rawf.push(47u8)
+    rawf.push(253u8)
+    rawf.push(36u8)
+    rawf.push(20u8)
+    rawf.push(161u8)
+    rawf.push(0u8)
+    rawf.push(0u8)
+    rawf.push(165u8)
+    rawf.push(77u8)
+    rawf.push(202u8)
+    rawf.push(24u8)
+    rawf.push(37u8)
+    rawf.push(48u8)
+    rawf.push(187u8)
+    rawf.push(29u8)
+    rawf.push(109u8)
+    rawf.push(19u8)
+    rawf.push(44u8)
+    rawf.push(222u8)
+    rawf.push(214u8)
+    rawf.push(35u8)
+    rawf.push(123u8)
+    rawf.push(46u8)
+    rawf.push(217u8)
+    rawf.push(30u8)
+    rawf.push(63u8)
+    rawf.push(114u8)
+    rawf.push(107u8)
+    rawf.push(211u8)
+    rawf.push(75u8)
+    rawf.push(227u8)
+    let r = zstd_decompress(rawf.clone(), 0u64)
+    let rv = r ?? Vec.new<u8>()
+    assert rv.len() == 20u64
+    assert rv[0u64] == 165u8
+    assert rv[1u64] == 77u8
+    assert rv[2u64] == 202u8
+    assert rv[3u64] == 24u8
+    assert rv[4u64] == 37u8
+    assert rv[5u64] == 48u8
+    assert rv[6u64] == 187u8
+    assert rv[7u64] == 29u8
+    assert rv[8u64] == 109u8
+    assert rv[9u64] == 19u8
+    assert rv[10u64] == 44u8
+    assert rv[11u64] == 222u8
+    assert rv[12u64] == 214u8
+    assert rv[13u64] == 35u8
+    assert rv[14u64] == 123u8
+    assert rv[15u64] == 46u8
+    assert rv[16u64] == 217u8
+    assert rv[17u64] == 30u8
+    assert rv[18u64] == 63u8
+    assert rv[19u64] == 114u8
+    let rlef = Vec.new<u8>()
+    rlef.push(40u8)
+    rlef.push(181u8)
+    rlef.push(47u8)
+    rlef.push(253u8)
+    rlef.push(96u8)
+    rlef.push(232u8)
+    rlef.push(2u8)
+    rlef.push(67u8)
+    rlef.push(31u8)
+    rlef.push(0u8)
+    rlef.push(0u8)
+    let z = zstd_decompress(rlef.clone(), 2000u64)
+    let zv = z ?? Vec.new<u8>()
+    assert zv.len() == 1000u64 && zv[0] == 0u8 && zv[999] == 0u8
+    assert zstd_decompress(rlef.clone(), 500u64) is .None
+    let badf = Vec.new<u8>()
+    badf.push(40u8)
+    badf.push(181u8)
+    badf.push(47u8)
+    badf.push(253u8)
+    badf.push(36u8)
+    badf.push(0u8)
+    badf.push(1u8)
+    badf.push(0u8)
+    badf.push(0u8)
+    badf.push(153u8)
+    badf.push(233u8)
+    badf.push(216u8)
+    badf.push(81u8)
+    let trunc = Vec.new<u8>()
+    let ti = 0u64
+    while ti + 1u64 < badf.len() { trunc.push(badf[ti].clone()); ti = ti + 1u64 }
+    assert zstd_decompress(trunc.clone(), 0u64) is .None
+    assert zstd_decompress(Vec.new<u8>(), 0u64) is .None
+}
+

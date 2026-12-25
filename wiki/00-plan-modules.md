@@ -124,3 +124,5 @@
 - E12 M25a: TCP-обёртка поверх PktSocket на std.sys.Net (listen/connect/accept/send/recv_upto, pump recv->feed->drain), тест на std.sim.NetEnv — `wiki/m25a-tcp-transport.md`.
 
 Остаток: настоящий zstd-кодек потокового пути P2P (StarZSTDCompression) отложен — нет zstd в Blood std; неблокирующий Poll-цикл сокета — по мере надобности.
+
+- E13 `M25b`: zstd frame decoder subset (Raw/RLE блоки, magic/FHD/FCS, без compressed-блоков и без проверки xxhash) — `wiki/m25b-zstd-subset.md`. Полный zstd (FSE/Huffman compressed blocks + CompressionStream) отложен: нет zstd в Blood std.
