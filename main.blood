@@ -32345,3 +32345,134 @@ test "E120 lua value print and refs" {
     let pad0 = lfr_tuple_pad(Vec.new<LuaVal>(), 2u64)
     assert pad0.len() == 2u64 && pad0[0].tag == 0i64 && pad0[1].tag == 0i64
 }
+
+// ----- E121/M19k: LuaConverter maybe/container/map rules -----
+// Source: StarLua.hpp:753-765 (LuaConverter<bool>:
+// LuaBoolean -> value, LuaNil -> false, anything else
+// -> true), :951-988 (LuaConverter<Maybe<T>> lut
+// Nil -> Nothing; non-Nil -> converted or outer
+// failure), :990-1019 (LuaMapConverter: iterate,
+// any key/value conversion failure -> whole fails),
+// :1021-1053 (LuaContainerConverter: non-int key or
+// any element failure -> whole fails; elements are
+// appended in iteration order). Scalar rules
+// (int/float/string) already in M19 lua_to_* above.
+priv fn lconv_bool_maybe(v: LuaVal) -> Option<bool> {
+    // LuaConverter<bool> never fails: always Some
+    if v.tag.clone() == 1i64 { return .Some(v.b.clone()) }
+    if v.tag.clone() == 0i64 { return .Some(false) }
+    .Some(true)
+}
+priv fn lconv_maybe_i64(v: LuaVal) -> (bool, Option<i64>) {
+    // LuaConverter<Maybe<T>>: outer ok=false on
+    // conversion failure of a non-Nil value; Nil ->
+    // inner None
+    if v.tag.clone() == 0i64 { return (true, .None) }
+    let r = lua_to_i64(v.clone())
+    if r is .Some(x) { return (true, .Some(x.clone())) }
+    (false, .None)
+}
+priv fn lconv_maybe_f64(v: LuaVal) -> (bool, Option<f64>) {
+    if v.tag.clone() == 0i64 { return (true, .None) }
+    let r = lua_to_f64(v.clone())
+    if r is .Some(x) { return (true, .Some(x.clone())) }
+    (false, .None)
+}
+priv fn lconv_maybe_str(v: LuaVal) -> (bool, Option<str>) {
+    if v.tag.clone() == 0i64 { return (true, .None) }
+    let r = lua_to_str(v.clone())
+    if r is .Some(x) { return (true, .Some(x.clone())) }
+    (false, .None)
+}
+priv fn lconv_maybe_bool(v: LuaVal) -> (bool, Option<bool>) {
+    if v.tag.clone() == 0i64 { return (true, .None) }
+    let r = lconv_bool_maybe(v.clone())
+    if r is .Some(x) { return (true, .Some(x.clone())) }
+    (false, .None)
+}
+priv fn lconv_container_i64(kv: LuaKV) -> Option<Vec<i64>> {
+    // LuaContainerConverter<List<i64>>: every key must
+    // be LuaInt and every value must convert
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < kv.keys.len() {
+        if kv.keys[i].clone().tag != 2i64 { return .None }
+        let r = lua_to_i64(kv.vals[i].clone())
+        if r is .Some(x) { out.push(x.clone()) } else { return .None }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+priv fn lconv_container_f64(kv: LuaKV) -> Option<Vec<f64>> {
+    let out = Vec.new<f64>()
+    let i = 0u64
+    while i < kv.keys.len() {
+        if kv.keys[i].clone().tag != 2i64 { return .None }
+        let r = lua_to_f64(kv.vals[i].clone())
+        if r is .Some(x) { out.push(x.clone()) } else { return .None }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+priv fn lconv_container_str(kv: LuaKV) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < kv.keys.len() {
+        if kv.keys[i].clone().tag != 2i64 { return .None }
+        let r = lua_to_str(kv.vals[i].clone())
+        if r is .Some(x) { out.push(x.clone()) } else { return .None }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+priv fn lconv_map_str_i64(kv: LuaKV) -> Option<LuaKV> {
+    // LuaMapConverter<Map<String,i64>>: every key must
+    // convert to String and every value to i64
+    let out = lkv_new()
+    let i = 0u64
+    while i < kv.keys.len() {
+        let rk = lua_to_str(kv.keys[i].clone())
+        let rv = lua_to_i64(kv.vals[i].clone())
+        if rk is .Some(ks) { if rv is .Some(vv) { out = lkv_raw_set(out.clone(), lua_str(ks.clone()), lua_int(vv.clone())) } else { return .None } } else { return .None }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+test "E121 lua converter maybe container map" {
+    assert (lconv_bool_maybe(lua_bool(true)) ?? false) && (lconv_bool_maybe(lua_int(0i64)) ?? false) && (lconv_bool_maybe(lua_nil()) ?? true) == false
+    assert (lconv_bool_maybe(lua_bool(false)) ?? true) == false && (lconv_bool_maybe(lua_str("".clone())) ?? false)
+    let mi0 = lconv_maybe_i64(lua_nil())
+    assert mi0.0 && mi0.1 is .None
+    let mi1 = lconv_maybe_i64(lua_float(2.9))
+    assert mi1.0 && (mi1.1 ?? -1i64) == 2i64
+    let mi2 = lconv_maybe_i64(lua_table(Vec.new<LuaVal>()))
+    assert mi2.0 == false
+    let mf1 = lconv_maybe_f64(lua_str("1.5".clone()))
+    assert mf1.0 && (mf1.1 ?? 0.0) == 1.5
+    let ms1 = lconv_maybe_str(lua_int(7i64))
+    assert ms1.0 && (ms1.1 ?? "".clone()) == "7".clone()
+    let mb1 = lconv_maybe_bool(lua_int(0i64))
+    assert mb1.0 && (mb1.1 ?? false)
+    let mb2 = lconv_maybe_bool(lua_bool(false))
+    assert mb2.0 && (mb2.1 ?? true) == false
+    let ck0 = lkv_new()
+    let ck1 = lkv_raw_set(ck0.clone(), lua_int(1i64), lua_int(10i64))
+    let ck2 = lkv_raw_set(ck1.clone(), lua_int(2i64), lua_float(20.9))
+    let ci = lconv_container_i64(ck2.clone())
+    if ci is .Some(xs) { assert xs.len() == 2u64 && xs[0] == 10i64 && xs[1] == 20i64 } else { assert false }
+    let badk = lkv_raw_set(ck1.clone(), lua_str("x".clone()), lua_int(1i64))
+    assert lconv_container_i64(badk.clone()) is .None
+    let badv = lkv_raw_set(ck1.clone(), lua_int(2i64), lua_table(Vec.new<LuaVal>()))
+    assert lconv_container_i64(badv.clone()) is .None
+    let cf = lconv_container_f64(ck2.clone())
+    if cf is .Some(xs) { assert xs[1] == 20.9 } else { assert false }
+    let cs = lconv_container_str(badk.clone())
+    assert cs is .None
+    let mk0 = lkv_new()
+    let mk1 = lkv_raw_set(mk0.clone(), lua_str("a".clone()), lua_int(3i64))
+    let mk2 = lkv_raw_set(mk1.clone(), lua_str("b".clone()), lua_str("4".clone()))
+    let mv = lconv_map_str_i64(mk2.clone())
+    if mv is .Some(m) { assert ltab_raw_get(m.clone(), lua_str("b".clone())).clone().i == 4i64 } else { assert false }
+    let mkbad = lkv_raw_set(mk2.clone(), lua_str("c".clone()), lua_table(Vec.new<LuaVal>()))
+    assert lconv_map_str_i64(mkbad.clone()) is .None
+}
