@@ -54,10 +54,31 @@
 (заголовок -> реализации -> зависимости), с тестами из формул и граничных случаев.
 
 ## Статус
-- [x] M00 каркас (этот коммит)
-- [x] M01 ядро-математика — `3a8130e`
-- [x] M02 векторы — `5862577`
+- [x] M00 каркас — `d2f9b9f`
+- [x] M01 ядро-математика — `3a8130e`; M01b (log2/nearEqual/nearZero/intPow/ceilPow2/sigmoid/ppow) — `d2619d5`
+- [x] M02 векторы — `5862577`; M02b (углы) — `d2619d5`
 - [x] M03 интерполяция — `c08a57a`+`27c5a7c`+`0ed854c`
 - [x] M04 алгоритмы/опционы — `8d5dd5e`+`0175345`
-- [ ] M05 строки/кодировки — M05a `fc3d446`, M05b далее
-- далее по таблице
+- [x] M05 строки/кодировки — M05a `fc3d446`, M05b `0764c61`; M05c (utf8 decode/encode/sanitize) — `d2619d5`
+- [x] M06 JSON/конфиг — M06a `b65e398`, M06b `3fcf5c0`, M06c `1d1a74b`, M06d `816e93f`, M06e (JsonPath) `0de930b`, M06f (JsonPatch) `d2619d5`, M06g (FormattedJson) `806dc4b`
+- [x] M07 изображения/цвет — M07a `757ee87`, M07b `d68d765`, M07c (PNG) `a847f12`
+- [x] M08 геометрия мира — `e1e73a6`
+- [x] M09 освещение — ядро `5e61224`, калькулятор M09c `f850a9f`
+- [x] M10 источники света — `baa94fc`
+- [x] M11 аудио — `baa94fc`
+- [x] M12 рендер-математика — `baa94fc`
+- [x] M13 мир/генератор — RandomSource+Perlin `4b844fd`, M13b (Perlin3D) `6371cd7`
+- [x] M14 движение — `b8b2c05`
+- [x] M15 сущности/ИИ — таймеры `b8b2c05`, M15b (behavior tree) `a847f12`
+- [x] M16 игрок/статы — StatSet `8c6f94d`, M16b (StatCollection) `931d496`
+- [x] M17 предметы — ItemBag `ff1d941`, M17b (ItemDatabase) `b28c086`
+- [x] M18 бой/статусы — `ff1d941`
+- [x] M19 Lua — конвертеры `158d7ec`, M19b (композиты) `f850a9f`
+- [x] M20 проводка — `158d7ec`, M20b (loadNetwork) `f850a9f`
+- [x] M21 интерфейс/виджеты — `158d7ec`, M21b (якоря) `c8ba1ca`
+- [x] M22 сеть — DataStream/пакеты `158d7ec`, M22c `0de930b`, M22d (NetElementMap) `be7b89c`
+- [x] M23 приложение/платформа — `158d7ec`
+- [x] M24 утилиты/диагностика — `158d7ec`, M24b (logger sinks) `9f6c346`
+
+Остатки (опционально, по мере надобности): полный DEFLATE PNG, zstd-сжатие пакетов, сокеты, DynamicGroup (M22), протокол декораторов behavior tree (M15b), настоящий all-f32 PerlinF (M13b), JSON query/setPath (M06), item instantiation + builder Lua (M17b).
+- MCP-инструменты (fastsh/obscura) — см. `wiki/tools-mcp.md` (нужен рестарт Freecode).
