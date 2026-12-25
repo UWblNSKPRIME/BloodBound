@@ -39488,3 +39488,202 @@ test "E155 signalhandler minidump curve25519 utf16 version model" {
     assert ver_star() == "1.4.4".clone()
     assert ver_source_identifier() == "$${STAR_SOURCE_IDENTIFIER}".clone()
     assert ver_architecture() == "$${STAR_SYSTEM} $${STAR_ARCHITECTURE}".clone() }
+
+// ----- E156/M04an: Font + DynamicLib + IODeviceCallbacks + Udp + HttpClient -----
+// Sources read in full: StarFont.hpp:1-52 + StarFont.cpp:1-171
+// (FreeType bodies modelled: pixel-size normalisation, width
+// rounding/cache, alpha threshold, bearing math);
+// StarDynamicLib.hpp:1-36 + _unix.cpp:1-47 + _windows.cpp:1-45
+// (dlopen/LoadLibrary modelled as injected load outcome);
+// StarIODeviceCallbacks.hpp:1-38 + .cpp:1-39 (vorbis callbacks
+// over an injected device value; StarIODevice itself not yet
+// ported); StarUdp.hpp:1-39 + .cpp:1-85 (socket syscalls
+// modelled as injected recv/send outcomes);
+// StarHttpClient.hpp:1-45 + .cpp:1-97 (cpr transport injected;
+// WorkerPool async modelled as immediate result).
+priv struct FontM { loaded: bool, buffer_empty: bool, pixel_size: i64, alpha_threshold: i64, cache_chars: Vec<i64>, cache_sizes: Vec<i64>, cache_vals: Vec<i64>, glyph_chars: Vec<i64> }
+priv fn font_new() -> FontM { FontM { loaded: false, buffer_empty: true, pixel_size: 0i64, alpha_threshold: 0i64, cache_chars: Vec.new<i64>(), cache_sizes: Vec.new<i64>(), cache_vals: Vec.new<i64>(), glyph_chars: Vec.new<i64>() } }
+priv fn font_load(bytes_empty: bool, pixel_size: i64) -> FontM { let f = FontM { loaded: false, buffer_empty: bytes_empty.clone(), pixel_size: 0i64, alpha_threshold: 0i64, cache_chars: Vec.new<i64>(), cache_sizes: Vec.new<i64>(), cache_vals: Vec.new<i64>(), glyph_chars: Vec.new<i64>() }
+    let r = font_set_pixel_size(f.clone(), pixel_size.clone(), true)
+    r.0.clone() }
+priv fn font_set_pixel_size(f: FontM, size0: i64, ft_ok: bool) -> (FontM, i64, str) { let size = if size0.clone() == 0i64 { 1i64 } else { size0.clone() }
+    if f.pixel_size.clone() == size.clone() { return (f.clone(), 0i64, "".clone()) }
+    if f.loaded.clone() && ft_ok.clone() == false { let o = "Cannot set font pixel size to: ".clone()
+        o.push(num_i64_str(size.clone()))
+        return (f.clone(), -1i64, o.clone()) }
+    let out = f.clone()
+    out.pixel_size = size.clone()
+    (out.clone(), 0i64, "".clone()) }
+priv fn font_height(f: FontM) -> i64 { f.pixel_size.clone() }
+priv fn font_set_alpha(f: FontM, t: i64) -> FontM { let out = f.clone()
+    out.alpha_threshold = t.clone()
+    out.clone() }
+priv fn font_alpha_byte(threshold: i64, gray: i64) -> i64 { if threshold.clone() != 0i64 { if gray.clone() >= threshold.clone() { return 255i64 }
+        return 0i64 }
+    gray.clone() }
+priv fn font_width_round(advance: i64) -> i64 { (advance.clone() + 32768i64) / 65536i64 }
+priv fn font_width(f: FontM, c: i64, advance: i64) -> (FontM, i64, i64) { if f.buffer_empty.clone() && f.loaded.clone() == false { return (f.clone(), -1i64, 0i64) }
+    let i = 0u64
+    while i < f.cache_chars.len() { if f.cache_chars[i].clone() == c.clone() && f.cache_sizes[i].clone() == f.pixel_size.clone() { return (f.clone(), f.cache_vals[i].clone(), 1i64) }
+        i = i + 1u64 }
+    let w = font_width_round(advance.clone())
+    let out = f.clone()
+    out.cache_chars.push(c.clone()); out.cache_sizes.push(f.pixel_size.clone()); out.cache_vals.push(w.clone())
+    (out.clone(), w.clone(), 0i64) }
+priv fn font_exists(f: FontM, c: i64) -> (bool, i64) { if f.buffer_empty.clone() && f.loaded.clone() == false { return (false, -1i64) }
+    let i = 0u64
+    while i < f.glyph_chars.len() { if f.glyph_chars[i].clone() == c.clone() { return (true, 0i64) }
+        i = i + 1u64 }
+    (false, 0i64) }
+priv fn font_render_offset(left: i64, top: i64, h: i64, pixel_size: i64) -> (i64, i64) { (left.clone() - 1i64, top.clone() - h.clone() + pixel_size.clone() / 4i64 - 1i64) }
+priv fn font_img_dims(w: i64, h: i64) -> (i64, i64) { (w.clone() + 2i64, h.clone() + 2i64) }
+priv fn font_buffer_err() -> str { "Font buffer is null or empty".clone() }
+priv fn font_load_err() -> str { "Could not load font from buffer".clone() }
+priv fn ft_init_err() -> str { "Could not initialize FreeType library.".clone() }
+priv struct DynLibM { name: str, symbols: Vec<str> }
+priv fn dynlib_extension(platform: i64) -> str { if platform.clone() == 0i64 { return ".dll".clone() }
+    if platform.clone() == 1i64 { return ".dylib".clone() }
+    ".so".clone() }
+priv fn dynlib_load(name: str, load_ok: bool, symbols: Vec<str>) -> Option<DynLibM> { if load_ok.clone() == false { return .None }
+    .Some(DynLibM { name: name.clone(), symbols: symbols.clone() }) }
+priv fn dynlib_load_base(base: str, platform: i64, load_ok: bool, symbols: Vec<str>) -> Option<DynLibM> { let n = base.clone()
+    n.push(dynlib_extension(platform.clone()))
+    dynlib_load(n.clone(), load_ok.clone(), symbols.clone()) }
+priv fn dynlib_current_executable(load_ok: bool, symbols: Vec<str>) -> Option<DynLibM> { dynlib_load("".clone(), load_ok.clone(), symbols.clone()) }
+priv fn dynlib_func_ptr(lib: DynLibM, fname: str) -> bool { let i = 0u64
+    while i < lib.symbols.len() { if lib.symbols[i].clone() == fname.clone() { return true }
+        i = i + 1u64 }
+    false }
+priv struct IoDevM { is_open: bool, data: Vec<u8>, pos: i64 }
+priv fn iodev_new(data: Vec<u8>) -> IoDevM { IoDevM { is_open: false, data: data.clone(), pos: 0i64 } }
+priv fn iocb_open_read(d: IoDevM) -> IoDevM { let out = d.clone()
+    if out.is_open.clone() == false { out.is_open = true }
+    out.clone() }
+priv fn iocb_read(d: IoDevM, size: i64, nmemb: i64) -> (IoDevM, i64) { let want = size.clone() * nmemb.clone()
+    let out = d.clone()
+    let rem = out.data.len().to_i64() - out.pos.clone()
+    let n = if rem.clone() < want.clone() { if rem.clone() < 0i64 { 0i64 } else { rem.clone() } } else { want.clone() }
+    out.pos = out.pos.clone() + n.clone()
+    let ret = if size.clone() == 0i64 { 0i64 } else { n.clone() / size.clone() }
+    (out.clone(), ret.clone()) }
+priv fn iocb_seek(d: IoDevM, offset: i64, whence: i64) -> (IoDevM, i64) { let out = d.clone()
+    let base = if whence.clone() == 1i64 { out.pos.clone() } else if whence.clone() == 2i64 { out.data.len().to_i64() } else { 0i64 }
+    let np = base.clone() + offset.clone()
+    out.pos = if np.clone() < 0i64 { 0i64 } else { np.clone() }
+    (out.clone(), 0i64) }
+priv fn iocb_tell(d: IoDevM) -> i64 { d.pos.clone() }
+priv fn iocb_setup_flags() -> (bool, bool, bool, bool) { (true, true, true, false) }
+priv fn udp_max_data() -> i64 { 1460i64 }
+priv fn udp_recv_outcome(len: i64, active: bool, interrupt: bool, err: str) -> (i64, str, i64) { if len.clone() >= 0i64 { return (0i64, "".clone(), len.clone()) }
+    if active.clone() == false { return (-1i64, "Connection closed".clone(), 0i64) }
+    if interrupt.clone() { return (0i64, "".clone(), 0i64) }
+    let o = "udp recv error: ".clone()
+    o.push(err.clone())
+    (-1i64, o.clone(), 0i64) }
+priv fn udp_send_outcome(len: i64, active: bool, interrupt: bool, err: str) -> (i64, str, i64) { if len.clone() >= 0i64 { return (0i64, "".clone(), len.clone()) }
+    if active.clone() == false { return (-1i64, "Connection closed".clone(), 0i64) }
+    if interrupt.clone() { return (0i64, "".clone(), 0i64) }
+    let o = "udp send error: ".clone()
+    o.push(err.clone())
+    (-1i64, o.clone(), 0i64) }
+priv struct UdpServerM { bound: bool, active: bool }
+priv fn udp_server_new(bind_ok: bool) -> UdpServerM { UdpServerM { bound: bind_ok.clone(), active: bind_ok.clone() } }
+priv fn udp_server_listening(s: UdpServerM) -> bool { s.active.clone() }
+priv fn udp_server_close(s: UdpServerM) -> UdpServerM { let out = s.clone()
+    out.active = false
+    out.clone() }
+priv struct HttpReq { method: str, url: str, body: str, timeout: i64 }
+priv struct HttpResp { status: i64, body: str, error: str }
+priv fn http_request_new(method: str, url: str, body: str) -> HttpReq { HttpReq { method: method.clone(), url: url.clone(), body: body.clone(), timeout: 30i64 } }
+priv fn http_method_ok(m: str) -> bool { if m.clone() == "GET".clone() { return true }
+    if m.clone() == "POST".clone() { return true }
+    if m.clone() == "PUT".clone() { return true }
+    if m.clone() == "DELETE".clone() { return true }
+    if m.clone() == "PATCH".clone() { return true }
+    false }
+priv fn http_timeout_ms(req: HttpReq) -> i64 { req.timeout.clone() * 1000i64 }
+priv fn http_perform(req: HttpReq, tr_status: i64, tr_body: str, tr_error: str, tr_exc: bool) -> HttpResp { if http_method_ok(req.method.clone()) == false { let o = "Unsupported HTTP method: ".clone()
+        o.push(req.method.clone())
+        return HttpResp { status: 0i64, body: "".clone(), error: o.clone() } }
+    if tr_exc.clone() { let o2 = "HTTP exception: ".clone()
+        o2.push(tr_error.clone())
+        return HttpResp { status: 0i64, body: "".clone(), error: o2.clone() } }
+    if tr_error.clone() != "".clone() { let o3 = "HTTP error: ".clone()
+        o3.push(tr_error.clone())
+        return HttpResp { status: 0i64, body: "".clone(), error: o3.clone() } }
+    HttpResp { status: tr_status.clone(), body: tr_body.clone(), error: "".clone() } }
+test "E156 font dynlib iocallbacks udp http model" {
+    let f0 = font_load(false, 12i64)
+    assert font_height(f0.clone()) == 12i64 && f0.buffer_empty.clone() == false
+    let fz = font_load(false, 0i64)
+    assert font_height(fz.clone()) == 1i64
+    let fe = font_new()
+    let we = font_width(fe.clone(), 65i64, 100000i64)
+    assert we.1 == -1i64 && font_buffer_err() == "Font buffer is null or empty".clone() && font_load_err() == "Could not load font from buffer".clone() && ft_init_err() == "Could not initialize FreeType library.".clone()
+    let w1 = font_width(f0.clone(), 65i64, 100000i64)
+    assert w1.1 == 2i64 && w1.2 == 0i64
+    let w2 = font_width(w1.0.clone(), 65i64, 999999i64)
+    assert w2.1 == 2i64 && w2.2 == 1i64 && w2.0.clone().cache_vals.len() == 1u64
+    assert font_width_round(32768i64) == 1i64 && font_width_round(32767i64) == 0i64
+    let fa = font_set_alpha(f0.clone(), 100i64)
+    assert fa.alpha_threshold.clone() == 100i64 && font_alpha_byte(100i64, 99i64) == 0i64 && font_alpha_byte(100i64, 100i64) == 255i64 && font_alpha_byte(0i64, 77i64) == 77i64
+    let ps = font_set_pixel_size(f0.clone(), 12i64, true)
+    assert ps.1 == 0i64
+    let off1 = font_render_offset(3i64, 10i64, 8i64, 12i64)
+    assert off1.0 == 2i64 && off1.1 == 4i64
+    let dims = font_img_dims(5i64, 7i64)
+    assert dims.0 == 2i64 + 5i64 && dims.1 == 9i64
+    let ex = font_exists(w2.0.clone(), 65i64)
+    assert ex.0.clone() == false && ex.1 == 0i64
+    assert dynlib_extension(0i64) == ".dll".clone() && dynlib_extension(1i64) == ".dylib".clone() && dynlib_extension(2i64) == ".so".clone()
+    let syms = Vec.new<str>()
+    syms.push("render".clone()); syms.push("close".clone())
+    let bad = dynlib_load("x.dll".clone(), false, syms.clone())
+    assert bad is .None
+    let good = dynlib_load_base("starbase".clone(), 0i64, true, syms.clone())
+    if good is .Some(lib) { assert lib.name.clone() == "starbase.dll".clone() && dynlib_func_ptr(lib.clone(), "render".clone()) && dynlib_func_ptr(lib.clone(), "close".clone()) == true && dynlib_func_ptr(lib.clone(), "nope".clone()) == false }
+    let exe = dynlib_current_executable(true, syms.clone())
+    if exe is .Some(exe2) { assert exe2.name.clone() == "".clone() }
+    let data = Vec.new<u8>()
+    data.push(1u8); data.push(2u8); data.push(3u8); data.push(4u8); data.push(5u8); data.push(6u8)
+    let dev = iocb_open_read(iodev_new(data.clone()))
+    assert dev.is_open.clone()
+    let rd = iocb_read(dev.clone(), 2i64, 2i64)
+    assert rd.1 == 2i64 && iocb_tell(rd.0.clone()) == 4i64
+    let rd2 = iocb_read(rd.0.clone(), 4i64, 10i64)
+    assert rd2.1 == 0i64 && iocb_tell(rd2.0.clone()) == 6i64
+    let sk = iocb_seek(rd2.0.clone(), -2i64, 1i64)
+    assert sk.1 == 0i64 && iocb_tell(sk.0.clone()) == 4i64
+    let sk2 = iocb_seek(sk.0.clone(), 0i64, 0i64)
+    assert iocb_tell(sk2.0.clone()) == 0i64
+    let fl = iocb_setup_flags()
+    assert fl.0.clone() && fl.1.clone() && fl.2.clone() && fl.3.clone() == false
+    assert udp_max_data() == 1460i64
+    let ro = udp_recv_outcome(5i64, true, false, "".clone())
+    assert ro.0 == 0i64 && ro.2 == 5i64
+    let rc = udp_recv_outcome(-1i64, false, false, "".clone())
+    assert rc.0 == -1i64 && rc.1.clone() == "Connection closed".clone()
+    let ri = udp_recv_outcome(-1i64, true, true, "interrupted".clone())
+    assert ri.0 == 0i64 && ri.2 == 0i64 && ri.1.clone() == "".clone()
+    let re = udp_recv_outcome(-1i64, true, false, "bad fd".clone())
+    assert re.0 == -1i64 && re.1.clone() == "udp recv error: bad fd".clone()
+    let so = udp_send_outcome(9i64, true, false, "".clone())
+    assert so.2 == 9i64
+    let se = udp_send_outcome(-1i64, true, false, "unreachable".clone())
+    assert se.1.clone() == "udp send error: unreachable".clone()
+    let sv = udp_server_new(true)
+    assert udp_server_listening(sv.clone())
+    let sv2 = udp_server_close(sv.clone())
+    assert udp_server_listening(sv2.clone()) == false
+    let req = http_request_new("GET".clone(), "http://x/".clone(), "".clone())
+    assert req.timeout.clone() == 30i64 && http_timeout_ms(req.clone()) == 30000i64
+    let ok = http_perform(req.clone(), 200i64, "hi".clone(), "".clone(), false)
+    assert ok.status.clone() == 200i64 && ok.body.clone() == "hi".clone() && ok.error.clone() == "".clone()
+    let badm = http_perform(http_request_new("FETCH".clone(), "http://x/".clone(), "".clone()), 200i64, "hi".clone(), "".clone(), false)
+    assert badm.error.clone() == "Unsupported HTTP method: FETCH".clone()
+    let er = http_perform(req.clone(), 0i64, "".clone(), "dns fail".clone(), false)
+    assert er.error.clone() == "HTTP error: dns fail".clone()
+    let ex2 = http_perform(req.clone(), 0i64, "".clone(), "boom".clone(), true)
+    assert ex2.error.clone() == "HTTP exception: boom".clone()
+    assert http_method_ok("PATCH".clone()) && http_method_ok("DELETE".clone()) && http_method_ok("OPTIONS".clone()) == false
+}
