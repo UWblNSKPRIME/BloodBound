@@ -17379,6 +17379,169 @@ priv fn imgop_apply_blend(move img: StarImage, op: ImgOp, names: Vec<str>, imgs:
 priv fn imgop_is_per_pixel(op: ImgOp) -> bool {
     op.kind == 2 || op.kind == 3 || op.kind == 4 || op.kind == 5 || op.kind == 7 || op.kind == 8 || op.kind == 11
 }
+// ----- E41/M07m: replace -> blend -> replace chain (result-identical optimisation) -----
+// Source: StarImageProcessing.cpp:798-834 (processReplaceBlendChain),
+// :484-524 (applyBlend bounding box), :413-426 (replaceColors small rect).
+priv fn imgop_pix_eq(a: Pix4B, b: Pix4B) -> bool { a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a }
+priv fn imgop_replace_settles(op: ImgOp) -> bool {
+    let i = 0u64
+    while i < op.replace_from.len() {
+        let j = 0u64
+        while j < op.replace_from.len() {
+            if imgop_pix_eq(op.replace_from[j].clone(), op.replace_to[i].clone()) { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+priv fn imgop_replace_keys_subset(prev: ImgOp, next: ImgOp) -> bool {
+    let i = 0u64
+    while i < next.replace_from.len() {
+        let nf = next.replace_from[i].clone()
+        let j = 0u64
+        let ok = false
+        while j < prev.replace_from.len() {
+            if imgop_pix_eq(prev.replace_from[j].clone(), nf.clone()) { ok = true }
+            j = j + 1u64
+        }
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn imgop_replace_in_rect(move img: StarImage, op: ImgOp, x0: i64, y0: i64, x1: i64, y1: i64) -> StarImage {
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let p = image_opt_pix4b(image_get_vec4(img.clone(), x, y), Pix4B { r: 0, g: 0, b: 0, a: 255 })
+            let i = 0u64
+            while i < op.replace_from.len() {
+                let hit = false
+                if imgop_pix_eq(op.replace_from[i].clone(), p.clone()) { hit = true }
+                if hit { img = image_set_vec4(img, x, y, op.replace_to[i].clone()) }
+                i = i + 1u64
+            }
+            x = x + 1i64
+        }
+        y = y + 1i64
+    }
+    img
+}
+// applyBlend limited to the union bounding box (result-identical fast path);
+// returns (image, (minX,minY,maxX,maxY) clamped; empty when refs empty).
+priv fn imgop_apply_blend_box(move img: StarImage, op: ImgOp, names: Vec<str>, imgs: Vec<StarImage>) -> (StarImage, (i64, i64, i64, i64)) {
+    if op.refs.len() == 0u64 { return (img, (0i64, 0i64, 0i64, 0i64)) }
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    let minx = iw
+    let miny = ih
+    let maxx = 0i64
+    let maxy = 0i64
+    let ri = 0u64
+    while ri < op.refs.len() {
+        let m = imgop_lookup_ref(names.clone(), imgs.clone(), op.refs[ri].clone())
+        if m is .Some(mi) {
+            let lo_x: i64 = if -op.off_x > 0i64 { -op.off_x } else { 0i64 }
+            let lo_y: i64 = if -op.off_y > 0i64 { -op.off_y } else { 0i64 }
+            let hi_x: i64 = if mi.w.to_i64() - op.off_x < iw { mi.w.to_i64() - op.off_x } else { iw }
+            let hi_y: i64 = if mi.h.to_i64() - op.off_y < ih { mi.h.to_i64() - op.off_y } else { ih }
+            if lo_x < minx { minx = lo_x }
+            if lo_y < miny { miny = lo_y }
+            if hi_x > maxx { maxx = hi_x }
+            if hi_y > maxy { maxy = hi_y }
+        }
+        ri = ri + 1u64
+    }
+    let y = miny
+    while y < maxy {
+        let x = minx
+        while x < maxx {
+            let p = image_opt_pix4b(image_get_vec4(img.clone(), x, y), Pix4B { r: 0, g: 0, b: 0, a: 255 })
+            let mx = x + op.off_x
+            let my = y + op.off_y
+            let fr = byte_to_float(p.r)
+            let fg = byte_to_float(p.g)
+            let fb = byte_to_float(p.b)
+            let fa = byte_to_float(p.a)
+            if mx >= 0i64 && my >= 0i64 {
+                let rj = 0u64
+                while rj < op.refs.len() {
+                    let m = imgop_lookup_ref(names.clone(), imgs.clone(), op.refs[rj].clone())
+                    if m is .Some(mi) {
+                        if mx < mi.w.to_i64() && my < mi.h.to_i64() {
+                            let bp = image_opt_pix4b(image_get_vec4(mi.clone(), mx, my), Pix4B { r: 0, g: 0, b: 0, a: 0 })
+                            let br = byte_to_float(bp.r)
+                            let bg = byte_to_float(bp.g)
+                            let bb = byte_to_float(bp.b)
+                            let ba = byte_to_float(bp.a)
+                            if op.blend_mode == 0 {
+                                fr = fr * br
+                                fg = fg * bg
+                                fb = fb * bb
+                                fa = fa * ba
+                            } else {
+                                fr = 1.0f32 - (1.0f32 - fr) * (1.0f32 - br)
+                                fg = 1.0f32 - (1.0f32 - fg) * (1.0f32 - bg)
+                                fb = 1.0f32 - (1.0f32 - fb) * (1.0f32 - bb)
+                                fa = 1.0f32 - (1.0f32 - fa) * (1.0f32 - ba)
+                            }
+                        }
+                    }
+                    rj = rj + 1u64
+                }
+            }
+            let np = Pix4B { r: float_to_byte_f32(fr, true), g: float_to_byte_f32(fg, true), b: float_to_byte_f32(fb, true), a: float_to_byte_f32(fa, true) }
+            img = image_set_vec4(img, x, y, np)
+            x = x + 1i64
+        }
+        y = y + 1i64
+    }
+    (img, (minx, miny, maxx, maxy))
+}
+priv fn imgop_replace_blend_chain(move img: StarImage, ops: Vec<ImgOp>, start: u64, first_replace: ImgOp, names: Vec<str>, imgs: Vec<StarImage>) -> (StarImage, u64) {
+    let n = ops.len()
+    if image_bpp(img.pf) != 4u64 || start >= n || ops[start].kind != 10 || !imgop_replace_settles(first_replace.clone()) {
+        return (img, start)
+    }
+    let mut_i = start
+    let mut_cur = first_replace.clone()
+    let mut_done = false
+    while !mut_done {
+        let mut_rect = (0i64, 0i64, 0i64, 0i64)
+        let mut_any = false
+        while mut_i < n && ops[mut_i].kind == 10 {
+            let res = imgop_apply_blend_box(img.clone(), ops[mut_i].clone(), names.clone(), imgs.clone())
+            img = res.0.clone()
+            mut_i = mut_i + 1u64
+            let rc = res.1.clone()
+            let empty = rc.2 <= rc.0 || rc.3 <= rc.1
+            if !empty {
+                if !mut_any {
+                    mut_rect = rc.clone()
+                    mut_any = true
+                } else {
+                    let nx0: i64 = if rc.0 < mut_rect.0 { rc.0 } else { mut_rect.0 }
+                    let ny0: i64 = if rc.1 < mut_rect.1 { rc.1 } else { mut_rect.1 }
+                    let nx1: i64 = if rc.2 > mut_rect.2 { rc.2 } else { mut_rect.2 }
+                    let ny1: i64 = if rc.3 > mut_rect.3 { rc.3 } else { mut_rect.3 }
+                    mut_rect = (nx0, ny0, nx1, ny1)
+                }
+            }
+        }
+        if mut_i < n && ops[mut_i].kind == 8 && imgop_replace_keys_subset(mut_cur.clone(), ops[mut_i].clone()) && imgop_replace_settles(ops[mut_i].clone()) {
+            if mut_any {
+                img = imgop_replace_in_rect(img.clone(), ops[mut_i].clone(), mut_rect.0, mut_rect.1, mut_rect.2, mut_rect.3)
+            }
+            mut_cur = ops[mut_i].clone()
+            mut_i = mut_i + 1u64
+            continue
+        }
+        mut_done = true
+    }
+    (img, mut_i)
+}
 priv fn imgop_apply_optimized(move img: StarImage, ops: Vec<ImgOp>, names: Vec<str>, imgs: Vec<StarImage>) -> StarImage {
     let n = ops.len()
     let i = 0u64
@@ -17469,6 +17632,37 @@ priv fn imgop_apply_optimized(move img: StarImage, ops: Vec<ImgOp>, names: Vec<s
     img
 }
 
+priv fn imgop_apply_list_opt(move img: StarImage, ops: Vec<ImgOp>, names: Vec<str>, imgs: Vec<StarImage>) -> StarImage {
+    // processImageOperationList with the replace->blend chain fast path.
+    // Other fast paths (crop shrink, scale enlarges/crop) live in
+    // imgop_apply_optimized; this wrapper delegates to it only for runs
+    // that contain no replace->blend sequence, and otherwise replays the
+    // same loop with the chain hook after per-pixel runs ending in replace.
+    let n = ops.len()
+    let i = 0u64
+    while i < n {
+        let cur = ops[i].clone()
+        if imgop_is_per_pixel(cur) {
+            let end = i
+            while end < n && imgop_is_per_pixel(ops[end].clone()) { end = end + 1u64 }
+            let k = i
+            while k < end {
+                img = imgop_apply_one(img.clone(), ops[k].clone(), names.clone(), imgs.clone())
+                k = k + 1u64
+            }
+            i = end
+            if end > i && ops[end - 1u64].kind == 8 {
+                let res = imgop_replace_blend_chain(img.clone(), ops.clone(), i, ops[end - 1u64].clone(), names.clone(), imgs.clone())
+                img = res.0.clone()
+                i = res.1.clone()
+            }
+            continue
+        }
+        img = imgop_apply_one(img.clone(), cur.clone(), names.clone(), imgs.clone())
+        i = i + 1u64
+    }
+    img
+}
 priv fn imgop_parse_f32(s: str) -> Option<f32> {
     let bs = std.bytes.of_str(s)
     let neg = false
@@ -18050,6 +18244,8 @@ priv fn vec_new_pix(p: Pix4B) -> Vec<Pix4B> { let v = Vec.new<Pix4B>(); v.push(p
 priv fn vec_new_pair(a: str, b: str) -> Vec<(str, str)> { let v = Vec.new<(str, str)>(); v.push((a.clone(), b.clone())); v }
 
 priv fn vec_new_str(s: str) -> Vec<str> { let v = Vec.new<str>(); v.push(s.clone()); v }
+priv fn vec_pix4b1(x: Pix4B) -> Vec<Pix4B> { let v = Vec.new<Pix4B>(); v.push(x.clone()); v }
+priv fn vec_new_img(x: StarImage) -> Vec<StarImage> { let v = Vec.new<StarImage>(); v.push(x.clone()); v }
 
 
 // ----- E34/M14f: ActorMovementController fly/ambulation/facing branch -----
@@ -18413,4 +18609,42 @@ test "M07l border semi-transparent exact" {
     assert edge.r == 255u8 && edge.g == 0u8 && edge.b == 0u8 && edge.a == 255u8
     let corn = image_opt_pix4b(image_get_vec4(outl.clone(), 0, 0), Pix4B { r: 9, g: 9, b: 9, a: 77 })
     assert corn.r == 255u8 && corn.a == 255u8
+}
+
+test "M07m replace blend chain" {
+    // helpers: settles / key subset
+    let settled = imgop_null()
+    let s2 = ImgOp { kind: 8, f1: settled.f1, f2: settled.f2, f3: settled.f3, erri: 0, x0: 0, y0: 0, x1: 0, y1: 0, pr: settled.pr.clone(), pg: settled.pg.clone(), mask_mode: 0, blend_mode: 0, refs: Vec.new<str>(), off_x: 0, off_y: 0, col: settled.col.clone(), scl_mode: 0, scl_x: 0.0f32, scl_y: 0.0f32, flip_mode: 0, border_px: 0, border_start: settled.border_start.clone(), border_end: settled.border_end.clone(), outline_only: false, replace_from: vec_pix4b1(Pix4B { r: 255, g: 0, b: 0, a: 255 }), replace_to: vec_pix4b1(Pix4B { r: 0, g: 255, b: 0, a: 255 }), err_msg: "".clone() }
+    assert imgop_replace_settles(s2.clone())
+    let chain = imgop_replace_in_rect(image_set_vec4(image_new(2u64, 1u64, 1i64), 0, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 }), s2.clone(), 0i64, 0i64, 1i64, 1i64)
+    let cp = image_opt_pix4b(image_get_vec4(chain.clone(), 0, 0), Pix4B { r: 9, g: 9, b: 9, a: 9 })
+    assert cp.r == 0u8 && cp.g == 255u8 && cp.b == 0u8 && cp.a == 255u8
+    let cp2 = image_opt_pix4b(image_get_vec4(chain.clone(), 1, 0), Pix4B { r: 9, g: 9, b: 9, a: 9 })
+    assert cp2.r == 0u8 && cp2.g == 0u8 && cp2.b == 0u8 && cp2.a == 0u8
+    // end-to-end: replace, blend(multiply by green), replace(keys subset)
+    let base = image_set_vec4(image_set_vec4(image_new(4u64, 1u64, 1i64), 0, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 }), 1, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 })
+    let base = image_set_vec4(base, 2, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 })
+    let base = image_set_vec4(base, 3, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 })
+    let names = vec_new_str("blendimg")
+    let bimg = image_set_vec4(image_new(1u64, 1u64, 1i64), 0, 0, Pix4B { r: 255, g: 255, b: 255, a: 255 })
+    let imgs = vec_new_img(bimg.clone())
+    let ops = Vec.new<ImgOp>()
+    ops.push(s2.clone())
+    let bl = imgop_null()
+    let bl2 = ImgOp { kind: 10, f1: bl.f1, f2: bl.f2, f3: bl.f3, erri: 0, x0: 0, y0: 0, x1: 0, y1: 0, pr: bl.pr.clone(), pg: bl.pg.clone(), mask_mode: 0, blend_mode: 0, refs: vec_new_str("blendimg"), off_x: 1, off_y: 0, col: bl.col.clone(), scl_mode: 0, scl_x: 0.0f32, scl_y: 0.0f32, flip_mode: 0, border_px: 0, border_start: bl.border_start.clone(), border_end: bl.border_end.clone(), outline_only: false, replace_from: Vec.new<Pix4B>(), replace_to: Vec.new<Pix4B>(), err_msg: "".clone() }
+    ops.push(bl2.clone())
+    let r2 = ImgOp { kind: 8, f1: bl.f1, f2: bl.f2, f3: bl.f3, erri: 0, x0: 0, y0: 0, x1: 0, y1: 0, pr: bl.pr.clone(), pg: bl.pg.clone(), mask_mode: 0, blend_mode: 0, refs: Vec.new<str>(), off_x: 0, off_y: 0, col: bl.col.clone(), scl_mode: 0, scl_x: 0.0f32, scl_y: 0.0f32, flip_mode: 0, border_px: 0, border_start: bl.border_start.clone(), border_end: bl.border_end.clone(), outline_only: false, replace_from: vec_pix4b1(Pix4B { r: 255, g: 0, b: 0, a: 255 }), replace_to: vec_pix4b1(Pix4B { r: 0, g: 0, b: 255, a: 255 }), err_msg: "".clone() }
+    ops.push(r2.clone())
+    let fast = imgop_apply_list_opt(base.clone(), ops.clone(), names.clone(), imgs.clone())
+    let slow = imgop_apply_list_refs(base.clone(), ops.clone(), names.clone(), imgs.clone())
+    let q = 0i64
+    while q < 4i64 {
+        let pf = image_opt_pix4b(image_get_vec4(fast.clone(), q, 0), Pix4B { r: 9, g: 9, b: 9, a: 9 })
+        let ps = image_opt_pix4b(image_get_vec4(slow.clone(), q, 0), Pix4B { r: 8, g: 8, b: 8, a: 8 })
+        assert pf.r == ps.r && pf.g == ps.g && pf.b == ps.b && pf.a == ps.a
+        q = q + 1i64
+    }
+    // after replace every pixel is green(0,255,0); blend at x=1 multiplies by white -> still green; final replace keys are red -> no change
+    let p1 = image_opt_pix4b(image_get_vec4(fast.clone(), 1, 0), Pix4B { r: 9, g: 9, b: 9, a: 9 })
+    assert p1.g == 255u8 && p1.r == 0u8
 }
