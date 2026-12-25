@@ -203,6 +203,107 @@ priv fn v3_clamp_scalar(a: V3, lo: f64, hi: f64) -> V3 { V3 { x: fmax(lo, fmin(h
 priv fn v2_to_v3(a: V2) -> V3 { V3 { x: a.x, y: a.y, z: 0.0 } }
 priv fn v3_to_v2(a: V3) -> V2 { V2 { x: a.x, y: a.y } }
 
+/// M03: interpolation, ported subset of StarInterpolation.hpp (452 lines).
+/// Scalar formulas keep the original association (lerp :34 is f0*(1-o)+f1*o,
+/// cubic4 :66 Horner-like form, not the textbook polynomial in the comment).
+/// Bound modes: 0=Clamp, 1=Extrapolate, 2=Wrap (BoundMode :9-13).
+/// Weight kinds: 0=Linear, 1=Step(0.5), 2=Sin, 3=Hermite2, 4=Quintic2.
+@derive(Copy)
+priv struct W2 { a: f64, b: f64 }
+@derive(Copy)
+priv struct W4 { a: f64, b: f64, c: f64, d: f64 }
+@derive(Copy)
+priv struct Bnd2 { i0: i64, i1: i64, offset: f64 }
+priv fn lerp_f64(off: f64, f0: f64, f1: f64) -> f64 { f0 * (1.0 - off) + f1 * off }
+priv fn step_f64(threshold: f64, x: f64, a: f64, b: f64) -> f64 { if x < threshold { a } else { b } }
+priv fn half_step_f64(x: f64, a: f64, b: f64) -> f64 { if x < 0.5 { a } else { b } }
+priv fn angle_lerp_f64(off: f64, f0: f64, f1: f64) -> f64 { f0 + angle_diff_f64(f0, f1) * off }
+priv fn sin_ease_f64(off: f64, f0: f64, f1: f64) -> f64 { let w = ((off * PI - PI / 2.0).sin() + 1.0) / 2.0; f0 * (1.0 - w) + f1 * w }
+priv fn cubic4_f64(x: f64, f0: f64, f1: f64, f2: f64, f3: f64) -> f64 { f1 + (f2 - f0 + (f0 * 2.0 - f1 * 5.0 + f2 * 4.0 - f3 + ((f1 - f2) * 3.0 + f3 - f0) * x) * x) * x * 0.5 }
+priv fn catmul_rom4_f64(x: f64, f0: f64, f1: f64, f2: f64, f3: f64) -> f64 { ((f1 * 2.0) + (-f0 + f2) * x + (f0 * 2.0 - f1 * 5.0 + f2 * 4.0 - f3) * x * x + (-f0 + f1 * 3.0 - f2 * 3.0 + f3) * x * x * x) * 0.5 }
+priv fn hermite2_f64(x: f64, a: f64, b: f64) -> f64 { a + (b - a) * x * x * (3.0 - 2.0 * x) }
+priv fn quintic2_f64(x: f64, a: f64, b: f64) -> f64 { a + (b - a) * x * x * x * (x * (x * 6.0 - 15.0) + 10.0) }
+priv fn weights2_f64(x: f64, kind: i64) -> W2 {
+    if kind == 1 { if x < 0.5 { W2 { a: 1.0, b: 0.0 } } else { W2 { a: 0.0, b: 1.0 } } }
+    else if kind == 2 { let w = ((x * PI - PI / 2.0).sin() + 1.0) / 2.0; W2 { a: 1.0 - w, b: w } }
+    else if kind == 3 { let w = x * x * (3.0 - 2.0 * x); W2 { a: 1.0 - w, b: w } }
+    else if kind == 4 { let w = x * x * x * (x * (x * 6.0 - 15.0) + 10.0); W2 { a: 1.0 - w, b: w } }
+    else { W2 { a: 1.0 - x, b: x } }
+}
+priv fn weights_cubic4_f64(x: f64, linear_extrapolate: bool) -> W4 {
+    if linear_extrapolate && x > 1.0 { return W4 { a: 0.0, b: 0.0, c: 2.0 - x, d: x - 1.0 } }
+    if linear_extrapolate && x < 0.0 { return W4 { a: -x, b: 1.0 + x, c: 0.0, d: 0.0 } }
+    let x2 = x * x
+    let x3 = x2 * x
+    W4 { a: -0.5 * x3 + x2 - 0.5 * x, b: 1.5 * x3 - 2.5 * x2 + 1.0, c: -1.5 * x3 + 2.0 * x2 + 0.5 * x, d: 0.5 * x3 - 0.5 * x2 }
+}
+priv fn weights_catmul4_f64(x: f64, linear_extrapolate: bool) -> W4 {
+    if linear_extrapolate && x > 1.0 { return W4 { a: 0.0, b: 0.0, c: 2.0 - x, d: x - 1.0 } }
+    if linear_extrapolate && x < 0.0 { return W4 { a: -x, b: 1.0 + x, c: 0.0, d: 0.0 } }
+    let x2 = x * x
+    let x3 = x * x * x
+    W4 { a: (-x3 + x2 * 2.0 - x) / 2.0, b: (x3 * 3.0 - x2 * 5.0 + 2.0) / 2.0, c: (-x3 * 3.0 + x2 * 4.0 + x) / 2.0, d: (x3 - x2) / 2.0 }
+}
+/// getBound2 :214-246. Quirk preserved: at the exact last index in Clamp
+/// mode i0 is decremented and offset becomes 1.0 (not 0.0).
+priv fn get_bound2_f64(loc0: f64, extent: i64, mode: i64) -> Bnd2 {
+    if extent <= 1 { return Bnd2 { i0: 0, i1: 0, offset: 0.0 } }
+    let offset0: f64 = 0.0
+    let loc: f64 = if mode == 2 { pfmod_f64(loc0, extent.to_f64()) } else {
+        let new_loc = clamp_f64(loc0, 0.0, (extent - 1).to_f64())
+        if mode == 1 { offset0 = offset0 + (loc0 - new_loc) }
+        new_loc
+    }
+    let i0t: i64 = loc.to_i64()
+    let i1: i64 = if i0t == extent - 1 { if mode == 2 { 0 } else { i0t } } else { i0t + 1 }
+    let i0: i64 = if i0t == extent - 1 && mode != 2 { i0t - 1 } else { i0t }
+    Bnd2 { i0: i0, i1: i1, offset: offset0 + (loc - i0.to_f64()) }
+}
+priv fn list_interpolate2_f64(vals: Vec<f64>, x: f64, kind: i64, mode: i64) -> f64 {
+    let n = vals.len()
+    if n == 0 { return 0.0 }
+    if n == 1 { return vals[0] }
+    let bnd = get_bound2_f64(x, n.to_i64(), mode)
+    let w = weights2_f64(bnd.offset, kind)
+    vals[bnd.i0.to_u64()] * w.a + vals[bnd.i1.to_u64()] * w.b
+}
+
+test "interpolation scalars" {
+    assert lerp_f64(0.25, 2.0, 10.0) == 4.0
+    assert step_f64(0.5, 0.5, 1.0, 2.0) == 2.0
+    assert half_step_f64(0.5, 1.0, 2.0) == 2.0
+    assert half_step_f64(0.25, 1.0, 2.0) == 1.0
+    assert hermite2_f64(0.5, 0.0, 8.0) == 4.0
+    assert quintic2_f64(0.5, 0.0, 8.0) == 4.0
+    assert cubic4_f64(0.0, 1.0, 2.0, 3.0, 4.0) == 2.0
+    assert cubic4_f64(1.0, 1.0, 2.0, 3.0, 4.0) == 3.0
+    assert cubic4_f64(0.5, 0.0, 10.0, 20.0, 30.0) == 15.0
+    assert catmul_rom4_f64(0.5, 0.0, 10.0, 20.0, 30.0) == 15.0
+    assert sin_ease_f64(0.0, 2.0, 10.0) == 2.0
+    assert angle_lerp_f64(0.0, 1.0, 2.0) == 1.0
+}
+
+test "interpolation bounds and weights" {
+    let w = weights2_f64(0.25, 0)
+    assert w.a == 0.75 && w.b == 0.25
+    let wc = weights_cubic4_f64(2.0, true)
+    assert wc.a == 0.0 && wc.b == 0.0 && wc.c == 0.0 && wc.d == 1.0
+    let wc2 = weights_cubic4_f64(-1.0, true)
+    assert wc2.a == 1.0 && wc2.b == 0.0 && wc2.c == 0.0 && wc2.d == 0.0
+    let b1 = get_bound2_f64(2.5, 4, 0)
+    assert b1.i0 == 2 && b1.i1 == 3 && b1.offset == 0.5
+    let b2 = get_bound2_f64(3.0, 4, 0)
+    assert b2.i0 == 2 && b2.i1 == 3 && b2.offset == 1.0
+    let b3 = get_bound2_f64(-0.5, 4, 2)
+    assert b3.i0 == 3 && b3.i1 == 0 && b3.offset == 0.5
+    let vals = Vec.new<f64>()
+    vals.push(0.0)
+    vals.push(10.0)
+    vals.push(20.0)
+    vals.push(30.0)
+    assert list_interpolate2_f64(vals.clone(), 1.5, 0, 0) == 15.0
+    assert list_interpolate2_f64(vals.clone(), 3.0, 0, 0) == 30.0
+}
 test "vectors" {
     let a = v2_new(1.0, 2.0)
     let b = v2_new(3.0, 4.0)
