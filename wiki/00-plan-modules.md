@@ -209,3 +209,4 @@
 - E56 M08b: line_intersection epsilon semantics via M01b mc_near_zero/near_equal (stale M08 deferred note closed) - wiki/m08b-line-epsilon.md
 - E57 M23c: Configuration document key variants (get/getDefault/set/printConfiguration over StarConfigDoc) - wiki/m23c-config-doc-keys.md
 - E58 M04c: Maybe functor tail (apply=map, sequence=bind, exec) for f64/i64/str specializations - wiki/m04c-maybe-functors.md
+- E59 M04d: StarAlgorithm function-as-value tail (fold/filtered/eraseWhere/transform/zipWith/compose/sortByComputedValue) - wiki/m04d-algorithm-tail.md
