@@ -184,3 +184,5 @@
 - E42 M07n: RecentColors 256-entry memo for hue/saturation/brightness — wiki/m07n-recent-colors.md
 
 - E43 M14g: PathController-following states/velocities (tickMaster path branch) — wiki/m14g-path-following.md
+
+- E44 M12c: Matrix3 tail (add/sub, vec3, row/col accessors; invert() bug documented) — wiki/m12c-mat3-tail.md
