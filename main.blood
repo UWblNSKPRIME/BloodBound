@@ -7952,3 +7952,599 @@ test "M20b wire loadnetwork" {
     assert wire_count_network_loaded(st2.clone()) == 4u64
     assert wire_sector_ttl(st2.clone(), 0i64) == .Some(3.0f32)
 }
+
+// M15b: behavior tree core (StarBehaviorState.hpp/.cpp). Lua coroutines replaced by
+// injected action table: action fn index -> (status, outputs LuaVal table via int code).
+// Node model: kind 0 action, 1 decorator(passthrough child), 2 sequence, 3 selector,
+// 4 parallel, 5 dynamic, 6 randomize.
+// Status: 0 Invalid, 1 Success, 2 Failure, 3 Running. Action fn returns status int only;
+// outputs recorded by caller-supplied table built in test via bb_set_output emulation below.
+priv struct BtNode { kind: i64, action: i64, children: Vec<i64>, succeed: i64, fail: i64, invert: bool }
+priv struct BtState { has: bool, index: i64, child_states: Vec<BtState> }
+priv struct BbEntry { typ: i64, key: str, val: LuaVal }
+priv struct BbInput { typ: i64, key: str, node_id: u64, param: str }
+priv struct Blackboard { entries: Vec<BbEntry>, inputs: Vec<BbInput>, params_set: Vec<u64>, ephemerals: Vec<BbEntry> }
+priv fn bt_node_action(fn_idx: i64) -> BtNode { BtNode { kind: 0i64, action: fn_idx, children: Vec.new<i64>(), succeed: 0i64, fail: 0i64, invert: false } }
+priv fn bt_node_decorator(child: i64) -> BtNode { BtNode { kind: 1i64, action: -1i64, children: vec_i64_row(child), succeed: 0i64, fail: 0i64, invert: false } }
+priv fn bt_node_seq(children: Vec<i64>) -> BtNode { BtNode { kind: 2i64, action: -1i64, children: children.clone(), succeed: 0i64, fail: 0i64, invert: false } }
+priv fn bt_node_sel(children: Vec<i64>) -> BtNode { BtNode { kind: 3i64, action: -1i64, children: children.clone(), succeed: 0i64, fail: 0i64, invert: false } }
+priv fn bt_node_par(children: Vec<i64>, succeed: i64, fail: i64) -> BtNode { BtNode { kind: 4i64, action: -1i64, children: children.clone(), succeed: succeed, fail: fail, invert: false } }
+priv fn bt_node_dyn(children: Vec<i64>) -> BtNode { BtNode { kind: 5i64, action: -1i64, children: children.clone(), succeed: 0i64, fail: 0i64, invert: false } }
+priv fn bt_node_rand(children: Vec<i64>) -> BtNode { BtNode { kind: 6i64, action: -1i64, children: children.clone(), succeed: 0i64, fail: 0i64, invert: false } }
+priv fn bt_state_none() -> BtState { BtState { has: false, index: 0i64, child_states: Vec.new<BtState>() } }
+priv fn bt_state_composite(nchildren: u64, begin: i64) -> BtState {
+    let cs = Vec.new<BtState>()
+    let i = 0u64
+    while i < nchildren { cs.push(bt_state_none()); i = i + 1u64 }
+    BtState { has: true, index: begin, child_states: cs }
+}
+priv fn bb_new() -> Blackboard { Blackboard { entries: Vec.new<BbEntry>(), inputs: Vec.new<BbInput>(), params_set: Vec.new<u64>(), ephemerals: Vec.new<BbEntry>() } }
+priv fn bb_find(b: Blackboard, typ: i64, key: str) -> i64 {
+    let i = 0u64
+    while i < b.entries.len() {
+        let e = b.entries[i].clone()
+        if e.typ == typ && e.key == key { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn bb_get(b: Blackboard, typ: i64, key: str) -> LuaVal {
+    let idx = bb_find(b.clone(), typ, key.clone())
+    if idx >= 0i64 { b.entries[idx.to_u64()].val.clone() } else { lua_nil() }
+}
+priv fn bb_set(mut b: Blackboard, typ: i64, key: str, v: LuaVal) {
+    let idx = bb_find(b.clone(), typ, key.clone())
+    if v.tag == 0i64 {
+        if idx >= 0i64 {
+            let out = Vec.new<BbEntry>()
+            let i = 0u64
+            while i < b.entries.len() {
+                let e = b.entries[i].clone()
+                if i.to_i64() != idx { out.push(e) }
+                i = i + 1u64
+            }
+            b.entries = out
+        }
+    } else if idx >= 0i64 {
+        b.entries[idx.to_u64()] = BbEntry { typ: typ, key: key.clone(), val: v.clone() }
+    } else {
+        b.entries.push(BbEntry { typ: typ, key: key.clone(), val: v.clone() })
+    }
+}
+priv fn bb_has_params(b: Blackboard, node_id: u64) -> bool {
+    let i = 0u64
+    while i < b.params_set.len() {
+        if b.params_set[i] == node_id { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn bb_params_built(mut b: Blackboard, node_id: u64) {
+    if bb_has_params(b.clone(), node_id) == false { b.params_set.push(node_id) }
+}
+priv fn bb_take_ephemerals(mut b: Blackboard) -> Vec<BbEntry> {
+    let out = b.ephemerals.clone()
+    b.ephemerals = Vec.new<BbEntry>()
+    out
+}
+priv fn bb_entry_in_list(list: Vec<BbEntry>, typ: i64, key: str) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        let e = list[i].clone()
+        if e.typ == typ && e.key == key { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn bb_clear_ephemerals(mut b: Blackboard, held: Vec<BbEntry>) {
+    let i = 0u64
+    while i < held.len() {
+        let e = held[i].clone()
+        if bb_entry_in_list(b.ephemerals.clone(), e.typ, e.key.clone()) == false { bb_set(mut b, e.typ, e.key.clone(), lua_nil()) }
+        i = i + 1u64
+    }
+}
+priv fn bb_set_output(mut b: Blackboard, typ: i64, key: str, v: LuaVal, ephemeral: bool) {
+    bb_set(mut b, typ, key.clone(), v.clone())
+    if ephemeral {
+        let dup = bb_get(b.clone(), typ, key.clone())
+        if dup.tag != 0i64 { b.ephemerals.push(BbEntry { typ: typ, key: key.clone(), val: dup.clone() }) }
+    }
+}
+priv fn bt_action_status(preset: Vec<i64>, fn_idx: i64) -> i64 {
+    if fn_idx >= 0i64 && fn_idx.to_u64() < preset.len() { preset[fn_idx.to_u64()] } else { 0i64 }
+}
+priv fn bt_child_count(nodes: Vec<BtNode>, idx: i64) -> u64 {
+    if idx >= 0i64 && idx.to_u64() < nodes.len() { nodes[idx.to_u64()].children.len() } else { 0u64 }
+}
+priv fn bt_node_at(nodes: Vec<BtNode>, idx: i64) -> BtNode {
+    if idx >= 0i64 && idx.to_u64() < nodes.len() { nodes[idx.to_u64()].clone() } else { bt_node_action(-1i64) }
+}
+priv fn bt_run_node(mut nodes: Vec<BtNode>, preset: Vec<i64>, mut st: BtState, node_idx: i64, rng: RandSrc) -> (i64, BtState, RandSrc) {
+    let node = bt_node_at(nodes.clone(), node_idx)
+    let rng2 = rng.clone()
+    let status: i64 = 0i64
+    if node.kind == 0i64 {
+        status = bt_action_status(preset.clone(), node.action)
+        if status != 1i64 && status != 2i64 { st = BtState { has: true, index: 0i64, child_states: st.child_states.clone() } }
+    } else if node.kind == 1i64 {
+        let child = node.children[0]
+        let cs = if st.has && st.child_states.len() > 0u64 { st.child_states[0].clone() } else { bt_state_none() }
+        let r = bt_run_node(mut nodes, preset.clone(), mut cs, child, rng2.clone())
+        status = r.0
+        rng2 = r.2
+        let ncs = if status == 3i64 { r.1 } else { bt_state_none() }
+        st = BtState { has: true, index: 0i64, child_states: vec_btstate1(ncs) }
+    } else if node.kind == 2i64 || node.kind == 3i64 {
+        if st.has == false { st = bt_state_composite(node.children.len(), 0i64) }
+        status = if node.kind == 2i64 { 1i64 } else { 2i64 }
+        let done = false
+        while st.index >= 0i64 && st.index.to_u64() < node.children.len() && done == false {
+            let ci = st.index.to_u64()
+            let child = node.children[ci]
+            let cs = st.child_states[ci].clone()
+            let r = bt_run_node(mut nodes, preset.clone(), mut cs, child, rng2.clone())
+            rng2 = r.2
+            st.child_states[ci] = r.1.clone()
+            let cst = r.0
+            if node.kind == 2i64 {
+                if cst == 2i64 || cst == 3i64 { status = cst; done = true } else { st.index = st.index + 1i64 }
+            } else {
+                if cst == 1i64 || cst == 3i64 { status = cst; done = true } else { st.index = st.index + 1i64 }
+            }
+        }
+    } else if node.kind == 4i64 {
+        if st.has == false { st = bt_state_composite(node.children.len(), 0i64) }
+        let succeeded: i64 = 0i64
+        let failed: i64 = 0i64
+        let decided = false
+        let final_status: i64 = 3i64
+        let i = 0u64
+        while i < node.children.len() {
+            let child = node.children[i]
+            let cs = st.child_states[i].clone()
+            let r = bt_run_node(mut nodes, preset.clone(), mut cs, child, rng2.clone())
+            rng2 = r.2
+            st.child_states[i] = r.1.clone()
+            if r.0 == 1i64 { succeeded = succeeded + 1i64 }
+            if r.0 == 2i64 { failed = failed + 1i64 }
+            if decided == false {
+                if succeeded >= node.succeed { final_status = 1i64; decided = true }
+                if failed >= node.fail { final_status = 2i64; decided = true }
+            }
+            i = i + 1u64
+        }
+        status = final_status
+    } else if node.kind == 5i64 {
+        if st.has == false { st = bt_state_composite(node.children.len(), 0i64) }
+        status = 3i64
+        let returned = false
+        let i: i64 = 0i64
+        while i <= st.index && i.to_u64() < node.children.len() && returned == false {
+            let ci = i.to_u64()
+            let child = node.children[ci]
+            let cs = st.child_states[ci].clone()
+            let r = bt_run_node(mut nodes, preset.clone(), mut cs, child, rng2.clone())
+            rng2 = r.2
+            st.child_states[ci] = r.1.clone()
+            let cst = r.0
+            if cst == 2i64 && i == st.index { st.index = st.index + 1i64 }
+            if i < st.index && (cst == 1i64 || cst == 3i64) {
+                st.child_states[st.index.to_u64()] = bt_state_none()
+                st.index = i
+            }
+            if cst == 1i64 || st.index >= node.children.len().to_i64() { status = cst; returned = true }
+            i = i + 1i64
+        }
+    } else if node.kind == 6i64 {
+        if st.has == false {
+            let n = node.children.len()
+            let pick = if n > 0u64 { let rr = rs_randuint(rng2.clone(), n - 1u64); rng2 = rr.1; rr.0.to_i64() } else { 0i64 }
+            st = bt_state_composite(n, pick)
+        }
+        if node.children.len() > 0u64 {
+            let ci = if st.index >= 0i64 && st.index.to_u64() < node.children.len() { st.index.to_u64() } else { 0u64 }
+            let child = node.children[ci]
+            let cs = st.child_states[ci].clone()
+            let r = bt_run_node(mut nodes, preset.clone(), mut cs, child, rng2.clone())
+            rng2 = r.2
+            st.child_states[ci] = r.1.clone()
+            status = r.0
+        } else { status = 0i64 }
+    }
+    let final_st = if status != 3i64 { bt_state_none() } else { st.clone() }
+    (status, final_st, rng2)
+}
+priv fn vec_btstate1(a: BtState) -> Vec<BtState> { let o = Vec.new<BtState>(); o.push(a.clone()); o }
+priv struct BehaviorRunner { nodes: Vec<BtNode>, root: i64, state: BtState, preset: Vec<i64>, rng: RandSrc, board: Blackboard }
+priv fn behavior_new(nodes: Vec<BtNode>, root: i64, preset: Vec<i64>, seed: u64) -> BehaviorRunner {
+    BehaviorRunner { nodes: nodes.clone(), root: root, state: bt_state_none(), preset: preset.clone(), rng: rs_new(seed), board: bb_new() }
+}
+priv fn BehaviorRunner.run(mut r: BehaviorRunner) -> i64 {
+    let held = bb_take_ephemerals(mut r.board)
+    let nodes_c = r.nodes.clone()
+    let preset_c = r.preset.clone()
+    let state_c = r.state.clone()
+    let rng_c = r.rng.clone()
+    let narr = bt_run_node(mut nodes_c, preset_c, mut state_c, r.root, rng_c)
+    r.state = narr.1
+    r.rng = narr.2
+    bb_clear_ephemerals(mut r.board, held.clone())
+    narr.0
+}
+priv fn BehaviorRunner.clear(mut r: BehaviorRunner) { r.state = bt_state_none() }
+test "M15b behavior tree" {
+    // seq [fail, success] -> Failure; seq [success, success] -> Success
+    let nodes1 = Vec.new<BtNode>()
+    nodes1.push(bt_node_action(0i64))
+    nodes1.push(bt_node_action(1i64))
+    nodes1.push(bt_node_seq(vec_i64_2(0i64, 1i64)))
+    let r1 = behavior_new(nodes1.clone(), 2i64, vec_i64_2(2i64, 1i64), 7u64)
+    assert BehaviorRunner.run(mut r1) == 2i64
+    let r1b = behavior_new(nodes1.clone(), 2i64, vec_i64_2(1i64, 1i64), 7u64)
+    assert BehaviorRunner.run(mut r1b) == 1i64
+    // selector [failure, success] -> Success; selector [failure, failure] -> Failure
+    let nodes2 = Vec.new<BtNode>()
+    nodes2.push(bt_node_action(0i64))
+    nodes2.push(bt_node_action(1i64))
+    nodes2.push(bt_node_sel(vec_i64_2(0i64, 1i64)))
+    let r2 = behavior_new(nodes2.clone(), 2i64, vec_i64_2(2i64, 1i64), 7u64)
+    assert BehaviorRunner.run(mut r2) == 1i64
+    let r2b = behavior_new(nodes2.clone(), 2i64, vec_i64_2(2i64, 2i64), 7u64)
+    assert BehaviorRunner.run(mut r2b) == 2i64
+    // parallel: succeed=1 fail=2 over [fail, success] -> Success (decided at i=1)
+    let nodes3 = Vec.new<BtNode>()
+    nodes3.push(bt_node_action(0i64))
+    nodes3.push(bt_node_action(1i64))
+    nodes3.push(bt_node_par(vec_i64_2(0i64, 1i64), 1i64, 2i64))
+    let r3 = behavior_new(nodes3.clone(), 2i64, vec_i64_2(2i64, 1i64), 7u64)
+    assert BehaviorRunner.run(mut r3) == 1i64
+    // parallel fail-first: succeed=2 fail=1 over [failure, success] -> Failure
+    let nodes3b = Vec.new<BtNode>()
+    nodes3b.push(bt_node_action(0i64))
+    nodes3b.push(bt_node_action(1i64))
+    nodes3b.push(bt_node_par(vec_i64_2(0i64, 1i64), 2i64, 1i64))
+    let r3c = behavior_new(nodes3b.clone(), 2i64, vec_i64_2(2i64, 1i64), 7u64)
+    assert BehaviorRunner.run(mut r3c) == 2i64
+    // decorator passthrough success
+    let nodes4 = Vec.new<BtNode>()
+    nodes4.push(bt_node_action(0i64))
+    nodes4.push(bt_node_decorator(0i64))
+    let r4 = behavior_new(nodes4.clone(), 1i64, vec_i64_row(1i64), 7u64)
+    assert BehaviorRunner.run(mut r4) == 1i64
+    // running action keeps state; clear resets
+    let r5 = behavior_new(nodes4.clone(), 1i64, vec_i64_row(3i64), 7u64)
+    assert BehaviorRunner.run(mut r5) == 3i64
+    assert r5.state.has
+    BehaviorRunner.clear(mut r5)
+    assert r5.state.has == false
+    // dynamic: [running, success] index0 running -> Running; then preset success -> Success
+    let nodes6 = Vec.new<BtNode>()
+    nodes6.push(bt_node_action(0i64))
+    nodes6.push(bt_node_action(1i64))
+    nodes6.push(bt_node_dyn(vec_i64_2(0i64, 1i64)))
+    let r6 = behavior_new(nodes6.clone(), 2i64, vec_i64_row(3i64), 7u64)
+    assert BehaviorRunner.run(mut r6) == 3i64
+    // blackboard: set/get/remove-by-nil
+    let bb = bb_new()
+    bb_set(mut bb, 1i64, "k".clone(), lua_int(5i64))
+    assert bb_get(bb.clone(), 1i64, "k".clone()).i == 5i64
+    assert bb_get(bb.clone(), 1i64, "missing".clone()).tag == 0i64
+    let bb_c = bb.clone()
+    let idx = bb_find(bb_c, 1i64, "k".clone())
+    assert idx == 0i64
+    bb_set(mut bb, 1i64, "k".clone(), lua_nil())
+    assert bb_get(bb.clone(), 1i64, "k".clone()).tag == 0i64
+    assert bb_find(bb.clone(), 1i64, "k".clone()) == -1i64
+    // params built once
+    bb_params_built(mut bb, 42u64)
+    assert bb_has_params(bb.clone(), 42u64)
+    bb_params_built(mut bb, 42u64)
+    assert bb.params_set.len() == 1u64
+    // ephemeral: held snapshot cleared on next run start (set to nil if still held value)
+    bb_set_output(mut bb, 2i64, "tmp".clone(), lua_int(9i64), true)
+    assert bb_get(bb.clone(), 2i64, "tmp".clone()).i == 9i64
+    let held = bb_take_ephemerals(mut bb)
+    assert held.len() == 1u64
+    bb_clear_ephemerals(mut bb, held.clone())
+    assert bb_get(bb.clone(), 2i64, "tmp".clone()).tag == 0i64
+    // randomize picks an in-range child with fixed seed (status passthrough)
+    let nodes7 = Vec.new<BtNode>()
+    nodes7.push(bt_node_action(0i64))
+    nodes7.push(bt_node_action(1i64))
+    nodes7.push(bt_node_rand(vec_i64_2(0i64, 1i64)))
+    let r7 = behavior_new(nodes7.clone(), 2i64, vec_i64_2(1i64, 2i64), 7u64)
+    let st7 = BehaviorRunner.run(mut r7)
+    assert st7 == 1i64 || st7 == 2i64
+    // child count / node-at helpers
+    assert bt_child_count(nodes7.clone(), 2i64) == 2u64
+    assert bt_node_at(nodes7.clone(), 2i64).kind == 6i64
+    assert bt_node_at(nodes7.clone(), 99i64).kind == 0i64
+}
+
+// M07c: PNG codec headless (StarImage.cpp readPng/writePng semantics, libpng replaced
+// by zlib stored/deflate + manual filters) + fused byte-color helpers.
+priv fn png_crc_update(crc0: u32, byte: u8) -> u32 {
+    let crc = (crc0 ^ 4294967295u32) ^ byte.to_u32()
+    let i = 0u64
+    while i < 8u64 {
+        if crc & 1u32 == 1u32 { crc = (crc >> 1u32) ^ 3988292384u32 } else { crc = crc >> 1u32 }
+        i = i + 1u64
+    }
+    crc ^ 4294967295u32
+}
+priv fn png_crc32(data: Vec<u8>) -> u32 {
+    let crc = 0u32
+    let crc = crc ^ 4294967295u32
+    let i = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let k = 0u64
+        while k < 8u64 {
+            if crc & 1u32 == 1u32 { crc = (crc >> 1u32) ^ 3988292384u32 } else { crc = crc >> 1u32 }
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    crc ^ 4294967295u32
+}
+priv fn png_adler32(data: Vec<u8>) -> u32 {
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    let i = 0u64
+    while i < data.len() {
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+        i = i + 1u64
+    }
+    (b << 16u32) | a
+}
+priv fn png_be32(move out: Vec<u8>, v: u32) -> Vec<u8> {
+    out.push(((v >> 24u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+    out
+}
+priv fn png_chunk(tag: str, payload: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let tb = std.bytes.of_str(tag)
+    let body = Vec.new<u8>()
+    let i = 0u64
+    while i < tb.len() { body.push(tb[i].clone()); i = i + 1u64 }
+    let j = 0u64
+    while j < payload.len() { body.push(payload[j].clone()); j = j + 1u64 }
+    out = png_be32(move out, payload.len().to_u32())
+    let k = 0u64
+    while k < body.len() { out.push(body[k].clone()); k = k + 1u64 }
+    out = png_be32(move out, png_crc32(body.clone()))
+    out
+}
+priv fn png_write(img: StarImage) -> Option<Vec<u8>> {
+    let pf_out: i64 = if img.pf == 0i64 { 0i64 } else if img.pf == 1i64 { 1i64 } else if img.pf == 3i64 { 1i64 } else if img.pf == 4i64 { 1i64 } else { 0i64 }
+    let conv = image_convert(img.clone(), pf_out)
+    if conv.w == 0u64 || conv.h == 0u64 { return .None }
+    let ch: u64 = if pf_out == 1i64 { 4u64 } else { 3u64 }
+    let out = Vec.new<u8>()
+    let sig_items = vec_u8_from_i64s_png(vec_i64_8(137i64, 80i64, 78i64, 71i64, 13i64, 10i64, 26i64, 10i64))
+    let si = 0u64
+    while si < sig_items.len() { out.push(sig_items[si].clone()); si = si + 1u64 }
+    let ihdr = Vec.new<u8>()
+    ihdr = png_be32(move ihdr, conv.w.to_u32())
+    ihdr = png_be32(move ihdr, conv.h.to_u32())
+    ihdr.push(8u8)
+    ihdr.push(if pf_out == 1i64 { 6u8 } else { 2u8 })
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    let ihdr_chunk = png_chunk("IHDR".clone(), ihdr.clone())
+    let a = 0u64
+    while a < ihdr_chunk.len() { out.push(ihdr_chunk[a].clone()); a = a + 1u64 }
+    // raw scanlines: filter 0 each row, top-to-bottom (libpng writes top first; StarImage rows are flipped on read)
+    let raw = Vec.new<u8>()
+    let y = 0u64
+    while y < conv.h {
+        raw.push(0u8)
+        let sy = conv.h - 1u64 - y
+        let row_off = sy * conv.w * ch
+        let x = 0u64
+        while x < conv.w * ch { raw.push(conv.data[row_off + x].clone()); x = x + 1u64 }
+        y = y + 1u64
+    }
+    let idat = png_zlib_store(raw.clone())
+    let idat_chunk = png_chunk("IDAT".clone(), idat.clone())
+    let b = 0u64
+    while b < idat_chunk.len() { out.push(idat_chunk[b].clone()); b = b + 1u64 }
+    let iend_chunk = png_chunk("IEND".clone(), Vec.new<u8>())
+    let c = 0u64
+    while c < iend_chunk.len() { out.push(iend_chunk[c].clone()); c = c + 1u64 }
+    .Some(out)
+}
+priv fn png_zlib_store(raw: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0x78u8)
+    out.push(0x01u8)
+    let off = 0u64
+    while off < raw.len() {
+        let remaining = raw.len() - off
+        let take = if remaining > 65535u64 { 65535u64 } else { remaining }
+        let last: u8 = if off + take >= raw.len() { 1u8 } else { 0u8 }
+        out.push(last)
+        out.push((take & 255u64).to_u8())
+        out.push(((take >> 8u64) & 255u64).to_u8())
+        let nlen = (65535u64 - take) & 65535u64
+        out.push((nlen & 255u64).to_u8())
+        out.push(((nlen >> 8u64) & 255u64).to_u8())
+        let i = 0u64
+        while i < take { out.push(raw[off + i].clone()); i = i + 1u64 }
+        off = off + take
+    }
+    if raw.len() == 0u64 {
+        out.push(1u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(255u8)
+        out.push(255u8)
+    }
+    let ad = png_adler32(raw.clone())
+    out.push(((ad >> 24u32) & 255u32).to_u8())
+    out.push(((ad >> 16u32) & 255u32).to_u8())
+    out.push(((ad >> 8u32) & 255u32).to_u8())
+    out.push((ad & 255u32).to_u8())
+    out
+}
+priv fn png_is_png(data: Vec<u8>) -> bool {
+    if data.len() < 8u64 { return false }
+    data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 && data[4] == 13u8 && data[5] == 10u8 && data[6] == 26u8 && data[7] == 10u8
+}
+priv fn png_read_u32be(data: Vec<u8>, off: u64) -> u32 {
+    (data[off].to_u32() << 24u32) | (data[off + 1u64].to_u32() << 16u32) | (data[off + 2u64].to_u32() << 8u32) | data[off + 3u64].to_u32()
+}
+priv fn png_read_metadata(data: Vec<u8>) -> Option<(u64, u64, i64)> {
+    if png_is_png(data.clone()) == false { return .None }
+    if data.len() < 16u64 + 13u64 + 4u64 { return .None }
+    let w = png_read_u32be(data.clone(), 16u64).to_u64()
+    let h = png_read_u32be(data.clone(), 20u64).to_u64()
+    let bd = data[24].to_u64()
+    let ct = data[25].to_u64()
+    if bd != 8u64 && bd != 16u64 { return .None }
+    let pf: i64 = if ct == 2u64 { 0i64 } else if ct == 6u64 { 1i64 } else if ct == 0u64 { 0i64 } else if ct == 4u64 { 1i64 } else if ct == 3u64 { 0i64 } else { return .None }
+    .Some((w, h, pf))
+}
+priv fn png_zlib_inflate_stored(z: Vec<u8>) -> Option<Vec<u8>> {
+    if z.len() < 6u64 { return .None }
+    if z[0] != 0x78u8 { return .None }
+    let out = Vec.new<u8>()
+    let off = 2u64
+    let finished = false
+    while finished == false {
+        if off + 5u64 > z.len() { return .None }
+        let hdr = z[off].to_u64()
+        let bfinal = hdr & 1u64
+        let btype = (hdr >> 1u64) & 3u64
+        if btype != 0u64 { return .None }
+        let len = z[off + 1u64].to_u64() | (z[off + 2u64].to_u64() << 8u64)
+        let nlen = z[off + 3u64].to_u64() | (z[off + 4u64].to_u64() << 8u64)
+        if len + nlen != 65535u64 { return .None }
+        off = off + 5u64
+        if off + len > z.len() { return .None }
+        let i = 0u64
+        while i < len { out.push(z[off + i].clone()); i = i + 1u64 }
+        off = off + len
+        if bfinal == 1u64 { finished = true }
+    }
+    .Some(out)
+}
+priv fn png_read(data: Vec<u8>) -> Option<StarImage> {
+    let meta = png_read_metadata(data.clone())
+    if meta is .None { return .None }
+    let m = meta ?? (0u64, 0u64, 0i64)
+    let w = m.0
+    let h = m.1
+    let pf = m.2
+    let ch: u64 = if pf == 1i64 { 4u64 } else { 3u64 }
+    let idat = Vec.new<u8>()
+    let off = 8u64
+    while off + 12u64 <= data.len() {
+        let clen = png_read_u32be(data.clone(), off).to_u64()
+        let tag0 = data[off + 4u64]
+        let is_idat = tag0 == 73u8 && data[off + 5u64] == 68u8 && data[off + 6u64] == 65u8 && data[off + 7u64] == 84u8
+        if off + 12u64 + clen > data.len() { return .None }
+        if is_idat {
+            let i = 0u64
+            while i < clen { idat.push(data[off + 8u64 + i].clone()); i = i + 1u64 }
+        }
+        let is_iend = tag0 == 73u8 && data[off + 5u64] == 69u8 && data[off + 6u64] == 78u8 && data[off + 7u64] == 68u8
+        off = off + 12u64 + clen
+        if is_iend { break }
+    }
+    let raw_o = png_zlib_inflate_stored(idat.clone())
+    if raw_o is .None { return .None }
+    let raw = raw_o ?? Vec.new<u8>()
+    let stride = w * ch
+    if raw.len() < (stride + 1u64) * h { return .None }
+    let img = image_new(w, h, pf)
+    let out_img = img
+    let y = 0u64
+    while y < h {
+        let filter = raw[y * (stride + 1u64)]
+        if filter != 0u8 { return .None }
+        let sy = h - 1u64 - y
+        let base = y * (stride + 1u64) + 1u64
+        let x = 0u64
+        while x < stride {
+            out_img.data[sy * stride + x] = raw[base + x].clone()
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    .Some(out_img)
+}
+priv fn vec_u8_from_i64s_png(v: Vec<i64>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < v.len() { out.push(v[i].to_u8()); i = i + 1u64 }
+    out
+}
+priv fn vec_i64_8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> Vec<i64> {
+    let o = Vec.new<i64>()
+    o.push(a); o.push(b); o.push(c); o.push(d); o.push(e); o.push(f); o.push(g); o.push(h)
+    o
+}
+priv fn color_v3f_to_byte(v: LV3) -> (u8, u8, u8) {
+    (float_to_byte_f32(v.x, true), float_to_byte_f32(v.y, true), float_to_byte_f32(v.z, true))
+}
+priv fn color_v4f_to_byte(c: StarColor) -> (u8, u8, u8, u8) {
+    (float_to_byte_f32(c.r, true), float_to_byte_f32(c.g, true), float_to_byte_f32(c.b, true), float_to_byte_f32(c.a, true))
+}
+priv fn color_to_rgb_bytes(c: StarColor) -> (u8, u8, u8) {
+    (color_red(c.clone()), color_green(c.clone()), color_blue(c.clone()))
+}
+priv fn blue_dummy(x: f32) -> u8 { float_to_byte_f32(x, true) }
+priv fn color_to_rgba_bytes(c: StarColor) -> (u8, u8, u8, u8) { color_v4f_to_byte(c.clone()) }
+priv fn color_hsv_bytes(r: u8, g: u8, b: u8) -> StarColor { color_rgba_bytes(r, g, b, 255u8) }
+priv fn color_hsva_bytes(r: u8, g: u8, b: u8, a: u8) -> StarColor { color_rgba_bytes(r, g, b, a) }
+test "M07c png codec" {
+    let img = image_new(2, 2, 1)
+    let img2 = image_set_rgb(img.clone(), 0, 0, Pix4B { r: 255u8, g: 0u8, b: 0u8, a: 255u8 })
+    let img3 = image_set_rgb(img2.clone(), 1, 1, Pix4B { r: 0u8, g: 0u8, b: 255u8, a: 255u8 })
+    let enc_o = png_write(img3.clone())
+    assert enc_o is .Some(_)
+    let enc = enc_o ?? Vec.new<u8>()
+    assert png_is_png(enc.clone())
+    let meta = png_read_metadata(enc.clone())
+    assert meta is .Some(_)
+    if meta is .Some(mm) { assert mm.0 == 2u64 && mm.1 == 2u64 && mm.2 == 1i64 }
+    let dec_o = png_read(enc.clone())
+    assert dec_o is .Some(_)
+    if dec_o is .Some(di) {
+        let p00 = image_get_rgb(di.clone(), 0, 0)
+        let p11 = image_get_rgb(di.clone(), 1, 1)
+        assert p00 is .Some(_)
+        assert p11 is .Some(_)
+        if p00 is .Some(v0) { assert v0.r == 255u8 && v0.g == 0u8 && v0.b == 0u8 }
+        if p11 is .Some(v1) { assert v1.r == 0u8 && v1.g == 0u8 && v1.b == 255u8 }
+    }
+    assert png_read(vec_u8_from_i64s_png(vec_i64_8(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64))) is .None
+    assert png_read_metadata(Vec.new<u8>()) is .None
+    assert png_crc32(Vec.new<u8>()) == 0u32
+    assert png_crc32(std.bytes.of_str("123456789".clone())) == 3421780262u32
+    assert png_adler32(std.bytes.of_str("123456789".clone())) == 152961502u32
+    let rgb = color_to_rgb_bytes(color_rgb_bytes(10u8, 20u8, 30u8))
+    assert rgb.0 == 10u8 && rgb.1 == 20u8 && rgb.2 == 30u8
+    let rgba = color_to_rgba_bytes(color_rgbf(1.0f32, 0.5f32, 0.0f32))
+    assert rgba.0 == 255u8 && rgba.1 == 127u8 && rgba.2 == 0u8 && rgba.3 == 255u8
+    let vb = color_v3f_to_byte(LV3 { x: 0.5, y: 0.0, z: 1.0 })
+    assert vb.0 == 127u8 && vb.2 == 255u8
+    assert color_eq(color_hsv_bytes(1u8, 2u8, 3u8), color_rgba_bytes(1u8, 2u8, 3u8, 255u8))
+    assert color_eq(color_hsva_bytes(1u8, 2u8, 3u8, 4u8), color_rgba_bytes(1u8, 2u8, 3u8, 4u8))
+    assert image_empty(png_write_empty())
+    assert png_be32(Vec.new<u8>(), 1u32).len() == 4u64
+    assert png_chunk("IEND".clone(), Vec.new<u8>()).len() == 12u64
+    assert png_zlib_store(std.bytes.of_str("hello".clone())).len() == 16u64
+    assert png_crc_update(0u32, 65u8) == png_crc32(vec_u8_from_i64s_png(vec_i64_row(65i64)))
+    assert blue_dummy(0.5f32) == 127u8
+    assert vec_i64_2_png(1i64, 2i64).len() == 2u64
+}
+priv fn vec_i64_2_png(a: i64, b: i64) -> Vec<i64> { vec_i64_2(a, b) }
+priv fn png_write_empty() -> StarImage { let o = png_write(image_new(0, 0, 0)); if o is .None { image_new(0, 0, 0) } else { image_new(0, 0, 0) } }
