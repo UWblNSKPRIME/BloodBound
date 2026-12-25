@@ -28259,3 +28259,120 @@ test "E96 simple packets" {
     let frg = fr.1 ?? ("".clone(), Option<LV2>.None)
     assert frg.0 == "npc9" && frg.1 is .Some(_)
 }
+
+// ----- E97/M22s: more scalar packets (StarNetPackets.cpp) -----
+// ClientDisconnectRequest: single trash u8 0 (cpp:465-473, packets cannot be empty).
+// WorldStartAcknowledge: single trash bool false (cpp:991-999).
+// ClientContextUpdate: ByteArray VLQ (cpp:555-561).
+// SpawnEntity: EntityType u8 + 2 ByteArray VLQ (cpp:871-881, hpp:701-711).
+//   EntityType underlying widths vary by entity kind in the original
+//   enum (StarEntityTypes); port carries the enum byte opaquely (u8, documented).
+// EntityDestroy: VlqI entityId + ByteArray + bool death (cpp:1067-1077).
+// CollectLiquid: container(List<Vec2I>) + LiquidId u8 (cpp:842-850).
+//   Container wire: VlqU count + elements (DataStream.hpp writeContainer).
+//   Vec2I element: two VlqI? Array operator writes each element with
+//   operator<< -> int32 BE pair. Port uses two i32be via f64 V2? No:
+//   port stores tile positions as (i64,i64) pairs written BE i32.
+priv fn pkt_client_disconnect_req_write(data: Vec<u8>) -> Vec<u8> { ds_w_u8(data.clone(), 0u8) }
+priv fn pkt_client_disconnect_req_read(mr: DsR) -> (DsR, Option<u8>) { dsr_u8(mr.clone()) }
+priv fn pkt_world_start_ack_write(data: Vec<u8>) -> Vec<u8> { ds_w_bool(data.clone(), false) }
+priv fn pkt_world_start_ack_read(mr: DsR) -> (DsR, Option<bool>) { dsr_bool(mr.clone()) }
+priv fn pkt_client_context_update_write(data: Vec<u8>, bs: Vec<u8>) -> Vec<u8> { ds_w_bytes_vlq(data.clone(), bs.clone()) }
+priv fn pkt_client_context_update_read(mr: DsR) -> (DsR, Option<Vec<u8>>) { dsr_bytes_vlq(mr.clone()) }
+priv fn pkt_spawn_entity_write(data: Vec<u8>, entity_type: u8, store: Vec<u8>, first_state: Vec<u8>) -> Vec<u8> { ds_w_bytes_vlq(ds_w_bytes_vlq(ds_w_u8(data.clone(), entity_type.clone()), store.clone()), first_state.clone()) }
+priv fn pkt_spawn_entity_read(mr: DsR) -> (DsR, Option<(u8, Vec<u8>, Vec<u8>)>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(et) {
+        let s2 = dsr_bytes_vlq(s1.0.clone())
+        if s2.1 is .Some(a) {
+            let s3 = dsr_bytes_vlq(s2.0.clone())
+            if s3.1 is .Some(b) { return (s3.0.clone(), .Some((et.clone(), a.clone(), b.clone()))) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_entity_destroy_write(data: Vec<u8>, entity_id: i64, final_state: Vec<u8>, death: bool) -> Vec<u8> { ds_w_bool(ds_w_bytes_vlq(ds_w_vlq_i(data.clone(), entity_id.clone()), final_state.clone()), death.clone()) }
+priv fn pkt_entity_destroy_read(mr: DsR) -> (DsR, Option<(i64, Vec<u8>, bool)>) {
+    let s1 = dsr_vlq_i(mr.clone())
+    if s1.1 is .Some(eid) {
+        let s2 = dsr_bytes_vlq(s1.0.clone())
+        if s2.1 is .Some(fs) {
+            let s3 = dsr_bool(s2.0.clone())
+            if s3.1 is .Some(d) { return (s3.0.clone(), .Some((eid.clone(), fs.clone(), d.clone()))) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv struct Vec2IPair { x: i64, y: i64 }
+priv fn ds_w_i32be(data: Vec<u8>, v: i64) -> Vec<u8> { ds_w_u32be(data.clone(), v.to_u32()) }
+priv fn dsr_i32be(mr: DsR) -> (DsR, Option<i64>) {
+    let s = dsr_u32be(mr.clone())
+    if s.1 is .Some(u) {
+        let v = u.to_i64()
+        let signed = if v >= 2147483648i64 { v - 4294967296i64 } else { v }
+        return (s.0.clone(), .Some(signed.clone()))
+    }
+    (mr.clone(), .None)
+}
+priv fn ds_w_vec2i(data: Vec<u8>, v: Vec2IPair) -> Vec<u8> { ds_w_i32be(ds_w_i32be(data.clone(), v.x.clone()), v.y.clone()) }
+priv fn dsr_vec2i(mr: DsR) -> (DsR, Option<Vec2IPair>) {
+    let s1 = dsr_i32be(mr.clone())
+    if s1.1 is .Some(x) {
+        let s2 = dsr_i32be(s1.0.clone())
+        if s2.1 is .Some(y) { return (s2.0.clone(), .Some(Vec2IPair { x: x.clone(), y: y.clone() })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_collect_liquid_write(data: Vec<u8>, positions: Vec<Vec2IPair>, liquid_id: u8) -> Vec<u8> {
+    let o = ds_w_vlq_u(data.clone(), positions.len())
+    let mut_i = 0u64
+    let mut_o = o.clone()
+    while mut_i < positions.len() { mut_o = ds_w_vec2i(mut_o.clone(), positions[mut_i].clone()); mut_i = mut_i + 1u64 }
+    ds_w_u8(mut_o.clone(), liquid_id.clone())
+}
+priv fn pkt_collect_liquid_read(mr: DsR) -> (DsR, Option<(Vec<Vec2IPair>, u8)>) {
+    let s1 = dsr_vlq_u(mr.clone())
+    if s1.1 is .Some(n) {
+        let out = Vec.new<Vec2IPair>()
+        let r_cur = s1.0.clone()
+        let i2 = 0u64
+        let ok = true
+        while i2 < n {
+            let e = dsr_vec2i(r_cur.clone())
+            if e.1 is .Some(p) { out.push(p.clone()); r_cur = e.0.clone() } else { ok = false; i2 = n }
+            i2 = i2 + 1u64
+        }
+        if ok {
+            let s2 = dsr_u8(r_cur.clone())
+            if s2.1 is .Some(lid) { return (s2.0.clone(), .Some((out.clone(), lid.clone()))) }
+        }
+    }
+    (mr.clone(), .None)
+}
+
+// E97 more scalar packets
+test "E97 more scalar packets" {
+    let dr = pkt_client_disconnect_req_read(dsr_new(pkt_client_disconnect_req_write(Vec.new<u8>())))
+    assert dr.1 == .Some(0u8)
+    let ack = pkt_world_start_ack_read(dsr_new(pkt_world_start_ack_write(Vec.new<u8>())))
+    assert ack.1 == .Some(false)
+    let cc = pkt_client_context_update_read(dsr_new(pkt_client_context_update_write(Vec.new<u8>(), [4u8, 5u8].to_vec())))
+    assert cc.1 is .Some(_)
+    let ccg = cc.1 ?? Vec.new<u8>()
+    assert ccg.len() == 2u64 && ccg[1] == 5u8
+    let se = pkt_spawn_entity_read(dsr_new(pkt_spawn_entity_write(Vec.new<u8>(), 9u8, [1u8].to_vec(), [2u8, 3u8].to_vec())))
+    assert se.1 is .Some(_)
+    let seg = se.1 ?? (0u8, Vec.new<u8>(), Vec.new<u8>())
+    assert seg.0 == 9u8 && seg.1.len() == 1u64 && seg.2.len() == 2u64
+    let ed = pkt_entity_destroy_read(dsr_new(pkt_entity_destroy_write(Vec.new<u8>(), 77i64, [8u8].to_vec(), true)))
+    assert ed.1 is .Some(_)
+    let edg = ed.1 ?? (0i64, Vec.new<u8>(), false)
+    assert edg.0 == 77i64 && edg.2 == true && edg.1.len() == 1u64
+    let poss = Vec.new<Vec2IPair>()
+    poss.push(Vec2IPair { x: 10i64, y: -3i64 })
+    poss.push(Vec2IPair { x: -1i64, y: 2i64 })
+    let cl = pkt_collect_liquid_read(dsr_new(pkt_collect_liquid_write(Vec.new<u8>(), poss.clone(), 5u8)))
+    assert cl.1 is .Some(_)
+    let clg = cl.1 ?? (Vec.new<Vec2IPair>(), 0u8)
+    assert clg.1 == 5u8 && clg.0.len() == 2u64 && clg.0[0].x == 10i64 && clg.0[0].y == -3i64
+}

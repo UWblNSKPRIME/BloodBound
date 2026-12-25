@@ -247,3 +247,4 @@
 - E94 M04f: comparator sorts (wiki/m04f-comparator-sorts.md) - sort/stableSort/sorted/stableSorted by injected less fn for i64/f64/str; upstream stableSorted-comp bug NOT replicated (documented).
 - E95 M22q: chat types + packets (wiki/m22q-chat-packets.md) - MessageContext/ChatReceivedMessage wire+JSON, ChatSend/ChatReceive packets, version>=5 data gate; M22c chat-packet deferred note partially closed.
 - E96 M22r: simple scalar packets (wiki/m22r-simple-packets.md) - ConnectFailure/WorldStop/WorldLayout/CentralStructure/WorldParams/Environment/WorldClientState/FindUniqueEntity/RequestDrop/SetDungeonGravity/Breathable/SetPlayerStart/FindUniqueEntityResponse wire codecs; M22c deferred packet list shrinking.
+- E97 M22s: more scalar packets (wiki/m22s-more-scalar-packets.md) - ClientDisconnectRequest/WorldStartAcknowledge trashes, ClientContextUpdate, SpawnEntity, EntityDestroy, CollectLiquid (Vec2I container); PlayerWarp/FlyShip deferred (MVariant).
