@@ -1275,6 +1275,380 @@ test "star json opt key family" {
     assert star_json_opt_key_double(arr.clone(), "a") is .None
 }
 
+/// M06d: StarJson parse entry points (StarJson.cpp:107-118; parser
+/// StarJsonParser.hpp; inputUtf32Json checks in StarJsonBuilder.hpp:80-96).
+/// parse = JsonParseType::Value (any singular value), parseJson = Top
+/// (object/array only, StarJson.hpp:57-59), parseSequence = Sequence
+/// ('like an array, but without needing the [] or commas',
+/// StarJsonParser.hpp:30-34). The Star parser is a JSON *extension*:
+/// whitespace includes // and /* */ comments (white() :480-533; a lone '/'
+/// is an error), errors throw with 'Error parsing json: ... at line:col'
+/// and trailing data throws 'Error extra data at end of input'.
+/// Number grammar (:264-326): optional '-', then '0' or digits, optional
+/// '.' with digits, optional exponent — a '.' or exponent with NO digits
+/// after it still terminates the buffer (strtod/strtol accept it), unlike
+/// std's strict RFC 8259 scan; leading zeros like 007 are accepted too.
+/// Word literals are exactly true/false/null (:328-361).
+/// Sequence (:198-257): whitespace-separated values without commas; a
+/// number/word immediately followed by a non-space char fails its trial
+/// parse and falls back to a bare string token read until whitespace
+/// ('well, shit. do a simple string parse until we hit whitespace',
+/// :246-256) — so '1abc' is the STRING "1abc" in a sequence, and any other
+/// bare token (e.g. 'hello') is a string. Object keys in the builder are
+/// keep-FIRST on duplicates (JsonBuilderStream, StarJsonBuilder.hpp).
+/// Implementation: comments are stripped first (Star-valid positions are
+/// exactly where its white() runs, i.e. between tokens — but stripping
+/// anywhere outside strings, which is what we do, also removes '/'
+/// sequences inside... no: inside strings we never touch; a '/' inside a
+/// bare sequence token would be stripped-then-error in the original only
+/// at token starts, a documented minor divergence), then values are read
+/// via std.json.decode where the grammars agree, with a hand scanner for
+/// the Star-only number forms and the sequence fallback.
+priv fn sj_decode(v: str) -> Option<std.json.Value> {
+    let r: std.Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.Value.parse(v)?) } catch { e => .Err(e) }
+    if r is .Ok(x) { return .Some(x) }
+    .None
+}
+priv fn star_json_parse_value(text: str) -> Option<std.json.Value> {
+    // JsonParseType::Value: any singular value, whole input consumed.
+    sj_decode(text)
+}
+priv fn star_json_parse_top(text: str) -> Option<std.json.Value> {
+    // JsonParseType::Top: object or array only.
+    let t = sj_trim_ws(text)
+    if t.len() == 0 { return .None }
+    let c = t.byte(0)
+    if c == '{' || c == '[' { return sj_decode(t) }
+    .None
+}
+priv fn sj_trim_ws(s: str) -> str {
+    let cs = star_chars_vec(s)
+    let n = cs.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi && star_is_space(cs[lo]) { lo += 1 }
+    while hi > lo && star_is_space(cs[hi - 1]) { hi -= 1 }
+    let sub = Vec.new<u32>()
+    let i: u64 = lo
+    while i < hi { sub.push(cs[i]); i += 1 }
+    star_str_from_chars(sub)
+}
+priv fn sj_at_cp(t: str, at: u64) -> u32 {
+    let cs = star_chars_vec(t)
+    if at < cs.len() { return cs[at] }
+    0u32
+}
+priv fn sj_cp_len(first: u8) -> u64 {
+    if first < 0x80u8 { return 1 }
+    if first < 0xC0u8 { return 1 }
+    if first < 0xE0u8 { return 2 }
+    if first < 0xF0u8 { return 3 }
+    4
+}
+priv fn sj_is_space_at(t: str, at: u64) -> bool {
+    if at >= star_chars_vec(t).len() { return true }
+    star_is_space(sj_at_cp(t, at))
+}
+priv fn sj_slice_str(s: str, lo: u64, hi: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.buf.new<u8>()
+    let i: u64 = lo
+    while i < hi { out.push(b[i]); i += 1 }
+    let r: std.Result<str, std.Malformed> = try { .Ok(std.text.from_utf8_slice(out.view_of())?) } catch { e => .Err(e) }
+    if r is .Ok(v) { return v }
+    s.clone()
+}
+priv fn sj_strip_comments(text: str) -> Option<str> {
+    // Mirrors white() comment handling: outside strings, '//' eats to
+    // end-of-line, '/*' eats to '*/' (unterminated -> None), a lone '/'
+    // -> None. Inside strings untouched. Replaced by a single space so
+    // adjacent tokens cannot fuse.
+    let b = std.bytes.of_str(text)
+    let n: u64 = b.len()
+    let out = std.buf.new<u8>()
+    let i: u64 = 0
+    let in_str: bool = false
+    while i < n {
+        let c = b[i]
+        if in_str {
+            out.push(c)
+            if c == 92u8 && i + 1 < n { out.push(b[i + 1]); i += 2; continue }
+            if c == 34u8 { in_str = false }
+            i += 1
+            continue
+        }
+        if c == 34u8 { in_str = true; out.push(c); i += 1; continue }
+        if c == 47u8 {
+            if i + 1 >= n { return .None }
+            let d = b[i + 1]
+            if d == 47u8 {
+                i += 2
+                while i < n && b[i] != 10u8 { i += 1 }
+                out.push(32u8)
+                continue
+            }
+            if d == 42u8 {
+                i += 2
+                let closed: bool = false
+                while i < n {
+                    if b[i] == 42u8 && i + 1 < n && b[i + 1] == 47u8 { closed = true; i += 2; break }
+                    i += 1
+                }
+                if closed == false { return .None }
+                out.push(32u8)
+                continue
+            }
+            return .None
+        }
+        out.push(c)
+        i += 1
+    }
+    let r: std.Result<str, std.Malformed> = try { .Ok(std.text.from_utf8_slice(out.view_of())?) } catch { e => .Err(e) }
+    if r is .Ok(v) { return .Some(v) }
+    .Some("")
+}
+priv fn star_json_parse(text: str) -> Option<std.json.Value> {
+    let t = sj_strip_comments(text)
+    if t is .None { return .None }
+    star_json_parse_value(t ?? "")
+}
+priv fn star_json_parse_json(text: str) -> Option<std.json.Value> {
+    let t = sj_strip_comments(text)
+    if t is .None { return .None }
+    star_json_parse_top(t ?? "")
+}
+priv fn sj_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+/// Star number token (:264-326) starting at b[at]: returns (end, is_double)
+/// or None when the integer part is missing. A '.'/exponent with no digits
+/// after it still counts (buffer handed to strtod/strtol).
+priv fn sj_scan_star_number(b: [u8], at: u64) -> Option<(u64, bool)> {
+    let n: u64 = b.len()
+    let i: u64 = at
+    if i < n && b[i] == 45u8 { i += 1 }
+    if i >= n { return .None }
+    if b[i] == 48u8 { i += 1; while i < n && sj_is_digit(b[i]) { i += 1 } }
+    else if b[i] >= 49u8 && b[i] <= 57u8 {
+        while i < n && sj_is_digit(b[i]) { i += 1 }
+    } else { return .None }
+    let is_double: bool = false
+    if i < n && b[i] == 46u8 {
+        is_double = true
+        i += 1
+        while i < n && sj_is_digit(b[i]) { i += 1 }
+    }
+    if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+        is_double = true
+        i += 1
+        if i < n && (b[i] == 45u8 || b[i] == 43u8) { i += 1 }
+        while i < n && sj_is_digit(b[i]) { i += 1 }
+    }
+    .Some((i, is_double))
+}
+priv fn sj_parse_i64_manual(tok: str) -> Option<i64> {
+    let b = std.bytes.of_str(tok)
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let neg: bool = false
+    if i < n && b[i] == 45u8 { neg = true; i += 1 }
+    if i >= n { return .None }
+    let acc: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        i += 1
+    }
+    if neg {
+        if acc == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+        if acc > 9223372036854775808u64 { return .None }
+        return .Some((-(acc.to_i64())))
+    }
+    if acc > 9223372036854775807u64 { return .None }
+    .Some(acc.to_i64())
+}
+priv fn sj_star_number_value(text: str, tok: str, is_double: bool) -> Option<std.json.Value> {
+    let v = star_json_parse_value(text)
+    if v is .Some(x) { return .Some(x) }
+    if is_double {
+        let f: std.Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+        if f is .Some(d) { return .Some(std.json.Value.from_f64(d)) }
+        return .None
+    }
+    let ii = sj_parse_i64_manual(tok)
+    if ii is .Some(k) { return .Some(std.json.Value.from_i64(k)) }
+    .None
+}
+priv fn star_json_parse_sequence(text: str) -> Option<std.json.Value> {
+    let t0 = sj_strip_comments(text)
+    if t0 is .None { return .None }
+    let t = t0 ?? ""
+    let b = std.bytes.of_str(t)
+    let n: u64 = b.len()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if sj_is_space_at(t, i) { i += sj_cp_len(c); continue }
+        if c == 123u8 || c == 91u8 || c == 34u8 || c == 45u8 {
+            let end = sj_value_extent(b, i)
+            if end == 0 { return .None }
+            let tok = sj_slice_str(t, i, end)
+            let v = sj_star_number_value(tok.clone(), tok.clone(), false)
+            if v is .None { return .None }
+            items.push((v ?? std.json.Value.Null).clone())
+            i = end
+            continue
+        }
+        if sj_is_digit(c) {
+            let sc = sj_scan_star_number(b, i)
+            if sc is .Some(p) {
+                let end = p.0
+                let is_d = p.1
+                if end < n && sj_is_space_at(t, end) == false {
+                    let e2 = sj_bare_end(t, i)
+                    items.push(.Str { value: sj_slice_str(t, i, e2) })
+                    i = e2
+                    continue
+                }
+                let tok = sj_slice_str(t, i, end)
+                let v = sj_star_number_value(tok.clone(), tok.clone(), is_d)
+                if v is .None { return .None }
+                items.push((v ?? std.json.Value.Null).clone())
+                i = end
+                continue
+            }
+            let e3 = sj_bare_end(t, i)
+            items.push(.Str { value: sj_slice_str(t, i, e3) })
+            i = e3
+            continue
+        }
+        if c == 116u8 || c == 102u8 || c == 110u8 {
+            let wordlen: u64 = if c == 102u8 { 5 } else { 4 }
+            let end = i + wordlen
+            let want = if c == 116u8 { "true" } else { if c == 102u8 { "false" } else { "null" } }
+            let ok = end <= n && sj_slice_str(t, i, end) == want
+            let after_ok = ok && (end >= n || sj_is_space_at(t, end))
+            if after_ok {
+                if c == 116u8 { items.push(.Bool { value: true }) }
+                else if c == 102u8 { items.push(.Bool { value: false }) }
+                else { items.push(std.json.Value.Null) }
+                i = end
+                continue
+            }
+            let e4 = sj_bare_end(t, i)
+            items.push(.Str { value: sj_slice_str(t, i, e4) })
+            i = e4
+            continue
+        }
+        let e5 = sj_bare_end(t, i)
+        items.push(.Str { value: sj_slice_str(t, i, e5) })
+        i = e5
+    }
+    .Some(dedup_object_keys(.List { items: move items }))
+}
+priv fn sj_bare_end(t: str, at: u64) -> u64 {
+    let b = std.bytes.of_str(t)
+    let n: u64 = b.len()
+    let i: u64 = at
+    while i < n && sj_is_space_at(t, i) == false { i += sj_cp_len(b[i]) }
+    i
+}
+priv fn sj_value_extent(b: [u8], at: u64) -> u64 {
+    let n: u64 = b.len()
+    let c = b[at]
+    if c == 34u8 {
+        let i: u64 = at + 1
+        while i < n {
+            if b[i] == 92u8 { i += 2; continue }
+            if b[i] == 34u8 { return i + 1 }
+            i += 1
+        }
+        return 0
+    }
+    if c == 45u8 || sj_is_digit(c) {
+        let sc = sj_scan_star_number(b, at)
+        if sc is .Some(p) { return p.0 }
+        return 0
+    }
+    let depth: u64 = 0
+    let i: u64 = at
+    while i < n {
+        let ch = b[i]
+        if ch == 34u8 {
+            let j: u64 = i + 1
+            let closed: bool = false
+            while j < n {
+                if b[j] == 92u8 { j += 2; continue }
+                if b[j] == 34u8 { closed = true; break }
+                j += 1
+            }
+            if closed == false { return 0 }
+            i = j + 1
+            continue
+        }
+        if ch == 123u8 || ch == 91u8 { depth += 1 }
+        if ch == 125u8 || ch == 93u8 {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    0
+}
+priv fn dedup_object_keys(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let ok: buf<str> = std.buf.new<str>()
+        let ov: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < keys.len() {
+            let k = keys.get(i)
+            let seen: bool = false
+            let j: u64 = 0
+            while j < ok.len() { if ok.get(j) == k { seen = true }; j += 1 }
+            if seen == false { ok.push(k.clone()); ov.push(dedup_object_keys(values.get(i).clone())) }
+            i += 1
+        }
+        return .Object { keys: move ok, values: move ov }
+    }
+    if v is .List { items } {
+        let oi: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < items.len() { oi.push(dedup_object_keys(items.get(i).clone())); i += 1 }
+        return .List { items: move oi }
+    }
+    v.clone()
+}
+
+test "star json parse entry points" {
+    assert star_json_type_name((star_json_parse_value("42") ?? std.json.Value.Null).clone()) == "int"
+    assert star_json_type_name((star_json_parse_value("\"hi\"") ?? std.json.Value.Null).clone()) == "string"
+    assert star_json_parse_value("nope") is .None
+    assert star_json_parse_json("[1, 2]") is .Some(_)
+    assert star_json_parse_json("{\"a\": 1}") is .Some(_)
+    assert star_json_parse_json("42") is .None
+    assert star_json_parse_json("\"x\"") is .None
+    assert star_json_parse("// hi\n[1, /* mid */ 2]") is .Some(_)
+    assert star_json_parse("[1, / 2]") is .None
+    assert star_json_parse("[1, /* open") is .None
+    let seq = star_json_parse_sequence("1 2.5 true hello \"x\" null [3] {\"k\": 4}")
+    assert star_json_size(seq.clone() ?? std.json.Value.Null) == .Some(8u64)
+    assert sj_opt_f64_or(star_json_at_f64_or(seq.clone() ?? std.json.Value.Null, 0, -1.0), 99.0) == 1.0
+    assert sj_opt_f64_or(star_json_at_f64_or(seq.clone() ?? std.json.Value.Null, 1, -1.0), 99.0) == 2.5
+    assert sj_opt_str_or(star_json_at_str_or(seq.clone() ?? std.json.Value.Null, 3, "d"), "d") == "hello"
+    assert sj_opt_str_or(star_json_at_str_or(seq.clone() ?? std.json.Value.Null, 4, "d"), "d") == "x"
+    assert star_json_at(seq.clone() ?? std.json.Value.Null, 5) is .Some(_)
+    let seq2 = star_json_parse_sequence("1abc 7")
+    assert sj_opt_str_or(star_json_at_str_or(seq2.clone() ?? std.json.Value.Null, 0, "d"), "d") == "1abc"
+    assert sj_opt_f64_or(star_json_at_f64_or(seq2.clone() ?? std.json.Value.Null, 1, -1.0), 99.0) == 7.0
+    let dup = star_json_parse("{\"a\": 1, \"a\": 2}")
+    let dupv = dup ?? std.json.Value.Null
+    assert star_json_size(dedup_object_keys(dupv.clone())) == .Some(1u64)
+    assert sj_opt_i64_or(star_json_key_i64_or(dedup_object_keys(dupv.clone()), "a", -1), -7) == 1
+    let seq3 = star_json_parse_sequence("007 -3")
+    assert sj_opt_f64_or(star_json_at_f64_or(seq3.clone() ?? std.json.Value.Null, 0, -1.0), 99.0) == 7.0
+    assert sj_opt_f64_or(star_json_at_f64_or(seq3.clone() ?? std.json.Value.Null, 1, -1.0), 99.0) == -3.0
+}
+
 test "vectors" {
     let a = v2_new(1.0, 2.0)
     let b = v2_new(3.0, 4.0)
