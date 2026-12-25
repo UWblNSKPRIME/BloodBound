@@ -285,3 +285,4 @@
 - E132 M04p: Either model i64/i64 (wiki/m04p-either-model.md) - default Left, tag checks, set/assign, checked/maybe/ptr accessors as Option (StarEither.hpp:27-241).
 - E133 M04q: Spline CSplineF model (wiki/m04q-spline.md) - de Casteljau pointAt, hodograph tangent, subdivided length incl begin-offset quirk, arcLenPara bisection (StarSpline.hpp:28-164).
 - E134 M04r: BiMap model str<->i64 (wiki/m04r-bimap.md) - dual-map insert/add/overwrite, remove/take both sides, asymmetric operator== (StarBiMap.hpp:15-417).
+- E135 M04s: StrongTypedef builtin model (wiki/m04s-strong-typedef.md) - explicit-from/implicit-to wrapper + wrapping comparisons (StarStrongTypedef.hpp:9-103).
