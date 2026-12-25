@@ -22463,3 +22463,115 @@ test "M22n netfloating" {
     // truncating read -> None
     assert negfloat_read_delta(f0.clone(), Vec.new<u8>(), 0.0) is .None
 }
+// ----- E68/M22o: NetElementMapWrapper tail over NemMap (Containers.hpp) -----
+// M22i ported the core (set/push/remove, change log with 100-version window,
+// store/load, coded deltas, pending interp queue). Remaining methods:
+// initNetVersion (cpp:122-134): new version pointer + clear log, flush pending
+// applies, then log Clear + Set per entry. clear (cpp:360-366): only when
+// non-empty. insert (cpp:271-283): only when key absent. take/maybeTake
+// (cpp:340-357): value out + erase (remove change). reset (cpp:374-391):
+// diff against a fresh map. pullUpdated (cpp:394-396). Compat gates
+// (checkWithRules) modelled by explicit compatible flag (M22k convention):
+// store -> empty bytes, load -> unchanged, should/delta -> false/None.
+priv fn nem_with_updated(m: NemMap, u: bool) -> NemMap { NemMap { keys: m.keys.clone(), vals: m.vals.clone(), changes: m.changes.clone(), last_version: m.last_version, version: m.version, updated: u, pending_t: m.pending_t.clone(), pending: m.pending.clone(), interp_enabled: m.interp_enabled } }
+priv fn nem_pull_updated(m: NemMap) -> (NemMap, bool) { (nem_with_updated(m.clone(), false), m.updated) }
+priv fn nem_size(m: NemMap) -> u64 { m.keys.len() }
+priv fn nem_contains(m: NemMap, k: str) -> bool { nem_find(m.clone(), k.clone()) >= 0i64 }
+priv fn nem_insert(m: NemMap, k: str, v: f64) -> (NemMap, bool) {
+    if nem_contains(m.clone(), k.clone()) { return (m.clone(), false) }
+    let nm = nem_base_set(m.clone(), k.clone(), v)
+    let logged = nem_log_change(nm.clone(), NemChange { kind: 0i64, key: k.clone(), value: v, version: 0u64 })
+    (nem_with_updated(logged.clone(), true), true)
+}
+priv fn nem_take(m: NemMap, k: str) -> (NemMap, Option<f64>) {
+    let idx = nem_find(m.clone(), k.clone())
+    if idx < 0i64 { return (m.clone(), .None) }
+    let val = m.vals[idx.to_u64()]
+    (nem_remove(m.clone(), k.clone()), .Some(val))
+}
+priv fn nem_clear(m: NemMap) -> NemMap {
+    if m.keys.len() == 0u64 { return m.clone() }
+    let cleared = NemMap { keys: Vec.new<str>(), vals: Vec.new<f64>(), changes: m.changes.clone(), last_version: m.last_version, version: m.version, updated: m.updated, pending_t: m.pending_t.clone(), pending: m.pending.clone(), interp_enabled: m.interp_enabled }
+    let logged = nem_log_change(cleared.clone(), NemChange { kind: 2i64, key: "", value: 0.0, version: 0u64 })
+    nem_with_updated(logged.clone(), true)
+}
+priv fn nem_reset(m: NemMap, fresh: NemMap) -> NemMap {
+    let cur = m.clone()
+    let i = 0u64
+    while i < cur.keys.len() {
+        if !nem_contains(fresh.clone(), cur.keys[i].clone()) { cur = nem_remove(cur.clone(), cur.keys[i].clone()) }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < fresh.keys.len() {
+        let idx = nem_find(cur.clone(), fresh.keys[j].clone())
+        if idx < 0i64 || cur.vals[idx.to_u64()] != fresh.vals[j] { cur = nem_set(cur.clone(), fresh.keys[j].clone(), fresh.vals[j]) }
+        j = j + 1u64
+    }
+    cur
+}
+priv fn nem_init_version(m: NemMap, ver: u64) -> NemMap {
+    let base = NemMap { keys: m.keys.clone(), vals: m.vals.clone(), changes: Vec.new<NemChange>(), last_version: 0u64, version: ver, updated: m.updated, pending_t: Vec.new<f64>(), pending: Vec.new<NemChange>(), interp_enabled: m.interp_enabled }
+    let flushed = nem_flush_pending(base.clone())
+    let logged = nem_log_change(flushed.clone(), NemChange { kind: 2i64, key: "", value: 0.0, version: 0u64 })
+    let cur = logged.clone()
+    let i = 0u64
+    let ks = cur.keys.clone()
+    while i < ks.len() {
+        cur = nem_log_change(cur.clone(), NemChange { kind: 0i64, key: ks[i].clone(), value: cur.vals[i], version: 0u64 })
+        i = i + 1u64
+    }
+    cur
+}
+priv fn nem_store_gated(m: NemMap, compatible: bool) -> Vec<u8> {
+    if !compatible { return Vec.new<u8>() }
+    nem_store_bytes(m.clone())
+}
+priv fn nem_load_gated(m: NemMap, data: Vec<u8>, compatible: bool) -> Option<NemMap> {
+    if !compatible { return .Some(m.clone()) }
+    nem_load_bytes(data.clone())
+}
+priv fn nem_should_delta_gated(m: NemMap, from_version: u64, compatible: bool) -> bool {
+    if !compatible { return false }
+    nem_should_delta(m.clone(), from_version)
+}
+priv fn nem_write_delta_gated(m: NemMap, from_version: u64, compatible: bool) -> (bool, Vec<u8>) {
+    if !compatible { return (false, Vec.new<u8>()) }
+    nem_write_delta(m.clone(), from_version)
+}
+
+test "M22o netmap tail" {
+    let m0 = nem_set_version(nem_new(), 5u64)
+    let (m1, ins1) = nem_insert(m0.clone(), "a", 1.0)
+    assert ins1 && nem_size(m1.clone()) == 1u64 && nem_contains(m1.clone(), "a")
+    let (m2, ins2) = nem_insert(m1.clone(), "a", 9.0)
+    assert ins2 == false && (nem_get(m2.clone(), "a") ?? 0.0) == 1.0
+    // pullUpdated consumes the flag
+    let (m3, was) = nem_pull_updated(m2.clone())
+    assert was && m3.updated == false
+    let (m3b, was2) = nem_pull_updated(m3.clone())
+    assert was2 == false
+    // take returns value and logs a remove
+    let (m4, tv) = nem_take(m3.clone(), "a")
+    assert (tv ?? -1.0) == 1.0 && nem_contains(m4.clone(), "a") == false
+    let (m4b, tv2) = nem_take(m4.clone(), "zz")
+    assert tv2 is .None
+    // clear on empty is a no-op (no change logged)
+    let (m5, _) = nem_pull_updated(nem_clear(m4.clone()))
+    assert m5.keys.len() == 0u64 && m5.changes.len() == m4.changes.len()
+    // reset diffs: removes stale keys, sets changed/new values
+    let r0 = nem_set_version(nem_set(nem_set(nem_new(), "x", 1.0), "y", 2.0), 3u64)
+    let fresh = nem_set(nem_set(nem_new(), "y", 2.0), "z", 3.0)
+    let r1 = nem_reset(r0.clone(), fresh.clone())
+    assert nem_contains(r1.clone(), "x") == false && (nem_get(r1.clone(), "z") ?? 0.0) == 3.0 && (nem_get(r1.clone(), "y") ?? 0.0) == 2.0
+    // init version: log rebuilt as Clear + one Set per entry at new version
+    let iv = nem_init_version(r1.clone(), 10u64)
+    assert iv.version == 10u64 && iv.changes.len() == 3u64 && iv.changes[0].kind == 2i64 && iv.changes[1].kind == 0i64 && iv.changes[1].version == 10u64 && iv.last_version == 0u64
+    // compat gates
+    assert nem_store_gated(r1.clone(), false).len() == 0u64
+    assert nem_should_delta_gated(r1.clone(), 0u64, false) == false
+    let (wd_ok, _) = nem_write_delta_gated(r1.clone(), 0u64, false)
+    assert wd_ok == false
+    let lg = nem_load_gated(r1.clone(), Vec.new<u8>(), false) ?? r1.clone()
+    assert (nem_get(lg.clone(), "z") ?? 0.0) == 3.0
+}
