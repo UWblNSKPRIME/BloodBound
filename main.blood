@@ -3533,6 +3533,199 @@ priv fn json_is_int_exact(v: std.json.Value) -> bool {
     if ai is .Some(n) { return std.json.Value.encode(std.json.Value.from_i64(n)) == std.json.Value.encode(v.clone()) }
     false
 }
+// ----- E48/M19c: Lua table with string keys + JSON container converters -----
+// Original StarLua.cpp:137-207 (Json/JsonObject/JsonArray converters),
+// :1351-1471 (insertJsonMetatable __nils/__newindex/__typehint,
+// jsonContainerToTable, tableToJsonContainer interpretAsList rule).
+// The M19 LuaVal table is array-only; this stage adds a keyed model:
+// LuaKV { keys (int>0 or string, stored as LuaVal key), vals, nil_keys
+// (entries whose value is Json null — the __nils set), typehint (0 none,
+// 1 array, 2 object), has_mt }.
+priv struct LuaKV { keys: Vec<LuaVal>, vals: Vec<LuaVal>, nil_keys: Vec<LuaVal>, typehint: i64, has_mt: bool }
+priv fn lkv_new() -> LuaKV { LuaKV { keys: Vec.new<LuaVal>(), vals: Vec.new<LuaVal>(), nil_keys: Vec.new<LuaVal>(), typehint: 0i64, has_mt: false } }
+priv fn lkv_eq(a: LuaVal, b: LuaVal) -> bool {
+    if a.tag != b.tag { return false }
+    if a.tag == 0i64 { return true }
+    if a.tag == 1i64 { return a.clone().b == b.clone().b }
+    if a.tag == 2i64 { return a.clone().i == b.clone().i }
+    if a.tag == 3i64 { return a.clone().f == b.clone().f }
+    if a.tag == 4i64 { return a.clone().s == b.clone().s }
+    if a.tag == 5i64 {
+        if a.clone().t.len() != b.clone().t.len() { return false }
+        let i = 0u64
+        while i < a.clone().t.len() { if lkv_eq(a.clone().t[i].clone(), b.clone().t[i].clone()) == false { return false }; i = i + 1u64 }
+        return true
+    }
+    false
+}
+priv fn lkv_find(list: Vec<LuaVal>, k: LuaVal) -> i64 {
+    let i = 0u64
+    while i < list.len() { if lkv_eq(list[i].clone(), k.clone()) { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn lkv_raw_set(kv: LuaKV, key: LuaVal, val: LuaVal) -> LuaKV {
+    let outk = kv.keys.clone()
+    let outv = kv.vals.clone()
+    let idx = lkv_find(outk.clone(), key.clone())
+    if idx >= 0i64 { outv[idx.to_u64()] = val.clone() } else { outk.push(key.clone()); outv.push(val.clone()) }
+    LuaKV { keys: outk, vals: outv, nil_keys: kv.nil_keys.clone(), typehint: kv.typehint, has_mt: kv.has_mt }
+}
+priv fn lkv_insert_json_mt(kv: LuaKV, typehint: i64) -> LuaKV {
+    LuaKV { keys: kv.keys.clone(), vals: kv.vals.clone(), nil_keys: kv.nil_keys.clone(), typehint: typehint, has_mt: true }
+}
+priv fn lkv_newindex(kv: LuaKV, key: LuaVal, val: LuaVal) -> LuaKV {
+    let mut_nils = kv.nil_keys.clone()
+    let is_nil = val.tag == 0i64
+    let idx = lkv_find(mut_nils.clone(), key.clone())
+    if is_nil {
+        if idx < 0i64 { mut_nils.push(key.clone()) }
+    } else {
+        if idx >= 0i64 {
+            let kept = Vec.new<LuaVal>()
+            let i = 0u64
+            while i < mut_nils.len() { if i != idx.to_u64() { kept.push(mut_nils[i].clone()) }; i = i + 1u64 }
+            mut_nils = kept
+        }
+    }
+    let base = LuaKV { keys: kv.keys.clone(), vals: kv.vals.clone(), nil_keys: mut_nils.clone(), typehint: kv.typehint, has_mt: kv.has_mt }
+    lkv_raw_set(base.clone(), key.clone(), val.clone())
+}
+priv fn lua_json_container_to_table(v: std.json.Value) -> LuaKV {
+    let kv0 = lkv_new()
+    if v is .List { items } {
+        let kv1 = lkv_insert_json_mt(kv0.clone(), 1i64)
+        let out = kv1.clone()
+        let i = 0u64
+        while i < items.len() {
+            let lv = lua_json_to_lua(items[i].clone())
+            if items[i].clone() is .Null {
+                out = lkv_newindex(out.clone(), lua_int((i + 1u64).to_i64()), lua_nil())
+            } else {
+                out = lkv_raw_set(out.clone(), lua_int((i + 1u64).to_i64()), lv.clone())
+            }
+            i = i + 1u64
+        }
+        return out
+    }
+    if v is .Object { keys, values } {
+        let kv1 = lkv_insert_json_mt(kv0.clone(), 2i64)
+        let out = kv1.clone()
+        let i = 0u64
+        while i < keys.len() {
+            let lv = lua_json_to_lua(values[i].clone())
+            if values[i].clone() is .Null {
+                out = lkv_newindex(out.clone(), lua_str(keys[i].clone()), lua_nil())
+            } else {
+                out = lkv_raw_set(out.clone(), lua_str(keys[i].clone()), lv.clone())
+            }
+            i = i + 1u64
+        }
+        return out
+    }
+    kv0
+}
+priv fn lkv_scalar_to_json(v: LuaVal) -> Option<std.json.Value> {
+    if v.tag == 0i64 { return .Some(std.json.Value.Null) }
+    if v.tag == 1i64 { return .Some(std.json.Value.Bool(v.clone().b)) }
+    if v.tag == 2i64 { return .Some(std.json.Value.from_i64(v.clone().i)) }
+    if v.tag == 3i64 { return .Some(std.json.Value.from_f64(v.clone().f)) }
+    if v.tag == 4i64 { return .Some(std.json.Value.Str(v.clone().s.clone())) }
+    .None
+}
+priv fn lkv_obj_set(keys0: buf<str>, values0: buf<std.json.Value>, k: str, val: std.json.Value) -> (buf<str>, buf<std.json.Value>) {
+    let keys = keys0.clone()
+    let values = values0.clone()
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i] == k { values[i] = move val.clone(); return (keys, values) }
+        i = i + 1u64
+    }
+    keys.push(move k.clone()); values.push(move val.clone())
+    (keys, values)
+}
+priv fn lkv_table_to_json(kv: LuaKV) -> Option<std.json.Value> {
+    let int_keys = Vec.new<i64>()
+    let int_vals = Vec.new<std.json.Value>()
+    let skeys: buf<str> = std.buf.new<str>()
+    let svals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ni = 0u64
+    while ni < kv.nil_keys.len() {
+        let nk = kv.nil_keys[ni].clone()
+        if nk.tag == 2i64 {
+            let idx = lkv_find(int_keys2lua(int_keys.clone()), nk.clone())
+            if idx >= 0i64 { int_vals[idx.to_u64()] = std.json.Value.Null } else { int_keys.push(nk.clone().i); int_vals.push(std.json.Value.Null) }
+        } else if nk.tag == 4i64 {
+            let r = lkv_obj_set(skeys.clone(), svals.clone(), nk.clone().s.clone(), std.json.Value.Null)
+            skeys = r.0; svals = r.1
+        } else {
+            return .None
+        }
+        ni = ni + 1u64
+    }
+    let i = 0u64
+    while i < kv.keys.len() {
+        let kk = kv.keys[i].clone()
+        let vv = kv.vals[i].clone()
+        let jv = lkv_scalar_to_json(vv.clone())
+        if jv is .None { return .None }
+        let jvv = jv ?? std.json.Value.Null
+        if kk.tag == 2i64 {
+            let idx = lkv_find(int_keys2lua(int_keys.clone()), kk.clone())
+            if idx >= 0i64 { int_vals[idx.to_u64()] = jvv.clone() } else { int_keys.push(kk.clone().i); int_vals.push(jvv.clone()) }
+        } else if kk.tag == 4i64 {
+            let r = lkv_obj_set(skeys.clone(), svals.clone(), kk.clone().s.clone(), jvv.clone())
+            skeys = r.0; svals = r.1
+        } else {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let interpret_list = skeys.len() == 0u64 && (kv.typehint == 1i64 || (kv.typehint != 2i64 && int_keys.len() > 0u64 && int_max_key(int_keys.clone()) == int_keys.len().to_i64()))
+    if interpret_list {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let sz = int_keys.len()
+        let k = 0u64
+        while k < sz { items.push(std.json.Value.Null); k = k + 1u64 }
+        let m = 0u64
+        while m < int_keys.len() {
+            let keyi = int_keys[m]
+            items[(keyi - 1i64).to_u64()] = int_vals[m].clone()
+            m = m + 1u64
+        }
+        return .Some(std.json.Value.List { items: items })
+    }
+    let m = 0u64
+    while m < int_keys.len() {
+        let r = lkv_obj_set(skeys.clone(), svals.clone(), num_i64_str(int_keys[m]), int_vals[m].clone())
+        skeys = r.0; svals = r.1
+        m = m + 1u64
+    }
+    .Some(std.json.Value.Object { keys: skeys, values: svals })
+}
+priv fn int_keys2lua(ks: Vec<i64>) -> Vec<LuaVal> {
+    let out = Vec.new<LuaVal>()
+    let i = 0u64
+    while i < ks.len() { out.push(lua_int(ks[i])); i = i + 1u64 }
+    out
+}
+priv fn int_max_key(ks: Vec<i64>) -> i64 {
+    let mx = ks[0]
+    let i = 1u64
+    while i < ks.len() { if ks[i] > mx { mx = ks[i] }; i = i + 1u64 }
+    mx
+}
+priv fn lua_to_json_value(v: LuaVal, kv: Option<LuaKV>) -> Option<std.json.Value> {
+    if v.tag == 0i64 { return .Some(std.json.Value.Null) }
+    if v.tag == 1i64 { return .Some(std.json.Value.Bool(v.clone().b)) }
+    if v.tag == 2i64 { return .Some(std.json.Value.from_i64(v.clone().i)) }
+    if v.tag == 3i64 { return .Some(std.json.Value.from_f64(v.clone().f)) }
+    if v.tag == 4i64 { return .Some(std.json.Value.Str(v.clone().s.clone())) }
+    if v.tag == 5i64 {
+        if kv is .Some(k) { return lkv_table_to_json(k.clone()) }
+        return .None
+    }
+    .None
+}
 priv fn lua_json_to_lua(v: std.json.Value) -> LuaVal {
     if v is .Null { return lua_nil() }
     if json_is_int_exact(v.clone()) { let ai = v.as_i64(); if ai is .Some(n) { return lua_int(n) } }
@@ -19612,4 +19805,46 @@ test "M15c platformer astar" {
     let k = 0u64
     while k < fnbs.len() { if fnbs[k].action != 5i64 { all_fly = false }; k = k + 1u64 }
     assert all_fly && fnbs.len() == 9u64
+}
+
+test "M19c lua json containers" {
+    // object with a null hole + typehint object
+    let doc = star_json_parse_value("{\"a\":1,\"b\":null,\"c\":\"x\"}") ?? std.json.Value.Null
+    let kv = lua_json_container_to_table(doc.clone())
+    assert kv.has_mt && kv.typehint == 2i64
+    assert kv.nil_keys.len() == 1u64 && kv.nil_keys[0].clone().s == "b"
+    assert kv.keys.len() == 3u64
+    let back = lkv_table_to_json(kv.clone())
+    assert back is .Some(_)
+    let bj = back ?? std.json.Value.Null
+    assert star_json_opt_key_int(bj.clone(), "a") == .Some(1i64)
+    assert star_json_get_key(bj.clone(), "b".clone()) is .Some(std.json.Value.Null)
+    assert star_json_opt_key_string(bj.clone(), "c") == .Some("x")
+    // array with null hole keeps position
+    let arr = star_json_parse_value("[10,null,30]") ?? std.json.Value.Null
+    let kva = lua_json_container_to_table(arr.clone())
+    assert kva.typehint == 1i64 && kva.nil_keys.len() == 1u64 && kva.nil_keys[0].clone().i == 2i64
+    let backa = lkv_table_to_json(kva.clone())
+    let baj = backa ?? std.json.Value.Null
+    assert star_json_size(baj.clone()) == .Some(3u64)
+    assert baj.clone() is .List { .. }
+    // __newindex semantics: setting nil adds a nil entry, setting a value removes it
+    let kv2 = lkv_newindex(kv.clone(), lua_str("d".clone()), lua_nil())
+    assert kv2.nil_keys.len() == 2u64
+    let kv3 = lkv_newindex(kv2.clone(), lua_str("b".clone()), lua_int(9i64))
+    assert kv3.nil_keys.len() == 1u64 && kv3.nil_keys[0].clone().s == "d"
+    let back3 = lkv_table_to_json(kv3.clone())
+    assert back3 is .Some(_)
+    // plain int-keyed table without hint: contiguous 1..n => array, gap => object
+    let plain = lkv_new()
+    let p1 = lkv_raw_set(plain.clone(), lua_int(1i64), lua_int(7i64))
+    let p2 = lkv_raw_set(p1.clone(), lua_int(2i64), lua_int(8i64))
+    let pj = lkv_table_to_json(p2.clone())
+    assert (pj ?? std.json.Value.Null) is .List { .. }
+    let p3 = lkv_raw_set(p2.clone(), lua_int(5i64), lua_int(9i64))
+    assert (lkv_table_to_json(p3.clone()) ?? std.json.Value.Null) is .Object { .. }
+    // scalar conversions (LuaConverter<Json>::to)
+    assert lua_to_json_value(lua_nil(), .None) == .Some(std.json.Value.Null)
+    assert lua_to_json_value(lua_int(4i64), .None) == .Some(std.json.Value.from_i64(4))
+    assert lua_to_json_value(lua_table(Vec.new<LuaVal>()), .Some(lkv_new())) == .Some(std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
 }

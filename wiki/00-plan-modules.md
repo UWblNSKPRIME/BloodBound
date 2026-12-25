@@ -190,3 +190,5 @@
 - E45 M23b: Configuration path variants (StarConfigDoc + JsonPath get/set/erase) — wiki/m23b-config-path.md
 
 - E46 M02c: toPolar/toCartesian vec2d (reflection quirk preserved) — wiki/m02c-polar.md
+
+- E48 M19c: LuaKV keyed tables + JSON container converters (__nils/__newindex/__typehint, interpretAsList) — wiki/m19c-lua-json-containers.md
