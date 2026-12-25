@@ -36284,3 +36284,284 @@ test "E140 variant model" {
     assert mv_maybe_i(mi.clone()) is .Some(7i64)
     assert mv_maybe_s(mi.clone()) is .None
 }
+
+// ----- E141/M04y: FlatHashTable/Map/Set model -----
+// Source: StarFlatHashTable.hpp:1-555 (read in
+// full) plus the FlatHashMap/Set wrappers.
+// FlatHashTable<Value,Key,GetKey,Hash,Equals,
+// Allocator> (hpp:9-116): open addressing with
+// Robin Hood insertion (:342-380). Buckets
+// carry a hash word: EmptyHashValue=0,
+// EndHashValue=1, FilledHashBit = top bit
+// (hpp:12-14); valuePtr() is non-null exactly
+// when the filled bit is set (:196-208);
+// isEmpty/isEnd compare against 0/1
+// (:210-218); setFilled ORs the filled bit
+// (:173-180); setEmpty/setEnd destroy and
+// store 0/1 (:182-194). hashBucket(h) =
+// h & (size-2) (:506-509); bucketError(cur,
+// tgt) = hashBucket(cur-tgt) (:511-514).
+// MinCapacity=8, MaxFillLevel=0.7
+// (hpp:99-100). insert (:342-380): grows when
+// filled+1 > (size-1)*0.7 (:344-345); hash =
+// m_hash(key) | FilledHashBit (:347); probes
+// from hashBucket(hash), returns existing on
+// hash+key match (:354-356); otherwise Robin
+// Hood: when the incoming displacement
+// exceeds the occupant entryError, swap
+// value+hash and continue with the displaced
+// entry target (:361-368); empty bucket
+// stores and returns (insertedBucket,true)
+// (:371-378). find (:423-449): stops with end
+// when findError > entryError or on empty.
+// erase(pos) (:382-409): backward-shift fills
+// holes from following entries whose error
+// is >0, then empties the tail and
+// decrements; returns scan from the erased
+// index. erase(first,last) loops (:411-416).
+// clear (:332-340) empties all but the last
+// (end) bucket. reserve (:451-455) grows to
+// capacity-filled. checkCapacity (:516-552):
+// size-1 usable (last bucket is End), doubles
+// from 8 while (filled+add)/newSize > 0.7,
+// allocates newSize+1 with an End bucket,
+// re-inserts all old values. iterators scan
+// for non-empty buckets (:300-320,:492-504);
+// operator== walks both in bucket order
+// (:462-479) -- order-dependent!
+// Model: str keys, i64 values, hash = xxh64
+// of the key bytes (port xxHash64); bucket
+// words carry Empty=0 / End=1 / filled-bit
+// states. Indices are bucket positions; -1
+// is end(). Robin Hood swap logic, growth,
+// backward-shift erase and scan iteration
+// follow the original line by line.
+priv struct FhBucket { state: i64, hash: u64, key: str, value: i64 }
+priv struct FhTable { buckets: Vec<FhBucket>, filled: u64 }
+priv fn fh_empty_bucket() -> FhBucket { FhBucket { state: 0i64, hash: 0u64, key: "".clone(), value: 0i64 } }
+priv fn fh_end_bucket() -> FhBucket { FhBucket { state: 1i64, hash: 1u64, key: "".clone(), value: 0i64 } }
+priv fn fh_filled_bucket(hash: u64, key: str, value: i64) -> FhBucket { FhBucket { state: 2i64, hash: hash.clone(), key: key.clone(), value: value.clone() } }
+priv fn fh_is_empty(b: FhBucket) -> bool { b.state.clone() == 0i64 }
+priv fn fh_is_end(b: FhBucket) -> bool { b.state.clone() == 1i64 }
+priv fn fh_is_filled(b: FhBucket) -> bool { b.state.clone() == 2i64 }
+priv fn fh_key_hash(key: str) -> u64 { xxh64(bytes_of_str(key.clone()), 0u64) }
+priv fn fh_new() -> FhTable { FhTable { buckets: Vec.new<FhBucket>(), filled: 0u64 } }
+priv fn fh_capacity(t: FhTable) -> u64 { if t.buckets.len() == 0u64 { return 0u64 }
+    t.buckets.len() - 1u64 }
+priv fn fh_size(t: FhTable) -> u64 { t.filled.clone() }
+priv fn fh_empty(t: FhTable) -> bool { t.filled.clone() == 0u64 }
+priv fn fh_bucket_of(t: FhTable, hash: u64) -> u64 { hash & (t.buckets.len() - 2u64) }
+priv fn fh_error(t: FhTable, cur: u64, tgt: u64) -> u64 { fh_bucket_of(t.clone(), cur.wrapping_sub(tgt.clone())) }
+priv fn fh_grow_needed(t: FhTable, add: u64) -> bool { if t.buckets.len() == 0u64 { return true }
+    let lhs = (t.filled.clone() + add.clone()).to_f64()
+    let rhs = (t.buckets.len() - 1u64).to_f64() * 0.7
+    lhs > rhs }
+priv fn fh_new_size(cur_size: u64, filled: u64, add: u64) -> u64 { let start = if cur_size.clone() == 0u64 { 8u64 } else { cur_size.clone() }
+    let mut_sz = start
+    let _ms = mut_sz
+    fh_new_size_grow(start.clone(), filled.clone(), add.clone()) }
+priv fn fh_new_size_grow(sz: u64, filled: u64, add: u64) -> u64 { let lhs = (filled.clone() + add.clone()).to_f64()
+    let rhs = sz.clone().to_f64() * 0.7
+    if lhs > rhs { return fh_new_size_grow(sz.clone() * 2u64, filled.clone(), add.clone()) }
+    sz.clone() }
+priv fn fh_alloc_table(new_size: u64) -> FhTable { let bs = Vec.new<FhBucket>()
+    let i = 0u64
+    while i < new_size.clone() { bs.push(fh_empty_bucket().clone())
+        i = i + 1u64
+    }
+    bs.push(fh_end_bucket().clone())
+    FhTable { buckets: bs, filled: 0u64 } }
+priv fn fh_reinsert_all(t0: FhTable, bs: Vec<FhBucket>) -> FhTable { let out = t0.clone()
+    let i = 0u64
+    let res = out.clone()
+    let _r = res.clone()
+    fh_reinsert_from(out.clone(), bs.clone(), 0u64) }
+priv fn fh_reinsert_from(t0: FhTable, bs: Vec<FhBucket>, i: u64) -> FhTable { if i >= bs.len() { return t0.clone() }
+    let b = bs[i].clone()
+    if fh_is_filled(b.clone()) { let ins = fh_insert(t0.clone(), b.key.clone(), b.value.clone())
+        return fh_reinsert_from(ins.0.clone(), bs.clone(), i.clone() + 1u64) }
+    fh_reinsert_from(t0.clone(), bs.clone(), i.clone() + 1u64) }
+priv fn fh_check_capacity(t0: FhTable, add: u64) -> FhTable { if add.clone() == 0u64 { return t0.clone() }
+    let cur = fh_capacity(t0.clone())
+    let ns = fh_new_size(cur.clone(), t0.filled.clone(), add.clone())
+    if ns.clone() == cur.clone() && t0.buckets.len() != 0u64 { return t0.clone() }
+    let old = t0.buckets.clone()
+    let blank = fh_alloc_table(ns.clone())
+    fh_reinsert_all(blank.clone(), old.clone()) }
+priv fn fh_find(t: FhTable, key: str) -> i64 { if t.buckets.len() == 0u64 { return -1i64 }
+    let hash = fh_key_hash(key.clone())
+    let target = fh_bucket_of(t.clone(), hash.clone())
+    fh_find_from(t.clone(), key.clone(), hash.clone(), target.clone(), target.clone()) }
+priv fn fh_find_from(t: FhTable, key: str, hash: u64, target: u64, cur: u64) -> i64 { let b = t.buckets[cur.clone()].clone()
+    if fh_is_filled(b.clone()) { if b.hash.clone() == hash.clone() && b.key.clone() == key.clone() { return cur.clone().to_i64() }
+        let et = fh_bucket_of(t.clone(), b.hash.clone())
+        let eerr = fh_error(t.clone(), cur.clone(), et.clone())
+        let ferr = fh_error(t.clone(), cur.clone(), target.clone())
+        if ferr.clone() > eerr.clone() { return -1i64 }
+        return fh_find_from(t.clone(), key.clone(), hash.clone(), target.clone(), fh_bucket_of(t.clone(), cur.clone() + 1u64)) }
+    -1i64 }
+priv fn fh_contains(t: FhTable, key: str) -> bool { fh_find(t.clone(), key.clone()) >= 0i64 }
+priv fn fh_get(t: FhTable, key: str) -> Option<i64> { let i = fh_find(t.clone(), key.clone())
+    if i.clone() < 0i64 { return .None }
+    .Some(t.buckets[i.clone().to_u64()].clone().value.clone()) }
+priv fn fh_insert(t0: FhTable, key: str, value: i64) -> (FhTable, i64, bool) { let t1 = if fh_grow_needed(t0.clone(), 1u64) { fh_check_capacity(t0.clone(), 1u64) } else { t0.clone() }
+    let hash = fh_key_hash(key.clone())
+    let target0 = fh_bucket_of(t1.clone(), hash.clone())
+    fh_insert_probe(t1.clone(), key.clone(), value.clone(), hash.clone(), target0.clone(), target0.clone(), -1i64) }
+priv fn fh_insert_probe(t0: FhTable, key: str, value: i64, hash: u64, target: u64, cur: u64, inserted: i64) -> (FhTable, i64, bool) { let b = t0.buckets[cur.clone()].clone()
+    if fh_is_filled(b.clone()) { if b.hash.clone() == hash.clone() && b.key.clone() == key.clone() { return (t0.clone(), cur.clone().to_i64(), false) }
+        let et = fh_bucket_of(t0.clone(), b.hash.clone())
+        let eerr = fh_error(t0.clone(), cur.clone(), et.clone())
+        let aerr = fh_error(t0.clone(), cur.clone(), target.clone())
+        if aerr.clone() > eerr.clone() { let ins2 = if inserted.clone() < 0i64 { cur.clone().to_i64() } else { inserted.clone() }
+            let bs = t0.buckets.clone()
+            bs[cur.clone()] = fh_filled_bucket(hash.clone(), key.clone(), value.clone())
+            let t1 = FhTable { buckets: bs, filled: t0.filled.clone() }
+            return fh_insert_probe(t1.clone(), b.key.clone(), b.value.clone(), b.hash.clone(), et.clone(), fh_bucket_of(t1.clone(), cur.clone() + 1u64), ins2.clone()) }
+        return fh_insert_probe(t0.clone(), key.clone(), value.clone(), hash.clone(), target.clone(), fh_bucket_of(t0.clone(), cur.clone() + 1u64), inserted.clone()) }
+    let bs = t0.buckets.clone()
+    bs[cur.clone()] = fh_filled_bucket(hash.clone(), key.clone(), value.clone())
+    let ins2 = if inserted.clone() < 0i64 { cur.clone().to_i64() } else { inserted.clone() }
+    (FhTable { buckets: bs, filled: t0.filled.clone() + 1u64 }, ins2.clone(), true) }
+priv fn fh_erase_at(t0: FhTable, idx: i64) -> (FhTable, i64) { let bs = t0.buckets.clone()
+    let start = idx.clone().to_u64()
+    let r = fh_erase_shift(t0.clone(), bs.clone(), start.clone(), start.clone())
+    let t1 = r.0.clone()
+    let last = r.1.clone()
+    let bs2 = t1.buckets.clone()
+    bs2[last.clone()] = fh_empty_bucket().clone()
+    let t2 = FhTable { buckets: bs2, filled: t1.filled.clone() - 1u64 }
+    (t2, fh_scan_from(t2.clone(), start.clone())) }
+priv fn fh_erase_shift(t0: FhTable, bs0: Vec<FhBucket>, cur_idx: u64, hole: u64) -> (FhTable, u64) { let nxt = fh_bucket_of(t0.clone(), cur_idx.clone() + 1u64)
+    let nb = bs0[nxt.clone()].clone()
+    if fh_is_filled(nb.clone()) { let et = fh_bucket_of(t0.clone(), nb.hash.clone())
+        if fh_error(t0.clone(), nxt.clone(), et.clone()) > 0u64 { let bs = bs0.clone()
+            bs[cur_idx.clone()] = nb.clone()
+            let t1 = FhTable { buckets: bs, filled: t0.filled.clone() }
+            return fh_erase_shift(t1.clone(), t1.buckets.clone(), nxt.clone(), hole.clone()) } }
+    (t0.clone(), cur_idx.clone()) }
+priv fn fh_erase_key(t0: FhTable, key: str) -> (FhTable, bool) { let i = fh_find(t0.clone(), key.clone())
+    if i.clone() < 0i64 { return (t0.clone(), false) }
+    let r = fh_erase_at(t0.clone(), i.clone())
+    (r.0.clone(), true) }
+priv fn fh_clear(t0: FhTable) -> FhTable { if t0.buckets.len() == 0u64 { return t0.clone() }
+    let bs = t0.buckets.clone()
+    let i = 0u64
+    while i < bs.len() - 1u64 { bs[i] = fh_empty_bucket().clone()
+        i = i + 1u64
+    }
+    FhTable { buckets: bs, filled: 0u64 } }
+priv fn fh_reserve(t0: FhTable, capacity: u64) -> FhTable { if capacity.clone() > t0.filled.clone() { return fh_check_capacity(t0.clone(), capacity.clone() - t0.filled.clone()) }
+    t0.clone() }
+priv fn fh_scan_from(t: FhTable, from: u64) -> i64 { let i = from.clone()
+    fh_scan_loop(t.clone(), i.clone()) }
+priv fn fh_scan_loop(t: FhTable, i: u64) -> i64 { if i >= t.buckets.len() { return -1i64 }
+    if fh_is_empty(t.buckets[i.clone()].clone()) { return fh_scan_loop(t.clone(), i.clone() + 1u64) }
+    i.clone().to_i64() }
+priv fn fh_begin(t: FhTable) -> i64 { if t.buckets.len() == 0u64 { return -1i64 }
+    fh_scan_from(t.clone(), 0u64) }
+priv fn fh_end(t: FhTable) -> i64 { if t.buckets.len() == 0u64 { return -1i64 }
+    (t.buckets.len() - 1u64).to_i64() }
+priv fn fh_next(t: FhTable, it: i64) -> i64 { if it.clone() < 0i64 { return -1i64 }
+    fh_scan_from(t.clone(), it.clone().to_u64() + 1u64) }
+priv fn fh_keys_in_order(t: FhTable) -> Vec<str> { let out = Vec.new<str>()
+    let i = fh_begin(t.clone())
+    fh_keys_from(t.clone(), out.clone(), i.clone()) }
+priv fn fh_keys_from(t0: FhTable, acc: Vec<str>, it: i64) -> Vec<str> { if it.clone() < 0i64 || it.clone() >= fh_end(t0.clone()).clone() { return acc.clone() }
+    let acc2 = acc.clone()
+    acc2.push(t0.buckets[it.clone().to_u64()].clone().key.clone())
+    fh_keys_from(t0.clone(), acc2.clone(), fh_next(t0.clone(), it.clone())) }
+priv fn fh_values_in_order(t: FhTable) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = fh_begin(t.clone())
+    fh_values_from(t.clone(), out.clone(), i.clone()) }
+priv fn fh_values_from(t0: FhTable, acc: Vec<i64>, it: i64) -> Vec<i64> { if it.clone() < 0i64 || it.clone() >= fh_end(t0.clone()).clone() { return acc.clone() }
+    let acc2 = acc.clone()
+    acc2.push(t0.buckets[it.clone().to_u64()].clone().value.clone())
+    fh_values_from(t0.clone(), acc2.clone(), fh_next(t0.clone(), it.clone())) }
+priv fn fh_table_eq(a: FhTable, b: FhTable) -> bool { if fh_size(a.clone()) != fh_size(b.clone()) { return false }
+    fh_eq_at(a.clone(), b.clone(), fh_begin(a.clone()), fh_begin(b.clone())) }
+priv fn fh_eq_at(a: FhTable, b: FhTable, ia: i64, ib: i64) -> bool { if ia.clone() < 0i64 || ia.clone() >= fh_end(a.clone()).clone() { return true }
+    if ib.clone() < 0i64 || ib.clone() >= fh_end(b.clone()).clone() { return false }
+    let ba = a.buckets[ia.clone().to_u64()].clone()
+    let bb = b.buckets[ib.clone().to_u64()].clone()
+    if ba.key.clone() != bb.key.clone() || ba.value.clone() != bb.value.clone() { return false }
+    fh_eq_at(a.clone(), b.clone(), fh_next(a.clone(), ia.clone()), fh_next(b.clone(), ib.clone())) }
+priv fn fh_table_ne(a: FhTable, b: FhTable) -> bool { if fh_table_eq(a.clone(), b.clone()) { return false }
+    true }
+priv struct FhMapSI { table: FhTable }
+priv fn fhm_new() -> FhMapSI { FhMapSI { table: fh_new() } }
+priv fn fhm_insert(m0: FhMapSI, key: str, value: i64) -> (FhMapSI, bool) { let r = fh_insert(m0.table.clone(), key.clone(), value.clone())
+    (FhMapSI { table: r.0.clone() }, r.2.clone()) }
+priv fn fhm_get(m: FhMapSI, key: str) -> Option<i64> { fh_get(m.table.clone(), key.clone()) }
+priv fn fhm_contains(m: FhMapSI, key: str) -> bool { fh_contains(m.table.clone(), key.clone()) }
+priv fn fhm_erase(m0: FhMapSI, key: str) -> (FhMapSI, bool) { let r = fh_erase_key(m0.table.clone(), key.clone())
+    (FhMapSI { table: r.0.clone() }, r.1.clone()) }
+priv fn fhm_size(m: FhMapSI) -> u64 { fh_size(m.table.clone()) }
+priv fn fhm_keys(m: FhMapSI) -> Vec<str> { fh_keys_in_order(m.table.clone()) }
+priv fn fhm_values(m: FhMapSI) -> Vec<i64> { fh_values_in_order(m.table.clone()) }
+priv struct FhSetS { table: FhTable }
+priv fn fhs_new() -> FhSetS { FhSetS { table: fh_new() } }
+priv fn fhs_insert(s0: FhSetS, key: str) -> (FhSetS, bool) { let r = fh_insert(s0.table.clone(), key.clone(), 0i64)
+    (FhSetS { table: r.0.clone() }, r.2.clone()) }
+priv fn fhs_contains(s: FhSetS, key: str) -> bool { fh_contains(s.table.clone(), key.clone()) }
+priv fn fhs_erase(s0: FhSetS, key: str) -> (FhSetS, bool) { let r = fh_erase_key(s0.table.clone(), key.clone())
+    (FhSetS { table: r.0.clone() }, r.1.clone()) }
+test "E141 flathash model" {
+    let t0 = fh_new()
+    assert fh_empty(t0.clone()) && fh_size(t0.clone()) == 0u64
+    assert fh_begin(t0.clone()) == -1i64 && fh_end(t0.clone()) == -1i64
+    assert fh_get(t0.clone(), "x".clone()) is .None
+    let r1 = fh_insert(t0.clone(), "alpha".clone(), 1i64)
+    let t1 = r1.0.clone()
+    assert r1.2 && fh_size(t1.clone()) == 1u64
+    let r1b = fh_insert(t1.clone(), "alpha".clone(), 99i64)
+    assert r1b.2 == false && fh_get(t1.clone(), "alpha".clone()) is .Some(1i64)
+    let i2 = fh_insert(t1.clone(), "beta".clone(), 2i64)
+    let i3 = fh_insert(i2.0.clone(), "gamma".clone(), 3i64)
+    let i4 = fh_insert(i3.0.clone(), "delta".clone(), 4i64)
+    let i5 = fh_insert(i4.0.clone(), "eps".clone(), 5i64)
+    let i6 = fh_insert(i5.0.clone(), "zeta".clone(), 6i64)
+    let i7 = fh_insert(i6.0.clone(), "eta".clone(), 7i64)
+    let i8 = fh_insert(i7.0.clone(), "theta".clone(), 8i64)
+    let t8 = i8.0.clone()
+    assert fh_size(t8.clone()) == 8u64
+    assert fh_get(t8.clone(), "gamma".clone()) is .Some(3i64)
+    assert fh_get(t8.clone(), "theta".clone()) is .Some(8i64)
+    assert fh_contains(t8.clone(), "nope".clone()) == false
+    assert fh_keys_in_order(t8.clone()).len() == 8u64
+    assert fh_values_in_order(t8.clone()).len() == 8u64
+    let rm = fh_erase_key(t8.clone(), "gamma".clone())
+    assert rm.1 && fh_size(rm.0.clone()) == 7u64
+    assert fh_get(rm.0.clone(), "gamma".clone()) is .None
+    assert fh_get(rm.0.clone(), "delta".clone()) is .Some(4i64)
+    assert fh_get(rm.0.clone(), "theta".clone()) is .Some(8i64)
+    let rm2 = fh_erase_key(rm.0.clone(), "gamma".clone())
+    assert rm2.1 == false
+    let cl = fh_clear(rm.0.clone())
+    assert fh_empty(cl.clone()) && fh_size(cl.clone()) == 0u64
+    let rs = fh_reserve(t0.clone(), 100u64)
+    assert fh_capacity(rs.clone()) >= 100u64
+    let m0 = fhm_new()
+    let mi = fhm_insert(m0.clone(), "k".clone(), 42i64)
+    assert mi.1 && fhm_get(mi.0.clone(), "k".clone()) is .Some(42i64)
+    assert fhm_contains(mi.0.clone(), "k".clone())
+    assert fhm_size(mi.0.clone()) == 1u64
+    assert fhm_keys(mi.0.clone()).len() == 1u64 && fhm_values(mi.0.clone()).len() == 1u64
+    let me = fhm_erase(mi.0.clone(), "k".clone())
+    assert me.1 && fhm_size(me.0.clone()) == 0u64
+    let s0 = fhs_new()
+    let si1 = fhs_insert(s0.clone(), "one".clone())
+    assert si1.1 && fhs_contains(si1.0.clone(), "one".clone())
+    let si2 = fhs_insert(si1.0.clone(), "one".clone())
+    assert si2.1 == false
+    let se = fhs_erase(si1.0.clone(), "one".clone())
+    assert se.1 && fhs_contains(se.0.clone(), "one".clone()) == false
+    let e1 = fh_new()
+    let e2 = fh_new()
+    assert fh_table_eq(e1.clone(), e2.clone())
+    let q1 = fh_insert(e1.clone(), "a".clone(), 1i64)
+    let q2 = fh_insert(e2.clone(), "a".clone(), 1i64)
+    assert fh_table_eq(q1.0.clone(), q2.0.clone())
+    assert fh_table_ne(q1.0.clone(), e1.clone())
+    assert fh_is_end(fh_end_bucket().clone()) && fh_is_empty(fh_empty_bucket().clone())
+}
