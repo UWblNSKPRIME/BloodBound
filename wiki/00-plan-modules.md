@@ -266,3 +266,4 @@
 - E113 M21e: WidgetParser handler config model (wiki/m21e-widgetparser-handlers.md) - button/image/label/textbox/slider/progress/layout/canvas configs + common rect/size/pos + anchor maps + callback suffix rules (StarWidgetParsing.cpp:123-837).
 - E114 M21f: WidgetParser remaining handlers (wiki/m21f-widgetparser-remaining-handlers.md) - radioGroup/portrait/list/tabSet/stack/scrollArea configs + PortraitModeNames (StarWidgetParsing.cpp:292-791).
 - E115 M02e: Vector 3D angle helpers (wiki/m02e-vector-3d-angle-helpers.md) - theta/psi/eulers/fromAngles/angle/nedToEnu over normalized() (StarVector.hpp:725-818); undefined norm() documented, product-of-magnitudes angle() preserved.
+- E116 M24e: Logger tail (wiki/m24e-logger-tail.md) - removeSink, level shorthands debug/info/warn/error, SpatialLogger caps (StarLogging.hpp:59-171, StarLogging.cpp:45-93); stale fly-branch note corrected (E34).
