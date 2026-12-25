@@ -7343,3 +7343,612 @@ test "M06f jsonpatch" {
     let r_empty = star_json_patch(base.clone(), empty_patch.clone()) ?? std.json.Value.Null
     assert star_json_equal(r_empty.clone(), base.clone())
 }
+
+// M09c: CellularLightingCalculator + intensity calculator + Lightmap (StarCellularLighting.hpp/.cpp).
+// Monochrome/intensity reuse the colored array with gray LV3 (scalar trait parity unproven, M09 note).
+priv struct Lightmap { w: u64, h: u64, data: Vec<f32> }
+priv fn lightmap_new(w: u64, h: u64) -> Lightmap {
+    let data = Vec.new<f32>()
+    let i = 0u64
+    while i < w * h * 3u64 { data.push(0.0f32); i = i + 1u64 }
+    Lightmap { w: w, h: h, data: data }
+}
+priv fn lightmap_len(m: Lightmap) -> u64 { m.w * m.h * 3u64 }
+priv fn lightmap_is_empty(m: Lightmap) -> bool { m.w == 0u64 || m.h == 0u64 }
+priv fn lightmap_in(m: Lightmap, x: u64, y: u64) -> bool { x < m.w && y < m.h }
+priv fn lightmap_set_gray(mut m: Lightmap, x: u64, y: u64, v: f32) -> bool {
+    if lightmap_in(m.clone(), x, y) == false { return false }
+    let idx = (y * m.w + x) * 3u64
+    m.data[idx] = v; m.data[idx + 1u64] = v; m.data[idx + 2u64] = v
+    true
+}
+priv fn lightmap_set3(mut m: Lightmap, x: u64, y: u64, v: LV3) -> bool {
+    if lightmap_in(m.clone(), x, y) == false { return false }
+    let idx = (y * m.w + x) * 3u64
+    m.data[idx] = v.x; m.data[idx + 1u64] = v.y; m.data[idx + 2u64] = v.z
+    true
+}
+priv fn lightmap_add3(mut m: Lightmap, x: u64, y: u64, v: LV3) -> bool {
+    if lightmap_in(m.clone(), x, y) == false { return false }
+    let idx = (y * m.w + x) * 3u64
+    m.data[idx] = m.data[idx] + v.x; m.data[idx + 1u64] = m.data[idx + 1u64] + v.y; m.data[idx + 2u64] = m.data[idx + 2u64] + v.z
+    true
+}
+priv fn lightmap_get(m: Lightmap, x: u64, y: u64) -> LV3 {
+    if lightmap_in(m.clone(), x, y) == false { return LV3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let idx = (y * m.w + x) * 3u64
+    LV3 { x: m.data[idx], y: m.data[idx + 1u64], z: m.data[idx + 2u64] }
+}
+priv fn recti_padded(r: RectI, amt: i64) -> RectI { RectI { x0: r.x0 - amt, y0: r.y0 - amt, x1: r.x1 + amt, y1: r.y1 + amt } }
+priv fn recti_width(r: RectI) -> u64 { if r.x1 > r.x0 { (r.x1 - r.x0).to_u64() } else { 0u64 } }
+priv fn recti_height(r: RectI) -> u64 { if r.y1 > r.y0 { (r.y1 - r.y0).to_u64() } else { 0u64 } }
+priv fn calc_clamp_u64(v: i64) -> u64 { if v < 0i64 { 0u64 } else { v.to_u64() } }
+priv fn lv3_gray(v: f32) -> LV3 { LV3 { x: v, y: v, z: v } }
+priv fn lv3_capped(v: LV3, cap: f32) -> LV3 {
+    let mx = LV3.maxc(v)
+    if mx > cap && mx > 0.0f32 { let s = cap / mx; LV3 { x: v.x * s, y: v.y * s, z: v.z * s } } else { v }
+}
+priv fn calc_cfg_f(cfg: std.json.Value, key: str, def: f64) -> f32 { (star_json_opt_key_double(cfg, key) ?? def).to_f32() }
+priv struct LightCalc {
+    arr: LightArrayC, mono: bool, point_max: f32, spread_max: f32, brightness: f32,
+    cfg: std.json.Value, has_cfg: bool, query: RectI, calc: RectI,
+}
+priv fn calc_new(mono: bool) -> LightCalc {
+    LightCalc { arr: LightArrayC.new(), mono: mono, point_max: 1.0, spread_max: 1.0, brightness: 1.0, cfg: std.json.Value.Null, has_cfg: false, query: RectI { x0: 0, y0: 0, x1: 0, y1: 0 }, calc: RectI { x0: 0, y0: 0, x1: 0, y1: 0 } }
+}
+priv fn LightCalc.set_parameters(mut c: LightCalc, cfg: std.json.Value) {
+    c.point_max = calc_cfg_f(cfg.clone(), "pointMaxValue", 1.0)
+    c.spread_max = calc_cfg_f(cfg.clone(), "spreadMaxValue", 1.0)
+    c.brightness = calc_cfg_f(cfg.clone(), "brightnessLimit", 1.0)
+    let passes_i = star_json_opt_key_int(cfg.clone(), "spreadPasses") ?? 0i64
+    let passes = if passes_i < 0i64 { 0u64 } else { passes_i.to_u64() }
+    let additive = star_json_opt_key_bool(cfg.clone(), "pointAdditive") ?? false
+    c.arr.set_parameters(passes, calc_cfg_f(cfg.clone(), "spreadMaxAir", 0.0), calc_cfg_f(cfg.clone(), "spreadMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointMaxAir", 0.0), calc_cfg_f(cfg.clone(), "pointMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointObstacleBoost", 0.0), additive, c.point_max, c.spread_max)
+    c.cfg = cfg.clone()
+    c.has_cfg = true
+}
+priv fn LightCalc.set_monochrome(mut c: LightCalc, mono: bool) {
+    if c.mono == mono { return }
+    c.mono = mono
+    c.arr = LightArrayC.new()
+    if c.has_cfg { LightCalc.set_parameters(mut c, c.cfg.clone()) }
+}
+priv fn LightCalc.begin(mut c: LightCalc, q: RectI) {
+    c.query = q
+    c.calc = recti_padded(q.clone(), LightArrayC.border_cells(c.arr.clone()).to_i64())
+    c.arr.begin(recti_width(c.calc.clone()), recti_height(c.calc.clone()))
+}
+priv fn LightCalc.calculation_region(c: LightCalc) -> RectI { c.calc }
+priv fn LightCalc.base_index(c: LightCalc, x: i64, y: i64) -> u64 {
+    ((x - c.calc.x0) * (recti_height(c.calc.clone()).to_i64()) + (y - c.calc.y0)).to_u64()
+}
+priv fn LightCalc.set_cell_index(mut c: LightCalc, idx: u64, light: LV3, obstacle: bool) {
+    if idx >= c.arr.cells.len() { return }
+    if c.mono {
+        let g = (light.x + light.y + light.z) / 3.0f32
+        c.arr.cells[idx].light = lv3_gray(g)
+    } else {
+        c.arr.cells[idx].light = light
+    }
+    c.arr.cells[idx].obstacle = obstacle
+}
+priv fn LightCalc.set_cell(mut c: LightCalc, x: i64, y: i64, light: LV3, obstacle: bool) {
+    let idx = LightCalc.base_index(c.clone(), x, y)
+    LightCalc.set_cell_index(mut c, idx, light, obstacle)
+}
+priv fn LightCalc.add_spread_light(mut c: LightCalc, pos: LV2, light: LV3) {
+    let ap = LV2 { x: pos.x - c.calc.x0.to_f32(), y: pos.y - c.calc.y0.to_f32() }
+    let v = if c.mono { lv3_gray(lfmin(LV3.maxc(light), c.spread_max)) } else { lv3_capped(light, c.spread_max) }
+    c.arr.add_spread_light(SpreadLightC { pos: ap, value: v })
+}
+priv fn LightCalc.add_point_light(mut c: LightCalc, pos: LV2, light: LV3, beam: f32, beam_angle: f32, beam_ambience: f32, as_spread: bool) {
+    let ap = LV2 { x: pos.x - c.calc.x0.to_f32(), y: pos.y - c.calc.y0.to_f32() }
+    let v = if c.mono { lv3_gray(lfmin(LV3.maxc(light), c.point_max)) } else { lv3_capped(light, c.point_max) }
+    c.arr.add_point_light(PointLightC { pos: ap, value: v, beam: beam, beam_angle: beam_angle, beam_ambience: beam_ambience, as_spread: as_spread })
+}
+priv fn LightCalc.range(c: LightCalc) -> (u64, u64, u64, u64) {
+    (calc_clamp_u64(c.query.x0 - c.calc.x0), calc_clamp_u64(c.query.y0 - c.calc.y0), calc_clamp_u64(c.query.x1 - c.calc.x0), calc_clamp_u64(c.query.y1 - c.calc.y0))
+}
+priv fn LightCalc.calculate_image(mut c: LightCalc, move out: StarImage) -> StarImage {
+    let r = LightCalc.range(c.clone())
+    c.arr.calculate(r.0, r.1, r.2, r.3)
+    let w = r.2 - r.0
+    let h = r.3 - r.1
+    let out2 = image_reset(out, w, h, 0)
+    let x = r.0
+    while x < r.2 {
+        let y = r.1
+        while y < r.3 {
+            let pix = if c.mono {
+                let col = color_grayf(c.arr.get_light(x, y).x)
+                Pix4B { r: color_red(col), g: color_green(col), b: color_blue(col), a: 255u8 }
+            } else {
+                let v = c.arr.get_light(x, y)
+                Pix4B { r: float_to_byte_f32(v.x, true), g: float_to_byte_f32(v.y, true), b: float_to_byte_f32(v.z, true), a: 255u8 }
+            }
+            out2 = image_set_rgb(out2, (x - r.0).to_i64(), (y - r.1).to_i64(), pix)
+            y = y + 1u64
+        }
+        x = x + 1u64
+    }
+    out2
+}
+priv fn LightCalc.calculate_lightmap(mut c: LightCalc) -> Lightmap {
+    let r = LightCalc.range(c.clone())
+    c.arr.calculate(r.0, r.1, r.2, r.3)
+    let out = lightmap_new(r.2 - r.0, r.3 - r.1)
+    let x = r.0
+    while x < r.2 {
+        let y = r.1
+        while y < r.3 {
+            if c.mono {
+                let g = lfmin(c.arr.get_light(x, y).x, c.brightness)
+                lightmap_set_gray(mut out, x - r.0, y - r.1, g)
+            } else {
+                let v = lv3_capped(c.arr.get_light(x, y), c.brightness)
+                lightmap_set3(mut out, x - r.0, y - r.1, v)
+            }
+            y = y + 1u64
+        }
+        x = x + 1u64
+    }
+    out
+}
+priv fn LightCalc.setup_image(c: LightCalc, move img: StarImage, pf: i64) -> StarImage {
+    image_reset(img, recti_width(c.query.clone()), recti_height(c.query.clone()), pf)
+}
+priv struct LightIntensityCalc {
+    arr: LightArrayC, point_max: f32, spread_max: f32,
+    qpos: LV2, query: RectI, calc: RectI,
+}
+priv fn inten_new() -> LightIntensityCalc {
+    LightIntensityCalc { arr: LightArrayC.new(), point_max: 1.0, spread_max: 1.0, qpos: LV2 { x: 0.0, y: 0.0 }, query: RectI { x0: 0, y0: 0, x1: 0, y1: 0 }, calc: RectI { x0: 0, y0: 0, x1: 0, y1: 0 } }
+}
+priv fn LightIntensityCalc.set_parameters(mut c: LightIntensityCalc, cfg: std.json.Value) {
+    c.point_max = calc_cfg_f(cfg.clone(), "pointMaxValue", 1.0)
+    c.spread_max = calc_cfg_f(cfg.clone(), "spreadMaxValue", 1.0)
+    let passes_i = star_json_opt_key_int(cfg.clone(), "spreadPasses") ?? 0i64
+    let passes = if passes_i < 0i64 { 0u64 } else { passes_i.to_u64() }
+    let additive = star_json_opt_key_bool(cfg.clone(), "pointAdditive") ?? false
+    c.arr.set_parameters(passes, calc_cfg_f(cfg.clone(), "spreadMaxAir", 0.0), calc_cfg_f(cfg.clone(), "spreadMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointMaxAir", 0.0), calc_cfg_f(cfg.clone(), "pointMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointObstacleBoost", 0.0), additive, c.point_max, c.spread_max)
+}
+priv fn LightIntensityCalc.begin(mut c: LightIntensityCalc, pos: LV2) {
+    c.qpos = pos
+    let qx = std.f32.floor(pos.x - 0.5f32).to_i64()
+    let qy = std.f32.floor(pos.y - 0.5f32).to_i64()
+    c.query = RectI { x0: qx, y0: qy, x1: qx + 2, y1: qy + 2 }
+    c.calc = recti_padded(c.query.clone(), LightArrayC.border_cells(c.arr.clone()).to_i64())
+    c.arr.begin(recti_width(c.calc.clone()), recti_height(c.calc.clone()))
+}
+priv fn LightIntensityCalc.calculation_region(c: LightIntensityCalc) -> RectI { c.calc }
+priv fn LightIntensityCalc.set_cell_column(mut c: LightIntensityCalc, x: i64, y: i64, cells_in: Vec<CellC>) {
+    let base = ((x - c.calc.x0) * (recti_height(c.calc.clone()).to_i64()) + (y - c.calc.y0)).to_u64()
+    let i = 0u64
+    while i < cells_in.len() {
+        let idx = base + i
+        if idx < c.arr.cells.len() { c.arr.cells[idx] = cells_in[i].clone() }
+        i = i + 1u64
+    }
+}
+priv fn LightIntensityCalc.set_cell(mut c: LightIntensityCalc, x: i64, y: i64, cell: CellC) {
+    let cs = Vec.new<CellC>()
+    cs.push(cell)
+    LightIntensityCalc.set_cell_column(mut c, x, y, cs)
+}
+priv fn LightIntensityCalc.add_spread_light(mut c: LightIntensityCalc, pos: LV2, light: f32) {
+    let ap = LV2 { x: pos.x - c.calc.x0.to_f32(), y: pos.y - c.calc.y0.to_f32() }
+    c.arr.add_spread_light(SpreadLightC { pos: ap, value: lv3_gray(lfmin(light, c.spread_max)) })
+}
+priv fn LightIntensityCalc.add_point_light(mut c: LightIntensityCalc, pos: LV2, light: f32, beam: f32, beam_angle: f32, beam_ambience: f32) {
+    let ap = LV2 { x: pos.x - c.calc.x0.to_f32(), y: pos.y - c.calc.y0.to_f32() }
+    c.arr.add_point_light(PointLightC { pos: ap, value: lv3_gray(lfmin(light, c.point_max)), beam: beam, beam_angle: beam_angle, beam_ambience: beam_ambience, as_spread: false })
+}
+priv fn LightIntensityCalc.calculate(mut c: LightIntensityCalc) -> f32 {
+    let amin_x = calc_clamp_u64(c.query.x0 - c.calc.x0)
+    let amin_y = calc_clamp_u64(c.query.y0 - c.calc.y0)
+    let amax_x = calc_clamp_u64(c.query.x1 - c.calc.x0)
+    let amax_y = calc_clamp_u64(c.query.y1 - c.calc.y0)
+    c.arr.calculate(amin_x, amin_y, amax_x, amax_y)
+    let ll = c.arr.get_light(amin_x, amin_y).x
+    let lr = c.arr.get_light(amin_x + 1u64, amin_y).x
+    let ul = c.arr.get_light(amin_x, amin_y + 1u64).x
+    let ur = c.arr.get_light(amin_x + 1u64, amin_y + 1u64).x
+    let xl = c.qpos.x - 0.5f32 - c.query.x0.to_f32()
+    let yl = c.qpos.y - 0.5f32 - c.query.y0.to_f32()
+    lerp_f32(yl, lerp_f32(xl, ll, lr), lerp_f32(xl, ul, ur))
+}
+test "M09c calculator" {
+    let cfg = star_json_parse_value("{\"pointMaxValue\":0.5,\"spreadMaxValue\":0.5,\"spreadPasses\":4,\"spreadMaxAir\":4.0,\"spreadMaxObstacle\":2.0,\"pointMaxAir\":4.0,\"pointMaxObstacle\":1.0,\"pointObstacleBoost\":0.0,\"pointAdditive\":false,\"brightnessLimit\":1.0}") ?? std.json.Value.Null
+    let c = calc_new(false)
+    LightCalc.set_parameters(mut c, cfg.clone())
+    LightCalc.begin(mut c, RectI { x0: 0, y0: 0, x1: 4, y1: 4 })
+    let cr = LightCalc.calculation_region(c.clone())
+    assert cr.x0 == -2i64 && cr.y0 == -2i64 && cr.x1 == 6i64 && cr.y1 == 6i64
+    assert LightCalc.base_index(c.clone(), 0i64, 0i64) == 18u64
+    LightCalc.add_spread_light(mut c, LV2 { x: 1.5, y: 1.5 }, LV3 { x: 2.0, y: 1.0, z: 0.0 })
+    let lm = LightCalc.calculate_lightmap(mut c)
+    assert lm.w == 4u64 && lm.h == 4u64 && lightmap_len(lm.clone()) == 48u64
+    assert lightmap_is_empty(lm.clone()) == false && lightmap_is_empty(lightmap_new(0u64, 3u64))
+    let center = lightmap_get(lm.clone(), 1u64, 1u64)
+    assert (center.x - 0.5f32).abs() < 0.001f32
+    assert center.y > 0.0f32
+    let lm2 = lightmap_new(2u64, 2u64)
+    lightmap_set_gray(mut lm2, 0u64, 0u64, 0.25f32)
+    lightmap_set3(mut lm2, 1u64, 0u64, LV3 { x: 0.1, y: 0.2, z: 0.3 })
+    lightmap_add3(mut lm2, 1u64, 0u64, LV3 { x: 0.1, y: 0.1, z: 0.1 })
+    assert lightmap_get(lm2.clone(), 0u64, 0u64).x == 0.25f32
+    assert (lightmap_get(lm2.clone(), 1u64, 0u64).z - 0.4f32).abs() < 0.000001f32
+    assert lightmap_set_gray(mut lm2, 9u64, 9u64, 1.0f32) == false
+    assert lightmap_get(lm2.clone(), 9u64, 9u64).x == 0.0f32
+    let img = LightCalc.calculate_image(mut c, image_new(0, 0, 0))
+    assert img.w == 4u64 && img.h == 4u64
+    let pix = image_get_rgb(img.clone(), 1, 1)
+    assert pix is .Some(_)
+    let img2 = LightCalc.setup_image(c.clone(), image_new(1, 1, 1), 0)
+    assert img2.w == 4u64 && img2.h == 4u64 && img2.pf == 0i64
+    LightCalc.set_cell(mut c, 0i64, 0i64, LV3 { x: 0.3, y: 0.3, z: 0.3 }, true)
+    LightCalc.add_point_light(mut c, LV2 { x: 2.5, y: 2.5 }, LV3 { x: 1.0, y: 0.0, z: 0.0 }, 0.0f32, 0.0f32, 0.0f32, false)
+    let lm3 = LightCalc.calculate_lightmap(mut c)
+    assert lm3.w == 4u64
+    let ic = inten_new()
+    LightIntensityCalc.set_parameters(mut ic, cfg.clone())
+    LightIntensityCalc.begin(mut ic, LV2 { x: 10.5, y: 10.5 })
+    let icr = LightIntensityCalc.calculation_region(ic.clone())
+    assert recti_width(icr.clone()) == 6u64
+    assert LightIntensityCalc.calculate(mut ic) == 0.0f32
+    let one = Vec.new<CellC>()
+    one.push(CellC { light: LV3 { x: 0.2, y: 0.2, z: 0.2 }, obstacle: false })
+    LightIntensityCalc.set_cell_column(mut ic, 10i64, 10i64, one.clone())
+    LightIntensityCalc.set_cell(mut ic, 11i64, 10i64, CellC { light: LV3 { x: 0.0, y: 0.0, z: 0.0 }, obstacle: true })
+    LightIntensityCalc.add_spread_light(mut ic, LV2 { x: 10.5, y: 10.5 }, 1.0f32)
+    LightIntensityCalc.add_point_light(mut ic, LV2 { x: 10.5, y: 10.5 }, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let inten = LightIntensityCalc.calculate(mut ic)
+    assert inten > 0.5f32 && inten <= 1.0f32
+    let mc = calc_new(false)
+    LightCalc.set_parameters(mut mc, cfg.clone())
+    LightCalc.set_monochrome(mut mc, true)
+    assert mc.mono
+    LightCalc.begin(mut mc, RectI { x0: 0, y0: 0, x1: 2, y1: 2 })
+    LightCalc.set_cell(mut mc, 0i64, 0i64, LV3 { x: 0.9, y: 0.3, z: 0.0 }, false)
+    let mlm = LightCalc.calculate_lightmap(mut mc)
+    assert (lightmap_get(mlm.clone(), 0u64, 0u64).x - 0.4f32).abs() < 0.001f32
+}
+
+// M19b: Lua composite converters (StarLuaConverters.hpp pair/Vector/Matrix3/Polygon/Line/Variant).
+priv fn lua_table_at(v: LuaVal, i1: u64) -> Option<LuaVal> {
+    if v.tag != 5i64 { return .None }
+    if i1 >= 1u64 && i1 <= v.t.len() { return .Some(v.t[i1 - 1u64].clone()) }
+    .None
+}
+priv fn lua_vec2_to(v: V2) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    items.push(lua_float(v.x)); items.push(lua_float(v.y))
+    lua_table(items)
+}
+priv fn lua_vec3_to(v: V3) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    items.push(lua_float(v.x)); items.push(lua_float(v.y)); items.push(lua_float(v.z))
+    lua_table(items)
+}
+priv fn lua_mat3_from(m: Mat3) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    items.push(lua_vec3_to(V3 { x: m.m00, y: m.m01, z: m.m02 }))
+    items.push(lua_vec3_to(V3 { x: m.m10, y: m.m11, z: m.m12 }))
+    items.push(lua_vec3_to(V3 { x: m.m20, y: m.m21, z: m.m22 }))
+    lua_table(items)
+}
+priv fn lua_mat3_to(v: LuaVal) -> Option<Mat3> {
+    let r1 = lua_table_at(v.clone(), 1u64)
+    let r2 = lua_table_at(v.clone(), 2u64)
+    let r3 = lua_table_at(v.clone(), 3u64)
+    if r1 is .Some(a) {
+        if r2 is .Some(b) {
+            if r3 is .Some(cc) {
+                let v1 = lua_vec3(a.clone())
+                let v2o = lua_vec3(b.clone())
+                let v3o = lua_vec3(cc.clone())
+                if v1 is .Some(x) {
+                    if v2o is .Some(y) {
+                        if v3o is .Some(z) { return .Some(Mat3 { m00: x.x, m01: x.y, m02: x.z, m10: y.x, m11: y.y, m12: y.z, m20: z.x, m21: z.y, m22: z.z }) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+priv fn lua_poly_from(p: PolyD) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    let i = 0u64
+    while i < p.verts.len() { items.push(lua_vec2_to(p.verts[i].clone())); i = i + 1u64 }
+    lua_table(items)
+}
+priv fn lua_poly_to(v: LuaVal) -> Option<PolyD> {
+    if v.tag != 5i64 { return .None }
+    let verts = Vec.new<V2>()
+    let i = 0u64
+    while i < v.t.len() {
+        let pt = lua_vec2(v.t[i].clone())
+        if pt is .Some(p) { verts.push(p) } else { return .None }
+        i = i + 1u64
+    }
+    .Some(PolyD { verts: verts })
+}
+priv fn lua_line_from(l: Line2) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    items.push(lua_vec2_to(l.mn.clone()))
+    items.push(lua_vec2_to(l.mx.clone()))
+    lua_table(items)
+}
+priv fn lua_line_to(v: LuaVal) -> Option<Line2> {
+    let a = lua_table_at(v.clone(), 1u64)
+    let b = lua_table_at(v.clone(), 2u64)
+    if a is .Some(x) {
+        if b is .Some(y) {
+            let mn = lua_vec2(x.clone())
+            let mx = lua_vec2(y.clone())
+            if mn is .Some(p) {
+                if mx is .Some(q) { return .Some(Line2 { mn: p, mx: q }) }
+            }
+        }
+    }
+    .None
+}
+priv fn lua_pair2_from(a: LuaVal, b: LuaVal) -> LuaVal {
+    let items = Vec.new<LuaVal>()
+    items.push(a.clone()); items.push(b.clone())
+    lua_table(items)
+}
+priv fn lua_pair2_to(v: LuaVal) -> Option<(LuaVal, LuaVal)> {
+    let a = lua_table_at(v.clone(), 1u64)
+    let b = lua_table_at(v.clone(), 2u64)
+    if a is .Some(x) {
+        if b is .Some(y) { return .Some((x.clone(), y.clone())) }
+    }
+    .None
+}
+priv fn lua_try_vec(v: LuaVal) -> (i64, V2, V3) {
+    let v2o = lua_vec2(v.clone())
+    if v2o is .Some(p) { return (1i64, p, V3 { x: 0.0, y: 0.0, z: 0.0 }) }
+    let v3o = lua_vec3(v.clone())
+    if v3o is .Some(q) { return (2i64, V2 { x: 0.0, y: 0.0 }, q) }
+    (0i64, V2 { x: 0.0, y: 0.0 }, V3 { x: 0.0, y: 0.0, z: 0.0 })
+}
+priv fn lua_maybe_to(v: LuaVal) -> Option<LuaVal> {
+    if v.tag == 0i64 { .None } else { .Some(v.clone()) }
+}
+priv fn lua_maybe_from(o: Option<LuaVal>) -> LuaVal {
+    if o is .Some(x) { x.clone() } else { lua_nil() }
+}
+test "M19b lua composites" {
+    let lv2 = lua_vec2_to(V2 { x: 1.0, y: 2.0 })
+    assert lv2.tag == 5i64 && lv2.t.len() == 2u64
+    let lv3 = lua_vec3_to(V3 { x: 1.0, y: 2.0, z: 3.0 })
+    assert lv3.t.len() == 3u64
+    let mat = lua_mat3_from(mat3_identity())
+    assert mat.tag == 5i64 && mat.t.len() == 3u64
+    let mat_back = lua_mat3_to(mat.clone())
+    assert mat_back is .Some(_)
+    if mat_back is .Some(mm) { assert mm.m00 == 1.0 && mm.m11 == 1.0 && mm.m02 == 0.0 && mm.m20 == 0.0 }
+    assert lua_mat3_to(lv2.clone()) is .None
+    assert lua_mat3_to(lua_table(Vec.new<LuaVal>())) is .None
+    let tri = PolyD { verts: vec_v2_3(V2 { x: 0.0, y: 0.0 }, V2 { x: 2.0, y: 0.0 }, V2 { x: 0.0, y: 2.0 }) }
+    let ptv = lua_poly_from(tri.clone())
+    assert ptv.t.len() == 3u64
+    let tri_back = lua_poly_to(ptv.clone())
+    assert tri_back is .Some(_)
+    if tri_back is .Some(pp) { assert pp.verts.len() == 3u64 && pp.verts[1].x == 2.0 && pp.verts[2].y == 2.0 }
+    let bad_items = Vec.new<LuaVal>()
+    bad_items.push(lua_float(1.0))
+    assert lua_poly_to(lua_table(bad_items)) is .None
+    assert lua_poly_to(lua_int(5i64)) is .None
+    let line = Line2 { mn: V2 { x: 1.0, y: 2.0 }, mx: V2 { x: 3.0, y: 4.0 } }
+    let lt = lua_line_from(line.clone())
+    let line_back = lua_line_to(lt.clone())
+    assert line_back is .Some(_)
+    if line_back is .Some(ll) { assert ll.mn.x == 1.0 && ll.mx.y == 4.0 }
+    assert lua_line_to(lua_vec2_to(V2 { x: 1.0, y: 2.0 })) is .None
+    let pair = lua_pair2_from(lua_int(7i64), lua_str("a"))
+    let pair_back = lua_pair2_to(pair.clone())
+    assert pair_back is .Some(_)
+    if pair_back is .Some(pr) { assert pr.0.tag == 2i64 && pr.0.i == 7i64 && pr.1.tag == 4i64 }
+    assert lua_pair2_to(lua_table(Vec.new<LuaVal>())) is .None
+    let at1 = lua_table_at(pair.clone(), 1u64)
+    assert at1 is .Some(_)
+    assert lua_table_at(pair.clone(), 3u64) is .None
+    assert lua_table_at(lua_int(1i64), 1u64) is .None
+    let t2 = lua_try_vec(lv2.clone())
+    assert t2.0 == 1i64 && t2.1.x == 1.0
+    let t3 = lua_try_vec(lv3.clone())
+    assert t3.0 == 2i64 && t3.2.z == 3.0
+    let t0 = lua_try_vec(lua_nil())
+    assert t0.0 == 0i64
+    assert lua_maybe_to(lua_nil()) is .None
+    assert lua_maybe_from(.None).tag == 0i64
+    assert lua_maybe_from(.Some(lua_int(3i64))).i == 3i64
+}
+
+// M20b: loadNetwork TTL propagation (StarWireProcessor.cpp loadNetwork/process rescan).
+priv struct WireSector { id: i64, loaded: bool, ttl: f32, has_ttl: bool }
+priv struct WireEntityN { sector: i64, network_loaded: bool, ins: Vec<Vec<i64>>, outs: Vec<Vec<i64>> }
+priv struct WireLoadState { sectors: Vec<WireSector>, entities: Vec<WireEntityN>, dropped_from: Vec<i64>, dropped_to: Vec<i64> }
+priv struct WireLoadCtx { highest: f32, has_highest: bool, sectors: Vec<i64> }
+priv fn wire_sector_new(id: i64, loaded: bool, ttl: f32, has_ttl: bool) -> WireSector { WireSector { id: id, loaded: loaded, ttl: ttl, has_ttl: has_ttl } }
+priv fn wire_entity_n(sector: i64, ins: Vec<Vec<i64>>, outs: Vec<Vec<i64>>) -> WireEntityN { WireEntityN { sector: sector, network_loaded: false, ins: ins.clone(), outs: outs.clone() } }
+priv fn wire_load_new(sectors: Vec<WireSector>, entities: Vec<WireEntityN>) -> WireLoadState {
+    WireLoadState { sectors: sectors.clone(), entities: entities.clone(), dropped_from: Vec.new<i64>(), dropped_to: Vec.new<i64>() }
+}
+priv fn wire_find_sector(s: WireLoadState, id: i64) -> i64 {
+    let i = 0u64
+    while i < s.sectors.len() {
+        if s.sectors[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn wire_sector_loaded(s: WireLoadState, id: i64) -> bool {
+    let idx = wire_find_sector(s.clone(), id)
+    if idx >= 0i64 { s.sectors[idx.to_u64()].loaded } else { false }
+}
+priv fn wire_sector_ttl(s: WireLoadState, id: i64) -> Option<f32> {
+    let idx = wire_find_sector(s.clone(), id)
+    if idx >= 0i64 {
+        let sec = s.sectors[idx.to_u64()].clone()
+        if sec.has_ttl { return .Some(sec.ttl) }
+    }
+    .None
+}
+priv fn wire_dropped_count(s: WireLoadState) -> u64 { s.dropped_to.len() }
+priv fn wire_was_dropped(s: WireLoadState, from_e: i64, to_e: i64) -> bool {
+    let i = 0u64
+    while i < s.dropped_to.len() {
+        if s.dropped_from[i] == from_e && s.dropped_to[i] == to_e { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn wire_ctx_add_sector(mut ctx: WireLoadCtx, id: i64) {
+    let i = 0u64
+    while i < ctx.sectors.len() {
+        if ctx.sectors[i] == id { return }
+        i = i + 1u64
+    }
+    ctx.sectors.push(id)
+}
+priv fn wire_remove_conn(mut row: Vec<i64>, target: i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let skipped = false
+    let i = 0u64
+    while i < row.len() {
+        let v = row[i]
+        if v == target && skipped == false { skipped = true } else { out.push(v) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn wire_do_load(mut s: WireLoadState, mut ctx: WireLoadCtx, pos: i64) -> bool {
+    if pos < 0i64 || pos.to_u64() >= s.entities.len() { return false }
+    let p = pos.to_u64()
+    let sector_id = s.entities[p].sector
+    if sector_id < 0i64 { return false }
+    let sidx = wire_find_sector(s.clone(), sector_id)
+    if sidx < 0i64 { return false }
+    let si = sidx.to_u64()
+    if s.sectors[si].loaded {
+        if s.sectors[si].has_ttl {
+            if ctx.has_highest == false { ctx.highest = s.sectors[si].ttl; ctx.has_highest = true } else if s.sectors[si].ttl > ctx.highest { ctx.highest = s.sectors[si].ttl }
+        }
+    } else {
+        s.sectors[si].loaded = true
+    }
+    if s.entities[p].network_loaded { return true }
+    s.entities[p].network_loaded = true
+    wire_ctx_add_sector(mut ctx, sector_id)
+    let ins_copy = s.entities[p].ins.clone()
+    let ni = 0u64
+    while ni < ins_copy.len() {
+        let conns = ins_copy[ni].clone()
+        let ci = 0u64
+        while ci < conns.len() {
+            let target = conns[ci]
+            if wire_do_load(mut s, mut ctx, target) == false {
+                s.dropped_from.push(pos); s.dropped_to.push(target)
+                let row_now = s.entities[p].ins[ni].clone()
+                let new_row = wire_remove_conn(mut row_now, target)
+                s.entities[p].ins[ni] = new_row
+            }
+            ci = ci + 1u64
+        }
+        ni = ni + 1u64
+    }
+    let outs_copy = s.entities[p].outs.clone()
+    let no = 0u64
+    while no < outs_copy.len() {
+        let conns2 = outs_copy[no].clone()
+        let cj = 0u64
+        while cj < conns2.len() {
+            let target2 = conns2[cj]
+            if wire_do_load(mut s, mut ctx, target2) == false {
+                s.dropped_from.push(pos); s.dropped_to.push(target2)
+                let row_now2 = s.entities[p].outs[no].clone()
+                let new_row2 = wire_remove_conn(mut row_now2, target2)
+                s.entities[p].outs[no] = new_row2
+            }
+            cj = cj + 1u64
+        }
+        no = no + 1u64
+    }
+    true
+}
+priv fn WireLoadState.load_network(mut s: WireLoadState, root: i64) {
+    let ctx = WireLoadCtx { highest: 0.0f32, has_highest: false, sectors: Vec.new<i64>() }
+    wire_do_load(mut s, mut ctx, root)
+    if ctx.has_highest {
+        let i = 0u64
+        while i < ctx.sectors.len() {
+            let sidx = wire_find_sector(s.clone(), ctx.sectors[i])
+            if sidx >= 0i64 { s.sectors[sidx.to_u64()].ttl = ctx.highest; s.sectors[sidx.to_u64()].has_ttl = true }
+            i = i + 1u64
+        }
+    }
+}
+priv fn wire_count_network_loaded(s: WireLoadState) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.entities.len() {
+        if s.entities[i].network_loaded { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+priv fn WireLoadState.load_all(mut s: WireLoadState) {
+    while true {
+        let old_size = wire_count_network_loaded(s.clone())
+        let i = 0u64
+        while i < s.entities.len() {
+            if s.entities[i].network_loaded == false { WireLoadState.load_network(mut s, i.to_i64()) }
+            i = i + 1u64
+        }
+        if wire_count_network_loaded(s.clone()) == old_size { break }
+    }
+}
+priv fn vec_i64_row(a: i64) -> Vec<i64> { let o = Vec.new<i64>(); o.push(a); o }
+priv fn vec_rows1(a: Vec<i64>) -> Vec<Vec<i64>> { let o = Vec.new<Vec<i64>>(); o.push(a.clone()); o }
+priv fn vec_rows_none() -> Vec<Vec<i64>> { Vec.new<Vec<i64>>() }
+test "M20b wire loadnetwork" {
+    let secs = Vec.new<WireSector>()
+    secs.push(wire_sector_new(0i64, true, 5.0f32, true))
+    secs.push(wire_sector_new(1i64, true, 9.0f32, true))
+    secs.push(wire_sector_new(2i64, false, 0.0f32, false))
+    let ents = Vec.new<WireEntityN>()
+    ents.push(wire_entity_n(0i64, vec_rows_none(), vec_rows1(vec_i64_row(1i64))))
+    ents.push(wire_entity_n(1i64, vec_rows1(vec_i64_row(0i64)), vec_rows1(vec_i64_row(2i64))))
+    ents.push(wire_entity_n(2i64, vec_rows1(vec_i64_row(1i64)), vec_rows1(vec_i64_row(99i64))))
+    ents.push(wire_entity_n(-1i64, vec_rows_none(), vec_rows1(vec_i64_row(0i64))))
+    let st = wire_load_new(secs.clone(), ents.clone())
+    WireLoadState.load_network(mut st, 0i64)
+    assert st.entities[0].network_loaded && st.entities[1].network_loaded && st.entities[2].network_loaded
+    assert st.entities[3].network_loaded == false
+    assert wire_sector_ttl(st.clone(), 0i64) == .Some(9.0f32)
+    assert wire_sector_ttl(st.clone(), 1i64) == .Some(9.0f32)
+    assert wire_sector_ttl(st.clone(), 2i64) == .Some(9.0f32)
+    assert wire_sector_loaded(st.clone(), 2i64)
+    assert wire_dropped_count(st.clone()) == 1u64
+    assert wire_was_dropped(st.clone(), 2i64, 99i64)
+    assert st.entities[2].outs[0].len() == 0u64
+    WireLoadState.load_network(mut st, 3i64)
+    assert st.entities[3].network_loaded == false
+    assert wire_sector_loaded(st.clone(), 77i64) == false
+    assert wire_sector_ttl(st.clone(), 77i64) is .None
+    let secs2 = Vec.new<WireSector>()
+    secs2.push(wire_sector_new(0i64, true, 3.0f32, true))
+    let ents2 = Vec.new<WireEntityN>()
+    ents2.push(wire_entity_n(0i64, vec_rows_none(), vec_rows1(vec_i64_row(1i64))))
+    ents2.push(wire_entity_n(0i64, vec_rows1(vec_i64_row(0i64)), vec_rows_none()))
+    ents2.push(wire_entity_n(0i64, vec_rows_none(), vec_rows1(vec_i64_row(3i64))))
+    ents2.push(wire_entity_n(0i64, vec_rows1(vec_i64_row(2i64)), vec_rows_none()))
+    let st2 = wire_load_new(secs2.clone(), ents2.clone())
+    WireLoadState.load_all(mut st2)
+    assert wire_count_network_loaded(st2.clone()) == 4u64
+    assert wire_sector_ttl(st2.clone(), 0i64) == .Some(3.0f32)
+}
