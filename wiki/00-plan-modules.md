@@ -140,3 +140,5 @@
 - E19 `M08c`: Rect subtract (полосы left/right/bottom/top, quirk с x-диапазоном вычитаемого) — `wiki/m08c-rect-subtract.md`.
 
 - E20 `M14b`: MovementController tickMaster pure core (surface-carry, substeps, sticky/bounce/axis-cancel, passive forces, rest, friction) — `wiki/m14b-tickmaster.md`.
+
+- E21 `M06j`: FormattedJson insertBefore/insertAfter (key-anchored styled insert) — `wiki/m06j-formatted-json-insertkey.md`.
