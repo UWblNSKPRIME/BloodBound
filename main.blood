@@ -9672,3 +9672,380 @@ test "M22d net element map" {
     assert nem_should_delta(mf2.clone(), 0u64) == true
     assert nem_should_delta(nem_new(), 5u64) == false
 }
+
+// --- M16b: StatCollection subset (StarStatCollection.cpp) over M16 StatSet ---
+// Config ctor: stats{baseValue=0}, resources{maxStat|maxValue,
+// deltaStat|deltaValue, initialValue(raw)|initialPercentage|full-or-0};
+// default resource values kept as Either (raw left / percentage right) for
+// resetResource. Modifier groups get explicit ids (counter from 1);
+// StatSet.mods is the flattened view (M16), rebuilt on group edits.
+// Net state = sorted resource value/lock snapshot + all groups
+// (netElementsNeedStore/Load order: groups first, then values, then locks).
+// Throws -> unchanged/0/None (documented, consistent with M16).
+priv struct ScDef { name: str, is_pct: bool, val: f64 }
+priv struct ScGroup { id: u64, mods: Vec<StatMod> }
+priv struct ScSnap { keys: Vec<str>, vals: Vec<f64>, locks: Vec<bool>, groups: Vec<ScGroup> }
+priv struct StatCollection { stats: StatSet, defs: Vec<ScDef>, groups: Vec<ScGroup>, next_gid: u64 }
+priv fn sc_with_stats(col: StatCollection, stats: StatSet) -> StatCollection {
+    StatCollection { stats: stats.clone(), defs: col.defs.clone(), groups: col.groups.clone(), next_gid: col.next_gid }
+}
+priv fn sc_with_groups(col: StatCollection, groups: Vec<ScGroup>, next_gid: u64) -> StatCollection {
+    StatCollection { stats: col.stats.clone(), defs: col.defs.clone(), groups: groups.clone(), next_gid: next_gid }
+}
+priv fn sc_obj_pairs(v: std.json.Value) -> (Vec<str>, Vec<std.json.Value>) {
+    if v is .Object { keys, values } {
+        let ks = Vec.new<str>()
+        let vs = Vec.new<std.json.Value>()
+        let i = 0u64
+        while i < keys.len() {
+            ks.push(keys[i].clone())
+            vs.push(values[i].clone())
+            i = i + 1u64
+        }
+        return (ks, vs)
+    }
+    (Vec.new<str>(), Vec.new<std.json.Value>())
+}
+priv fn sc_stat_or_value(rv: std.json.Value, stat_key: str, val_key: str) -> (Option<f64>, Option<str>) {
+    let s = star_json_opt_key_string(rv.clone(), stat_key.clone())
+    if s is .Some(_) { return (.None, s) }
+    let v = star_json_opt_key_double(rv.clone(), val_key.clone())
+    if v is .Some(_) { return (v, .None) }
+    (.None, .None)
+}
+priv fn sc_from_config(cfg: std.json.Value) -> StatCollection {
+    let col = StatCollection { stats: ss_new(), defs: Vec.new<ScDef>(), groups: Vec.new<ScGroup>(), next_gid: 1u64 }
+    let stats_obj = star_json_opt_key_object(cfg.clone(), "stats".clone())
+    if stats_obj is .Some(so) {
+        let p = sc_obj_pairs(so)
+        let i = 0u64
+        while i < p.0.len() {
+            let bv = star_json_key_f64_or(p.1[i].clone(), "baseValue".clone(), 0.0)
+            col.stats = ss_add_stat(col.stats, p.0[i].clone(), bv ?? 0.0)
+            i = i + 1u64
+        }
+    }
+    let res_obj = star_json_opt_key_object(cfg.clone(), "resources".clone())
+    if res_obj is .Some(ro) {
+        let p = sc_obj_pairs(ro)
+        let defs = col.defs.clone()
+        let i = 0u64
+        while i < p.0.len() {
+            let nm = p.0[i].clone()
+            let rv = p.1[i].clone()
+            let mx = sc_stat_or_value(rv.clone(), "maxStat".clone(), "maxValue".clone())
+            let dl = sc_stat_or_value(rv.clone(), "deltaStat".clone(), "deltaValue".clone())
+            col.stats = ss_add_resource(col.stats, nm.clone(), mx.0, mx.1.clone(), dl.0, dl.1.clone())
+            let iv = star_json_opt_key_double(rv.clone(), "initialValue".clone())
+            if iv is .Some(x) {
+                let t = ss_set_resource_value(col.stats, nm.clone(), x)
+                col.stats = t.0
+                defs.push(ScDef { name: nm.clone(), is_pct: false, val: x })
+            } else {
+                let ip = star_json_opt_key_double(rv.clone(), "initialPercentage".clone())
+                if ip is .Some(y) {
+                    let t = ss_set_resource_percentage(col.stats, nm.clone(), y)
+                    col.stats = t.0
+                    defs.push(ScDef { name: nm.clone(), is_pct: true, val: y })
+                } else if ss_resource_max_value(col.stats, nm.clone()) is .Some(_) {
+                    let t = ss_set_resource_percentage(col.stats, nm.clone(), 1.0)
+                    col.stats = t.0
+                    defs.push(ScDef { name: nm.clone(), is_pct: true, val: 1.0 })
+                } else {
+                    let t = ss_set_resource_value(col.stats, nm.clone(), 0.0)
+                    col.stats = t.0
+                    defs.push(ScDef { name: nm.clone(), is_pct: false, val: 0.0 })
+                }
+            }
+            i = i + 1u64
+        }
+        return StatCollection { stats: col.stats.clone(), defs: defs, groups: col.groups.clone(), next_gid: col.next_gid }
+    }
+    col
+}
+priv fn sc_stat_names(col: StatCollection) -> Vec<str> { ss_effective_names(col.stats) }
+priv fn sc_stat(col: StatCollection, name: str) -> f64 { ss_effective_value(col.stats, name.clone()) }
+priv fn sc_stat_positive(col: StatCollection, name: str) -> bool { sc_stat(col.clone(), name.clone()) > 0.0 }
+priv fn sc_resource_names(col: StatCollection) -> Vec<str> { ss_resource_names(col.stats) }
+priv fn sc_is_resource(col: StatCollection, name: str) -> bool { ss_is_resource(col.stats, name.clone()) }
+priv fn sc_resource(col: StatCollection, name: str) -> f64 { ss_resource_value(col.stats, name.clone()) }
+priv fn sc_resource_positive(col: StatCollection, name: str) -> bool { sc_resource(col.clone(), name.clone()) > 0.0 }
+priv fn sc_set_resource(col: StatCollection, name: str, v: f64) -> StatCollection {
+    let t = ss_set_resource_value(col.stats.clone(), name.clone(), v)
+    sc_with_stats(col.clone(), t.0)
+}
+priv fn sc_modify_resource(col: StatCollection, name: str, amt: f64) -> StatCollection {
+    let t = ss_modify_resource(col.stats.clone(), name.clone(), amt)
+    sc_with_stats(col.clone(), t.0)
+}
+priv fn sc_give_resource(col: StatCollection, name: str, amt: f64) -> (StatCollection, f64) {
+    let t = ss_give_resource(col.stats.clone(), name.clone(), amt)
+    (sc_with_stats(col.clone(), t.0), t.1)
+}
+priv fn sc_consume_resource(col: StatCollection, name: str, amt: f64) -> (StatCollection, bool) {
+    let t = ss_consume(col.stats.clone(), name.clone(), amt, false)
+    (sc_with_stats(col.clone(), t.0), t.1)
+}
+priv fn sc_over_consume_resource(col: StatCollection, name: str, amt: f64) -> (StatCollection, bool) {
+    let t = ss_consume(col.stats.clone(), name.clone(), amt, true)
+    (sc_with_stats(col.clone(), t.0), t.1)
+}
+priv fn sc_resource_locked(col: StatCollection, name: str) -> bool { ss_resource_locked(col.stats, name.clone()) }
+priv fn sc_set_resource_locked(col: StatCollection, name: str, locked: bool) -> StatCollection {
+    sc_with_stats(col.clone(), ss_set_resource_locked(col.stats.clone(), name.clone(), locked))
+}
+priv fn sc_resource_max(col: StatCollection, name: str) -> Option<f64> { ss_resource_max_value(col.stats, name.clone()) }
+priv fn sc_resource_percentage(col: StatCollection, name: str) -> Option<f64> { ss_resource_percentage(col.stats, name.clone()) }
+priv fn sc_set_resource_percentage(col: StatCollection, name: str, pct: f64) -> (StatCollection, f64) {
+    let t = ss_set_resource_percentage(col.stats.clone(), name.clone(), pct)
+    (sc_with_stats(col.clone(), t.0), t.1)
+}
+priv fn sc_modify_resource_percentage(col: StatCollection, name: str, pct: f64) -> (StatCollection, f64) {
+    let t = ss_modify_resource_percentage(col.stats.clone(), name.clone(), pct)
+    (sc_with_stats(col.clone(), t.0), t.1)
+}
+priv fn sc_find_def(col: StatCollection, name: str) -> i64 {
+    let i = 0u64
+    while i < col.defs.len() {
+        if col.defs[i].name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn sc_reset_resource(col: StatCollection, name: str) -> StatCollection {
+    let unlocked = sc_set_resource_locked(col.clone(), name.clone(), false)
+    let idx = sc_find_def(unlocked.clone(), name.clone())
+    if idx < 0i64 { return unlocked }
+    let d = unlocked.defs[idx.to_u64()].clone()
+    if d.is_pct {
+        let t = ss_set_resource_percentage(unlocked.stats.clone(), name.clone(), d.val)
+        return sc_with_stats(unlocked.clone(), t.0)
+    }
+    let t = ss_set_resource_value(unlocked.stats.clone(), name.clone(), d.val)
+    sc_with_stats(unlocked.clone(), t.0)
+}
+priv fn sc_reset_all_resources(col: StatCollection) -> StatCollection {
+    let names = sc_resource_names(col.clone())
+    let cur = col.clone()
+    let i = 0u64
+    while i < names.len() {
+        cur = sc_reset_resource(cur, names[i].clone())
+        i = i + 1u64
+    }
+    cur
+}
+priv fn sc_tick_master(col: StatCollection, dt: f64) -> StatCollection {
+    sc_with_stats(col.clone(), ss_update(col.stats.clone(), dt))
+}
+priv fn sc_tick_slave(col: StatCollection) -> StatCollection {
+    sc_with_stats(col.clone(), ss_update(col.stats.clone(), 0.0))
+}
+priv fn sc_mods_eq(a: Vec<StatMod>, b: Vec<StatMod>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].kind != b[i].kind || a[i].name != b[i].name || a[i].val != b[i].val { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn sc_groups_eq(a: Vec<ScGroup>, b: Vec<ScGroup>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].id != b[i].id || sc_mods_eq(a[i].mods.clone(), b[i].mods.clone()) == false { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn sc_find_group(col: StatCollection, id: u64) -> i64 {
+    let i = 0u64
+    while i < col.groups.len() {
+        if col.groups[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn sc_rebuild(col: StatCollection) -> StatCollection {
+    let ms = Vec.new<StatMod>()
+    let i = 0u64
+    while i < col.groups.len() {
+        let j = 0u64
+        while j < col.groups[i].mods.len() {
+            let md = col.groups[i].mods[j].clone()
+            ms.push(StatMod { kind: md.kind, name: md.name.clone(), val: md.val })
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let st = StatSet { base: col.stats.base.clone(), mods: ms, resources: col.stats.resources.clone() }
+    sc_with_stats(col.clone(), ss_update(st, 0.0))
+}
+priv fn sc_add_group(col: StatCollection, id: u64, mods: Vec<StatMod>) -> StatCollection {
+    let gs = col.groups.clone()
+    let idx = sc_find_group(col.clone(), id)
+    if idx >= 0i64 {
+        gs[idx.to_u64()] = ScGroup { id: id, mods: mods.clone() }
+    } else {
+        gs.push(ScGroup { id: id, mods: mods.clone() })
+    }
+    sc_rebuild(sc_with_groups(col.clone(), gs, col.next_gid))
+}
+priv fn sc_add_group_auto(col: StatCollection, mods: Vec<StatMod>) -> (StatCollection, u64) {
+    let id = col.next_gid
+    let out = sc_add_group(col.clone(), id, mods.clone())
+    (sc_with_groups(out.clone(), out.groups.clone(), id + 1u64), id)
+}
+priv fn sc_set_group(col: StatCollection, id: u64, mods: Vec<StatMod>) -> (StatCollection, bool) {
+    let idx = sc_find_group(col.clone(), id)
+    if idx < 0i64 { return (col.clone(), false) }
+    if sc_mods_eq(col.groups[idx.to_u64()].mods.clone(), mods.clone()) { return (col.clone(), false) }
+    (sc_add_group(col.clone(), id, mods.clone()), true)
+}
+priv fn sc_remove_group(col: StatCollection, id: u64) -> (StatCollection, bool) {
+    let idx = sc_find_group(col.clone(), id)
+    if idx < 0i64 { return (col.clone(), false) }
+    let gs = Vec.new<ScGroup>()
+    let i = 0u64
+    while i < col.groups.len() {
+        if i != idx.to_u64() { gs.push(col.groups[i].clone()) }
+        i = i + 1u64
+    }
+    (sc_rebuild(sc_with_groups(col.clone(), gs, col.next_gid)), true)
+}
+priv fn sc_clear_groups(col: StatCollection) -> StatCollection {
+    sc_rebuild(sc_with_groups(col.clone(), Vec.new<ScGroup>(), col.next_gid))
+}
+priv fn sc_group_ids(col: StatCollection) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < col.groups.len() { out.push(col.groups[i].id); i = i + 1u64 }
+    out
+}
+priv fn sc_group_mods(col: StatCollection, id: u64) -> Option<Vec<StatMod>> {
+    let idx = sc_find_group(col.clone(), id)
+    if idx < 0i64 { .None } else { .Some(col.groups[idx.to_u64()].mods.clone()) }
+}
+priv fn sc_set_all_groups(col: StatCollection, groups: Vec<ScGroup>) -> StatCollection {
+    if sc_groups_eq(col.groups.clone(), groups.clone()) { return col.clone() }
+    sc_rebuild(sc_with_groups(col.clone(), groups.clone(), col.next_gid))
+}
+priv fn sc_sorted_res_names(col: StatCollection) -> Vec<str> {
+    let ns = ss_resource_names(col.stats.clone())
+    ns.sort()
+    ns
+}
+priv fn sc_net_store(col: StatCollection) -> ScSnap {
+    let ns = sc_sorted_res_names(col.clone())
+    let vals = Vec.new<f64>()
+    let locks = Vec.new<bool>()
+    let i = 0u64
+    while i < ns.len() {
+        vals.push(ss_resource_value(col.stats.clone(), ns[i].clone()))
+        locks.push(ss_resource_locked(col.stats.clone(), ns[i].clone()))
+        i = i + 1u64
+    }
+    ScSnap { keys: ns, vals: vals, locks: locks, groups: col.groups.clone() }
+}
+priv fn sc_net_load(col: StatCollection, snap: ScSnap) -> StatCollection {
+    let cur = sc_set_all_groups(col.clone(), snap.groups.clone())
+    let cur2 = cur.clone()
+    let i = 0u64
+    while i < snap.keys.len() {
+        cur2 = sc_set_resource(cur2, snap.keys[i].clone(), snap.vals[i])
+        i = i + 1u64
+    }
+    let cur3 = cur2.clone()
+    let j = 0u64
+    while j < snap.keys.len() {
+        cur3 = sc_set_resource_locked(cur3, snap.keys[j].clone(), snap.locks[j])
+        j = j + 1u64
+    }
+    cur3
+}
+test "M16b stat collection" {
+    let cfg_text = "{\"stats\":{\"healthMax\":{\"baseValue\":120.0}},\"resources\":{\"health\":{\"maxValue\":100.0,\"initialValue\":40.0},\"energy\":{\"maxValue\":50.0,\"initialPercentage\":0.5},\"mana\":{\"deltaValue\":1.0},\"armor\":{\"maxStat\":\"healthMax\"}}}"
+    let cfg_o = star_json_parse_value(cfg_text.clone())
+    assert cfg_o is .Some(_)
+    let cfg = cfg_o ?? std.json.Value.Null
+    let col0 = sc_from_config(cfg.clone())
+    assert sc_stat(col0.clone(), "healthMax".clone()) == 120.0
+    assert sc_stat_names(col0.clone()).len() == 1u64
+    assert sc_resource(col0.clone(), "health".clone()) == 40.0
+    assert sc_resource(col0.clone(), "energy".clone()) == 25.0
+    assert sc_resource(col0.clone(), "armor".clone()) == 120.0
+    assert sc_resource(col0.clone(), "mana".clone()) == 0.0
+    assert sc_is_resource(col0.clone(), "mana".clone()) && sc_resource_positive(col0.clone(), "health".clone())
+    assert sc_resource_max(col0.clone(), "mana".clone()) is .None
+    assert sc_resource_percentage(col0.clone(), "mana".clone()) is .None
+    let hp = sc_resource_percentage(col0.clone(), "health".clone())
+    if hp is .Some(v) { assert (v - 0.4).abs() < 0.000000001 }
+    let mp = sc_resource_max(col0.clone(), "armor".clone())
+    assert mp == .Some(120.0)
+    // reset semantics: raw default, percentage default, unlock
+    let c1 = sc_consume_resource(col0.clone(), "health".clone(), 10.0)
+    assert c1.1 && sc_resource(c1.0.clone(), "health".clone()) == 30.0
+    let c2 = sc_reset_resource(c1.0.clone(), "health".clone())
+    assert sc_resource(c2.clone(), "health".clone()) == 40.0
+    let e1 = sc_modify_resource(col0.clone(), "energy".clone(), 10.0)
+    assert sc_resource(e1.clone(), "energy".clone()) == 35.0
+    let e2 = sc_reset_resource(e1.clone(), "energy".clone())
+    assert sc_resource(e2.clone(), "energy".clone()) == 25.0
+    let lk = sc_set_resource_locked(col0.clone(), "health".clone(), true)
+    let lk2 = sc_reset_resource(lk.clone(), "health".clone())
+    assert sc_resource_locked(lk2.clone(), "health".clone()) == false
+    let a1 = sc_set_resource_percentage(col0.clone(), "armor".clone(), 0.25)
+    assert sc_resource(a1.0.clone(), "armor".clone()) == 30.0
+    let a2 = sc_reset_resource(a1.0.clone(), "armor".clone())
+    assert sc_resource(a2.clone(), "armor".clone()) == 120.0
+    // percentage setters on maxless resource: unchanged (throw in cpp)
+    let mn = sc_set_resource_percentage(col0.clone(), "mana".clone(), 0.5)
+    assert mn.1 == 0.0 && sc_resource(mn.0.clone(), "mana".clone()) == 0.0
+    let mp2 = sc_modify_resource_percentage(col0.clone(), "health".clone(), 0.1)
+    assert mp2.1 == 50.0
+    // ticks: master advances delta, slave does not
+    let t1 = sc_tick_master(col0.clone(), 2.0)
+    assert sc_resource(t1.clone(), "mana".clone()) == 2.0
+    let t2 = sc_tick_slave(t1.clone())
+    assert sc_resource(t2.clone(), "mana".clone()) == 2.0
+    // give / over-consume
+    let g1 = sc_give_resource(col0.clone(), "health".clone(), 100.0)
+    assert g1.1 == 60.0
+    let o1 = sc_over_consume_resource(g1.0.clone(), "health".clone(), 250.0)
+    assert o1.1 && sc_resource_positive(o1.0.clone(), "health".clone()) == false
+    // modifier groups with explicit ids
+    let ms = Vec.new<StatMod>()
+    ms.push(statmod_base_mult("healthMax".clone(), 1.5))
+    let ga = sc_add_group_auto(col0.clone(), ms.clone())
+    let gid = ga.1
+    assert gid == 1u64 && sc_stat(ga.0.clone(), "healthMax".clone()) == 180.0
+    assert sc_group_ids(ga.0.clone()).len() == 1u64
+    let gm = sc_group_mods(ga.0.clone(), gid)
+    assert gm is .Some(_)
+    let gs_same = sc_set_group(ga.0.clone(), gid, ms.clone())
+    assert gs_same.1 == false
+    let ms2 = Vec.new<StatMod>()
+    ms2.push(statmod_base_mult("healthMax".clone(), 2.0))
+    let gs2 = sc_set_group(ga.0.clone(), gid, ms2.clone())
+    assert gs2.1 && sc_stat(gs2.0.clone(), "healthMax".clone()) == 240.0
+    let grm = sc_remove_group(gs2.0.clone(), gid)
+    assert grm.1 && sc_stat(grm.0.clone(), "healthMax".clone()) == 120.0
+    let grm2 = sc_remove_group(grm.0.clone(), gid)
+    assert grm2.1 == false
+    let ga2 = sc_add_group_auto(col0.clone(), ms.clone())
+    let gc = sc_clear_groups(ga2.0.clone())
+    assert sc_group_ids(gc.clone()).len() == 0u64 && sc_stat(gc.clone(), "healthMax".clone()) == 120.0
+    // net store/load: snapshot restores values, locks and groups
+    let snap = sc_net_store(ga.0.clone())
+    assert snap.keys.len() == 4u64 && snap.keys[0] == "armor"
+    let hurt = sc_modify_resource(ga.0.clone(), "health".clone(), -30.0)
+    let hurt2 = sc_set_resource_locked(hurt.clone(), "energy".clone(), true)
+    let restored = sc_net_load(hurt2.clone(), snap.clone())
+    assert sc_resource(restored.clone(), "health".clone()) == 40.0
+    assert sc_resource_locked(restored.clone(), "energy".clone()) == false
+    assert sc_stat(restored.clone(), "healthMax".clone()) == 180.0
+    let all = sc_reset_all_resources(hurt2.clone())
+    assert sc_resource(all.clone(), "health".clone()) == 40.0 && sc_resource(all.clone(), "energy".clone()) == 25.0
+    let sa = sc_set_all_groups(col0.clone(), ga.0.groups.clone())
+    assert sc_stat(sa.clone(), "healthMax".clone()) == 180.0 && sc_group_ids(sa.clone()).len() == 1u64
+}
