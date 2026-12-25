@@ -231,3 +231,4 @@
 - E78 M20b: WorldStorage sector loading core (wiki/m20b-world-storage.md) — geometry over WsSector, xxh32 seed 0 per extern/xxhash.h, chunk DB + entity/tile/unique/metadata codecs, ws_load_to/gen_to/activate/tick/sync/unload cycle, unique index; BTree IO, ServerTile codec and generator facade deferred (injected outcomes).
 - E79 M20e: ServerTile codec (wiki/m20e-servertile-codec.md) — field-order write/read (ser. v418, gate 416..418), collision combine, zlib sector container; NetTile/RenderTile wire ops deferred.
 - E80 M20f: NetTile + RenderTile wire codecs (wiki/m20f-net-render-tile.md) — sentinel-shortened NetTile (EmptyMaterialId/NoModId u16be 0, VLQ dungeon), fixed 20-byte RenderTile.
+- E81 M20g: TileDamage family (wiki/m20g-tile-damage.md) — TileDamage/Parameters/Status wires + lifecycle, harmonic sum; tileAreaBrush, JSON ctor and EntityTileDamageStatus deferred.

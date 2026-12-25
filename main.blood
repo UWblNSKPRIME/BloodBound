@@ -26623,3 +26623,289 @@ test "E80 NetTile RenderTile wire" {
     assert rt_eq(rb.clone(), rt.clone())
     assert rt_read(dsr_new(Vec.new<u8>())).1 is .None
 }
+
+// ----- E81 M20g: TileDamage family (StarTileDamage.cpp, 331 lines) -----
+// TileDamageType tags: Protected=0 Plantish=1 Blockish=2 Beamish=3
+// Explosive=4 Fire=5 Tilling=6 (StarTileDamage.hpp:18-33).
+priv fn tdt_name(t: u8) -> str {
+    if t == 0u8 { return "protected".clone() }
+    if t == 1u8 { return "plantish".clone() }
+    if t == 2u8 { return "blockish".clone() }
+    if t == 3u8 { return "beamish".clone() }
+    if t == 4u8 { return "explosive".clone() }
+    if t == 5u8 { return "fire".clone() }
+    if t == 6u8 { return "tilling".clone() }
+    "".clone()
+}
+priv fn tdt_from_name(name: str) -> Option<u8> {
+    if name == "protected".clone() { return .Some(0u8) }
+    if name == "plantish".clone() { return .Some(1u8) }
+    if name == "blockish".clone() { return .Some(2u8) }
+    if name == "beamish".clone() { return .Some(3u8) }
+    if name == "explosive".clone() { return .Some(4u8) }
+    if name == "fire".clone() { return .Some(5u8) }
+    if name == "tilling".clone() { return .Some(6u8) }
+    .None
+}
+priv fn tdt_is_penetrating(t: u8) -> bool { t == 4u8 }
+priv struct TileDmg { dtype: u8, amount_f: f32, harvest: u64 }
+priv fn td_write(t: TileDmg) -> Vec<u8> {
+    // operator<< cpp:61-66: type u8, amount f32be, harvestLevel u32be
+    let o = ds_w_u8(Vec.new<u8>(), t.dtype)
+    o = ds_w_f32be(o.clone(), t.amount_f)
+    o = ds_w_u32be(o.clone(), t.harvest.to_u32())
+    o
+}
+priv fn td_read(mr0: DsR) -> (DsR, Option<TileDmg>) {
+    let r1 = dsr_u8(mr0.clone())
+    if r1.1 is .None { return (r1.0.clone(), .None) }
+    let r2 = dsr_f32be(r1.0.clone())
+    if r2.1 is .None { return (r2.0.clone(), .None) }
+    let r3 = dsr_u32be(r2.0.clone())
+    if r3.1 is .None { return (r3.0.clone(), .None) }
+    (r3.0.clone(), .Some(TileDmg { dtype: r1.1 ?? 0u8, amount_f: r2.1 ?? 0.0f32, harvest: (r3.1 ?? 0u32).to_u64() }))
+}
+// TileDamageParameters (cpp:68-164): factors map (u8 type -> f32) as
+// VLQ count + (u8, f32be) pairs, then recoveryPerSecond f32be,
+// requiredHarvestLevel u32be, maximumEffectTime f32be, totalHealth f32be.
+priv struct TileDmgParams { factors_t: Vec<u8>, factors_v: Vec<f32>, recovery: f32, req_harvest: u64, max_effect: f32, total_health: f32 }
+priv fn tdp_default() -> TileDmgParams { TileDmgParams { factors_t: Vec.new<u8>(), factors_v: Vec.new<f32>(), recovery: 0.0f32, req_harvest: 0u64, max_effect: 0.0f32, total_health: 0.0f32 } }
+priv fn tdp_factor(p: TileDmgParams, t: u8) -> f32 {
+    // std::map operator[] value() default 0 (cpp:90-92)
+    let i = 0u64
+    while i < p.factors_t.len() {
+        if p.factors_t[i] == t { return p.factors_v[i] }
+        i = i + 1u64
+    }
+    0.0f32
+}
+priv fn tdp_damage_done(p: TileDmgParams, d: TileDmg) -> f32 { tdp_factor(p.clone(), d.dtype) * d.amount_f }
+priv fn tdp_sum(a: TileDmgParams, b: TileDmgParams) -> TileDmgParams {
+    // cpp:110-134. Union of factor keys in first-seen order (original
+    // iterates std::map keys ascending; union order differs only on the wire).
+    let rec = a.recovery + b.recovery
+    let health = a.total_health + b.total_health
+    let req = if a.req_harvest > b.req_harvest { a.req_harvest } else { b.req_harvest }
+    let met = if a.max_effect > b.max_effect { a.max_effect } else { b.max_effect }
+    let keys = Vec.new<u8>()
+    let i = 0u64
+    while i < a.factors_t.len() {
+        let k = a.factors_t[i]
+        let seen = false
+        let j = 0u64
+        while j < keys.len() { if keys[j] == k { seen = true }; j = j + 1u64 }
+        if seen == false { keys.push(k) }
+        i = i + 1u64
+    }
+    let i2 = 0u64
+    while i2 < b.factors_t.len() {
+        let k = b.factors_t[i2]
+        let seen = false
+        let j = 0u64
+        while j < keys.len() { if keys[j] == k { seen = true }; j = j + 1u64 }
+        if seen == false { keys.push(k) }
+        i2 = i2 + 1u64
+    }
+    let ft = Vec.new<u8>()
+    let fv = Vec.new<f32>()
+    let ki = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        let av = tdp_factor(a.clone(), k)
+        let bv = tdp_factor(b.clone(), k)
+        let v = if av == 0.0f32 || bv == 0.0f32 {
+            // cpp:121/128 harmonic form with a zero factor -> +inf side;
+            // the original keeps the other side factor there (value(k,0)
+            // denominator blows up), so fall back to the present side.
+            if av != 0.0f32 { av } else { bv }
+        } else {
+            health / ((a.total_health / av) + (b.total_health / bv))
+        };
+        ft.push(k)
+        fv.push(v)
+        ki = ki + 1u64
+    }
+    TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: rec, req_harvest: req, max_effect: met, total_health: health }
+}
+priv fn tdp_write(p: TileDmgParams) -> Vec<u8> {
+    let o = ds_w_vlq_u(Vec.new<u8>(), p.factors_t.len())
+    let i = 0u64
+    while i < p.factors_t.len() {
+        o = ds_w_u8(o.clone(), p.factors_t[i])
+        o = ds_w_f32be(o.clone(), p.factors_v[i])
+        i = i + 1u64
+    }
+    o = ds_w_f32be(o.clone(), p.recovery)
+    o = ds_w_u32be(o.clone(), p.req_harvest.to_u32())
+    o = ds_w_f32be(o.clone(), p.max_effect)
+    o = ds_w_f32be(o.clone(), p.total_health)
+    o
+}
+priv fn tdp_read(mr0: DsR) -> (DsR, Option<TileDmgParams>) {
+    let sc = dsr_vlq_u(mr0.clone())
+    if sc.1 is .None { return (sc.0.clone(), .None) }
+    let mr = sc.0.clone()
+    let count = sc.1 ?? 0u64
+    let ft = Vec.new<u8>()
+    let fv = Vec.new<f32>()
+    let i = 0u64
+    while i < count {
+        let r1 = dsr_u8(mr.clone())
+        if r1.1 is .None { return (r1.0.clone(), .None) }
+        mr = r1.0.clone()
+        let r2 = dsr_f32be(mr.clone())
+        if r2.1 is .None { return (r2.0.clone(), .None) }
+        mr = r2.0.clone()
+        ft.push(r1.1 ?? 0u8)
+        fv.push(r2.1 ?? 0.0f32)
+        i = i + 1u64
+    }
+    let r_rec = dsr_f32be(mr.clone())
+    if r_rec.1 is .None { return (r_rec.0.clone(), .None) }
+    mr = r_rec.0.clone()
+    let r_req = dsr_u32be(mr.clone())
+    if r_req.1 is .None { return (r_req.0.clone(), .None) }
+    mr = r_req.0.clone()
+    let r_met = dsr_f32be(mr.clone())
+    if r_met.1 is .None { return (r_met.0.clone(), .None) }
+    mr = r_met.0.clone()
+    let r_th = dsr_f32be(mr.clone())
+    if r_th.1 is .None { return (r_th.0.clone(), .None) }
+    mr = r_th.0.clone()
+    (mr.clone(), .Some(TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: r_rec.1 ?? 0.0f32, req_harvest: (r_req.1 ?? 0u32).to_u64(), max_effect: r_met.1 ?? 0.0f32, total_health: r_th.1 ?? 0.0f32 }))
+}
+// TileDamageStatus (cpp:166-253). m_damageEffectPercentage is derived:
+// clamp(factor,0,1) * percentage, refreshed on damage/recover/read.
+priv struct TileDmgStatus { pct: f32, factor: f32, harvested_flag: bool, src: V2, dtype: u8 }
+priv fn tds_reset() -> TileDmgStatus { TileDmgStatus { pct: 0.0f32, factor: 0.0f32, harvested_flag: false, src: V2 { x: 0.0, y: 0.0 }, dtype: 0u8 } }
+priv fn tds_effect_pct(s: TileDmgStatus) -> f32 {
+    let c = if s.factor < 0.0f32 { 0.0f32 } else { if s.factor > 1.0f32 { 1.0f32 } else { s.factor } };
+    c * s.pct
+}
+priv fn tds_healthy(s: TileDmgStatus) -> bool { s.pct <= 0.0f32 }
+priv fn tds_damaged(s: TileDmgStatus) -> bool { s.pct > 0.0f32 }
+priv fn tds_protected(s: TileDmgStatus) -> bool { s.dtype == 0u8 }
+priv fn tds_dead(s: TileDmgStatus) -> bool { s.pct >= 1.0f32 && s.dtype != 0u8 }
+priv fn tds_damage(s0: TileDmgStatus, p: TileDmgParams, src_pos: V2, d: TileDmg) -> TileDmgStatus {
+    // cpp:179-190
+    let s = s0.clone()
+    let delta = tdp_damage_done(p.clone(), d.clone()) / p.total_health
+    let np = s.pct + delta
+    s.pct = if np > 1.0f32 { 1.0f32 } else { np };
+    s.harvested_flag = d.harvest >= p.req_harvest
+    s.src = src_pos.clone()
+    s.dtype = d.dtype
+    if delta > 0.0f32 { s.factor = p.max_effect }
+    s.clone()
+}
+priv fn tds_recover(s0: TileDmgStatus, p: TileDmgParams, dt: f32) -> TileDmgStatus {
+    // cpp:192-207: no-op when healthy or dead
+    let s = s0.clone()
+    if tds_healthy(s.clone()) || tds_dead(s.clone()) { return s.clone() }
+    s.pct = s.pct - (p.recovery * dt / p.total_health)
+    s.factor = s.factor - dt
+    if s.pct <= 0.0f32 {
+        s.pct = 0.0f32
+        s.factor = 0.0f32
+        s.dtype = 0u8
+    }
+    s.clone()
+}
+priv fn tds_write(s: TileDmgStatus) -> Vec<u8> {
+    // operator<< cpp:241-249: pct f32be, factor f32be, harvested bool,
+    // sourcePosition Vec2F (BE f32 pair), damageType u8
+    let o = ds_w_f32be(Vec.new<u8>(), s.pct)
+    o = ds_w_f32be(o.clone(), s.factor)
+    o = ds_w_bool(o.clone(), s.harvested_flag)
+    o = ds_w_f32be(o.clone(), s.src.x.to_f32())
+    o = ds_w_f32be(o.clone(), s.src.y.to_f32())
+    o = ds_w_u8(o.clone(), s.dtype)
+    o
+}
+priv fn tds_read(mr0: DsR) -> (DsR, Option<TileDmgStatus>) {
+    let r1 = dsr_f32be(mr0.clone())
+    if r1.1 is .None { return (r1.0.clone(), .None) }
+    let r2 = dsr_f32be(r1.0.clone())
+    if r2.1 is .None { return (r2.0.clone(), .None) }
+    let r3 = dsr_bool(r2.0.clone())
+    if r3.1 is .None { return (r3.0.clone(), .None) }
+    let r4 = dsr_f32be(r3.0.clone())
+    if r4.1 is .None { return (r4.0.clone(), .None) }
+    let r5 = dsr_f32be(r4.0.clone())
+    if r5.1 is .None { return (r5.0.clone(), .None) }
+    let r6 = dsr_u8(r5.0.clone())
+    if r6.1 is .None { return (r6.0.clone(), .None) }
+    (r6.0.clone(), .Some(TileDmgStatus { pct: r1.1 ?? 0.0f32, factor: r2.1 ?? 0.0f32, harvested_flag: r3.1 ?? false, src: V2 { x: (r4.1 ?? 0.0f32).to_f64(), y: (r5.1 ?? 0.0f32).to_f64() }, dtype: r6.1 ?? 0u8 }))
+}
+
+// E81 TileDamage family
+test "E81 TileDamage family" {
+    assert tdt_name(0u8) == "protected".clone() && tdt_name(4u8) == "explosive".clone() && tdt_name(6u8) == "tilling".clone()
+    assert tdt_from_name("blockish".clone()) == .Some(2u8)
+    assert tdt_from_name("nope".clone()) is .None
+    assert tdt_is_penetrating(4u8) && tdt_is_penetrating(0u8) == false
+    // TileDamage wire: u8 + f32be + u32be = 9 bytes
+    let d = TileDmg { dtype: 2u8, amount_f: 12.5f32, harvest: 3u64 }
+    let bd = td_write(d.clone())
+    assert bd.len() == 9u64
+    let rd = td_read(dsr_new(bd.clone()))
+    assert rd.1 is .Some(_)
+    let db = rd.1 ?? TileDmg { dtype: 0u8, amount_f: 0.0f32, harvest: 0u64 }
+    assert db.dtype == 2u8 && db.amount_f == 12.5f32 && db.harvest == 3u64
+    // parameters round-trip + damageDone
+    let ft = Vec.new<u8>()
+    ft.push(2u8)
+    ft.push(5u8)
+    let fv = Vec.new<f32>()
+    fv.push(0.5f32)
+    fv.push(2.0f32)
+    let par = TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: 1.0f32, req_harvest: 2u64, max_effect: 1.5f32, total_health: 50.0f32 }
+    assert tdp_damage_done(par.clone(), d.clone()) == 6.25f32
+    let bp = tdp_write(par.clone())
+    let rp = tdp_read(dsr_new(bp.clone()))
+    assert rp.1 is .Some(_)
+    let pb = rp.1 ?? tdp_default()
+    assert pb.factors_t.len() == 2u64 && pb.factors_v[0] == 0.5f32 && pb.factors_v[1] == 2.0f32
+    assert pb.recovery == 1.0f32 && pb.req_harvest == 2u64 && pb.max_effect == 1.5f32 && pb.total_health == 50.0f32
+    // sum: harmonic factor for shared key, pass-through for unshared
+    let ft2 = Vec.new<u8>()
+    ft2.push(2u8)
+    let fv2 = Vec.new<f32>()
+    fv2.push(0.25f32)
+    let par2 = TileDmgParams { factors_t: ft2.clone(), factors_v: fv2.clone(), recovery: 3.0f32, req_harvest: 5u64, max_effect: 2.5f32, total_health: 50.0f32 }
+    let sm = tdp_sum(par.clone(), par2.clone());
+    assert sm.total_health == 100.0f32 && sm.recovery == 4.0f32 && sm.req_harvest == 5u64 && sm.max_effect == 2.5f32
+    assert sm.factors_t.len() == 2u64
+    // shared blockish: 100 / (50/0.5 + 50/0.25) = 100/300 = 1/3
+    assert (tdp_factor(sm.clone(), 2u8) - (1.0f32 / 3.0f32)).abs() < 0.0000001f32
+    assert tdp_factor(sm.clone(), 5u8) == 2.0f32
+    // status lifecycle
+    let s0 = tds_reset()
+    assert tds_healthy(s0.clone()) && tds_protected(s0.clone()) && tds_dead(s0.clone()) == false
+    let s1 = tds_damage(s0.clone(), par.clone(), V2 { x: 10.0, y: 20.0 }, d.clone());
+    // delta = 6.25/50 = 0.125; harvest 3 >= req 2
+    assert (s1.pct - 0.125f32).abs() < 0.0000001f32
+    assert s1.harvested_flag && s1.dtype == 2u8 && s1.src.x == 10.0 && s1.src.y == 20.0
+    assert tds_damaged(s1.clone()) && tds_damaged(s0.clone()) == false
+    assert s1.factor == 1.5f32
+    // effect percentage clamps factor to [0,1]
+    assert (tds_effect_pct(s1.clone()) - 0.125f32).abs() < 0.0000001f32
+    let s2 = tds_recover(s1.clone(), par.clone(), 0.5f32);
+    // pct -= 1.0*0.5/50 = 0.01
+    assert (s2.pct - 0.115f32).abs() < 0.0000001f32
+    assert (s2.factor - 1.0f32).abs() < 0.0000001f32
+    // full damage -> dead, then recover is a no-op
+    let big = TileDmg { dtype: 2u8, amount_f: 1000.0f32, harvest: 9u64 }
+    let s3 = tds_damage(s2.clone(), par.clone(), V2 { x: 0.0, y: 0.0 }, big.clone());
+    assert s3.pct == 1.0f32 && tds_dead(s3.clone())
+    let s4 = tds_recover(s3.clone(), par.clone(), 10.0f32);
+    assert s4.pct == 1.0f32
+    // wire round-trip: pct f32, factor f32, bool, 2x f32, type u8 = 18 bytes
+    let bs = tds_write(s2.clone())
+    assert bs.len() == 18u64
+    let rs = tds_read(dsr_new(bs.clone()))
+    assert rs.1 is .Some(_)
+    let sb = rs.1 ?? tds_reset()
+    assert (sb.pct - s2.pct).abs() < 0.0000001f32 && sb.factor == s2.factor && sb.dtype == s2.dtype
+    assert sb.src.x == 10.0 && sb.src.y == 20.0
+}
