@@ -5452,6 +5452,9 @@ priv struct LightArrayS {
 priv fn LightArrayS.new() -> LightArrayS {
     LightArrayS { width: 0, height: 0, cells: Vec.new<CellS>(), spread_lights: Vec.new<SpreadLightS>(), point_lights: Vec.new<PointLightS>(), spread_passes: 0, spread_max_air: 0.0, spread_max_obstacle: 0.0, point_max_air: 0.0, point_max_obstacle: 0.0, point_obstacle_boost: 0.0, point_additive: false, point_max_value: 0.0, spread_max_value: 0.0 }
 }
+priv fn LightArrayS.border_cells(a: LightArrayS) -> u64 {
+    ceil_to_u64(lfmax(a.spread_max_air * a.spread_max_value, a.point_max_air * a.point_max_value))
+}
 priv fn LightArrayS.set_parameters(mut a: LightArrayS, spread_passes: u64, spread_max_air: f32, spread_max_obstacle: f32, point_max_air: f32, point_max_obstacle: f32, point_obstacle_boost: f32, point_additive: bool, point_max_value: f32, spread_max_value: f32) {
     a.spread_passes = spread_passes
     a.spread_max_air = spread_max_air
@@ -8825,11 +8828,11 @@ priv fn lv3_capped(v: LV3, cap: f32) -> LV3 {
 }
 priv fn calc_cfg_f(cfg: std.json.Value, key: str, def: f64) -> f32 { (star_json_opt_key_double(cfg, key) ?? def).to_f32() }
 priv struct LightCalc {
-    arr: LightArrayC, mono: bool, point_max: f32, spread_max: f32, brightness: f32,
+    arr: LightArrayC, sarr: LightArrayS, mono: bool, point_max: f32, spread_max: f32, brightness: f32,
     cfg: std.json.Value, has_cfg: bool, query: RectI, calc: RectI,
 }
 priv fn calc_new(mono: bool) -> LightCalc {
-    LightCalc { arr: LightArrayC.new(), mono: mono, point_max: 1.0, spread_max: 1.0, brightness: 1.0, cfg: std.json.Value.Null, has_cfg: false, query: RectI { x0: 0, y0: 0, x1: 0, y1: 0 }, calc: RectI { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    LightCalc { arr: LightArrayC.new(), sarr: LightArrayS.new(), mono: mono, point_max: 1.0, spread_max: 1.0, brightness: 1.0, cfg: std.json.Value.Null, has_cfg: false, query: RectI { x0: 0, y0: 0, x1: 0, y1: 0 }, calc: RectI { x0: 0, y0: 0, x1: 0, y1: 0 } }
 }
 priv fn LightCalc.set_parameters(mut c: LightCalc, cfg: std.json.Value) {
     c.point_max = calc_cfg_f(cfg.clone(), "pointMaxValue", 1.0)
@@ -8839,33 +8842,39 @@ priv fn LightCalc.set_parameters(mut c: LightCalc, cfg: std.json.Value) {
     let passes = if passes_i < 0i64 { 0u64 } else { passes_i.to_u64() }
     let additive = star_json_opt_key_bool(cfg.clone(), "pointAdditive") ?? false
     c.arr.set_parameters(passes, calc_cfg_f(cfg.clone(), "spreadMaxAir", 0.0), calc_cfg_f(cfg.clone(), "spreadMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointMaxAir", 0.0), calc_cfg_f(cfg.clone(), "pointMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointObstacleBoost", 0.0), additive, c.point_max, c.spread_max)
+    c.sarr.set_parameters(passes, calc_cfg_f(cfg.clone(), "spreadMaxAir", 0.0), calc_cfg_f(cfg.clone(), "spreadMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointMaxAir", 0.0), calc_cfg_f(cfg.clone(), "pointMaxObstacle", 0.0), calc_cfg_f(cfg.clone(), "pointObstacleBoost", 0.0), additive, c.point_max, c.spread_max)
     c.cfg = cfg.clone()
     c.has_cfg = true
 }
 priv fn LightCalc.set_monochrome(mut c: LightCalc, mono: bool) {
     if c.mono == mono { return }
     c.mono = mono
-    c.arr = LightArrayC.new()
+    if mono { c.sarr = LightArrayS.new() } else { c.arr = LightArrayC.new() }
     if c.has_cfg { LightCalc.set_parameters(mut c, c.cfg.clone()) }
 }
 priv fn LightCalc.begin(mut c: LightCalc, q: RectI) {
     c.query = q
-    c.calc = recti_padded(q.clone(), LightArrayC.border_cells(c.arr.clone()).to_i64())
-    c.arr.begin(recti_width(c.calc.clone()), recti_height(c.calc.clone()))
+    if c.mono {
+        c.calc = recti_padded(q.clone(), LightArrayS.border_cells(c.sarr.clone()).to_i64())
+        c.sarr.begin(recti_width(c.calc.clone()), recti_height(c.calc.clone()))
+    } else {
+        c.calc = recti_padded(q.clone(), LightArrayC.border_cells(c.arr.clone()).to_i64())
+        c.arr.begin(recti_width(c.calc.clone()), recti_height(c.calc.clone()))
+    }
 }
 priv fn LightCalc.calculation_region(c: LightCalc) -> RectI { c.calc }
 priv fn LightCalc.base_index(c: LightCalc, x: i64, y: i64) -> u64 {
     ((x - c.calc.x0) * (recti_height(c.calc.clone()).to_i64()) + (y - c.calc.y0)).to_u64()
 }
 priv fn LightCalc.set_cell_index(mut c: LightCalc, idx: u64, light: LV3, obstacle: bool) {
-    if idx >= c.arr.cells.len() { return }
     if c.mono {
+        if idx >= c.sarr.cells.len() { return }
         let g = (light.x + light.y + light.z) / 3.0f32
-        c.arr.cells[idx].light = lv3_gray(g)
+        c.sarr.cells[idx] = CellS { light: g, obstacle: obstacle }
     } else {
+        if idx >= c.arr.cells.len() { return }
         c.arr.cells[idx].light = light
     }
-    c.arr.cells[idx].obstacle = obstacle
 }
 priv fn LightCalc.set_cell(mut c: LightCalc, x: i64, y: i64, light: LV3, obstacle: bool) {
     let idx = LightCalc.base_index(c.clone(), x, y)
@@ -8873,20 +8882,26 @@ priv fn LightCalc.set_cell(mut c: LightCalc, x: i64, y: i64, light: LV3, obstacl
 }
 priv fn LightCalc.add_spread_light(mut c: LightCalc, pos: LV2, light: LV3) {
     let ap = LV2 { x: pos.x - c.calc.x0.to_f32(), y: pos.y - c.calc.y0.to_f32() }
-    let v = if c.mono { lv3_gray(lfmin(LV3.maxc(light), c.spread_max)) } else { lv3_capped(light, c.spread_max) }
-    c.arr.add_spread_light(SpreadLightC { pos: ap, value: v })
+    if c.mono {
+        c.sarr.spread_lights.push(SpreadLightS { pos: ap, value: lfmin(LV3.maxc(light), c.spread_max) })
+    } else {
+        c.arr.add_spread_light(SpreadLightC { pos: ap, value: lv3_capped(light, c.spread_max) })
+    }
 }
 priv fn LightCalc.add_point_light(mut c: LightCalc, pos: LV2, light: LV3, beam: f32, beam_angle: f32, beam_ambience: f32, as_spread: bool) {
     let ap = LV2 { x: pos.x - c.calc.x0.to_f32(), y: pos.y - c.calc.y0.to_f32() }
-    let v = if c.mono { lv3_gray(lfmin(LV3.maxc(light), c.point_max)) } else { lv3_capped(light, c.point_max) }
-    c.arr.add_point_light(PointLightC { pos: ap, value: v, beam: beam, beam_angle: beam_angle, beam_ambience: beam_ambience, as_spread: as_spread })
+    if c.mono {
+        c.sarr.point_lights.push(PointLightS { pos: ap, value: lfmin(LV3.maxc(light), c.point_max), beam: beam, beam_angle: beam_angle, beam_ambience: beam_ambience, as_spread: as_spread })
+    } else {
+        c.arr.add_point_light(PointLightC { pos: ap, value: lv3_capped(light, c.point_max), beam: beam, beam_angle: beam_angle, beam_ambience: beam_ambience, as_spread: as_spread })
+    }
 }
 priv fn LightCalc.range(c: LightCalc) -> (u64, u64, u64, u64) {
     (calc_clamp_u64(c.query.x0 - c.calc.x0), calc_clamp_u64(c.query.y0 - c.calc.y0), calc_clamp_u64(c.query.x1 - c.calc.x0), calc_clamp_u64(c.query.y1 - c.calc.y0))
 }
 priv fn LightCalc.calculate_image(mut c: LightCalc, move out: StarImage) -> StarImage {
     let r = LightCalc.range(c.clone())
-    c.arr.calculate(r.0, r.1, r.2, r.3)
+    if c.mono { c.sarr.calculate(r.0, r.1, r.2, r.3) } else { c.arr.calculate(r.0, r.1, r.2, r.3) }
     let w = r.2 - r.0
     let h = r.3 - r.1
     let out2 = image_reset(out, w, h, 0)
@@ -8895,7 +8910,7 @@ priv fn LightCalc.calculate_image(mut c: LightCalc, move out: StarImage) -> Star
         let y = r.1
         while y < r.3 {
             let pix = if c.mono {
-                let col = color_grayf(c.arr.get_light(x, y).x)
+                let col = color_grayf(c.sarr.get_light(x, y))
                 Pix4B { r: color_red(col), g: color_green(col), b: color_blue(col), a: 255u8 }
             } else {
                 let v = c.arr.get_light(x, y)
@@ -8910,14 +8925,15 @@ priv fn LightCalc.calculate_image(mut c: LightCalc, move out: StarImage) -> Star
 }
 priv fn LightCalc.calculate_lightmap(mut c: LightCalc) -> Lightmap {
     let r = LightCalc.range(c.clone())
-    c.arr.calculate(r.0, r.1, r.2, r.3)
+    if c.mono { c.sarr.calculate(r.0, r.1, r.2, r.3) } else { c.arr.calculate(r.0, r.1, r.2, r.3) }
+    let bright: f32 = if c.has_cfg { calc_cfg_f(c.cfg.clone(), "brightnessLimit", c.brightness.to_f64()) } else { c.brightness }
     let out = lightmap_new(r.2 - r.0, r.3 - r.1)
     let x = r.0
     while x < r.2 {
         let y = r.1
         while y < r.3 {
             if c.mono {
-                let g = lfmin(c.arr.get_light(x, y).x, c.brightness)
+                let g = lfmin(c.sarr.get_light(x, y), bright)
                 lightmap_set_gray(mut out, x - r.0, y - r.1, g)
             } else {
                 let v = lv3_capped(c.arr.get_light(x, y), c.brightness)
@@ -11804,4 +11820,24 @@ test "M22e dynamic group" {
     assert neg_read_delta(neg_new(), Vec.new<u8>()) is .None
     let cleared = neg_clear(g2.clone())
     assert cleared.ids.len() == 0u64 && cleared.changes.len() == 4u64
+}
+
+test "M09e mono calculator" {
+    let cfg = star_json_parse_value("{\"pointMaxValue\":0.5,\"spreadMaxValue\":0.5,\"spreadPasses\":4,\"spreadMaxAir\":4.0,\"spreadMaxObstacle\":2.0,\"pointMaxAir\":4.0,\"pointMaxObstacle\":1.0,\"pointObstacleBoost\":0.0,\"pointAdditive\":false,\"brightnessLimit\":0.4}") ?? std.json.Value.Null
+    let c = calc_new(true)
+    LightCalc.set_parameters(mut c, cfg.clone())
+    LightCalc.begin(mut c, RectI { x0: 0, y0: 0, x1: 4, y1: 4 })
+    LightCalc.add_spread_light(mut c, LV2 { x: 1.5, y: 1.5 }, LV3 { x: 2.0, y: 1.0, z: 0.0 })
+    let lm = LightCalc.calculate_lightmap(mut c)
+    let center = lightmap_get(lm.clone(), 1u64, 1u64)
+    assert (center.x - 0.4f32).abs() < 0.0001f32 && center.x == center.y && center.y == center.z
+    let cfg2 = star_json_parse_value("{\"pointMaxValue\":0.5,\"spreadMaxValue\":0.5,\"spreadPasses\":4,\"spreadMaxAir\":4.0,\"spreadMaxObstacle\":2.0,\"pointMaxAir\":4.0,\"pointMaxObstacle\":1.0,\"pointObstacleBoost\":0.0,\"pointAdditive\":false,\"brightnessLimit\":10.0}") ?? std.json.Value.Null
+    let p = calc_new(false)
+    LightCalc.set_parameters(mut p, cfg2.clone())
+    LightCalc.set_monochrome(mut p, true)
+    LightCalc.begin(mut p, RectI { x0: 0, y0: 0, x1: 4, y1: 4 })
+    LightCalc.add_point_light(mut p, LV2 { x: 1.5, y: 1.5 }, LV3 { x: 0.5, y: 0.5, z: 0.5 }, 0.00005f32, 3.1415927f32, 0.0f32, false)
+    let lm2 = LightCalc.calculate_lightmap(mut p)
+    let nb = lightmap_get(lm2.clone(), 2u64, 1u64)
+    assert (nb.x - 0.25f32).abs() < 0.00001f32 && nb.x == nb.y && nb.y == nb.z
 }
