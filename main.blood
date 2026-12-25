@@ -12935,3 +12935,122 @@ test "M22f compressed packet framing" {
     assert after.outbuf.len() == 0u64
     assert ds_frame_consumed(f_dis.clone()) == f_dis.len()
 }
+
+
+// ----- M25a: TCP transport wrapper over PktSocket (std.sys.Net) -----
+// Original TcpPacketSocket sits on StarSocket (core/StarSocket.cpp): sendPackets
+// appends framed bytes to m_outputBuffer (:164,:200), writeData loops socket->send
+// (:281-296), readData recv into m_inputBuffer, receivePackets drains complete
+// frames keeping incomplete tail (:205-269). Here std.sys.Net provides the same
+// primitives: listen/accept/connect/send/recv_upto (std.sig). std.os.Fd is a
+// linear type (no clone): helpers take move Option<Fd> / move (Fd,Fd) and
+// consume them. Errors fold to Option/bool/empty (original throws IOException
+// -> shutdown, StarNetPacketSocket.cpp:263-267).
+priv fn tcp_listen_localhost(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        .Some(fd)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+priv fn tcp_connect_localhost(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        .Some(fd)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+priv fn tcp_accept_one(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        .Some(fd)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+priv fn tcp_local_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } {
+    try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => 0u16 }
+}
+priv fn tcp_sim_pair() -> Option<(std.os.Fd, std.os.Fd)> needs { std.sys.Net } {
+    try {
+        let p = std.sim.SimNet.pair()?
+        .Some(p)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+priv fn tcp_send_all(fd: std.os.Fd, bytes: Vec<u8>) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, bytes.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+priv fn tcp_recv_chunk(fd: std.os.Fd, max_bytes: u64) -> Vec<u8> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(max_bytes)
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut rx, max_bytes)?
+        if n == 0u64 { Vec.new<u8>() } else { rx.into_vec() }
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+}
+priv fn tcp_close_opt(move o: Option<std.os.Fd>) needs { std.sys.Net } {
+    match o {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+priv fn tcp_pump(fd: std.os.Fd, move sock: PktSocket, max_bytes: u64) -> (PktSocket, Vec<PktFrame>) needs { std.sys.Net } {
+    let chunk = tcp_recv_chunk(fd, max_bytes)
+    let fed = PktSocket.feed(move sock, chunk.clone())
+    PktSocket.receive(move fed)
+}
+priv fn tcp_pair_roundtrip(move o: Option<(std.os.Fd, std.os.Fd)>) -> bool needs { std.sys.Net } {
+    match o {
+        .Some((fa, fb)) => {
+            let big = Vec.new<u8>()
+            let bi = 0u64
+            while bi < 200u64 { big.push(97u8); bi = bi + 1u64 }
+            let sender = PktSocket.send_frame(pktsock_new(), 9u8, big.clone(), 2i64)
+            let t1 = PktSocket.take_outgoing(move sender)
+            let sent = tcp_send_all(fa, t1.1.clone())
+            let rp = tcp_pump(fb, move pktsock_new(), 65536u64)
+            let got = rp.1.len() == 1u64 && rp.1[0].ptype == 9u8 && rp.1[0].compressed && rp.1[0].payload.len() == 200u64
+            let empty = tcp_recv_chunk(fb, 16u64)
+            let a_ok = sent && got && empty.len() == 0u64
+            std.sys.Net.close_quiet(move fa)
+            std.sys.Net.close_quiet(move fb)
+            a_ok
+        },
+        .None => false,
+    }
+}
+priv fn tcp_listen_roundtrip(move lfd: Option<std.os.Fd>) -> bool needs { std.sys.Net } {
+    match lfd {
+        .Some(l) => {
+            let port = tcp_local_port(l)
+            let cp = tcp_connect_localhost(port)
+            let acc = tcp_accept_one(l)
+            let acc_ok = acc is .Some(_)
+            let cp_ok = cp is .Some(_)
+            tcp_close_opt(move acc)
+            tcp_close_opt(move cp)
+            std.sys.Net.close_quiet(move l)
+            acc_ok && cp_ok
+        },
+        .None => false,
+    }
+}
+test "M25a tcp packet transport (sim)" {
+    provide { std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimTapeStore } {
+        assert tcp_pair_roundtrip(tcp_sim_pair())
+        assert tcp_listen_roundtrip(tcp_listen_localhost(0u16))
+        let no_server = tcp_connect_localhost(1u16)
+        assert no_server is .None
+        tcp_close_opt(move no_server)
+    }
+}

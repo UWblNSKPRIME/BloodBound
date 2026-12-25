@@ -116,3 +116,11 @@
 - M07f+M15d: проверка CRC критических чанков PNG при чтении (ancillary пропускаются — мягче libpng, задокументировано); досрочный выход parallel behavior-tree при пороге succeed/fail — `wiki/m07f-m15d-crc-parallel.md`.
 
 Остатки: zstd-сжатие пакетов, сокеты.
+
+
+## Этапы E11–E12 (коммиты)
+
+- E11 `cc2a047` M22f: compressed packet framing — zlib (не zstd: compressData/zlib-ng, StarNetPacketSocket.cpp:182-199), режимы Disabled/Enabled/Automatic(>64B), лимиты 64MiB/131072, in-memory PktSocket — `wiki/m22f-compressed-packets.md`.
+- E12 M25a: TCP-обёртка поверх PktSocket на std.sys.Net (listen/connect/accept/send/recv_upto, pump recv->feed->drain), тест на std.sim.NetEnv — `wiki/m25a-tcp-transport.md`.
+
+Остаток: настоящий zstd-кодек потокового пути P2P (StarZSTDCompression) отложен — нет zstd в Blood std; неблокирующий Poll-цикл сокета — по мере надобности.
