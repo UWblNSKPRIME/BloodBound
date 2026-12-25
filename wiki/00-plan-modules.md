@@ -304,3 +304,4 @@
 - E151/M04ai PathEmbed + SecureRandom + Memory tail (embedEscapeText, base64url embed prefixes zlib/zstd, gzip-unsupported code, injected secure pool, allocator table): done, gate 214/214. See wiki/m04ai-pathembed-securerandom-memory.md.
 - E152/M04aj RandomSource tail + global Random (randf/randd ranges, randb parity, randBytes, addEntropy, Box-Muller, stochasticRound, injected global seed): done, gate 215/215. See wiki/m04aj-randomsource-tail.md.
 - E153/M04ak RandomPoint + OutputProxy + LockFile (sector point generation over rs_*, outputAny fallback text, injected-clock lock retries): done, gate 216/216. See wiki/m04ak-randompoint-outputproxy-lockfile.md.
+- E154/M04al MultiArrayInterpolator + MultiTable (f64 array, generic interp2/4 recursion, piecewise descending-offset sort, uneven-range MultiTable dispatch): done, gate 217/217. See wiki/m04al-multiarray-interpolator-multitable.md.

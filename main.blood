@@ -38961,3 +38961,344 @@ test "E153 randompoint outputproxy lockfile model" {
     let mv = lockfile_move(lk0.1.clone())
     assert lockfile_is_locked(mv.0.clone()) && lockfile_is_locked(mv.1.clone()) == false
 }
+
+// ----- E154/M04al: MultiArrayInterpolator + MultiTable -----
+// Sources: StarMultiArrayInterpolator.hpp:1-537 (read in full,
+// generic Rank templates :8-210 + Rank2/Rank3 specialisations
+// are unrolled equivalents, one generic recursion ported);
+// StarInterpolation.hpp:86-199 weight operators, :212-246
+// getBound2, :262-327 getBound4, :366-383/:393-410 inverses,
+// :417-449 parametricInterpolate (bounds/weights/inverses
+// already ported as *_f64 helpers in M03b, reused here);
+// StarMultiTable.hpp:1-167 (full). Data modelled as
+// MultiArrF (f64 elements, shape Vec<u64>) mirroring the E144
+// MultiArrI storage/resize semantics. Weight functions are
+// injected as kind codes (closures cannot be stored in let):
+// weights2 kind 0=Linear 1=Step(0.5) 2=Sin 3=Hermite
+// 4=Quintic (existing weights2_f64); 4-ary kind 0=Cubic4
+// 1=Catmul4 with a linearExtrapolate flag. Bounds use
+// existing get_bound2_f64/get_bound4_f64 (mode 0=Clamp
+// 1=Extrapolate 2=Wrap). Out-of-range indices (original
+// getBound4 is UB for extent<4, StarInterpolation.hpp:264
+// guards only extent<=1) read as 0.0 in marrf_get. Piecewise
+// sort: operator< is pr.offset < offset (hpp:160-162), so
+// std::sort orders DESCENDING by offset; transcribed as a
+// stable descending insertion sort (ties keep dim order).
+// MultiTable dispatch (StarMultiTable.hpp:93-111): mode
+// 0=HalfStep -> Piecewise+StepWeightOperator(default 0.5),
+// 1=Linear -> Interpolator2+LinearWeight, 2=Cubic ->
+// Interpolator4+Cubic4WeightOperator(true); other modes ->
+// code -1 with the original throw text (mt_unsupported_msg).
+// eval op injected as flat values in storage order;
+// missing values keep the old element (original always
+// calls op). Ranges stored flat with per-dim offsets.
+priv struct MultiArrF { data: Vec<f64>, shape: Vec<u64> }
+priv fn marrf_new(shape: Vec<u64>) -> MultiArrF { let n = 1i64
+    let k = 0u64
+    while k < shape.len() { n = n * shape[k].clone().to_i64(); k = k + 1u64 }
+    let data = Vec.new<f64>()
+    let i = 0i64
+    while i < n { data.push(0.0); i = i + 1i64 }
+    MultiArrF { data: data.clone(), shape: shape.clone() } }
+priv fn marrf_storage_index(a: MultiArrF, idx: Vec<i64>) -> (i64, bool) { if idx.len() != a.shape.len() { return (-1i64, false) }
+    let loc = 0i64
+    let k = 0u64
+    while k < idx.len() { let s = a.shape[k].clone().to_i64()
+        if idx[k].clone() < 0i64 || idx[k].clone() >= s { return (-1i64, false) }
+        if k == 0u64 { loc = idx[k].clone() } else { loc = loc * s + idx[k].clone() }
+        k = k + 1u64 }
+    (loc.clone(), true) }
+priv fn marrf_get(a: MultiArrF, idx: Vec<i64>) -> f64 { let r = marrf_storage_index(a.clone(), idx.clone())
+    if r.1.clone() == false { return 0.0 }
+    if r.0.clone() < 0i64 || r.0.clone() >= a.data.len().to_i64() { return 0.0 }
+    a.data[r.0.clone().to_u64()].clone() }
+priv fn marrf_set(a: MultiArrF, idx: Vec<i64>, v: f64) -> MultiArrF { let r = marrf_storage_index(a.clone(), idx.clone())
+    let out = a.clone()
+    if r.1.clone() { out.data[r.0.clone().to_u64()] = v.clone() }
+    out.clone() }
+priv fn marrf_resize(a: MultiArrF, new_shape: Vec<u64>) -> MultiArrF { let rank = new_shape.len()
+    let total = 1i64
+    let k = 0u64
+    while k < rank { total = total * new_shape[k].clone().to_i64(); k = k + 1u64 }
+    let data = Vec.new<f64>()
+    let cur = Vec.new<i64>()
+    let z = 0u64
+    while z < rank { cur.push(0i64); z = z + 1u64 }
+    marrf_resize_fill(a.clone(), new_shape.clone(), total.clone(), cur.clone(), data.clone(), rank.clone()) }
+priv fn marrf_resize_fill(a: MultiArrF, new_shape: Vec<u64>, total: i64, cur0: Vec<i64>, data0: Vec<f64>, rank: u64) -> MultiArrF { let cur = cur0.clone()
+    let data = data0.clone()
+    let placed = data.len().to_i64()
+    let placed2 = placed.clone()
+    while placed2.clone() < total.clone() { data.push(marrf_resize_value(a.clone(), cur.clone()))
+        let d0 = rank.to_i64() - 1i64
+        cur = marrf_resize_bump(new_shape.clone(), cur.clone(), d0.clone())
+        placed2 = placed2.clone() + 1i64
+        }
+    MultiArrF { data: data.clone(), shape: new_shape.clone() } }
+priv fn marrf_resize_bump(new_shape: Vec<u64>, cur0: Vec<i64>, d0: i64) -> Vec<i64> { let cur = cur0.clone()
+    let d = d0.clone()
+    while d >= 0i64 { let du = d.clone().to_u64()
+        cur[du] = cur[du].clone() + 1i64
+        if cur[du].clone() < new_shape[du].clone().to_i64() { return cur.clone() }
+        cur[du] = 0i64
+        d = d - 1i64 }
+    cur.clone() }
+priv fn marrf_resize_value(a: MultiArrF, cur: Vec<i64>) -> f64 { let k = 0u64
+    while k < cur.len() { if cur[k].clone() >= a.shape[k].clone().to_i64() { return 0.0 }
+        k = k + 1u64 }
+    marrf_get(a.clone(), cur.clone()) }
+priv fn marrf_interp2(arr: MultiArrF, coord: Vec<f64>, kind: i64, bound: i64) -> f64 { let rank = arr.shape.len()
+    let imin = Vec.new<i64>()
+    let imax = Vec.new<i64>()
+    let ws = Vec.new<W2>()
+    let idx = Vec.new<i64>()
+    let d = 0u64
+    while d < rank { let c = if d < coord.len() { coord[d].clone() } else { 0.0 }
+        let b = get_bound2_f64(c.clone(), arr.shape[d].clone().to_i64(), bound.clone())
+        imin.push(b.i0.clone()); imax.push(b.i1.clone()); ws.push(weights2_f64(b.offset.clone(), kind.clone())); idx.push(0i64)
+        d = d + 1u64 }
+    if rank == 0u64 { return 0.0 }
+    marrf_interp2_sub(arr.clone(), imin.clone(), imax.clone(), ws.clone(), idx.clone(), 0i64) }
+priv fn marrf_interp2_sub(arr: MultiArrF, imin: Vec<i64>, imax: Vec<i64>, ws: Vec<W2>, idx0: Vec<i64>, dim: i64) -> f64 { let mn = idx0.clone()
+    let mx = idx0.clone()
+    let du = dim.clone().to_u64()
+    mn[du] = imin[du].clone(); mx[du] = imax[du].clone()
+    let w = ws[du].clone()
+    if dim.clone() == imin.len().to_i64() - 1i64 { return w.a.clone() * marrf_get(arr.clone(), mn.clone()) + w.b.clone() * marrf_get(arr.clone(), mx.clone()) }
+    w.a.clone() * marrf_interp2_sub(arr.clone(), imin.clone(), imax.clone(), ws.clone(), mn.clone(), dim.clone() + 1i64) + w.b.clone() * marrf_interp2_sub(arr.clone(), imin.clone(), imax.clone(), ws.clone(), mx.clone(), dim.clone() + 1i64) }
+priv fn marrf_interp4(arr: MultiArrF, coord: Vec<f64>, kind: i64, linear_extrapolate: bool, bound: i64) -> f64 { let rank = arr.shape.len()
+    let i0s = Vec.new<i64>()
+    let i1s = Vec.new<i64>()
+    let i2s = Vec.new<i64>()
+    let i3s = Vec.new<i64>()
+    let ws = Vec.new<W4>()
+    let idx = Vec.new<i64>()
+    let d = 0u64
+    while d < rank { let c = if d < coord.len() { coord[d].clone() } else { 0.0 }
+        let b = get_bound4_f64(c.clone(), arr.shape[d].clone().to_i64(), bound.clone())
+        i0s.push(b.i0.clone()); i1s.push(b.i1.clone()); i2s.push(b.i2.clone()); i3s.push(b.i3.clone())
+        let w = if kind.clone() == 1i64 { weights_catmul4_f64(b.offset.clone(), linear_extrapolate.clone()) } else { weights_cubic4_f64(b.offset.clone(), linear_extrapolate.clone()) }
+        ws.push(w.clone()); idx.push(0i64)
+        d = d + 1u64 }
+    if rank == 0u64 { return 0.0 }
+    marrf_interp4_sub(arr.clone(), i0s.clone(), i1s.clone(), i2s.clone(), i3s.clone(), ws.clone(), idx.clone(), 0i64) }
+priv fn marrf_interp4_sub(arr: MultiArrF, i0s: Vec<i64>, i1s: Vec<i64>, i2s: Vec<i64>, i3s: Vec<i64>, ws: Vec<W4>, idx0: Vec<i64>, dim: i64) -> f64 { let a0 = idx0.clone()
+    let a1 = idx0.clone()
+    let a2 = idx0.clone()
+    let a3 = idx0.clone()
+    let du = dim.clone().to_u64()
+    a0[du] = i0s[du].clone(); a1[du] = i1s[du].clone(); a2[du] = i2s[du].clone(); a3[du] = i3s[du].clone()
+    let w = ws[du].clone()
+    if dim.clone() == i0s.len().to_i64() - 1i64 { return w.a.clone() * marrf_get(arr.clone(), a0.clone()) + w.b.clone() * marrf_get(arr.clone(), a1.clone()) + w.c.clone() * marrf_get(arr.clone(), a2.clone()) + w.d.clone() * marrf_get(arr.clone(), a3.clone()) }
+    let t0 = marrf_interp4_sub(arr.clone(), i0s.clone(), i1s.clone(), i2s.clone(), i3s.clone(), ws.clone(), a0.clone(), dim.clone() + 1i64)
+    let t1 = marrf_interp4_sub(arr.clone(), i0s.clone(), i1s.clone(), i2s.clone(), i3s.clone(), ws.clone(), a1.clone(), dim.clone() + 1i64)
+    let t2 = marrf_interp4_sub(arr.clone(), i0s.clone(), i1s.clone(), i2s.clone(), i3s.clone(), ws.clone(), a2.clone(), dim.clone() + 1i64)
+    let t3 = marrf_interp4_sub(arr.clone(), i0s.clone(), i1s.clone(), i2s.clone(), i3s.clone(), ws.clone(), a3.clone(), dim.clone() + 1i64)
+    w.a.clone() * t0.clone() + w.b.clone() * t1.clone() + w.c.clone() * t2.clone() + w.d.clone() * t3.clone() }
+priv struct PrDim { dim: i64, offset: f64 }
+priv fn marrf_piecewise(arr: MultiArrF, coord: Vec<f64>, kind: i64, bound: i64) -> f64 { let rank = arr.shape.len()
+    let min_idx = Vec.new<i64>()
+    let max_idx = Vec.new<i64>()
+    let prs = Vec.new<PrDim>()
+    let d = 0u64
+    while d < rank { let c = if d < coord.len() { coord[d].clone() } else { 0.0 }
+        let b = get_bound2_f64(c.clone(), arr.shape[d].clone().to_i64(), bound.clone())
+        min_idx.push(b.i0.clone()); max_idx.push(b.i1.clone()); prs.push(PrDim { dim: d.clone().to_i64(), offset: b.offset.clone() })
+        d = d + 1u64 }
+    if rank == 0u64 { return 0.0 }
+    marrf_piecewise_run(arr.clone(), marrf_piecewise_sort(prs.clone()), max_idx.clone(), kind.clone(), min_idx.clone(), marrf_get(arr.clone(), min_idx.clone()), marrf_get(arr.clone(), min_idx.clone()), 0u64) }
+priv fn marrf_piecewise_sort(prs0: Vec<PrDim>) -> Vec<PrDim> { let prs = prs0.clone()
+    let i = 1u64
+    while i < prs.len() { let cur = prs[i].clone()
+        let j = i.clone()
+        while j > 0u64 && prs[j - 1u64].clone().offset.clone() < cur.offset.clone() { prs[j] = prs[j - 1u64].clone()
+            j = j - 1u64 }
+        prs[j] = cur.clone()
+        i = i + 1u64 }
+    prs.clone() }
+priv fn marrf_piecewise_run(arr: MultiArrF, prs: Vec<PrDim>, max_idx: Vec<i64>, kind: i64, loc0: Vec<i64>, result0: f64, last0: f64, i: u64) -> f64 { if i.clone() >= prs.len() { return result0.clone() }
+    let loc = loc0.clone()
+    let pr = prs[i].clone()
+    loc[pr.dim.clone().to_u64()] = max_idx[pr.dim.clone().to_u64()].clone()
+    let current = marrf_get(arr.clone(), loc.clone())
+    let w = weights2_f64(pr.offset.clone(), kind.clone())
+    let result = result0.clone() + last0.clone() * (w.a.clone() - 1.0) + current.clone() * w.b.clone()
+    marrf_piecewise_run(arr.clone(), prs.clone(), max_idx.clone(), kind.clone(), loc.clone(), result.clone(), current.clone(), i.clone() + 1u64) }
+priv struct MultiTableD { arr: MultiArrF, ranges: Vec<f64>, starts: Vec<i64>, mode: i64, bound: i64 }
+priv fn mt_new(rank: i64) -> MultiTableD { let ranges = Vec.new<f64>()
+    let starts = Vec.new<i64>()
+    let shape = Vec.new<u64>()
+    let d = 0i64
+    while d < rank.clone() { starts.push(ranges.len().to_i64()); shape.push(0u64)
+        d = d + 1i64 }
+    MultiTableD { arr: marrf_new(shape.clone()), ranges: ranges.clone(), starts: starts.clone(), mode: 1i64, bound: 0i64 } }
+priv fn mt_set_range(t: MultiTableD, dim: i64, range: Vec<f64>) -> MultiTableD { let out = t.clone()
+    let start = out.starts[dim.clone().to_u64()].clone()
+    let old_len = if dim.clone() < out.arr.shape.len().to_i64() { out.arr.shape[dim.clone().to_u64()].clone().to_i64() } else { 0i64 }
+    let mut_keep = Vec.new<f64>()
+    let src = out.ranges.clone()
+    let k = 0u64
+    while k < (start.clone() + old_len.clone()).clone().to_u64() { if k < src.len() { mut_keep.push(src[k].clone()) }
+        k = k + 1u64 }
+    let tail = out.ranges.clone()
+    let j = (start.clone() + old_len.clone()).clone()
+    let t2 = mt_copy_tail(tail.clone(), j.clone(), mut_keep.clone())
+    let ranges = t2.clone()
+    let after = mt_insert_range_vals(ranges.clone(), start.clone(), range.clone())
+    let shape = out.arr.shape.clone()
+    let ns = shape.clone()
+    ns[dim.clone().to_u64()] = range.len().clone()
+    let arr = marrf_resize(out.arr.clone(), ns.clone())
+    out.arr = arr.clone(); out.ranges = after.clone()
+    mt_fix_starts(out.clone(), dim.clone(), (range.len().to_i64() - old_len.clone()).clone()) }
+priv fn mt_copy_tail(tail0: Vec<f64>, from: i64, keep0: Vec<f64>) -> Vec<f64> { let keep = keep0.clone()
+    let j = from.clone()
+    while j < tail0.len().to_i64() { keep.push(tail0[j.clone().to_u64()].clone())
+        j = j + 1i64 }
+    keep.clone() }
+priv fn mt_insert_range_vals(base0: Vec<f64>, at: i64, range: Vec<f64>) -> Vec<f64> { let out = Vec.new<f64>()
+    let pos = at.clone()
+    let i = 0i64
+    while i.clone() < pos.clone() { out.push(base0[i.clone().to_u64()].clone())
+        i = i + 1i64 }
+    let k = 0u64
+    while k < range.len() { out.push(range[k].clone())
+        k = k + 1u64 }
+    while i.clone() < base0.len().to_i64() { out.push(base0[i.clone().to_u64()].clone())
+        i = i + 1i64 }
+    out.clone() }
+priv fn mt_fix_starts(t: MultiTableD, dim: i64, delta: i64) -> MultiTableD { let out = t.clone()
+    let d = dim.clone() + 1i64
+    while d.clone() < out.starts.len().to_i64() { out.starts[d.clone().to_u64()] = out.starts[d.clone().to_u64()].clone() + delta.clone()
+        d = d + 1i64 }
+    out.clone() }
+priv fn mt_set_ranges(t: MultiTableD, ranges: Vec<f64>, sizes: Vec<i64>) -> MultiTableD { let rank = sizes.len().to_i64()
+    let out = t.clone()
+    out = mt_set_ranges_loop(out.clone(), ranges.clone(), sizes.clone(), rank.clone(), 0i64)
+    out.clone() }
+priv fn mt_set_ranges_loop(out0: MultiTableD, ranges: Vec<f64>, sizes: Vec<i64>, rank: i64, dim0: i64) -> MultiTableD { let cur = out0.clone()
+    let dim = dim0.clone()
+    while dim.clone() < rank.clone() { let start = cur.starts[dim.clone().to_u64()].clone()
+        let len = sizes[dim.clone().to_u64()].clone()
+        let range = mt_slice(ranges.clone(), start.clone(), len.clone())
+        if len.clone() > 0i64 { cur = mt_set_range(cur.clone(), dim.clone(), range.clone()) } else { cur = mt_set_range(cur.clone(), dim.clone(), range.clone()) }
+        dim = dim + 1i64 }
+    cur.clone() }
+priv fn mt_slice(vals: Vec<f64>, from: i64, n: i64) -> Vec<f64> { let out = Vec.new<f64>()
+    let i = 0i64
+    while i < n.clone() { let at = from.clone() + i.clone()
+        if at.clone() >= 0i64 && at.clone() < vals.len().to_i64() { out.push(vals[at.clone().to_u64()].clone()) } else { out.push(0.0) }
+        i = i + 1i64 }
+    out.clone() }
+priv fn mt_get(t: MultiTableD, idx: Vec<i64>) -> f64 { marrf_get(t.arr.clone(), idx.clone()) }
+priv fn mt_set(t: MultiTableD, idx: Vec<i64>, v: f64) -> MultiTableD { let out = t.clone()
+    out.arr = marrf_set(out.arr.clone(), idx.clone(), v.clone())
+    out.clone() }
+priv fn mt_to_index_space(t: MultiTableD, coord: Vec<f64>) -> Vec<f64> { let rank = t.arr.shape.len()
+    let out = Vec.new<f64>()
+    let d = 0u64
+    while d < rank { let c = if d < coord.len() { coord[d].clone() } else { 0.0 }
+        let start = t.starts[d].clone()
+        let len = if d < t.arr.shape.len() { t.arr.shape[d].clone().to_i64() } else { 0i64 }
+        let range = mt_slice(t.ranges.clone(), start.clone(), len.clone())
+        out.push(inverse_lower_f64(range.clone(), c.clone()))
+        d = d + 1u64 }
+    out.clone() }
+priv fn mt_interpolate(t: MultiTableD, coord: Vec<f64>) -> (f64, i64) { let ic = mt_to_index_space(t.clone(), coord.clone())
+    if t.mode.clone() == 0i64 { return (marrf_piecewise(t.arr.clone(), ic.clone(), 1i64, t.bound.clone()), 0i64) }
+    if t.mode.clone() == 1i64 { return (marrf_interp2(t.arr.clone(), ic.clone(), 0i64, t.bound.clone()), 0i64) }
+    if t.mode.clone() == 2i64 { return (marrf_interp4(t.arr.clone(), ic.clone(), 0i64, true, t.bound.clone()), 0i64) }
+    (0.0, -1i64) }
+priv fn mt_unsupported_msg() -> str { "Unsupported interpolation type in MultiTable::interpolate".clone() }
+priv fn mt_set_mode(t: MultiTableD, mode: i64) -> MultiTableD { let out = t.clone()
+    out.mode = mode.clone()
+    out.clone() }
+priv fn mt_set_bound(t: MultiTableD, bound: i64) -> MultiTableD { let out = t.clone()
+    out.bound = bound.clone()
+    out.clone() }
+priv fn mt_eval_values(t: MultiTableD, vals: Vec<f64>) -> MultiTableD { let out = t.clone()
+    let mut_keep = Vec.new<f64>()
+    out.arr.data = mt_eval_data(out.arr.clone(), vals.clone(), 0u64, mut_keep.clone())
+    out.clone() }
+priv fn mt_eval_data(arr: MultiArrF, vals: Vec<f64>, i: u64, acc0: Vec<f64>) -> Vec<f64> { let acc = acc0.clone()
+    if i.clone() >= arr.data.len() { return acc.clone() }
+    let v = if i.clone() < vals.len() { vals[i.clone()].clone() } else { arr.data[i.clone()].clone() }
+    acc.push(v.clone())
+    mt_eval_data(arr.clone(), vals.clone(), i.clone() + 1u64, acc.clone()) }
+priv fn mt_eval_coords(t: MultiTableD) -> Vec<f64> { let total = t.arr.data.len().to_i64()
+    let out = Vec.new<f64>()
+    let mut_keep = Vec.new<i64>()
+    let cur = Vec.new<i64>()
+    let d = 0u64
+    while d < t.arr.shape.len() { cur.push(0i64)
+        d = d + 1u64 }
+    mt_eval_coords_loop(t.clone(), total.clone(), cur.clone(), out.clone(), mut_keep.clone()) }
+priv fn mt_eval_coords_loop(t: MultiTableD, total: i64, cur0: Vec<i64>, out0: Vec<f64>, dummy: Vec<i64>) -> Vec<f64> { let cur = cur0.clone()
+    let out = out0.clone()
+    let placed = out.len().to_i64()
+    while placed < total.clone() { let coords = mt_range_coords(t.clone(), cur.clone())
+        let q = 0u64
+        while q < coords.len() { out.push(coords[q].clone())
+            q = q + 1u64 }
+        let d0 = cur.len().to_i64() - 1i64
+        cur = marrf_resize_bump(t.arr.shape.clone(), cur.clone(), d0.clone())
+        placed = out.len().to_i64() / cur.len().clone().to_i64() }
+    out.clone() }
+priv fn mt_range_coords(t: MultiTableD, idx: Vec<i64>) -> Vec<f64> { let out = Vec.new<f64>()
+    let d = 0u64
+    while d < idx.len() { let start = t.starts[d].clone()
+        let len = if d < t.arr.shape.len() { t.arr.shape[d].clone().to_i64() } else { 0i64 }
+        let v = if idx[d].clone() < len.clone() { t.ranges[(start.clone() + idx[d].clone()).clone().to_u64()].clone() } else { 0.0 }
+        out.push(v.clone())
+        d = d + 1u64 }
+    out.clone() }
+test "E154 multiarray interpolator multitable model" {
+    let s2 = Vec.new<u64>()
+    s2.push(2u64); s2.push(2u64)
+    let a = marrf_new(s2.clone())
+    let a = marrf_set(a.clone(), [0i64, 0i64], 0.0)
+    let a = marrf_set(a.clone(), [0i64, 1i64], 10.0)
+    let a = marrf_set(a.clone(), [1i64, 0i64], 20.0)
+    let a = marrf_set(a.clone(), [1i64, 1i64], 30.0)
+    assert marrf_get(a.clone(), [1i64, 1i64]) == 30.0
+    assert marrf_interp2(a.clone(), [0.5, 0.5], 0, 0) == 15.0
+    assert marrf_interp2(a.clone(), [0.0, 0.0], 0, 0) == 0.0
+    assert marrf_interp2(a.clone(), [1.0, 1.0], 0, 0) == 30.0
+    assert marrf_interp2(a.clone(), [0.5, 0.5], 1, 0) == 30.0
+    assert marrf_interp2(a.clone(), [0.0, 0.5], 1, 0) == 10.0
+    assert marrf_piecewise(a.clone(), [0.5, 0.5], 1, 0) == 30.0
+    let b = marrf_new([4u64, 4u64])
+    let x = 0u64
+    while x < 4u64 { let y = 0u64
+        while y < 4u64 { b = marrf_set(b.clone(), [x.clone().to_i64(), y.clone().to_i64()], (x.clone().to_f64() * 10.0 + y.clone().to_f64()).clone())
+            y = y + 1u64 }
+        x = x + 1u64 }
+    assert marrf_interp4(b.clone(), [1.5, 1.5], 0, true, 0) == 16.5
+    assert marrf_interp4(b.clone(), [2.5, 2.5], 0, true, 0) == 27.5
+    let r1 = marrf_resize(a.clone(), [3u64, 2u64])
+    assert r1.shape[0] == 3u64 && marrf_get(r1.clone(), [0i64, 1i64]) == 10.0 && marrf_get(r1.clone(), [2i64, 1i64]) == 0.0
+    let t = mt_new(2i64)
+    let t = mt_set_ranges(t.clone(), [0.0, 10.0, 100.0, 200.0], [2i64, 2i64])
+    let t = mt_set(t.clone(), [0i64, 0i64], 0.0)
+    let t = mt_set(t.clone(), [0i64, 1i64], 10.0)
+    let t = mt_set(t.clone(), [1i64, 0i64], 20.0)
+    let t = mt_set(t.clone(), [1i64, 1i64], 30.0)
+    assert mt_get(t.clone(), [1i64, 0i64]) == 20.0
+    let ic = mt_to_index_space(t.clone(), [5.0, 150.0])
+    assert ic[0].clone() == 0.5 && ic[1].clone() == 0.5
+    let lin = mt_interpolate(t.clone(), [5.0, 150.0])
+    assert lin.0 == 15.0 && lin.1 == 0i64
+    let t2 = mt_set_mode(t.clone(), 0i64)
+    let hs = mt_interpolate(t2.clone(), [5.0, 150.0])
+    assert hs.0 == 30.0 && hs.1 == 0i64
+    let cub = mt_interpolate(mt_set_mode(t.clone(), 2i64), [5.0, 150.0])
+    assert cub.1 == 0i64 && cub.0 >= 0.0 && cub.0 <= 30.0
+    let bad = mt_interpolate(mt_set_mode(t.clone(), 99i64), [5.0, 150.0])
+    assert bad.1 == -1i64 && mt_unsupported_msg() == "Unsupported interpolation type in MultiTable::interpolate".clone()
+    let tw = mt_set_bound(t.clone(), 2i64)
+    let wr = mt_interpolate(tw.clone(), [5.0, 150.0])
+    assert wr.1 == 0i64 && wr.0 == 15.0
+        let ev = mt_eval_values(t.clone(), [1.0, 2.0, 3.0, 4.0])
+    assert mt_get(ev.clone(), [1i64, 1i64]) == 4.0
+    assert mt_eval_coords(ev.clone()).len() == 8u64
+}
