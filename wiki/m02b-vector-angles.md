@@ -8,4 +8,4 @@ Source: StarVector.hpp:84-87 declarations, :137-141 2D statics, :144 rotate, :45
 - `v2/v3_angle_between_normalized`: acos(dot) raw — angleBetweenNormalized :456-458 (caller guarantees unit; >1 dot -> NaN from acos, as original).
 - `v2_angle_formed(a,b,c)` = angleBetween2(b-a, b-c).
 - `v2_rotate`: (x cos - y sin, x sin + y cos). `v2_with_angle`: (cos*mag, sin*mag), default mag=1 in original.
-Deferred still: toPolar/toCartesian vec2d (undefined in original tree, M02 note), 3D angle helpers beyond acos forms.
+toPolar/toCartesian ported in E46/M02c (with the original's y=x reflection quirk); 3D angle helpers beyond acos forms do not exist in the original.

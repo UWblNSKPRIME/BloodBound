@@ -188,3 +188,5 @@
 - E44 M12c: Matrix3 tail (add/sub, vec3, row/col accessors; invert() bug documented) — wiki/m12c-mat3-tail.md
 
 - E45 M23b: Configuration path variants (StarConfigDoc + JsonPath get/set/erase) — wiki/m23b-config-path.md
+
+- E46 M02c: toPolar/toCartesian vec2d (reflection quirk preserved) — wiki/m02c-polar.md
