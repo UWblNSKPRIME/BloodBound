@@ -172,3 +172,5 @@
 - E36 M07j: colorDirectivesFromConfig JSON-array (strings + palette-swap objects) — wiki/m07j-color-directives-config.md
 
 - E37 M07k: 3bpp entry conversion (RGB24/BGR24 -> RGBA32/BGRA32 at processImageOperation entry) — wiki/m07k-3bpp-entry.md
+
+- E38 M17e: descriptor versioned diskStore/loadStore ("Item" via M06k/M06l) — wiki/m17e-desc-versioned-store.md

@@ -18247,3 +18247,51 @@ test "M07k 3bpp entry conversion" {
     let out3 = imgop_apply_one(img1.clone(), imgop_null(), Vec.new<str>(), Vec.new<StarImage>())
     assert out3.pf == 1i64
 }
+
+
+// ----- E38/M17e: descriptor versioned diskStore/loadStore wrapper -----
+// Original: game/StarItemDescriptor.cpp:44-47, :105-112. diskStore =
+// makeCurrentVersionedJson("Item", {name,count,parameters}).toJson();
+// loadStore = ItemDescriptor(loadVersionedJson(fromJson(spec), "Item")).
+// Lua update scripts in loadVersionedJson are injected outcomes (M06l).
+priv fn desc_disk_store_v(db: VDb, d: SDesc) -> std.json.Value {
+    vj_to_json(vdb_make_current(db.clone(), "Item".clone(), desc_to_json_spec(d.clone())))
+}
+priv fn desc_load_store_v(db: VDb, v: std.json.Value, outcomes: Vec<(str, Option<std.json.Value>)>) -> Option<SDesc> {
+    let vj = vj_from_json(v.clone())
+    if vj is .None { return .None }
+    let content = vdb_load(db.clone(), vj ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }, "Item".clone(), outcomes.clone())
+    if content is .None { return .None }
+    desc_from_json_spec(content ?? std.json.Value.Null)
+}
+test "M17e descriptor versioned store" {
+    let db0 = vdb_new(star_json_parse_value("{\"Item\": 2}") ?? std.json.Value.Null, std.json.Value.Null)
+    let db1_o = vdb_add_script(db0.clone(), "item_1_2.lua")
+    assert db1_o is .Some(_)
+    let db = db1_o ?? db0.clone()
+    let d = desc_new("stone".clone(), 3u64, star_json_parse_value("{\"k\": 1}") ?? std.json.Value.Null) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let stored = desc_disk_store_v(db.clone(), d.clone())
+    assert star_json_opt_key_string(stored.clone(), "id".clone()) == .Some("Item".clone())
+    assert star_json_opt_key_uint(stored.clone(), "version".clone()) == .Some(2u64)
+    let loaded_cur = desc_load_store_v(db.clone(), stored.clone(), Vec.new<(str, Option<std.json.Value>)>())
+    assert loaded_cur is .Some(_)
+    let lc = loaded_cur ?? d.clone()
+    assert lc.name == "stone" && lc.count == 3u64
+    // old version 1 content upgraded by injected script outcome
+    let old_content = star_json_parse_value("{\"name\": \"stone\", \"count\": 5, \"parameters\": {}}") ?? std.json.Value.Null
+    let old_vj = VJson { id: "Item".clone(), version: 1u64, content: old_content.clone(), subs: Vec.new<(str, u64)>() }
+    let old_stored = vj_to_json(old_vj.clone())
+    let up_content = star_json_parse_value("{\"name\": \"stone\", \"count\": 6, \"parameters\": {\"up\": true}}") ?? std.json.Value.Null
+    let outs = Vec.new<(str, Option<std.json.Value>)>()
+    outs.push(("item_1_2.lua".clone(), .Some(up_content.clone())))
+    let upgraded = desc_load_store_v(db.clone(), old_stored.clone(), outs.clone())
+    assert upgraded is .Some(_)
+    let ug = upgraded ?? d.clone()
+    assert ug.count == 6u64
+    // wrong id rejected
+    let wrong = VJson { id: "Player".clone(), version: 2u64, content: old_content.clone(), subs: Vec.new<(str, u64)>() }
+    assert desc_load_store_v(db.clone(), vj_to_json(wrong.clone()), Vec.new<(str, Option<std.json.Value>)>()) is .None
+    // plain (non-versioned) store helpers still work
+    let plain = desc_disk_store(d.clone())
+    assert desc_equal(desc_load_store(plain.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, d.clone())
+}
