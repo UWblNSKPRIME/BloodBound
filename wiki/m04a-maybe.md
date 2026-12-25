@@ -14,3 +14,5 @@ Blood даёт `?T` (Option) нативно; слой m04a фиксирует и
 
 ## Использование
 lerpWithLimit (StarInterpolation :38-43) переписан через настоящий Maybe: .Some(l) и |f1-f0|>l (строго) -> f1.
+
+Примечание: read-borrow параметры str требуют `.clone()` при помещении в owned-результат (Blood-ownership, не расхождение с оригиналом).
