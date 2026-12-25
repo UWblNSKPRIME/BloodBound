@@ -154,3 +154,5 @@
 - E26 `M22g`: NetElement interpolation (float-family data points + group blank sweep) — `wiki/m22g-net-interpolation.md`.
 
 - E27 `M14c`: Actor jump profile + jump state (start/hold, sustain timers, suppression) — `wiki/m14c-actor-jump.md`.
+
+- E28 `M14d`: Actor movement parameters + modifiers (Maybe merge, JSON, combine) — `wiki/m14d-actor-params.md`.

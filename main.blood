@@ -15660,3 +15660,269 @@ test "M14c actor jump" {
     assert gtimer_ready(jg.ground_sustain.clone()) == false
     assert jg.ground_sustain.time == 0.2f32
 }
+
+// ----- E28/M14d: Actor movement parameters + modifiers -----
+// Original: game/StarActorMovementController.hpp:42-145,
+// .cpp:83-421. All fields Maybe (orMaybe merge, rhs wins) except
+// the two JumpProfiles (merged recursively) and the modifiers
+// (plain values: combine = multiply floats, OR flags :379-393).
+// sensibleDefaults() reads /default_actor_movement.config from
+// assets (Root) — injected as the caller-supplied defaults JSON
+// here (documented). Poly fields use a Vec<V2> PolyD stand-in with
+// the StarJsonExtra array-of-[x,y] format (:247-271); inside-out
+// fix (fixInsideOutPoly) is NOT ported (documented).
+priv struct ActorParams {
+    mass: Option<f64>, gravity_mult: Option<f64>, liquid_buoy: Option<f64>, air_buoy: Option<f64>,
+    bounce: Option<f64>, stop_first_bounce: Option<bool>, slope_corr: Option<bool>, slope_slide: Option<f64>,
+    max_move_step: Option<f64>, max_correction: Option<f64>, speed_limit: Option<f64>,
+    standing_poly: Option<PolyD>, crouching_poly: Option<PolyD>,
+    sticky_coll: Option<bool>, sticky_force: Option<f64>,
+    walk_speed: Option<f64>, run_speed: Option<f64>, fly_speed: Option<f64>,
+    air_fric: Option<f64>, liquid_fric: Option<f64>, min_liquid_pct: Option<f64>, liquid_imped: Option<f64>,
+    normal_ground_fric: Option<f64>, ambulating_ground_fric: Option<f64>,
+    ground_force: Option<f64>, air_force: Option<f64>, liquid_force: Option<f64>,
+    air_jump: JumpProfile, liquid_jump: JumpProfile,
+    fall_status_min: Option<f64>, fall_through_frames: Option<i64>,
+    max_platform_corr: Option<f64>, max_platform_corr_vel_factor: Option<f64>,
+    phys_categories: Option<Vec<str>>, ground_sustain_min: Option<f64>, ground_sustain_max: Option<f64>, ground_check_dist: Option<f64>,
+    coll_enabled: Option<bool>, fric_enabled: Option<bool>, grav_enabled: Option<bool>, path_explore_rate: Option<f64>
+}
+priv struct ActorMods { ground_mult: f64, liquid_mult: f64, speed_mult: f64, air_jump_mult: f64, liquid_jump_mult: f64, run_supp: bool, jump_supp: bool, facing_supp: bool, move_supp: bool }
+priv fn ap_opt_f(v: std.json.Value, key: str) -> Option<f64> { star_json_opt_key_double(v.clone(), key.clone()) }
+priv fn ap_opt_b(v: std.json.Value, key: str) -> Option<bool> { star_json_opt_key_bool(v.clone(), key.clone()) }
+priv fn ap_opt_i(v: std.json.Value, key: str) -> Option<i64> { star_json_opt_key_int(v.clone(), key.clone()) }
+priv fn ap_empty() -> ActorParams {
+    ActorParams { mass: .None, gravity_mult: .None, liquid_buoy: .None, air_buoy: .None, bounce: .None, stop_first_bounce: .None, slope_corr: .None, slope_slide: .None, max_move_step: .None, max_correction: .None, speed_limit: .None, standing_poly: .None, crouching_poly: .None, sticky_coll: .None, sticky_force: .None, walk_speed: .None, run_speed: .None, fly_speed: .None, air_fric: .None, liquid_fric: .None, min_liquid_pct: .None, liquid_imped: .None, normal_ground_fric: .None, ambulating_ground_fric: .None, ground_force: .None, air_force: .None, liquid_force: .None, air_jump: jp_empty(), liquid_jump: jp_empty(), fall_status_min: .None, fall_through_frames: .None, max_platform_corr: .None, max_platform_corr_vel_factor: .None, phys_categories: .None, ground_sustain_min: .None, ground_sustain_max: .None, ground_check_dist: .None, coll_enabled: .None, fric_enabled: .None, grav_enabled: .None, path_explore_rate: .None }
+}
+
+priv fn ap_json_items(v: std.json.Value) -> buf<std.json.Value> {
+    if v is .List { items, .. } {
+        let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < items.len() { out.push(items[i].clone()); i = i + 1u64 }
+        return out
+    }
+    std.buf.new<std.json.Value>()
+}
+priv fn ap_json_to_poly(v: std.json.Value) -> Option<PolyD> {
+    let items = ap_json_items(v.clone())
+    let verts = Vec.new<V2>()
+    let i = 0u64
+    while i < items.len() {
+        let xy = ap_json_items(items[i].clone())
+        if xy.len() >= 2u64 {
+            let x = xy[0].clone()
+            let y = xy[1].clone()
+            let xf = x.as_f64() ?? 0.0
+            let yf = y.as_f64() ?? 0.0
+            verts.push(V2 { x: xf, y: yf })
+        }
+        i = i + 1u64
+    }
+    .Some(PolyD { verts: verts })
+}
+priv fn ap_poly_to_json(p: PolyD) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < p.verts.len() {
+        let v = p.verts[i].clone()
+        let pair: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        pair.push(std.json.Value.from_f64(v.x))
+        pair.push(std.json.Value.from_f64(v.y))
+        items.push(std.json.Value.List { items: move pair })
+        i = i + 1u64
+    }
+    std.json.Value.List { items: move items }
+}
+priv fn ap_json_str_set(v: std.json.Value) -> Option<Vec<str>> {
+    let items = ap_json_items(v.clone())
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < items.len() {
+        let e = items[i].clone()
+        if e is .Str { value, .. } { out.push(value.clone()) }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+priv fn ap_from_json(v: std.json.Value) -> ActorParams {
+    if v is .Null { return ap_empty() }
+    let jp_air_v = star_json_get_key(v.clone(), "airJumpProfile".clone())
+    let jp_liq_v = star_json_get_key(v.clone(), "liquidJumpProfile".clone())
+    let coll_v = star_json_get_key(v.clone(), "collisionPoly".clone())
+    let stand_v = star_json_get_key(v.clone(), "standingPoly".clone())
+    let crouch_v = star_json_get_key(v.clone(), "crouchingPoly".clone())
+    let stand = if stand_v is .Some(x) { ap_json_to_poly(x.clone()) } else if coll_v is .Some(x) { ap_json_to_poly(x.clone()) } else { Option<PolyD>.None }
+    let crouch = if crouch_v is .Some(x) { ap_json_to_poly(x.clone()) } else if coll_v is .Some(x) { ap_json_to_poly(x.clone()) } else { Option<PolyD>.None }
+    ActorParams {
+        mass: ap_opt_f(v.clone(), "mass".clone()), gravity_mult: ap_opt_f(v.clone(), "gravityMultiplier".clone()),
+        liquid_buoy: ap_opt_f(v.clone(), "liquidBuoyancy".clone()), air_buoy: ap_opt_f(v.clone(), "airBuoyancy".clone()),
+        bounce: ap_opt_f(v.clone(), "bounceFactor".clone()), stop_first_bounce: ap_opt_b(v.clone(), "stopOnFirstBounce".clone()),
+        slope_corr: ap_opt_b(v.clone(), "enableSurfaceSlopeCorrection".clone()), slope_slide: ap_opt_f(v.clone(), "slopeSlidingFactor".clone()),
+        max_move_step: ap_opt_f(v.clone(), "maxMovementPerStep".clone()), max_correction: ap_opt_f(v.clone(), "maximumCorrection".clone()),
+        speed_limit: ap_opt_f(v.clone(), "speedLimit".clone()),
+        standing_poly: stand, crouching_poly: crouch,
+        sticky_coll: ap_opt_b(v.clone(), "stickyCollision".clone()), sticky_force: ap_opt_f(v.clone(), "stickyForce".clone()),
+        walk_speed: ap_opt_f(v.clone(), "walkSpeed".clone()), run_speed: ap_opt_f(v.clone(), "runSpeed".clone()), fly_speed: ap_opt_f(v.clone(), "flySpeed".clone()),
+        air_fric: ap_opt_f(v.clone(), "airFriction".clone()), liquid_fric: ap_opt_f(v.clone(), "liquidFriction".clone()),
+        min_liquid_pct: ap_opt_f(v.clone(), "minimumLiquidPercentage".clone()), liquid_imped: ap_opt_f(v.clone(), "liquidImpedance".clone()),
+        normal_ground_fric: ap_opt_f(v.clone(), "normalGroundFriction".clone()), ambulating_ground_fric: ap_opt_f(v.clone(), "ambulatingGroundFriction".clone()),
+        ground_force: ap_opt_f(v.clone(), "groundForce".clone()), air_force: ap_opt_f(v.clone(), "airForce".clone()), liquid_force: ap_opt_f(v.clone(), "liquidForce".clone()),
+        air_jump: jp_from_json(jp_air_v ?? std.json.Value.Null), liquid_jump: jp_from_json(jp_liq_v ?? std.json.Value.Null),
+        fall_status_min: ap_opt_f(v.clone(), "fallStatusSpeedMin".clone()), fall_through_frames: ap_opt_i(v.clone(), "fallThroughSustainFrames".clone()),
+        max_platform_corr: ap_opt_f(v.clone(), "maximumPlatformCorrection".clone()), max_platform_corr_vel_factor: ap_opt_f(v.clone(), "maximumPlatformCorrectionVelocityFactor".clone()),
+        phys_categories: { let pv = star_json_get_key(v.clone(), "physicsEffectCategories".clone()); if pv is .Some(x) { ap_json_str_set(x.clone()) } else { Option<Vec<str>>.None } },
+        ground_sustain_min: ap_opt_f(v.clone(), "groundMovementMinimumSustain".clone()), ground_sustain_max: ap_opt_f(v.clone(), "groundMovementMaximumSustain".clone()), ground_check_dist: ap_opt_f(v.clone(), "groundMovementCheckDistance".clone()),
+        coll_enabled: ap_opt_b(v.clone(), "collisionEnabled".clone()), fric_enabled: ap_opt_b(v.clone(), "frictionEnabled".clone()), grav_enabled: ap_opt_b(v.clone(), "gravityEnabled".clone()),
+        path_explore_rate: ap_opt_f(v.clone(), "pathExploreRate".clone())
+    }
+}
+priv fn ap_to_json(a: ActorParams) -> std.json.Value {
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("mass".clone(), jp_side(a.mass.clone())))
+    entries.push(("gravityMultiplier".clone(), jp_side(a.gravity_mult.clone())))
+    entries.push(("liquidBuoyancy".clone(), jp_side(a.liquid_buoy.clone())))
+    entries.push(("airBuoyancy".clone(), jp_side(a.air_buoy.clone())))
+    entries.push(("bounceFactor".clone(), jp_side(a.bounce.clone())))
+    entries.push(("stopOnFirstBounce".clone(), jp_side_b(a.stop_first_bounce.clone())))
+    entries.push(("enableSurfaceSlopeCorrection".clone(), jp_side_b(a.slope_corr.clone())))
+    entries.push(("slopeSlidingFactor".clone(), jp_side(a.slope_slide.clone())))
+    entries.push(("maxMovementPerStep".clone(), jp_side(a.max_move_step.clone())))
+    entries.push(("maximumCorrection".clone(), jp_side(a.max_correction.clone())))
+    entries.push(("speedLimit".clone(), jp_side(a.speed_limit.clone())))
+    entries.push(("standingPoly".clone(), { if a.standing_poly is .Some(p) { ap_poly_to_json(p.clone()) } else { std.json.Value.Null } }))
+    entries.push(("crouchingPoly".clone(), { if a.crouching_poly is .Some(p) { ap_poly_to_json(p.clone()) } else { std.json.Value.Null } }))
+    entries.push(("stickyCollision".clone(), jp_side_b(a.sticky_coll.clone())))
+    entries.push(("stickyForce".clone(), jp_side(a.sticky_force.clone())))
+    entries.push(("walkSpeed".clone(), jp_side(a.walk_speed.clone())))
+    entries.push(("runSpeed".clone(), jp_side(a.run_speed.clone())))
+    entries.push(("flySpeed".clone(), jp_side(a.fly_speed.clone())))
+    entries.push(("airFriction".clone(), jp_side(a.air_fric.clone())))
+    entries.push(("liquidFriction".clone(), jp_side(a.liquid_fric.clone())))
+    entries.push(("minimumLiquidPercentage".clone(), jp_side(a.min_liquid_pct.clone())))
+    entries.push(("liquidImpedance".clone(), jp_side(a.liquid_imped.clone())))
+    entries.push(("normalGroundFriction".clone(), jp_side(a.normal_ground_fric.clone())))
+    entries.push(("ambulatingGroundFriction".clone(), jp_side(a.ambulating_ground_fric.clone())))
+    entries.push(("groundForce".clone(), jp_side(a.ground_force.clone())))
+    entries.push(("airForce".clone(), jp_side(a.air_force.clone())))
+    entries.push(("liquidForce".clone(), jp_side(a.liquid_force.clone())))
+    entries.push(("airJumpProfile".clone(), jp_to_json(a.air_jump.clone())))
+    entries.push(("liquidJumpProfile".clone(), jp_to_json(a.liquid_jump.clone())))
+    entries.push(("fallStatusSpeedMin".clone(), jp_side(a.fall_status_min.clone())))
+    entries.push(("fallThroughSustainFrames".clone(), { if a.fall_through_frames is .Some(x) { std.json.Value.from_i64(x) } else { std.json.Value.Null } }))
+    entries.push(("maximumPlatformCorrection".clone(), jp_side(a.max_platform_corr.clone())))
+    entries.push(("maximumPlatformCorrectionVelocityFactor".clone(), jp_side(a.max_platform_corr_vel_factor.clone())))
+    entries.push(("physicsEffectCategories".clone(), { if a.phys_categories is .Some(s) { ap_str_set_to_json(s.clone()) } else { std.json.Value.Null } }))
+    entries.push(("groundMovementMinimumSustain".clone(), jp_side(a.ground_sustain_min.clone())))
+    entries.push(("groundMovementMaximumSustain".clone(), jp_side(a.ground_sustain_max.clone())))
+    entries.push(("groundMovementCheckDistance".clone(), jp_side(a.ground_check_dist.clone())))
+    entries.push(("collisionEnabled".clone(), jp_side_b(a.coll_enabled.clone())))
+    entries.push(("frictionEnabled".clone(), jp_side_b(a.fric_enabled.clone())))
+    entries.push(("gravityEnabled".clone(), jp_side_b(a.grav_enabled.clone())))
+    entries.push(("pathExploreRate".clone(), jp_side(a.path_explore_rate.clone())))
+    vj_obj_build(entries.clone())
+}
+priv fn ap_str_set_to_json(s: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < s.len() { items.push(std.json.Value.Str { value: s[i].clone() }); i = i + 1u64 }
+    std.json.Value.List { items: move items }
+}
+priv fn ap_merge_poly(a: Option<PolyD>, b: Option<PolyD>) -> Option<PolyD> {
+    if b is .Some(x) { .Some(x.clone()) } else { a }
+}
+priv fn ap_merge_strs(a: Option<Vec<str>>, b: Option<Vec<str>>) -> Option<Vec<str>> {
+    if b is .Some(x) { .Some(x.clone()) } else { a }
+}
+priv fn ap_merge(a: ActorParams, b: ActorParams) -> ActorParams {
+    ActorParams {
+        mass: jp_maybe_f(a.mass.clone(), b.mass.clone()), gravity_mult: jp_maybe_f(a.gravity_mult.clone(), b.gravity_mult.clone()),
+        liquid_buoy: jp_maybe_f(a.liquid_buoy.clone(), b.liquid_buoy.clone()), air_buoy: jp_maybe_f(a.air_buoy.clone(), b.air_buoy.clone()),
+        bounce: jp_maybe_f(a.bounce.clone(), b.bounce.clone()), stop_first_bounce: jp_maybe_b(a.stop_first_bounce.clone(), b.stop_first_bounce.clone()),
+        slope_corr: jp_maybe_b(a.slope_corr.clone(), b.slope_corr.clone()), slope_slide: jp_maybe_f(a.slope_slide.clone(), b.slope_slide.clone()),
+        max_move_step: jp_maybe_f(a.max_move_step.clone(), b.max_move_step.clone()), max_correction: jp_maybe_f(a.max_correction.clone(), b.max_correction.clone()),
+        speed_limit: jp_maybe_f(a.speed_limit.clone(), b.speed_limit.clone()),
+        standing_poly: ap_merge_poly(a.standing_poly.clone(), b.standing_poly.clone()), crouching_poly: ap_merge_poly(a.crouching_poly.clone(), b.crouching_poly.clone()),
+        sticky_coll: jp_maybe_b(a.sticky_coll.clone(), b.sticky_coll.clone()), sticky_force: jp_maybe_f(a.sticky_force.clone(), b.sticky_force.clone()),
+        walk_speed: jp_maybe_f(a.walk_speed.clone(), b.walk_speed.clone()), run_speed: jp_maybe_f(a.run_speed.clone(), b.run_speed.clone()), fly_speed: jp_maybe_f(a.fly_speed.clone(), b.fly_speed.clone()),
+        air_fric: jp_maybe_f(a.air_fric.clone(), b.air_fric.clone()), liquid_fric: jp_maybe_f(a.air_fric.clone(), b.air_fric.clone()),
+        min_liquid_pct: jp_maybe_f(a.min_liquid_pct.clone(), b.min_liquid_pct.clone()), liquid_imped: jp_maybe_f(a.liquid_imped.clone(), b.liquid_imped.clone()),
+        normal_ground_fric: jp_maybe_f(a.normal_ground_fric.clone(), b.normal_ground_fric.clone()), ambulating_ground_fric: jp_maybe_f(a.ambulating_ground_fric.clone(), b.ambulating_ground_fric.clone()),
+        ground_force: jp_maybe_f(a.ground_force.clone(), b.ground_force.clone()), air_force: jp_maybe_f(a.air_force.clone(), b.air_force.clone()), liquid_force: jp_maybe_f(a.liquid_force.clone(), b.liquid_force.clone()),
+        air_jump: jp_merge(a.air_jump.clone(), b.air_jump.clone()), liquid_jump: jp_merge(a.liquid_jump.clone(), b.liquid_jump.clone()),
+        fall_status_min: jp_maybe_f(a.fall_status_min.clone(), b.fall_status_min.clone()), fall_through_frames: { if b.fall_through_frames is .Some(x) { .Some(x) } else { a.fall_through_frames.clone() } },
+        max_platform_corr: jp_maybe_f(a.max_platform_corr.clone(), b.max_platform_corr.clone()), max_platform_corr_vel_factor: jp_maybe_f(a.max_platform_corr_vel_factor.clone(), b.max_platform_corr_vel_factor.clone()),
+        phys_categories: ap_merge_strs(a.phys_categories.clone(), b.phys_categories.clone()),
+        ground_sustain_min: jp_maybe_f(a.ground_sustain_min.clone(), b.ground_sustain_min.clone()), ground_sustain_max: jp_maybe_f(a.ground_sustain_max.clone(), b.ground_sustain_max.clone()), ground_check_dist: jp_maybe_f(a.ground_check_dist.clone(), b.ground_check_dist.clone()),
+        coll_enabled: jp_maybe_b(a.coll_enabled.clone(), b.coll_enabled.clone()), fric_enabled: jp_maybe_b(a.fric_enabled.clone(), b.fric_enabled.clone()), grav_enabled: jp_maybe_b(a.grav_enabled.clone(), b.grav_enabled.clone()),
+        path_explore_rate: jp_maybe_f(a.path_explore_rate.clone(), b.path_explore_rate.clone())
+    }
+}
+priv fn am_defaults() -> ActorMods { ActorMods { ground_mult: 1.0, liquid_mult: 1.0, speed_mult: 1.0, air_jump_mult: 1.0, liquid_jump_mult: 1.0, run_supp: false, jump_supp: false, facing_supp: false, move_supp: false } }
+priv fn am_from_json(v: std.json.Value) -> ActorMods {
+    if v is .Null { return am_defaults() }
+    ActorMods {
+        ground_mult: ap_opt_f(v.clone(), "groundMovementModifier".clone()) ?? 1.0,
+        liquid_mult: ap_opt_f(v.clone(), "liquidMovementModifier".clone()) ?? 1.0,
+        speed_mult: ap_opt_f(v.clone(), "speedModifier".clone()) ?? 1.0,
+        air_jump_mult: ap_opt_f(v.clone(), "airJumpModifier".clone()) ?? 1.0,
+        liquid_jump_mult: ap_opt_f(v.clone(), "liquidJumpModifier".clone()) ?? 1.0,
+        run_supp: ap_opt_b(v.clone(), "runningSuppressed".clone()) ?? false,
+        jump_supp: ap_opt_b(v.clone(), "jumpingSuppressed".clone()) ?? false,
+        facing_supp: ap_opt_b(v.clone(), "facingSuppressed".clone()) ?? false,
+        move_supp: ap_opt_b(v.clone(), "movementSuppressed".clone()) ?? false
+    }
+}
+priv fn am_combine(a: ActorMods, b: ActorMods) -> ActorMods {
+    ActorMods { ground_mult: a.ground_mult * b.ground_mult, liquid_mult: a.liquid_mult * b.liquid_mult, speed_mult: a.speed_mult * b.speed_mult, air_jump_mult: a.air_jump_mult * b.air_jump_mult, liquid_jump_mult: a.liquid_jump_mult * b.liquid_jump_mult, run_supp: a.run_supp || b.run_supp, jump_supp: a.jump_supp || b.jump_supp, facing_supp: a.facing_supp || b.facing_supp, move_supp: a.move_supp || b.move_supp }
+}
+priv fn am_to_json(a: ActorMods) -> std.json.Value {
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("groundMovementModifier".clone(), std.json.Value.from_f64(a.ground_mult)))
+    entries.push(("liquidMovementModifier".clone(), std.json.Value.from_f64(a.liquid_mult)))
+    entries.push(("speedModifier".clone(), std.json.Value.from_f64(a.speed_mult)))
+    entries.push(("airJumpModifier".clone(), std.json.Value.from_f64(a.air_jump_mult)))
+    entries.push(("liquidJumpModifier".clone(), std.json.Value.from_f64(a.liquid_jump_mult)))
+    entries.push(("runningSuppressed".clone(), jp_side_b(.Some(a.run_supp))))
+    entries.push(("jumpingSuppressed".clone(), jp_side_b(.Some(a.jump_supp))))
+    entries.push(("facingSuppressed".clone(), jp_side_b(.Some(a.facing_supp))))
+    entries.push(("movementSuppressed".clone(), jp_side_b(.Some(a.move_supp))))
+    vj_obj_build(entries.clone())
+}
+
+test "M14d actor params mods" {
+    let cfg = star_json_parse_value("{\"mass\": 2, \"walkSpeed\": 5, \"collisionPoly\": [[0,0],[1,0],[1,1]], \"airJumpProfile\": {\"jumpSpeed\": 10}, \"physicsEffectCategories\": [\"a\", \"b\"], \"fallThroughSustainFrames\": 3}") ?? std.json.Value.Null
+    let a = ap_from_json(cfg.clone())
+    assert a.mass == .Some(2.0)
+    assert a.walk_speed == .Some(5.0)
+    assert a.air_jump.speed == .Some(10.0)
+    assert a.fall_through_frames == .Some(3i64)
+    assert a.standing_poly is .Some(_)
+    let sp = a.standing_poly ?? PolyD { verts: Vec.new<V2>() }
+    assert sp.verts.len() == 3u64
+    assert sp.verts[2].y == 1.0
+    let cats = a.phys_categories ?? Vec.new<str>()
+    assert cats.len() == 2u64 && cats[0] == "a"
+    let over = ap_from_json(star_json_parse_value("{\"walkSpeed\": 7}") ?? std.json.Value.Null)
+    let merged = ap_merge(a.clone(), over.clone())
+    assert merged.walk_speed == .Some(7.0)
+    assert merged.mass == .Some(2.0)
+    assert merged.air_jump.speed == .Some(10.0)
+    let js = ap_to_json(merged.clone())
+    assert star_json_opt_key_double(js.clone(), "walkSpeed".clone()) == .Some(7.0)
+    assert star_json_opt_key_double(js.clone(), "mass".clone()) == .Some(2.0)
+    let round = ap_from_json(js.clone())
+    assert round.walk_speed == .Some(7.0)
+    let empty_c = ap_from_json(std.json.Value.Null)
+    assert empty_c.mass is .None
+    let mods = am_from_json(star_json_parse_value("{\"speedModifier\": 2, \"jumpingSuppressed\": true}") ?? std.json.Value.Null)
+    assert mods.speed_mult == 2.0 && mods.jump_supp == true
+    assert mods.ground_mult == 1.0
+    let comb = am_combine(mods.clone(), am_defaults())
+    assert comb.speed_mult == 2.0 && comb.jump_supp == true
+    let mj = am_to_json(comb.clone())
+    assert star_json_opt_key_double(mj.clone(), "speedModifier".clone()) == .Some(2.0)
+    assert star_json_opt_key_bool(mj.clone(), "jumpingSuppressed".clone()) == .Some(true)
+    let mods2 = am_from_json(star_json_parse_value("{\"speedModifier\": 3}") ?? std.json.Value.Null)
+    assert am_combine(mods.clone(), mods2.clone()).speed_mult == 6.0
+}
