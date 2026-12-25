@@ -4209,6 +4209,45 @@ priv fn cfg_erase(c: StarConfig, key: str) -> StarConfig {
     nc.curs[idx.to_u64()] = .None
     nc
 }
+// ----- E45/M23b: Configuration path variants (StarConfiguration.cpp:29-64) -----
+// The M23 StarConfig above is a flat key/value store; the original keeps
+// (default,current) JSON documents and getPath/setPath run JsonPath query/
+// setPath/erasePath (StarJson.cpp) over the whole document. This stage
+// ports that document side as a value pair. Guard: setPath refuses when
+// path.splitAny("[].")[0] == "configurationVersion" (original throws;
+// port returns None -> unchanged, documented). Null value = erase.
+priv struct StarConfigDoc { def: std.json.Value, cur: std.json.Value }
+priv fn cfgdoc_new(def: std.json.Value, cur: std.json.Value) -> StarConfigDoc { StarConfigDoc { def: def.clone(), cur: cur.clone() } }
+priv fn cfgdoc_get_path(d: StarConfigDoc, path: str, defv: std.json.Value) -> std.json.Value {
+    let r = star_json_query_or(d.cur.clone(), path.clone(), defv.clone())
+    if r is .Some(v) { v } else { defv.clone() }
+}
+priv fn cfgdoc_get_default_path(d: StarConfigDoc, path: str) -> std.json.Value {
+    let r = star_json_query_or(d.def.clone(), path.clone(), std.json.Value.Null)
+    if r is .Some(v) { v } else { std.json.Value.Null }
+}
+priv fn cfgdoc_path_first_seg(path: str) -> str {
+    let b = std.bytes.of_str(path.clone())
+    let seg = Vec.new<u8>()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 91u8 || c == 93u8 || c == 46u8 { break }
+        seg.push(c); i = i + 1u64
+    }
+    jp_seg_str(seg.clone()) ?? ""
+}
+priv fn cfgdoc_set_path(d: StarConfigDoc, path: str, val: std.json.Value) -> Option<StarConfigDoc> {
+    if cfgdoc_path_first_seg(path.clone()) == "configurationVersion" { return .None }
+    if val is .Null {
+        let r = star_json_erase_query(d.cur.clone(), path.clone())
+        if r is .Some(v) { return .Some(StarConfigDoc { def: d.def.clone(), cur: v }) }
+        return .None
+    }
+    let r = star_json_set_query(d.cur.clone(), path.clone(), val.clone())
+    if r is .Some(v) { return .Some(StarConfigDoc { def: d.def.clone(), cur: v }) }
+    .None
+}
 priv fn cfg_has(c: StarConfig, key: str) -> bool {
     let idx = cfg_find(c.clone(), key.clone())
     if idx < 0i64 { return false }
@@ -18929,4 +18968,39 @@ test "M12c mat3 tail" {
     let idf = mat3_flat(prod.clone())
     assert (idf.0 - 1.0).abs() < 0.000000001 && idf.1.abs() < 0.000000001 && idf.6.abs() < 0.000000001
     assert (idf.4 - 1.0).abs() < 0.000000001 && (idf.8 - 1.0).abs() < 0.000000001
+}
+
+test "M23b config path variants" {
+    let defdoc = star_json_parse_value("{\"a\":{\"b\":1}}") ?? std.json.Value.Null
+    let curdoc = star_json_parse_value("{\"audio\":{\"vol\":5},\"x\":[10,20]}") ?? std.json.Value.Null
+    let d = cfgdoc_new(defdoc.clone(), curdoc.clone())
+    assert cfgdoc_get_path(d.clone(), "audio.vol", std.json.Value.from_i64(-1)) == std.json.Value.from_i64(5)
+    assert cfgdoc_get_path(d.clone(), "audio.missing", std.json.Value.from_i64(-7)) == std.json.Value.from_i64(-7)
+    assert cfgdoc_get_path(d.clone(), "x[1]", std.json.Value.from_i64(-1)) == std.json.Value.from_i64(20)
+    assert cfgdoc_get_default_path(d.clone(), "a.b") == std.json.Value.from_i64(1)
+    assert cfgdoc_get_default_path(d.clone(), "nope") is .Null
+    // set nested existing key
+    let d2 = cfgdoc_set_path(d.clone(), "audio.vol", std.json.Value.from_i64(8))
+    assert d2 is .Some(_)
+    let c2 = d2 ?? cfgdoc_new(defdoc.clone(), curdoc.clone())
+    assert cfgdoc_get_path(c2.clone(), "audio.vol", std.json.Value.from_i64(-1)) == std.json.Value.from_i64(8)
+    // set new key on existing object (last-seg append, setPath semantic)
+    let d3 = cfgdoc_set_path(d.clone(), "audio.mute", std.json.Value.Bool(true))
+    assert d3 is .Some(_)
+    // set through missing intermediate -> None, config unchanged
+    assert cfgdoc_set_path(d.clone(), "zz.deep", std.json.Value.from_i64(1)) is .None
+    // list append via "-" and index == size
+    let d4 = cfgdoc_set_path(d.clone(), "x[2]", std.json.Value.from_i64(30))
+    assert d4 is .Some(_)
+    // Null value erases
+    let d5 = cfgdoc_set_path(d.clone(), "audio.vol", std.json.Value.Null)
+    assert d5 is .Some(_)
+    let c5 = d5 ?? cfgdoc_new(defdoc.clone(), curdoc.clone())
+    assert cfgdoc_get_path(c5.clone(), "audio.vol", std.json.Value.from_i64(-1)) == std.json.Value.from_i64(-1)
+    // guard: first segment configurationVersion refused (incl. bracketed path)
+    assert cfgdoc_set_path(d.clone(), "configurationVersion", std.json.Value.from_i64(1)) is .None
+    assert cfgdoc_set_path(d.clone(), "configurationVersion.x", std.json.Value.from_i64(1)) is .None
+    assert cfgdoc_set_path(d.clone(), "configurationVersion[0]", std.json.Value.from_i64(1)) is .None
+    // default doc untouched by sets
+    assert cfgdoc_get_default_path(d5 ?? d.clone(), "a.b") == std.json.Value.from_i64(1)
 }

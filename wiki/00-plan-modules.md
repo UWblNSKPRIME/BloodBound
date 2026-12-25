@@ -186,3 +186,5 @@
 - E43 M14g: PathController-following states/velocities (tickMaster path branch) — wiki/m14g-path-following.md
 
 - E44 M12c: Matrix3 tail (add/sub, vec3, row/col accessors; invert() bug documented) — wiki/m12c-mat3-tail.md
+
+- E45 M23b: Configuration path variants (StarConfigDoc + JsonPath get/set/erase) — wiki/m23b-config-path.md
