@@ -27148,3 +27148,79 @@ test "E83 ClientTile+PredictedTile" {
     assert m2.liq_id == 7u8 && m2.liq_level == 0.25f32
     assert ct_eq(pt_apply_liquid(pt_empty(0i64), base.clone()).clone(), base.clone())
 }
+
+// ----- E84 M20g-tail: TileDamageParameters JSON ctor/toJson (cpp:71-88, 136-146) -----
+// Config asset-path strings are injected as the resolved Json by the
+// caller ("" in this model means: caller passes the resolved object).
+priv fn tdp_from_json(cfg: std.json.Value, health_override: Option<f32>, harvest_override: Option<u64>) -> TileDmgParams {
+    // cpp:75-87. damageFactors/damageRecovery are REQUIRED in the original
+    // (getObject/getFloat throw on missing): here missing -> empty/0.
+    let ft = Vec.new<u8>()
+    let fv = Vec.new<f32>()
+    let df = star_json_opt_key_object(cfg.clone(), "damageFactors".clone()) ?? std.json.Value.Null
+    if df is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() {
+            let nm = keys[i].clone()
+            let tag = tdt_from_name(nm.clone())
+            if tag is .Some(t) {
+                let val = tdp_json_num(values[i].clone())
+                ft.push(t)
+                fv.push(val)
+            }
+            i = i + 1u64
+        }
+    }
+    let rec: f32 = (star_json_opt_key_double(cfg.clone(), "damageRecovery".clone()) ?? 0.0).to_f32()
+    let total0: f32 = (star_json_opt_key_double(cfg.clone(), "totalHealth".clone()) ?? 1.0).to_f32()
+    let total = if health_override is .Some(h) { h } else { total0 }
+    let req0: u64 = star_json_opt_key_uint(cfg.clone(), "harvestLevel".clone()) ?? 1u64
+    let req = if harvest_override is .Some(hv) { hv } else { req0 }
+    let maxeff: f32 = (star_json_opt_key_double(cfg.clone(), "maximumEffectTime".clone()) ?? 1.5).to_f32()
+    TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: rec, req_harvest: req, max_effect: maxeff, total_health: total }
+}
+priv fn tdp_json_num(v: std.json.Value) -> f32 {
+    (star_json_opt_double(v.clone()) ?? 0.0).to_f32()
+}
+priv fn tdp_to_json(p: TileDmgParams) -> std.json.Value {
+    // cpp:136-146; factor keys are the enum names (getRight).
+    let fac = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let i = 0u64
+    while i < p.factors_t.len() {
+        fac = jp_obj_set(fac.clone(), tdt_name(p.factors_t[i]), std.json.Value.from_f64(p.factors_v[i].to_f64()))
+        i = i + 1u64
+    }
+    let o = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let o1 = jp_obj_set(o.clone(), "damageFactors".clone(), fac.clone())
+    let o2 = jp_obj_set(o1.clone(), "damageRecovery".clone(), std.json.Value.from_f64(p.recovery.to_f64()))
+    let o3 = jp_obj_set(o2.clone(), "requiredHarvestLevel".clone(), std.json.Value.from_u64(p.req_harvest.clone()))
+    let o4 = jp_obj_set(o3.clone(), "maximumEffectTime".clone(), std.json.Value.from_f64(p.max_effect.to_f64()))
+    jp_obj_set(o4.clone(), "totalHealth".clone(), std.json.Value.from_f64(p.total_health.to_f64()))
+}
+
+// E84 TileDamageParameters JSON ctor/toJson
+test "E84 TileDamageParameters JSON" {
+    let cfg = star_json_parse_value("{\"damageFactors\": {\"blockish\": 0.5, \"fire\": 2.0}, \"damageRecovery\": 1.25, \"harvestLevel\": 3, \"maximumEffectTime\": 2.5, \"totalHealth\": 80}") ?? std.json.Value.Null
+    let p0 = tdp_from_json(cfg.clone(), .None, .None)
+    assert p0.factors_t.len() == 2u64 && tdp_factor(p0.clone(), 2u8) == 0.5f32 && tdp_factor(p0.clone(), 5u8) == 2.0f32
+    assert p0.recovery == 1.25f32 && p0.req_harvest == 3u64 && p0.max_effect == 2.5f32 && p0.total_health == 80.0f32
+    // defaults: harvestLevel 1, maximumEffectTime 1.5, totalHealth 1
+    let cfg2 = star_json_parse_value("{\"damageFactors\": {}, \"damageRecovery\": 0.75}") ?? std.json.Value.Null
+    let p1 = tdp_from_json(cfg2.clone(), .None, .None)
+    assert p1.factors_t.len() == 0u64 && p1.recovery == 0.75f32 && p1.req_harvest == 1u64 && p1.max_effect == 1.5f32 && p1.total_health == 1.0f32
+    // overrides win
+    let p2 = tdp_from_json(cfg.clone(), .Some(42.0f32), .Some(9u64))
+    assert p2.total_health == 42.0f32 && p2.req_harvest == 9u64
+    // unknown factor names are skipped (original throws via EnumMap)
+    let cfg3 = star_json_parse_value("{\"damageFactors\": {\"nope\": 1.0, \"tilling\": 3.0}, \"damageRecovery\": 0.5}") ?? std.json.Value.Null
+    let p3 = tdp_from_json(cfg3.clone(), .None, .None)
+    assert p3.factors_t.len() == 1u64 && tdp_factor(p3.clone(), 6u8) == 3.0f32
+    // toJson round-trip through from_json (names preserved)
+    let j1 = tdp_to_json(p0.clone())
+    let p4 = tdp_from_json(j1.clone(), .None, .None)
+    assert p4.factors_t.len() == 2u64 && tdp_factor(p4.clone(), 2u8) == 0.5f32 && tdp_factor(p4.clone(), 5u8) == 2.0f32
+    assert p4.recovery == 1.25f32 && p4.max_effect == 2.5f32 && p4.total_health == 80.0f32
+    // toJson emits requiredHarvestLevel key; from_json reads harvestLevel -
+    // asymmetry of the original (cpp:79 vs 142) defaults harvest to 1.
+    assert p4.req_harvest == 1u64
+}

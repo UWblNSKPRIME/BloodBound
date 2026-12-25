@@ -234,3 +234,4 @@
 - E81 M20g: TileDamage family (wiki/m20g-tile-damage.md) — TileDamage/Parameters/Status wires + lifecycle, harmonic sum; tileAreaBrush, JSON ctor and EntityTileDamageStatus deferred.
 - E82 M20h: tileAreaBrush + EntityTileDamageStatus (wiki/m20h-brush-entity-damage.md) — brush circle/square selection + tie-sorted order, entity status over NegFloat base 0.001.
 - E83 M20i: ClientTile + PredictedTile (wiki/m20i-client-predicted-tile.md) — runtime tile state, apply template (variant passthrough quirk), liquid merge.
+- E84 M20g2: TileDamageParameters JSON ctor/toJson (wiki/m20g2-tiledamage-json.md) — damageFactors by name, defaults, overrides, harvestLevel/requiredHarvestLevel asymmetry preserved.
