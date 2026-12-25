@@ -1,0 +1,184 @@
+/// BloodBound M01: core scalar math, ported from OpenStarbound
+/// `source/core/StarMathCommon.hpp` (326 lines).
+/// REA inventory: constants :13-17, log2 :39-45, countSetBits :49-56,
+/// nearEqual/nearZero :60-102 (deferred: needs numeric_limits eps/min),
+/// square/cube :115-122, ipart/fpart/rfpart :125-137, clampMagnitude :140-147,
+/// clamp/clampDynamic :150-157, intPow :160-173, isPowerOf2 :176-180,
+/// ceilPowerOf2 :182-192, sigmoid :195-197, pmod :202-205, pfmod :209-214,
+/// wrapDiff :222-233, wrapDiffF :237-248, ppow :253-255,
+/// constrainAngle :259-264, angleDiff :269-274, approach :279-287,
+/// approachAngle :292-294, floatToByte/byteToFloat :297-306,
+/// randn :310-312, cycleIncrement :318-323.
+/// Edges preserved: inverted clamp -> max-param; rfpart(int)==1.0;
+/// ceilPowerOf2(0)==0; pfmod(x,0)==x; constrainAngle(pi)==-pi (half-open).
+namespace bloodbound
+
+pub const PI: f64 = 3.14159265358979323846
+pub const RAD2DEG: f64 = 57.2957795130823208768
+pub const DEG2RAD: f64 = 0.017453292519943295
+pub const SQRT2: f64 = 1.41421356237309504880
+pub const LOG2E: f64 = 1.44269504088896340736
+
+@inline priv fn imin(a: i64, b: i64) -> i64 { if b < a { b } else { a } }
+@inline priv fn imax(a: i64, b: i64) -> i64 { if a < b { b } else { a } }
+@inline priv fn fmin(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline priv fn fmax(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
+
+priv fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64 { imin(imax(val, lo), hi) }
+priv fn clamp_f64(val: f64, lo: f64, hi: f64) -> f64 { fmin(fmax(val, lo), hi) }
+priv fn clamp_dynamic_i64(val: i64, a: i64, b: i64) -> i64 { clamp_i64(val, imin(a, b), imax(a, b)) }
+priv fn clamp_dynamic_f64(val: f64, a: f64, b: f64) -> f64 { clamp_f64(val, fmin(a, b), fmax(a, b)) }
+priv fn clamp_magnitude_f64(v: f64, mag: f64) -> f64 {
+    if v > mag { mag } else if v < -mag { -mag } else { v }
+}
+
+priv fn square_f64(x: f64) -> f64 { x * x }
+priv fn cube_f64(x: f64) -> f64 { x * x * x }
+priv fn square_i64(x: i64) -> i64 { x * x }
+priv fn cube_i64(x: i64) -> i64 { x * x * x }
+
+/// (int)floor(f) in C++: negatives round toward -inf.
+priv fn ipart_f64(f: f64) -> i64 { std.f64.floor(f).to_i64() }
+priv fn fpart_f64(f: f64) -> f64 { f - ipart_f64(f).to_f64() }
+priv fn rfpart_f64(f: f64) -> f64 { 1.0 - fpart_f64(f) }
+priv fn ipart_f32(f: f32) -> i64 { std.f32.floor(f).to_i64() }
+priv fn fpart_f32(f: f32) -> f32 { f - ipart_f32(f).to_f32() }
+priv fn rfpart_f32(f: f32) -> f32 { 1.0f32 - fpart_f32(f) }
+
+priv fn pmod_i64(a: i64, m: i64) -> i64 {
+    let r = a % m
+    if r < 0 { r + m } else { r }
+}
+priv fn pfmod_f64(a: f64, m: f64) -> f64 {
+    if m == 0.0 { return a }
+    a - m * std.f64.floor(a / m)
+}
+priv fn wrap_diff_i64(a: i64, b: i64, size: i64) -> i64 {
+    let aa = pmod_i64(a, size)
+    let bb = pmod_i64(b, size)
+    let diff0 = aa - bb
+    if diff0 > size / 2 { diff0 - size } else if diff0 < -size / 2 { diff0 + size } else { diff0 }
+}
+priv fn wrap_diff_f64(a: f64, b: f64, size: f64) -> f64 {
+    let aa = pfmod_f64(a, size)
+    let bb = pfmod_f64(b, size)
+    let diff0 = aa - bb
+    if diff0 > size / 2.0 { diff0 - size } else if diff0 < -size / 2.0 { diff0 + size } else { diff0 }
+}
+
+priv fn count_set_bits_u64(v0: u64) -> u64 {
+    let v: u64 = v0
+    let c: u64 = 0
+    while v != 0 {
+        v = v & (v - 1)
+        c = c + 1
+    }
+    c
+}
+priv fn is_power_of_2_i64(x: i64) -> bool {
+    if x < 1 { return false }
+    (x & (x - 1)) == 0
+}
+@overflow(wrap)
+priv fn ceil_power_of_2_u64(v0: u64) -> u64 {
+    let v: u64 = v0 - 1
+    v = v | (v >> 1)
+    v = v | (v >> 2)
+    v = v | (v >> 4)
+    v = v | (v >> 8)
+    v = v | (v >> 16)
+    v = v | (v >> 32)
+    v + 1
+}
+/// Binary exponentiation as in the original (intPow :160-173); p >= 0 only
+/// (negative p is assert/UB in C++).
+priv fn int_pow_i64(base: i64, p0: i64) -> i64 {
+    let p: i64 = p0
+    if p == 0 { return 1 }
+    if p == 1 { return base }
+    let r: i64 = 1
+    let b: i64 = base
+    while p > 0 {
+        if p % 2 == 1 { r = r * b }
+        p = p / 2
+        if p > 0 { b = b * b }
+    }
+    r
+}
+
+priv fn float_to_byte_f32(val0: f32, do_clamp: bool) -> u8 {
+    let val = if do_clamp { clamp_f32(val0, 0.0f32, 1.0f32) } else { val0 }
+    (val * 255.0f32).to_u8()
+}
+@inline priv fn fmin32(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+@inline priv fn fmax32(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+priv fn clamp_f32(val: f32, lo: f32, hi: f32) -> f32 { fmin32(fmax32(val, lo), hi) }
+priv fn byte_to_float(v: u8) -> f32 { v.to_f32() / 255.0f32 }
+priv fn randn_f64(val: f64) -> f64 { val * 2.0 - 1.0 }
+priv fn cycle_increment_i64(val: i64, lo: i64, hi: i64) -> i64 {
+    if val < lo || val >= hi { lo } else { val + 1 }
+}
+
+priv fn constrain_angle_f64(angle0: f64) -> f64 {
+    let angle = (angle0 + PI) % (PI * 2.0)
+    if angle < 0.0 { angle = angle + PI * 2.0 }
+    angle - PI
+}
+priv fn angle_diff_f64(angle: f64, target: f64) -> f64 {
+    let diff = (target - angle + PI) % (PI * 2.0)
+    if diff < 0.0 { diff = diff + PI * 2.0 }
+    diff - PI
+}
+priv fn approach_f64(goal: f64, current: f64, rate: f64) -> f64 {
+    if goal < current { fmax(current - rate, goal) }
+    else if goal > current { fmin(current + rate, goal) }
+    else { current }
+}
+priv fn approach_angle_f64(goal: f64, current: f64, rate: f64) -> f64 {
+    constrain_angle_f64(current + clamp_magnitude_f64(angle_diff_f64(current, goal), rate))
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("bloodbound M01 ok\n")?
+}
+
+test "mathcommon scalars" {
+    assert clamp_i64(5, 10, 0) == 0
+    assert clamp_dynamic_i64(5, 10, 0) == 5
+    assert clamp_magnitude_f64(-7.0, 3.0) == -3.0
+    assert pmod_i64(-1, 10) == 9
+    assert pfmod_f64(-1.0, 10.0) == 9.0
+    assert pfmod_f64(5.0, 0.0) == 5.0
+    assert wrap_diff_i64(10, 109, 100) == 1
+    assert ceil_power_of_2_u64(0) == 0
+    assert ceil_power_of_2_u64(1) == 1
+    assert ceil_power_of_2_u64(3) == 4
+    assert ceil_power_of_2_u64(5) == 8
+    assert int_pow_i64(2, 10) == 1024
+    assert int_pow_i64(7, 0) == 1
+    assert is_power_of_2_i64(0) == false
+    assert is_power_of_2_i64(6) == false
+    assert is_power_of_2_i64(8) == true
+    assert count_set_bits_u64(0b101101u64) == 4
+    assert cycle_increment_i64(2, 0, 3) == 3
+    assert cycle_increment_i64(3, 0, 3) == 0
+    assert float_to_byte_f32(0.5f32, false) == 127
+    assert float_to_byte_f32(1.0f32, false) == 255
+    assert byte_to_float(255) == 1.0f32
+    assert randn_f64(0.25) == -0.5
+}
+
+test "mathcommon fractions and angles" {
+    assert ipart_f64(-1.25) == -2
+    assert fpart_f64(-1.25) == 0.75
+    assert rfpart_f64(-1.25) == 0.25
+    assert fpart_f64(2.0) == 0.0
+    assert rfpart_f64(2.0) == 1.0
+    assert ipart_f32(-1.25f32) == -2
+    assert fpart_f32(-1.25f32) == 0.75f32
+    assert constrain_angle_f64(PI) == -PI
+    assert angle_diff_f64(0.0, PI) == -PI
+    assert approach_f64(10.0, 0.0, 3.0) == 3.0
+    assert approach_f64(0.0, 10.0, 3.0) == 7.0
+    assert square_f64(3.0) == 9.0 && cube_f64(2.0) == 8.0
+}
