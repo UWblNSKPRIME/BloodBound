@@ -32727,3 +32727,97 @@ test "E123 lua engine create factory model" {
     let cs2 = lec_collect_steps(5u64, false, 0u64)
     assert cs2.0 == 5u64 && cs2.1
 }
+
+// ----- E124/M19n: profile/compile/loadstring model -----
+// Source: StarLua.hpp:451-466 (LuaProfileEntry:
+// source, sourceLine, name, nameScope, selfTime,
+// calls map keyed by (String, unsigned)), :740-747
+// (engine fields); StarLua.cpp:423-430
+// (getProfile: flatten map values), :451-473
+// (compile: loadbuffer + lua_dump; empty name ->
+// nullptr chunk name), :130-135 (LuaNullEnforcer:
+// ctor increments m_nullTerminated, move takes
+// pointer, dtor decrements if held), :554-557
+// (loadstring: name ? "loadstring: <name>" :
+// "loadstring"), :982-1010 (contextEval: try
+// "return "+lua, on LUA_ERRSYNTAX retry as
+// statement; 0/1/multi return shapes).
+// Injection: no lua_Chunk dump in Blood -- compile
+// outcome is the (name, size) pair only.
+priv struct LuaProfEntry { source: str, source_line: u64, name: Option<str>, name_scope: Option<str>, self_time: i64, calls: Vec<(str, u64)> }
+priv fn lpe_new(source: str, line: u64) -> LuaProfEntry { LuaProfEntry { source: source.clone(), source_line: line.clone(), name: .None, name_scope: .None, self_time: 0i64, calls: Vec.new<(str, u64)>() } }
+priv fn lpe_set_name(e: LuaProfEntry, name: str) -> LuaProfEntry { LuaProfEntry { source: e.source.clone(), source_line: e.source_line.clone(), name: .Some(name.clone()), name_scope: e.name_scope.clone(), self_time: e.self_time.clone(), calls: e.calls.clone() } }
+priv fn lpe_add_self_time(e: LuaProfEntry, dt: i64) -> LuaProfEntry { LuaProfEntry { source: e.source.clone(), source_line: e.source_line.clone(), name: e.name.clone(), name_scope: e.name_scope.clone(), self_time: e.self_time.clone() + dt.clone(), calls: e.calls.clone() } }
+priv fn lpe_has_call(e: LuaProfEntry, src: str, line: u64) -> bool {
+    let i = 0u64
+    while i < e.calls.len() { if e.calls[i].0.clone() == src.clone() && e.calls[i].1.clone() == line.clone() { return true };
+        i = i + 1u64
+    }
+    false
+}
+priv fn lpe_add_call(e: LuaProfEntry, src: str, line: u64) -> LuaProfEntry {
+    let cs = e.calls.clone()
+    if lpe_has_call(e.clone(), src.clone(), line.clone()) == false { cs.push((src.clone(), line.clone())) }
+    LuaProfEntry { source: e.source.clone(), source_line: e.source_line.clone(), name: e.name.clone(), name_scope: e.name_scope.clone(), self_time: e.self_time.clone(), calls: cs }
+}
+priv fn lpe_total_self(entries: Vec<LuaProfEntry>) -> i64 {
+    let t = 0i64
+    let i = 0u64
+    while i < entries.len() { t = t + entries[i].clone().self_time.clone();
+        i = i + 1u64
+    }
+    t
+}
+priv fn le_nullterm_inc(cnt: i64) -> i64 { cnt.clone() + 1i64 }
+priv fn le_nullterm_dec(cnt: i64, enforcer_holds: bool) -> i64 {
+    // dtor: if the moved-from enforcer holds nothing,
+    // the count is unchanged (cpp:135)
+    if enforcer_holds { cnt.clone() - 1i64 } else { cnt.clone() }
+}
+priv fn le_nullterm_move(cnt_then_holder: (i64, bool)) -> (i64, bool) {
+    // move transfers the hold; count unchanged --
+    // returned holder flag models the taken engine ptr
+    if cnt_then_holder.1 { (cnt_then_holder.0.clone(), true) } else { (cnt_then_holder.0.clone(), false) }
+}
+priv fn le_compile_chunk_name(name: str) -> Option<str> {
+    // compile String/ByteArray overloads: empty name
+    // -> nullptr (no chunk name)
+    if name.clone().len() == 0u64 { return .None }
+    .Some(name.clone())
+}
+priv fn le_loadstring_name(name: Option<str>) -> str {
+    // loadstring closure names the chunk (cpp:555)
+    if name is .Some(n) { let t = "loadstring: ".clone(); t.push(n.clone()); return t }
+    "loadstring".clone()
+}
+priv fn le_eval_try_expr(syntax_fail: bool) -> i64 {
+    // contextEval (cpp:988-993): retried as statement
+    // only on LUA_ERRSYNTAX; returns load mode
+    // 1=expression ok, 2=statement retry, other
+    // results are syntax errors surfaced by caller
+    if syntax_fail { 2i64 } else { 1i64 }
+}
+test "E124 lua profile compile loadstring model" {
+    let e0 = lpe_new("chunk.lua".clone(), 12u64)
+    assert e0.source == "chunk.lua".clone() && e0.source_line == 12u64 && e0.name is .None && e0.self_time == 0i64
+    let e1 = lpe_set_name(e0.clone(), "update".clone())
+    assert (e1.name ?? "".clone()) == "update".clone()
+    let e2 = lpe_add_self_time(e1.clone(), 40i64)
+    let e3 = lpe_add_self_time(e2.clone(), 2i64)
+    assert e3.self_time == 42i64
+    let e4 = lpe_add_call(e3.clone(), "other.lua".clone(), 3u64)
+    let e5 = lpe_add_call(e4.clone(), "other.lua".clone(), 3u64)
+    assert e5.calls.len() == 1u64 && lpe_has_call(e5.clone(), "other.lua".clone(), 3u64)
+    let entries = Vec.new<LuaProfEntry>()
+    entries.push(e5.clone()); entries.push(lpe_add_self_time(lpe_new("b".clone(), 1u64), 8i64))
+    assert lpe_total_self(entries.clone()) == 50i64
+    assert le_nullterm_inc(0i64) == 1i64 && le_nullterm_dec(1i64, true) == 0i64 && le_nullterm_dec(1i64, false) == 1i64
+    let mv = le_nullterm_move((1i64, true))
+    assert mv.0 == 1i64 && mv.1
+    assert le_compile_chunk_name("".clone()) is .None && (le_compile_chunk_name("src".clone()) ?? "".clone()) == "src".clone()
+    assert le_loadstring_name(.None) == "loadstring".clone()
+    assert le_loadstring_name(.Some("mod".clone())) == "loadstring: mod".clone()
+    assert le_eval_try_expr(false) == 1i64 && le_eval_try_expr(true) == 2i64
+    let c0 = le_new(true)
+    assert le_profile_tick(c0.clone(), 1000u64) == false
+}
