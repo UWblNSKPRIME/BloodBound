@@ -213,3 +213,4 @@
 - E60 M13d: M13b f32 Perlin wrappers delegate to true all-f32 PerlinF (M13c) instead of f64 round-trip - wiki/m13d-perlinf-delegation.md
 - E61 M22i: NetElementMap interpolation pending queue (addPending/tick/enable/disable/readDelta-interp/store) - wiki/m22i-nem-pending-queue.md
 - E62 M16c: StatModifier groups in StatSet (IdMap ids, add/set/remove/clear/setAll, two-phase compute) - wiki/m16c-stat-modifier-groups.md
+- E63 M22j: NetElementSignal subset (versioned signal queue, interp pending/flush, receive) - wiki/m22j-netelement-signal.md

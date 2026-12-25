@@ -12196,7 +12196,7 @@ test "M21b layout anchors wrap" {
 // older than (current - 100) are pruned (MaxChangeDataVersions=100) and
 // lastVersion becomes the floor; a delta request from before the floor
 // falls back to a full store. Throws -> Option None. Interpolation
-// (pending queue / extrapolation hint) NOT ported: readNetDelta applies
+// (pending queue ported E61/M22i); plain readNetDelta applies immediately (documented):
 // immediately (documented).
 priv struct NemChange { kind: i64, key: str, value: f64, version: u64 }
 priv struct NemMap { keys: Vec<str>, vals: Vec<f64>, changes: Vec<NemChange>, last_version: u64, version: u64, updated: bool, pending_t: Vec<f64>, pending: Vec<NemChange>, interp_enabled: bool }
@@ -13269,7 +13269,7 @@ test "M16b stat collection" {
 }
 
 // ----- M22e: NetElementDynamicGroup subset over NetElD (StarNetElementDynamicGroup.hpp) -----
-// Element store convention = netel_write_delta payload (VlqI of rounded quotient). Interpolation deferred.
+// Element store convention = netel_write_delta payload (VlqI of rounded quotient). Interpolation ported in E26/M22g (DynGroupI/NegI).
 priv fn ds_w_u32le(data: Vec<u8>, v: u32) -> Vec<u8> {
     let o = ds_w_u8(data.clone(), (v & 255u32).to_u8())
     let o2 = ds_w_u8(o, ((v >> 8u32) & 255u32).to_u8())
@@ -21661,4 +21661,167 @@ test "M16c stat modifier groups" {
     // clear flat keeps groups
     let flc = ss_clear_modifiers(fl.clone())
     assert ss_effective_value(flc.clone(), "power") == 210.0
+}
+
+// ----- E63/M22j: NetElementSignal subset (StarNetElementSignal.hpp) -----
+// Template Signal modelled as i64 (DS encoded VLQ-signed; original
+// ds.write(signal) is type-specific). Entries carry the version stamp of
+// send() (m_netVersion current, injected as s.version); queue trimmed from
+// the front while size > maxSignalQueue (default 32). readNetDelta: when
+// interpolation enabled and interpolationTime > 0, signals pend: a new
+// signal whose time is strictly less than the last pending delay flushes
+// ALL pending first (cpp:114-117), then appends. tick subtracts dt and
+// sends from the front while head <= 0. disable flushes all pending.
+// netStore/netLoad are no-ops in the original (cpp:58-62); modelled by
+// nsig_store_bytes (empty) and nsig_load_bytes (returns s unchanged).
+priv struct NSigEntry { ver: u64, sig: i64, recv: bool }
+priv struct NetSignal { maxq: u64, version: u64, enabled: bool, entries: Vec<NSigEntry>, pend_t: Vec<f64>, pend_s: Vec<i64> }
+priv fn nsig_new(maxq: u64) -> NetSignal { NetSignal { maxq: maxq, version: 0u64, enabled: false, entries: Vec.new<NSigEntry>(), pend_t: Vec.new<f64>(), pend_s: Vec.new<i64>() } }
+priv fn nsig_default() -> NetSignal { nsig_new(32u64) }
+priv fn nsig_drop_first_entry(es: Vec<NSigEntry>) -> Vec<NSigEntry> {
+    let o = Vec.new<NSigEntry>()
+    let i = 1u64
+    while i < es.len() { o.push(es[i].clone()); i = i + 1u64 }
+    o
+}
+priv fn nsig_init_version(s: NetSignal, version: u64) -> NetSignal {
+    // initNetVersion cpp:52-55: set version, clear signal queue (pending kept).
+    NetSignal { maxq: s.maxq, version: version, enabled: s.enabled, entries: Vec.new<NSigEntry>(), pend_t: s.pend_t.clone(), pend_s: s.pend_s.clone() }
+}
+priv fn nsig_set_version(s: NetSignal, version: u64) -> NetSignal { NetSignal { maxq: s.maxq, version: version, enabled: s.enabled, entries: s.entries.clone(), pend_t: s.pend_t.clone(), pend_s: s.pend_s.clone() } }
+priv fn nsig_send(s: NetSignal, sig: i64) -> NetSignal {
+    let es = s.entries.clone()
+    es.push(NSigEntry { ver: s.version, sig: sig, recv: false })
+    let trimmed = es.clone()
+    while trimmed.len() > s.maxq { trimmed = nsig_drop_first_entry(trimmed.clone()) }
+    NetSignal { maxq: s.maxq, version: s.version, enabled: s.enabled, entries: trimmed, pend_t: s.pend_t.clone(), pend_s: s.pend_s.clone() }
+}
+priv fn nsig_receive(s: NetSignal) -> (NetSignal, Vec<i64>) {
+    let out = Vec.new<i64>()
+    let es = Vec.new<NSigEntry>()
+    let i = 0u64
+    while i < s.entries.len() {
+        let e = s.entries[i].clone()
+        if e.recv == false { out.push(e.sig) }
+        es.push(NSigEntry { ver: e.ver, sig: e.sig, recv: true })
+        i = i + 1u64
+    }
+    (NetSignal { maxq: s.maxq, version: s.version, enabled: s.enabled, entries: es, pend_t: s.pend_t.clone(), pend_s: s.pend_s.clone() }, out)
+}
+priv fn nsig_flush_pending(s: NetSignal) -> NetSignal {
+    let base = NetSignal { maxq: s.maxq, version: s.version, enabled: s.enabled, entries: s.entries.clone(), pend_t: Vec.new<f64>(), pend_s: Vec.new<i64>() }
+    let cur = base.clone()
+    let i = 0u64
+    while i < s.pend_s.len() { cur = nsig_send(cur.clone(), s.pend_s[i]); i = i + 1u64 }
+    cur
+}
+priv fn nsig_enable(s: NetSignal) -> NetSignal { NetSignal { maxq: s.maxq, version: s.version, enabled: true, entries: s.entries.clone(), pend_t: s.pend_t.clone(), pend_s: s.pend_s.clone() } }
+priv fn nsig_disable(s: NetSignal) -> NetSignal {
+    // disableNetInterpolation cpp:70-74: flush pending in order, then off.
+    let f = nsig_flush_pending(s.clone())
+    NetSignal { maxq: s.maxq, version: f.version, enabled: false, entries: f.entries.clone(), pend_t: Vec.new<f64>(), pend_s: Vec.new<i64>() }
+}
+priv fn nsig_tick(s: NetSignal, dt: f64) -> NetSignal {
+    let ts = Vec.new<f64>()
+    let i = 0u64
+    while i < s.pend_t.len() { ts.push(s.pend_t[i] - dt); i = i + 1u64 }
+    let cur = NetSignal { maxq: s.maxq, version: s.version, enabled: s.enabled, entries: s.entries.clone(), pend_t: ts.clone(), pend_s: s.pend_s.clone() }
+    let applied = 0u64
+    while applied < ts.len() && ts[applied] <= 0.0 { cur = nsig_send(cur.clone(), s.pend_s[applied]); applied = applied + 1u64 }
+    let rt = Vec.new<f64>()
+    let rs = Vec.new<i64>()
+    let j = applied
+    while j < ts.len() { rt.push(ts[j]); rs.push(s.pend_s[j]); j = j + 1u64 }
+    NetSignal { maxq: s.maxq, version: cur.version, enabled: cur.enabled, entries: cur.entries.clone(), pend_t: rt, pend_s: rs }
+
+}
+priv fn nsig_write_delta(s: NetSignal, from_version: u64) -> Option<Vec<u8>> {
+    // writeNetDelta cpp:86-104: VlqU(count) + each signal with version >= from.
+    let count = 0u64
+    let i = 0u64
+    while i < s.entries.len() { if s.entries[i].ver >= from_version { count = count + 1u64 }; i = i + 1u64 }
+    if count == 0u64 { return .None }
+    let out = ds_w_vlq_u(Vec.new<u8>(), count)
+    let j = 0u64
+    while j < s.entries.len() {
+        if s.entries[j].ver >= from_version { out = ds_w_vlq_i(out.clone(), s.entries[j].sig) }
+        j = j + 1u64
+    }
+    .Some(out)
+}
+priv fn nsig_read_delta(s: NetSignal, data: Vec<u8>, interp_time: f64) -> Option<NetSignal> {
+    let s1 = dsr_vlq_u(dsr_new(data.clone()))
+    if s1.1 is .None { return .None }
+    let count = s1.1 ?? 0u64
+    let mr = s1.0.clone()
+    let cur = s.clone()
+    let i = 0u64
+    while i < count {
+        let sv = dsr_vlq_i(mr.clone())
+        if sv.1 is .None { return .None }
+        let sig = sv.1 ?? 0i64
+        mr = sv.0.clone()
+        if cur.enabled && interp_time > 0.0 {
+            if cur.pend_s.len() > 0u64 && cur.pend_t[cur.pend_t.len() - 1u64] > interp_time { cur = nsig_flush_pending(cur.clone()) }
+            let ts = cur.pend_t.clone(); ts.push(interp_time)
+            let ss = cur.pend_s.clone(); ss.push(sig)
+            cur = NetSignal { maxq: cur.maxq, version: cur.version, enabled: cur.enabled, entries: cur.entries.clone(), pend_t: ts, pend_s: ss }
+        } else { cur = nsig_send(cur.clone(), sig) }
+        i = i + 1u64
+    }
+    .Some(cur.clone())
+}
+priv fn nsig_store_bytes(s: NetSignal) -> Vec<u8> { Vec.new<u8>() }
+priv fn nsig_load_bytes(s: NetSignal, data: Vec<u8>) -> NetSignal { s.clone() }
+
+test "M22j netelement signal" {
+    let s0 = nsig_default()
+    assert s0.maxq == 32u64 && s0.enabled == false
+    let s1 = nsig_send(nsig_set_version(s0.clone(), 5u64), 42i64)
+    let r1 = nsig_receive(s1.clone())
+    assert r1.1.len() == 1u64 && r1.1[0] == 42i64
+    let r2 = nsig_receive(r1.0.clone())
+    assert r2.1.len() == 0u64
+    // queue trim: maxq 2 keeps newest two
+    let q1 = nsig_send(nsig_send(nsig_send(nsig_new(2u64), 1i64), 2i64), 3i64)
+    let qr = nsig_receive(q1.clone())
+    assert qr.1.len() == 2u64 && qr.1[0] == 2i64 && qr.1[1] == 3i64
+    // write delta filters by version; empty -> None
+    let v1 = nsig_send(nsig_set_version(nsig_new(32u64), 3u64), 10i64)
+    let v2 = nsig_send(nsig_set_version(v1.clone(), 7u64), 20i64)
+    assert nsig_write_delta(v2.clone(), 99u64) is .None
+    let wd = nsig_write_delta(v2.clone(), 5u64) ?? Vec.new<u8>()
+    // immediate read (interp off): only version>=5 signal arrives, stamped 0
+    let rd1 = nsig_read_delta(nsig_new(32u64), wd.clone(), 0.0) ?? nsig_new(32u64)
+    let rr1 = nsig_receive(rd1.clone())
+    assert rr1.1.len() == 1u64 && rr1.1[0] == 20i64
+    // interp pending: two signals at t=0.3 pend; tick 0.1 no, +0.25 yes in order
+    let e1 = nsig_enable(nsig_new(32u64))
+    let wd2 = nsig_write_delta(v2.clone(), 0u64) ?? Vec.new<u8>()
+    let rd2 = nsig_read_delta(e1.clone(), wd2.clone(), 0.3) ?? e1.clone()
+    assert rd2.pend_s.len() == 2u64 && nsig_receive(rd2.clone()).1.len() == 0u64
+    let tk1 = nsig_tick(rd2.clone(), 0.1)
+    assert nsig_receive(tk1.clone()).1.len() == 0u64 && tk1.pend_s.len() == 2u64
+    let tk2 = nsig_tick(tk1.clone(), 0.25)
+    assert tk2.pend_s.len() == 0u64
+    let tr = nsig_receive(tk2.clone())
+    assert tr.1.len() == 2u64 && tr.1[0] == 10i64 && tr.1[1] == 20i64
+    // earlier interp_time flushes pending immediately (cpp:114-117)
+    let rd3 = nsig_read_delta(e1.clone(), wd2.clone(), 0.3) ?? e1.clone()
+    let one = nsig_write_delta(nsig_send(nsig_new(32u64), 99i64), 0u64) ?? Vec.new<u8>()
+    let rd4 = nsig_read_delta(rd3.clone(), one.clone(), 0.1) ?? rd3.clone()
+    assert rd4.pend_s.len() == 1u64 && rd4.pend_s[0] == 99i64
+    let fr = nsig_receive(rd4.clone())
+    assert fr.1.len() == 2u64 && fr.1[0] == 10i64 && fr.1[1] == 20i64
+    // disable flushes the remaining pending signal
+    let dis = nsig_disable(rd4.clone())
+    assert dis.enabled == false && dis.pend_s.len() == 0u64
+    let dr = nsig_receive(dis.clone())
+    assert dr.1.len() == 3u64 && dr.1[0] == 10i64 && dr.1[1] == 20i64 && dr.1[2] == 99i64
+    // initNetVersion clears delivered queue, keeps pending
+    let iv = nsig_init_version(dis.clone(), 11u64)
+    assert iv.version == 11u64 && iv.entries.len() == 0u64
+    // store/load are no-ops
+    assert nsig_store_bytes(dis.clone()).len() == 0u64
+    assert nsig_load_bytes(dis.clone(), Vec.new<u8>()).entries.len() == dis.entries.len()
 }
