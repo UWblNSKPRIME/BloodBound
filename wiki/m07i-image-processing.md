@@ -44,5 +44,4 @@ Mask/blend image references are resolved through a caller-supplied name-to-image
 - RecentColors 256-entry memo and the replace bitmap/last-pixel fast paths (pure performance, result-identical).
 - 3-byte-per-pixel input conversion to RGBA32 at processImageOperation entry — ported in E37/M07k.
 - `colorDirectivesFromConfig` JSON-array entry handling — ported in E36/M07j (`imgop_color_directives_from_config`).
-- Border non-outline semi-transparent pixel linear-mix branch simplified to the mix colour (alpha ignored path);
-  outlineOnly alpha shaping `(1-a)*min(a,0.5)*2` not modelled.
+- Border semi-transparent branches (linear-mix + outlineOnly alpha shaping) — ported in E40/M07l.

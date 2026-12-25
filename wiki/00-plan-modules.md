@@ -176,3 +176,5 @@
 - E38 M17e: descriptor versioned diskStore/loadStore ("Item" via M06k/M06l) — wiki/m17e-desc-versioned-store.md
 
 - E39 M06m: FormattedJson tail (typeName/toFormattedDouble/toFormattedInt/printJson) — wiki/m06m-formatted-json-tail.md
+
+- E40 M07l: border semi-transparent exactness (linear-mix + outline alpha shaping) — wiki/m07l-border-semi-transparent.md

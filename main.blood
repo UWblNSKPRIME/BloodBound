@@ -17152,6 +17152,32 @@ priv fn imgop_apply_crop(img: StarImage, op: ImgOp) -> StarImage {
     cur
 }
 
+// ----- E40/M07l: border semi-transparent exact branches -----
+// Source: StarImageProcessing.cpp:648-664. The parsed BorderImageOperation
+// always has includeTransparent=false (cpp:216), so imgop_apply_border only
+// enters the a==0 branch; the pixel[3]!=0 sub-branch is factored here and
+// unit-tested directly. Color byte = round(clamp(x,0,1)*255) (toRgba).
+priv fn imgop_border_mix_norm(s: u8, e: u8, percent: f32) -> f32 {
+    let pct: f32 = if percent < 0.0f32 { 0.0f32 } else if percent > 1.0f32 { 1.0f32 } else { percent }
+    byte_to_float(s) + (byte_to_float(e) - byte_to_float(s)) * pct
+}
+priv fn imgop_border_semi_pixel(p: Pix4B, st: Pix4B, en: Pix4B, percent: f32, outline_only: bool) -> Pix4B {
+    let mr = imgop_border_mix_norm(st.r, en.r, percent)
+    let mg = imgop_border_mix_norm(st.g, en.g, percent)
+    let mb = imgop_border_mix_norm(st.b, en.b, percent)
+    let ma = imgop_border_mix_norm(st.a, en.a, percent)
+    let pa = byte_to_float(p.a)
+    if outline_only {
+        let mn: f32 = if pa < 0.5f32 { pa } else { 0.5f32 }
+        let na = (1.0f32 - pa) * mn * 2.0f32
+        return Pix4B { r: color_chan_byte(mr), g: color_chan_byte(mg), b: color_chan_byte(mb), a: color_chan_byte(na) }
+    }
+    let color_a = ma + pa * (1.0f32 - ma)
+    let lr = color_to_linear_val(mr) * (1.0f32 - pa) + color_to_linear_val(byte_to_float(p.r)) * pa
+    let lg = color_to_linear_val(mg) * (1.0f32 - pa) + color_to_linear_val(byte_to_float(p.g)) * pa
+    let lb = color_to_linear_val(mb) * (1.0f32 - pa) + color_to_linear_val(byte_to_float(p.b)) * pa
+    Pix4B { r: color_chan_byte(color_from_linear_val(lr)), g: color_chan_byte(color_from_linear_val(lg)), b: color_chan_byte(color_from_linear_val(lb)), a: color_chan_byte(color_a) }
+}
 priv fn imgop_apply_border(img: StarImage, op: ImgOp) -> StarImage {
     let px = op.border_px
     let pxi = px.to_i64()
@@ -17176,6 +17202,7 @@ priv fn imgop_apply_border(img: StarImage, op: ImgOp) -> StarImage {
             let is_orig = x >= pxi && y >= pxi && x < pxi + img.w.to_i64() && y < pxi + img.h.to_i64()
             if p.a == 0u8 {
                 let dist = 2147483647i64
+                let found = false
                 let j = -pxi
                 while j < pxi + 1i64 {
                     let i = -pxi
@@ -17185,6 +17212,7 @@ priv fn imgop_apply_border(img: StarImage, op: ImgOp) -> StarImage {
                         if rx >= pxi && ry >= pxi && rx < pxi + img.w.to_i64() && ry < pxi + img.h.to_i64() {
                             let rp = image_opt_pix4b(image_get_vec4(img.clone(), rx - pxi, ry - pxi), Pix4B { r: 0, g: 0, b: 0, a: 0 })
                             if rp.a != 0u8 {
+                                found = true
                                 let d = (if i < 0i64 { -i } else { i }) + (if j < 0i64 { -j } else { j })
                                 if d < dist { dist = d }
                             }
@@ -17193,11 +17221,15 @@ priv fn imgop_apply_border(img: StarImage, op: ImgOp) -> StarImage {
                     }
                     j = j + 1i64
                 }
-                if dist != 2147483647i64 {
+                if found {
                     let percent = (dist.to_f32() - 1.0f32) / (2.0f32 * px.to_f32() - 1.0f32)
                     let s255 = Pix4F { r: op.border_start.r.to_f32(), g: op.border_start.g.to_f32(), b: op.border_start.b.to_f32(), a: op.border_start.a.to_f32() }
                     let e255 = Pix4F { r: op.border_end.r.to_f32(), g: op.border_end.g.to_f32(), b: op.border_end.b.to_f32(), a: op.border_end.a.to_f32() }
-                    let np = Pix4B { r: img_byte_trunc(s255.r + (e255.r - s255.r) * percent), g: img_byte_trunc(s255.g + (e255.g - s255.g) * percent), b: img_byte_trunc(s255.b + (e255.b - s255.b) * percent), a: img_byte_trunc(s255.a + (e255.a - s255.a) * percent) }
+                    let np = if p.a != 0u8 {
+                        imgop_border_semi_pixel(p.clone(), op.border_start.clone(), op.border_end.clone(), percent, op.outline_only)
+                    } else {
+                        Pix4B { r: img_byte_trunc(s255.r + (e255.r - s255.r) * percent), g: img_byte_trunc(s255.g + (e255.g - s255.g) * percent), b: img_byte_trunc(s255.b + (e255.b - s255.b) * percent), a: img_byte_trunc(s255.a + (e255.a - s255.a) * percent) }
+                    }
                     cur = image_set_vec4(cur, x, y, np)
                 }
             } else if op.outline_only && is_orig {
@@ -18354,4 +18386,31 @@ test "M17e descriptor versioned store" {
     // plain (non-versioned) store helpers still work
     let plain = desc_disk_store(d.clone())
     assert desc_equal(desc_load_store(plain.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, d.clone())
+}
+
+test "M07l border semi-transparent exact" {
+    // outlineOnly: rgb = straight sRGB mix; alpha=(1-pa)*min(pa,0.5)*2
+    let po = imgop_border_semi_pixel(Pix4B { r: 200, g: 100, b: 50, a: 128 }, Pix4B { r: 255, g: 0, b: 0, a: 255 }, Pix4B { r: 0, g: 0, b: 255, a: 255 }, 0.0f32, true)
+    assert po.r == 255u8 && po.g == 0u8 && po.b == 0u8 && po.a == 127u8
+    let po1 = imgop_border_semi_pixel(Pix4B { r: 200, g: 100, b: 50, a: 128 }, Pix4B { r: 255, g: 0, b: 0, a: 255 }, Pix4B { r: 0, g: 0, b: 255, a: 255 }, 1.0f32, true)
+    assert po1.r == 0u8 && po1.b == 255u8 && po1.a == 127u8
+    let po2 = imgop_border_semi_pixel(Pix4B { r: 0, g: 0, b: 0, a: 64 }, Pix4B { r: 10, g: 20, b: 30, a: 200 }, Pix4B { r: 10, g: 20, b: 30, a: 200 }, 0.0f32, true)
+    assert po2.a == 96u8
+    let po3 = imgop_border_semi_pixel(Pix4B { r: 0, g: 0, b: 0, a: 255 }, Pix4B { r: 10, g: 20, b: 30, a: 200 }, Pix4B { r: 10, g: 20, b: 30, a: 200 }, 0.0f32, true)
+    assert po3.a == 0u8
+    // non-outline: linear-space mix towards the pixel, alpha composite
+    let pw = imgop_border_semi_pixel(Pix4B { r: 255, g: 255, b: 255, a: 128 }, Pix4B { r: 0, g: 0, b: 0, a: 255 }, Pix4B { r: 0, g: 0, b: 0, a: 255 }, 0.5f32, false)
+    assert pw.r == 188u8 && pw.g == 188u8 && pw.b == 188u8 && pw.a == 255u8
+    let pt = imgop_border_semi_pixel(Pix4B { r: 0, g: 0, b: 0, a: 128 }, Pix4B { r: 255, g: 0, b: 0, a: 0 }, Pix4B { r: 255, g: 0, b: 0, a: 0 }, 0.0f32, false)
+    assert pt.r == 187u8 && pt.g == 0u8 && pt.b == 0u8 && pt.a == 128u8
+    // integration: outline on 1x1 opaque -> centre cleared, ring coloured
+    let one = image_set_vec4(image_new(1u64, 1u64, 1i64), 0, 0, Pix4B { r: 255, g: 255, b: 255, a: 255 })
+    let outl = imgop_apply_one(one.clone(), imgop_border(1u64, Pix4B { r: 255, g: 0, b: 0, a: 255 }, Pix4B { r: 255, g: 0, b: 0, a: 255 }, true), Vec.new<str>(), Vec.new<StarImage>())
+    assert outl.w == 3u64 && outl.h == 3u64
+    let cen = image_opt_pix4b(image_get_vec4(outl.clone(), 1, 1), Pix4B { r: 9, g: 9, b: 9, a: 77 })
+    assert cen.a == 0u8
+    let edge = image_opt_pix4b(image_get_vec4(outl.clone(), 0, 1), Pix4B { r: 9, g: 9, b: 9, a: 77 })
+    assert edge.r == 255u8 && edge.g == 0u8 && edge.b == 0u8 && edge.a == 255u8
+    let corn = image_opt_pix4b(image_get_vec4(outl.clone(), 0, 0), Pix4B { r: 9, g: 9, b: 9, a: 77 })
+    assert corn.r == 255u8 && corn.a == 255u8
 }
