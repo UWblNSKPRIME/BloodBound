@@ -198,3 +198,5 @@
 - E50 M21c: FlowLayout alignment modes (documented extension; original has none) — wiki/m21c-flow-alignment.md
 
 - E51 M20c: WirePane swing / WireConnector (nearest-node pick, arm/connect/mismatch/protected, disconnect) — wiki/m20c-wire-swing.md
+
+- E52 M18b: StatusController core (persistent categories over StatCollection groups, ephemeral refresh/blocking/tick, stepped history, diskStore/Load) - wiki/m18b-status-controller.md

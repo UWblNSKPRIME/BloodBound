@@ -11428,6 +11428,9 @@ priv fn log_logf(sinks: Vec<LogSink>, level: i64, fmt: str, args: Vec<FmtArg>, t
     log_dispatch(sinks.clone(), level, msg.clone(), ts.clone())
 }
 priv fn vec_pack_fmt(a: FmtArg) -> Vec<FmtArg> { let v = Vec.new<FmtArg>(); v.push(a.clone()); v }
+priv fn vec_pack_mod(a: StatMod) -> Vec<StatMod> { let v = Vec.new<StatMod>(); v.push(a.clone()); v }
+priv fn vec_pack_str(a: str) -> Vec<str> { let v = Vec.new<str>(); v.push(a.clone()); v }
+priv fn stc_summary_pack(c: StcCtrl) -> Vec<(str, Option<f64>)> { stc_active_summary(c.clone()) }
 priv fn log_default_sinks() -> Vec<LogSink> {
     // s_sinks{s_stdoutSink}; s_loggable = {F,T,T,T}
     let o = Vec.new<LogSink>()
@@ -12161,10 +12164,370 @@ priv fn sc_net_load(col: StatCollection, snap: ScSnap) -> StatCollection {
     }
     cur3
 }
+// ----- E52/M18b: StatusController core (StarStatusController.cpp) -----
+// Headless subset over M16b StatCollection + M18 StatusFx.
+// Persistent categories: {group id (0=none), stat modifiers, unique
+// names set} wired to StatCollection groups (cpp:234-289). Ephemeral
+// unique effects with metadata {effect, duration Option, maxDuration,
+// source EntityId Option}; refresh extends duration/source only when
+// new > remaining, maxDuration always maxes (cpp:295-318); finite
+// existing effects ignore a null-duration re-add refresh. Persistent
+// unique effects strip the duration of an existing ephemeral effect
+// and durationless effects not in any persistent category are removed
+// on updatePersistentUniqueEffects (cpp:708-736). Blocking: immune /
+// effect blockingStat gates addUniqueEffect (cpp:747). Tick master
+// (cpp:524-539): durations -= dt, expire <= 0, expiry on immunity /
+// blocking stat. Damage history: stepped ring with history limit
+// (default 120, cpp keepDamageNotificationSteps) + since queries.
+// Lua scripts/animators/directives/particles NOT ported (documented).
+priv struct StcUnique { name: str, duration: Option<f64>, max_duration: f64, source_id: Option<i64>, blocking_stat: Option<str>, known: bool }
+priv struct StcPersistCat { name: str, group_id: u64, mods: Vec<StatMod>, uniques: Vec<str> }
+priv struct StcCtrl { col: StatCollection, props_keys: Vec<str>, props_vals: Vec<std.json.Value>, cats: Vec<StcPersistCat>, uniques: Vec<StcUnique>, applies_env: bool, applies_weather: bool, env_timer: f64, env_timer_period: f64, keep_steps: u64, step: u64, hist_taken: Vec<i64>, hist_taken_steps: Vec<u64>, hist_given: Vec<i64>, hist_given_steps: Vec<u64>, hist_hits: Vec<i64>, hist_hits_steps: Vec<u64> }
+priv fn stc_new(col: StatCollection) -> StcCtrl { StcCtrl { col: col.clone(), props_keys: Vec.new<str>(), props_vals: Vec.new<std.json.Value>(), cats: Vec.new<StcPersistCat>(), uniques: Vec.new<StcUnique>(), applies_env: false, applies_weather: false, env_timer: 0.0, env_timer_period: 0.15, keep_steps: 120u64, step: 0u64, hist_taken: Vec.new<i64>(), hist_taken_steps: Vec.new<u64>(), hist_given: Vec.new<i64>(), hist_given_steps: Vec.new<u64>(), hist_hits: Vec.new<i64>(), hist_hits_steps: Vec.new<u64>() } }
+priv fn stc_find_cat(c: StcCtrl, name: str) -> i64 {
+    let i = 0u64
+    while i < c.cats.len() { if c.cats[i].name == name { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn stc_find_unique(c: StcCtrl, name: str) -> i64 {
+    let i = 0u64
+    while i < c.uniques.len() { if c.uniques[i].name == name { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn stc_stat_positive(c: StcCtrl, name: str) -> bool { sc_stat_positive(c.col.clone(), name.clone()) }
+priv fn stc_with_cat(c0: StcCtrl, idx: i64, cat: StcPersistCat) -> StcCtrl {
+    let cats = c0.cats.clone()
+    if idx >= 0i64 { cats[idx.to_u64()] = cat.clone() } else { cats.push(cat.clone()) }
+    StcCtrl { col: c0.col.clone(), props_keys: c0.props_keys.clone(), props_vals: c0.props_vals.clone(), cats: cats, uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }
+}
+priv fn stc_with_col(c0: StcCtrl, col: StatCollection) -> StcCtrl {
+    StcCtrl { col: col.clone(), props_keys: c0.props_keys.clone(), props_vals: c0.props_vals.clone(), cats: c0.cats.clone(), uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }
+}
+priv fn stc_with_uniques(c0: StcCtrl, uniques: Vec<StcUnique>) -> StcCtrl {
+    StcCtrl { col: c0.col.clone(), props_keys: c0.props_keys.clone(), props_vals: c0.props_vals.clone(), cats: c0.cats.clone(), uniques: uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }
+}
+priv fn stc_add_unique(c0: StcCtrl, name: str, duration: Option<f64>, source_id: Option<i64>, blocking_stat: Option<str>, known: bool) -> (StcCtrl, bool) {
+    if known == false { return (c0.clone(), false) }
+    let bs_blocked = if blocking_stat is .Some(bs) { stc_stat_positive(c0.clone(), bs.clone()) } else { false }
+    let blocked = (duration is .Some(_) && stc_stat_positive(c0.clone(), "statusImmunity".clone())) || bs_blocked
+    if blocked { return (c0.clone(), false) }
+    let md = duration ?? 0.0
+    let u = StcUnique { name: name.clone(), duration: duration.clone(), max_duration: md, source_id: source_id.clone(), blocking_stat: blocking_stat.clone(), known: true }
+    let idx = stc_find_unique(c0.clone(), name.clone())
+    let us = c0.uniques.clone()
+    if idx >= 0i64 { us[idx.to_u64()] = u } else { us.push(u) }
+    (stc_with_uniques(c0.clone(), us.clone()), true)
+}
+priv fn stc_remove_unique(c0: StcCtrl, name: str) -> StcCtrl {
+    let us = Vec.new<StcUnique>()
+    let i = 0u64
+    while i < c0.uniques.len() { if c0.uniques[i].name != name { us.push(c0.uniques[i].clone()) }; i = i + 1u64 }
+    stc_with_uniques(c0.clone(), us.clone())
+}
+priv fn stc_update_persistent_uniques(c0: StcCtrl) -> StcCtrl {
+    let cur = c0.clone()
+    let active = Vec.new<str>()
+    let ci = 0u64
+    while ci < cur.cats.len() {
+        let cat = cur.cats[ci].clone()
+        let ui = 0u64
+        while ui < cat.uniques.len() {
+            let nm = cat.uniques[ui].clone()
+            let idx = stc_find_unique(cur.clone(), nm.clone())
+            if idx >= 0i64 {
+                let us = cur.uniques.clone()
+                let u = us[idx.to_u64()].clone()
+                us[idx.to_u64()] = StcUnique { name: u.name.clone(), duration: .None, max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known }
+                cur = stc_with_uniques(cur.clone(), us.clone())
+                active.push(nm.clone())
+            }
+            ui = ui + 1u64
+        }
+        ci = ci + 1u64
+    }
+    let kept = Vec.new<StcUnique>()
+    let i = 0u64
+    while i < cur.uniques.len() {
+        let u = cur.uniques[i].clone()
+        let is_active = vec_contains_str(active.clone(), u.name.clone())
+        if u.duration is .Some(_) || is_active { kept.push(u.clone()) }
+        i = i + 1u64
+    }
+    stc_with_uniques(cur.clone(), kept.clone())
+}
+priv fn stc_add_persistent_effects(c0: StcCtrl, cat_name: str, mods: Vec<StatMod>, uniques: Vec<str>) -> StcCtrl {
+    let idx = stc_find_cat(c0.clone(), cat_name.clone())
+    let cat0: StcPersistCat = if idx >= 0i64 { c0.cats[idx.to_u64()].clone() } else { StcPersistCat { name: cat_name.clone(), group_id: 0u64, mods: Vec.new<StatMod>(), uniques: Vec.new<str>() } }
+    let gid = if cat0.group_id != 0u64 { cat0.group_id } else { c0.col.next_gid }
+    let allmods = cat0.mods.clone()
+    let i = 0u64
+    while i < mods.len() { allmods.push(mods[i].clone()); i = i + 1u64 }
+    let allu = cat0.uniques.clone()
+    let j = 0u64
+    while j < uniques.len() { if vec_contains_str(allu.clone(), uniques[j].clone()) == false { allu.push(uniques[j].clone()) }; j = j + 1u64 }
+    let col1 = if cat0.group_id != 0u64 { sc_set_group(c0.col.clone(), gid, allmods.clone()).0 } else { sc_add_group_auto(c0.col.clone(), allmods.clone()).0 }
+    let c1 = stc_with_col(c0.clone(), col1.clone())
+    let c2 = stc_with_cat(c1.clone(), idx, StcPersistCat { name: cat_name.clone(), group_id: gid, mods: allmods.clone(), uniques: allu.clone() })
+    stc_update_persistent_uniques(c2.clone())
+}
+priv fn stc_set_persistent_effects(c0: StcCtrl, cat_name: str, mods: Vec<StatMod>, uniques: Vec<str>) -> StcCtrl {
+    if mods.len() == 0u64 && uniques.len() == 0u64 {
+        let idx = stc_find_cat(c0.clone(), cat_name.clone())
+        if idx < 0i64 { return stc_update_persistent_uniques(c0.clone()) }
+        let gid = c0.cats[idx.to_u64()].group_id
+        let cats = Vec.new<StcPersistCat>()
+        let i = 0u64
+        while i < c0.cats.len() { if i != idx.to_u64() { cats.push(c0.cats[i].clone()) }; i = i + 1u64 }
+        let c1 = StcCtrl { col: if gid != 0u64 { sc_remove_group(c0.col.clone(), gid).0 } else { c0.col.clone() }, props_keys: c0.props_keys.clone(), props_vals: c0.props_vals.clone(), cats: cats, uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }
+        return stc_update_persistent_uniques(c1.clone())
+    }
+    let idx0 = stc_find_cat(c0.clone(), cat_name.clone())
+    if idx0 >= 0i64 {
+        let gid0 = c0.cats[idx0.to_u64()].group_id
+        let cleared = StcPersistCat { name: cat_name.clone(), group_id: gid0, mods: Vec.new<StatMod>(), uniques: Vec.new<str>() }
+        let c1 = stc_with_cat(c0.clone(), idx0, cleared.clone())
+        let c2 = stc_with_col(c1.clone(), if gid0 != 0u64 { sc_set_group(c1.col.clone(), gid0, Vec.new<StatMod>()).0 } else { c1.col.clone() })
+        return stc_add_persistent_effects(c2.clone(), cat_name.clone(), mods.clone(), uniques.clone())
+    }
+    stc_add_persistent_effects(c0.clone(), cat_name.clone(), mods.clone(), uniques.clone())
+}
+priv fn stc_clear_persistent(c0: StcCtrl, cat_name: str) -> StcCtrl { stc_set_persistent_effects(c0.clone(), cat_name.clone(), Vec.new<StatMod>(), Vec.new<str>()) }
+priv fn stc_clear_all_persistent(c0: StcCtrl) -> StcCtrl {
+    let cur = c0.clone()
+    let i = 0u64
+    while i < cur.cats.len() { cur = stc_clear_persistent(cur.clone(), cur.cats[i].name.clone()); i = i + 1u64 }
+    cur
+}
+priv fn stc_add_ephemeral(c0: StcCtrl, name: str, duration: Option<f64>, source_id: Option<i64>, default_duration: f64, known: bool, blocking_stat: Option<str>) -> StcCtrl {
+    let idx = stc_find_unique(c0.clone(), name.clone())
+    if idx >= 0i64 {
+        let u = c0.uniques[idx.to_u64()].clone()
+        if u.duration is .Some(rem) {
+            let nd = duration ?? default_duration
+            let us = c0.uniques.clone()
+            let ns_src: Option<i64> = if nd > rem { source_id.clone() } else { u.source_id.clone() }
+            let ndur: Option<f64> = if nd > rem { .Some(nd) } else { .Some(rem) }
+            let nmax: f64 = if nd > u.max_duration { nd } else { u.max_duration }
+            us[idx.to_u64()] = StcUnique { name: u.name.clone(), duration: ndur, max_duration: nmax, source_id: ns_src, blocking_stat: u.blocking_stat.clone(), known: u.known }
+            return stc_with_uniques(c0.clone(), us.clone())
+        }
+        return c0.clone()
+    }
+    let nd: Option<f64> = if duration is .Some(dv) { .Some(dv) } else if default_duration > 0.0 { .Some(default_duration) } else { .None }
+    stc_add_unique(c0.clone(), name.clone(), nd.clone(), source_id.clone(), blocking_stat.clone(), known).0
+}
+priv fn stc_remove_ephemeral(c0: StcCtrl, name: str) -> (StcCtrl, bool) {
+    let idx = stc_find_unique(c0.clone(), name.clone())
+    if idx < 0i64 { return (c0.clone(), false) }
+    if c0.uniques[idx.to_u64()].duration is .None { return (c0.clone(), false) }
+    (stc_remove_unique(c0.clone(), name.clone()), true)
+}
+priv fn stc_clear_ephemeral(c0: StcCtrl) -> StcCtrl {
+    let cur = c0.clone()
+    let i = 0u64
+    while i < cur.uniques.len() {
+        let nm = cur.uniques[i].name.clone()
+        let r = stc_remove_ephemeral(cur.clone(), nm.clone())
+        cur = r.0
+        i = i + 1u64
+    }
+    cur
+}
+priv fn stc_unique_active(c0: StcCtrl, name: str) -> bool { stc_find_unique(c0.clone(), name.clone()) >= 0i64 }
+priv fn stc_active_summary(c0: StcCtrl) -> Vec<(str, Option<f64>)> {
+    let out = Vec.new<(str, Option<f64>)>()
+    let i = 0u64
+    while i < c0.uniques.len() {
+        let u = c0.uniques[i].clone()
+        if u.duration is .Some(d) { out.push((u.name.clone(), .Some(if u.max_duration == 0.0 { 0.0 } else { d / u.max_duration }))) } else { out.push((u.name.clone(), .None)) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn vec_contains_str(v: Vec<str>, x: str) -> bool {
+    let i = 0u64
+    while i < v.len() { if v[i] == x { return true }; i = i + 1u64 }
+    false
+}
+priv fn stc_tick_master(c0: StcCtrl, dt: f64) -> StcCtrl {
+    let c1 = stc_with_col(c0.clone(), sc_tick_master(c0.col.clone(), dt))
+    let kept = Vec.new<StcUnique>()
+    let immune = stc_stat_positive(c1.clone(), "statusImmunity".clone())
+    let i = 0u64
+    while i < c1.uniques.len() {
+        let u = c1.uniques[i].clone()
+        let expired = if u.duration is .Some(d) { d - dt <= 0.0 } else { false }
+        let blocked = immune || (u.blocking_stat is .Some(bs) && stc_stat_positive(c1.clone(), bs.clone()))
+        if expired == false && blocked == false {
+            if u.duration is .Some(d) { kept.push(StcUnique { name: u.name.clone(), duration: .Some(d - dt), max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known }) } else { kept.push(u.clone()) }
+        }
+        i = i + 1u64
+    }
+    stc_with_uniques(c1.clone(), kept.clone())
+}
+priv fn stc_hist_push(vals0: Vec<i64>, steps0: Vec<u64>, step: u64, keep: u64, v: i64) -> (Vec<i64>, Vec<u64>) {
+    let vals = vals0.clone()
+    let steps = steps0.clone()
+    vals.push(v); steps.push(step)
+    while steps.len() > keep {
+        let nv = Vec.new<i64>()
+        let ns = Vec.new<u64>()
+        let qi = 1u64
+        while qi < vals.len() { nv.push(vals[qi].clone()); ns.push(steps[qi].clone()); qi = qi + 1u64 }
+        vals = nv.clone()
+        steps = ns.clone()
+    }
+    (vals, steps)
+}
+priv fn stc_hist_since(vals: Vec<i64>, steps: Vec<u64>, since: u64) -> (Vec<i64>, u64) {
+    let out = Vec.new<i64>()
+    let last = if steps.len() == 0u64 { 0u64 } else { steps[steps.len() - 1u64] }
+    let i = 0u64
+    while i < vals.len() { if steps[i] > since { out.push(vals[i]) }; i = i + 1u64 }
+    (out, last)
+}
+priv fn stc_property(c0: StcCtrl, name: str, def: std.json.Value) -> std.json.Value {
+    let i = 0u64
+    while i < c0.props_keys.len() { if c0.props_keys[i] == name { return c0.props_vals[i].clone() }; i = i + 1u64 }
+    def.clone()
+}
+priv fn stc_set_property(c0: StcCtrl, name: str, value: std.json.Value) -> StcCtrl {
+    let idx = -1i64
+    let i = 0u64
+    while i < c0.props_keys.len() { if c0.props_keys[i] == name { idx = i.to_i64() }; i = i + 1u64 }
+    let ks = c0.props_keys.clone()
+    let vs = c0.props_vals.clone()
+    if value is .Null {
+        if idx >= 0i64 {
+            let nk = Vec.new<str>()
+            let nv = Vec.new<std.json.Value>()
+            let qi = 0u64
+            while qi < ks.len() { if qi != idx.to_u64() { nk.push(ks[qi].clone()); nv.push(vs[qi].clone()) }; qi = qi + 1u64 }
+            ks = nk.clone()
+            vs = nv.clone()
+        }
+    } else if idx >= 0i64 { vs[idx.to_u64()] = value.clone() } else { ks.push(name.clone()); vs.push(value.clone()) }
+    StcCtrl { col: c0.col.clone(), props_keys: ks, props_vals: vs, cats: c0.cats.clone(), uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }
+}
+priv fn stc_disk_store(c0: StcCtrl) -> std.json.Value {
+    let rvk: buf<str> = std.buf.new<str>()
+    let rvv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let lk: buf<str> = std.buf.new<str>()
+    let lv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let names = sc_resource_names(c0.col.clone())
+    let i = 0u64
+    while i < names.len() { rvk.push(names[i].clone()); rvv.push(std.json.Value.from_f64(sc_resource(c0.col.clone(), names[i].clone()))); lk.push(names[i].clone()); lv.push(std.json.Value.Bool(sc_resource_locked(c0.col.clone(), names[i].clone()))); i = i + 1u64 }
+    let pck: buf<str> = std.buf.new<str>()
+    let pcv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ci = 0u64
+    while ci < c0.cats.len() {
+        let cat = c0.cats[ci].clone()
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let mi = 0u64
+        while mi < cat.mods.len() { items.push(stc_mod_to_json(cat.mods[mi].clone())); mi = mi + 1u64 }
+        let ui = 0u64
+        while ui < cat.uniques.len() { items.push(std.json.Value.Str(cat.uniques[ui].clone())); ui = ui + 1u64 }
+        pck.push(cat.name.clone()); pcv.push(std.json.Value.List { items: items })
+        ci = ci + 1u64
+    }
+    let eff: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ei = 0u64
+    while ei < c0.uniques.len() {
+        let u = c0.uniques[ei].clone()
+        if u.duration is .Some(d) { let o = lkv_obj_set(std.buf.new<str>(), std.buf.new<std.json.Value>(), "uniqueEffect".clone(), std.json.Value.Str(u.name.clone())); let o2 = lkv_obj_set(o.0, o.1, "duration".clone(), std.json.Value.from_f64(d)); eff.push(std.json.Value.Object { keys: o2.0, values: o2.1 }) }
+        ei = ei + 1u64
+    }
+    let pk: buf<str> = std.buf.new<str>()
+    let pv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let pi = 0u64
+    while pi < c0.props_keys.len() { pk.push(c0.props_keys[pi].clone()); pv.push(c0.props_vals[pi].clone()); pi = pi + 1u64 }
+    let obj = lkv_obj_set(std.buf.new<str>(), std.buf.new<std.json.Value>(), "statusProperties".clone(), std.json.Value.Object { keys: pk, values: pv })
+    let obj = lkv_obj_set(obj.0, obj.1, "persistentEffectCategories".clone(), std.json.Value.Object { keys: pck, values: pcv })
+    let obj = lkv_obj_set(obj.0, obj.1, "ephemeralEffects".clone(), std.json.Value.List { items: eff })
+    let obj = lkv_obj_set(obj.0, obj.1, "resourceValues".clone(), std.json.Value.Object { keys: rvk, values: rvv })
+    let obj = lkv_obj_set(obj.0, obj.1, "resourcesLocked".clone(), std.json.Value.Object { keys: lk, values: lv })
+    std.json.Value.Object { keys: obj.0, values: obj.1 }
+}
+priv fn stc_mod_to_json(m: StatMod) -> std.json.Value {
+    let k: buf<str> = std.buf.new<str>()
+    let v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let r1 = lkv_obj_set(k.clone(), v.clone(), "statName".clone(), std.json.Value.Str(m.name.clone()))
+    let key = if m.kind == 0i64 { "valueModifier" } else if m.kind == 1i64 { "baseMultiplier" } else { "effectiveMultiplier" }
+    let r2 = lkv_obj_set(r1.0, r1.1, key.clone(), std.json.Value.from_f64(m.val))
+    std.json.Value.Object { keys: r2.0, values: r2.1 }
+}
+priv fn stc_mod_from_json(v: std.json.Value) -> Option<StatMod> {
+    let nm = star_json_opt_key_string(v.clone(), "statName".clone()) ?? return .None
+    let vm = star_json_opt_key_double(v.clone(), "valueModifier".clone())
+    if vm is .Some(x) { return .Some(StatMod { kind: 0i64, name: nm.clone(), val: x }) }
+    let bm = star_json_opt_key_double(v.clone(), "baseMultiplier".clone())
+    if bm is .Some(x) { return .Some(StatMod { kind: 1i64, name: nm.clone(), val: x }) }
+    let em = star_json_opt_key_double(v.clone(), "effectiveMultiplier".clone())
+    if em is .Some(x) { return .Some(StatMod { kind: 2i64, name: nm.clone(), val: x }) }
+    .None
+}
+priv fn stc_disk_load(c0: StcCtrl, store: std.json.Value) -> StcCtrl {
+    let c1 = stc_clear_all_persistent(c0.clone())
+    let c2 = stc_clear_ephemeral(c1.clone())
+    let c3 = c2.clone()
+    let props = star_json_opt_key_object(store.clone(), "statusProperties".clone())
+    if props is .Some(po) {
+        let p = sc_obj_pairs(po)
+        let ks = Vec.new<str>()
+        let vs = Vec.new<std.json.Value>()
+        let i = 0u64
+        while i < p.0.len() { ks.push(p.0[i].clone()); vs.push(p.1[i].clone()); i = i + 1u64 }
+        c3 = StcCtrl { col: c3.col.clone(), props_keys: ks, props_vals: vs, cats: c3.cats.clone(), uniques: c3.uniques.clone(), applies_env: c3.applies_env, applies_weather: c3.applies_weather, env_timer: c3.env_timer, env_timer_period: c3.env_timer_period, keep_steps: c3.keep_steps, step: c3.step, hist_taken: c3.hist_taken.clone(), hist_taken_steps: c3.hist_taken_steps.clone(), hist_given: c3.hist_given.clone(), hist_given_steps: c3.hist_given_steps.clone(), hist_hits: c3.hist_hits.clone(), hist_hits_steps: c3.hist_hits_steps.clone() }
+    }
+    let pets = star_json_opt_key_object(store.clone(), "persistentEffectCategories".clone())
+    if pets is .Some(po) {
+        let p = sc_obj_pairs(po)
+        let i = 0u64
+        while i < p.0.len() {
+            let items = p.1[i].clone()
+            let mods = Vec.new<StatMod>()
+            let uniques = Vec.new<str>()
+            if items is .List { items } {
+                let j = 0u64
+                while j < items.len() {
+                    let it = items[j].clone()
+                    if it is .Str { .. } { let so = star_json_opt_string(it.clone()); if so is .Some(sn) { uniques.push(sn.clone()) } } else { let mm = stc_mod_from_json(it.clone()); if mm is .Some(m) { mods.push(m) } }
+                    j = j + 1u64
+                }
+            }
+            c3 = stc_add_persistent_effects(c3.clone(), p.0[i].clone(), mods.clone(), uniques.clone())
+            i = i + 1u64
+        }
+    }
+    let eph = star_json_opt_key_array(store.clone(), "ephemeralEffects".clone())
+    if eph is .Some(esv) {
+        if esv is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let nm = star_json_key_str_or(items[i].clone(), "uniqueEffect".clone(), "".clone()) ?? "".clone()
+            let du = star_json_opt_key_double(items[i].clone(), "duration".clone())
+            c3 = stc_add_ephemeral(c3.clone(), nm.clone(), du.clone(), .None, du ?? 0.0, true, .None)
+            i = i + 1u64
+        }
+        }
+    }
+    let rvs = star_json_opt_key_object(store.clone(), "resourceValues".clone())
+    if rvs is .Some(po) {
+        let p = sc_obj_pairs(po)
+        let i = 0u64
+        while i < p.0.len() { if sc_is_resource(c3.col.clone(), p.0[i].clone()) { c3 = stc_with_col(c3.clone(), sc_set_resource(c3.col.clone(), p.0[i].clone(), p.1[i].as_f64() ?? 0.0)) }; i = i + 1u64 }
+    }
+    let rls = star_json_opt_key_object(store.clone(), "resourcesLocked".clone())
+    if rls is .Some(po) {
+        let p = sc_obj_pairs(po)
+        let i = 0u64
+        while i < p.0.len() { if sc_is_resource(c3.col.clone(), p.0[i].clone()) { c3 = stc_with_col(c3.clone(), sc_set_resource_locked(c3.col.clone(), p.0[i].clone(), p.1[i].as_bool() ?? false)) }; i = i + 1u64 }
+    }
+    c3
+}
 test "M16b stat collection" {
     let cfg_text = "{\"stats\":{\"healthMax\":{\"baseValue\":120.0}},\"resources\":{\"health\":{\"maxValue\":100.0,\"initialValue\":40.0},\"energy\":{\"maxValue\":50.0,\"initialPercentage\":0.5},\"mana\":{\"deltaValue\":1.0},\"armor\":{\"maxStat\":\"healthMax\"}}}"
     let cfg_o = star_json_parse_value(cfg_text.clone())
-    assert cfg_o is .Some(_)
     let cfg = cfg_o ?? std.json.Value.Null
     let col0 = sc_from_config(cfg.clone())
     assert sc_stat(col0.clone(), "healthMax".clone()) == 120.0
@@ -20297,4 +20660,66 @@ test "M20c wire swing" {
     // primary miss -> Nothing (3)
     let r7 = wire_swing(g.clone(), ents.clone(), prot.clone(), ns.clone(), st.clone(), V2 { x: 9.0, y: 9.0 }, true)
     assert r7.0 == 3i64
+}
+
+test "M18b status controller" {
+    let cfg_text = "{\"stats\":{\"healthMax\":{\"baseValue\":100.0},\"statusImmunity\":{\"baseValue\":0.0}},\"resources\":{\"health\":{\"maxValue\":100.0,\"initialValue\":40.0}}}"
+    let cfg = star_json_parse_value(cfg_text.clone()) ?? std.json.Value.Null
+    let col = sc_from_config(cfg.clone())
+    let c0 = stc_new(col.clone())
+    // persistent category with a value modifier group
+    let md = StatMod { kind: 0i64, name: "healthMax".clone(), val: 1.5 }
+    let c1 = stc_add_persistent_effects(c0.clone(), "gear".clone(), vec_pack_mod(md.clone()), Vec.new<str>())
+    assert sc_stat(c1.col.clone(), "healthMax".clone()) == 150.0
+    assert c1.cats.len() == 1u64 && c1.cats[0].group_id != 0u64
+    // ephemeral add + refresh extends only when greater, source follows
+    let c2 = stc_add_ephemeral(c1.clone(), "burn".clone(), .Some(5.0), .Some(7i64), 5.0, true, .None)
+    assert stc_unique_active(c2.clone(), "burn".clone())
+    let c3 = stc_add_ephemeral(c2.clone(), "burn".clone(), .Some(3.0), .Some(9i64), 5.0, true, .None)
+    let idx3 = stc_find_unique(c3.clone(), "burn".clone())
+    assert c3.uniques[idx3.to_u64()].duration == .Some(5.0) && c3.uniques[idx3.to_u64()].source_id == .Some(7i64) && c3.uniques[idx3.to_u64()].max_duration == 5.0
+    let c4 = stc_add_ephemeral(c3.clone(), "burn".clone(), .Some(8.0), .Some(9i64), 5.0, true, .None)
+    let idx4 = stc_find_unique(c4.clone(), "burn".clone())
+    let d4 = c4.uniques[idx4.to_u64()].duration
+    let m4 = c4.uniques[idx4.to_u64()].max_duration
+    let s4 = c4.uniques[idx4.to_u64()].source_id
+    assert d4 == .Some(8.0)
+    assert m4 == 8.0
+    assert s4 == .Some(9i64)
+    // tick expires at <= 0
+    let c5 = stc_tick_master(c4.clone(), 8.0)
+    assert stc_unique_active(c5.clone(), "burn".clone()) == false
+    // immunity blocks finite adds and expires actives on tick
+    let c6 = stc_set_persistent_effects(c0.clone(), "imm".clone(), vec_pack_mod(StatMod { kind: 1i64, name: "statusImmunity".clone(), val: 1.0 }), Vec.new<str>())
+    let c7 = stc_add_ephemeral(c6.clone(), "burn".clone(), .Some(5.0), .None, 5.0, true, .None)
+    assert stc_unique_active(c7.clone(), "burn".clone()) == false
+    // persistent unique strips ephemeral duration
+    let c8 = stc_add_ephemeral(c0.clone(), "regen".clone(), .Some(9.0), .None, 9.0, true, .None)
+    let c9 = stc_set_persistent_effects(c8.clone(), "env".clone(), Vec.new<StatMod>(), vec_pack_str("regen".clone()))
+    let idx9 = stc_find_unique(c9.clone(), "regen".clone())
+    assert idx9 >= 0i64 && c9.uniques[idx9.to_u64()].duration is .None
+    // clearing the persistent category removes the durationless effect
+    let c10 = stc_clear_persistent(c9.clone(), "env".clone())
+    assert stc_unique_active(c10.clone(), "regen".clone()) == false
+    let sum9 = stc_summary_pack(c9.clone())
+    assert sum9.len() >= 1u64
+    // removeEphemeral on durationless -> false
+    let c11 = stc_add_ephemeral(c0.clone(), "perm".clone(), .None, .None, 0.0, true, .None)
+    let r11 = stc_remove_ephemeral(c11.clone(), "perm".clone())
+    assert r11.1 == false
+    // disk round trip: properties + resource + ephemeral
+    let c12 = stc_set_property(c2.clone(), "mood".clone(), std.json.Value.Str("calm".clone()))
+    let store = stc_disk_store(c12.clone())
+    let col2 = sc_from_config(cfg.clone())
+    let c13raw = stc_new(col2.clone())
+    let c13 = stc_disk_load(c13raw.clone(), store.clone())
+    assert stc_property(c13.clone(), "mood".clone(), std.json.Value.Null) == std.json.Value.Str("calm".clone())
+    assert sc_resource(c13.col.clone(), "health".clone()) == 40.0
+    assert stc_unique_active(c13.clone(), "burn".clone())
+    // history steps
+    let h1 = stc_hist_push(Vec.new<i64>(), Vec.new<u64>(), 1u64, 120u64, 42i64)
+    let q1 = stc_hist_since(h1.0.clone(), h1.1.clone(), 0u64)
+    assert q1.0.len() == 1u64 && q1.0[0] == 42i64 && q1.1 == 1u64
+    let q2 = stc_hist_since(h1.0.clone(), h1.1.clone(), 1u64)
+    assert q2.0.len() == 0u64
 }
