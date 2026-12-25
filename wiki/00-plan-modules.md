@@ -238,3 +238,4 @@
 - E85 M12d: bug-compatible sequential Matrix3::invert (wiki/m12d-sequential-invert.md) — mat3_invert_orig_seq reproduces hpp:246-254 overwrite order; correct mat3_invert kept.
 - E86 M17i: itemShared seed-from-built-parameters (wiki/m17i-itemshared-seed.md) — cache key seed replaced by built params optUInt("seed") per cpp:238; M17f deferred note closed.
 - E87 M20j: removeNodeConnection removes ALL occurrences (wiki/m20j-wire-remove-all.md) — List::remove semantics (StarList.hpp:543-555) wired into wire_do_load; M20b multi-occurrence note closed.
+- E88 M20k: faithful tile-sector container (wiki/m20k-tile-sector-container.md) — writeTileSector order (gen, version, 1024 ServerTiles, zlib) as ws_tile_write_tiles/ws_tile_read_tiles; byte-parity with stv_sector_write at 418.

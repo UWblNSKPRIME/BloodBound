@@ -27361,3 +27361,81 @@ test "E87 wire remove all occurrences" {
     assert wire_dropped_count(st.clone()) == 2u64
     assert st.entities[1].network_loaded
 }
+
+// ----- E88 M20b-tail: faithful tile-sector container (cpp:538-548) -----
+// Original writes gen + tileSerializationVersion + exactly
+// WorldSectorSize*WorldSectorSize (1024) ServerTile writes, zlib chunks.
+// ws_tile_write/ws_tile_read (opaque VLQ payload) stay for the M20b
+// storage model tests; these are the faithful swap-in forms.
+priv fn ws_tile_write_tiles(gen: i64, ver: u64, tiles: Vec<ServerTile>) -> Vec<u8> {
+    let o = ds_w_vlq_u(Vec.new<u8>(), gen.to_u64())
+    let o2 = ds_w_vlq_u(o.clone(), ver)
+    let o3 = o2.clone()
+    let i = 0u64
+    while i < tiles.len() {
+        o3 = ds_append(o3.clone(), stv_write(tiles[i].clone()))
+        i = i + 1u64
+    }
+    ws_compress(o3.clone())
+}
+priv fn ws_tile_read_tiles(data: Vec<u8>) -> Option<(i64, u64, Vec<ServerTile>)> {
+    let raw0 = ws_decompress(data.clone())
+    if raw0 is .None { return .None }
+    let raw = raw0 ?? Vec.new<u8>()
+    let sg = dsr_vlq_u(dsr_new(raw.clone()))
+    if sg.1 is .None { return .None }
+    let sv = dsr_vlq_u(sg.0.clone())
+    if sv.1 is .None { return .None }
+    let ver = sv.1 ?? 0u64
+    if stv_read_ok(ver) == false { return .None }
+    let mr = sv.0.clone()
+    let out = Vec.new<ServerTile>()
+    let n = 0u64
+    while n < 1024u64 {
+        let rt = stv_read(mr.clone(), ver)
+        if rt.1 is .None { return .None }
+        mr = rt.0.clone()
+        let tt = rt.1 ?? stv_default()
+        out.push(tt.clone())
+        n = n + 1u64
+    }
+    if mr.pos != mr.data.len() { return .None }
+    .Some(((sg.1 ?? 0u64).to_i64(), ver, out.clone()))
+}
+
+// E88 tile sector container (faithful writeTileSector)
+test "E88 tile sector container" {
+    let tiles = Vec.new<ServerTile>()
+    let i = 0u64
+    while i < 1024u64 {
+        tiles.push(stv_default())
+        i = i + 1u64
+    }
+    // mark two tiles with distinctive fields (index = y*32+x)
+    tiles[0] = ServerTile { fg: 101u16, fg_hue: 1u8, fg_var: 2u8, fg_mod: 65535u16, fg_mod_hue: 0u8, bg: 65534u16, bg_hue: 0u8, bg_var: 0u8, bg_mod: 65535u16, bg_mod_hue: 0u8, liq: 0u8, liq_level: 0.0f32, liq_pressure: 0.0f32, liq_source: false, collision: 5u8, dungeon: 65535u16, block_biome: 3u8, env_biome: 4u8, biome_transition: true, root: .None }
+    tiles[1023] = ServerTile { fg: 65534u16, fg_hue: 0u8, fg_var: 0u8, fg_mod: 65535u16, fg_mod_hue: 0u8, bg: 202u16, bg_hue: 5u8, bg_var: 6u8, bg_mod: 65535u16, bg_mod_hue: 0u8, liq: 7u8, liq_level: 0.5f32, liq_pressure: 0.25f32, liq_source: true, collision: 1u8, dungeon: 42u16, block_biome: 0u8, env_biome: 0u8, biome_transition: false, root: .Some(V2 { x: -34.0, y: 56.0 }) }
+    let blob = ws_tile_write_tiles(4i64, 418u64, tiles.clone())
+    let back = ws_tile_read_tiles(blob.clone())
+    assert back is .Some(_)
+    let bv = back ?? (0i64, 0u64, Vec.new<ServerTile>())
+    assert bv.0 == 4i64 && bv.1 == 418u64 && bv.2.len() == 1024u64
+    assert stv_eq(bv.2[0].clone(), tiles[0].clone())
+    assert stv_eq(bv.2[1023].clone(), tiles[1023].clone())
+    assert stv_eq(bv.2[517].clone(), tiles[517].clone())
+    // version gate: 415 refused on read
+    let blob_bad = ws_tile_write_tiles(4i64, 415u64, tiles.clone())
+    assert ws_tile_read_tiles(blob_bad.clone()) is .None
+    // truncated sector (1023 tiles) refused: exactly 1024 expected
+    let short_tiles = Vec.new<ServerTile>()
+    let j = 0u64
+    while j < 1023u64 {
+        short_tiles.push(stv_default())
+        j = j + 1u64
+    }
+    let blob_short = ws_tile_write_tiles(4i64, 418u64, short_tiles.clone())
+    assert ws_tile_read_tiles(blob_short.clone()) is .None
+    // stv_sector_* parity: same bytes for a full sector at version 418
+    let a = stv_sector_write(4i64, tiles.clone())
+    let b2 = ws_tile_write_tiles(4i64, 418u64, tiles.clone())
+    assert a == b2
+}
