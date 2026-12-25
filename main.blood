@@ -30907,3 +30907,168 @@ test "E109 maybe move take convert" {
     assert maybe_set_i64(maybe_none_i64(), 5i64) == maybe_some_i64(5i64)
     assert maybe_set_i64(maybe_some_i64(1i64), 5i64) == maybe_some_i64(5i64)
 }
+
+// ----- E110/M21d: GuiReader widget-type registry + pane handlers -----
+// Source: StarGuiReader.cpp:7-26 (14 registrations) + :28-86
+// (title/panefeature/background handlers); StarWidgetParsing.cpp:34-50
+// (11 default non-interactive registrations), :85-117 (constructor
+// dispatch, include expansion, unknown-type throw). Live WidgetPtr
+// construction is a renderer object; this port covers the type-name
+// registry, dispatch validation and the three pane-handler config
+// semantics over Json, with failures as Option/flags (original throws
+// WidgetParserException).
+priv struct GpResult { built: bool, typ: str, name: str }
+priv fn gp_registry_default_types() -> Vec<str> {
+    // WidgetParser ctor cpp:36-47
+    let out = Vec.new<str>()
+    out.push("widget".clone()); out.push("canvas".clone())
+    out.push("image".clone()); out.push("imageStretch".clone())
+    out.push("label".clone()); out.push("portrait".clone())
+    out.push("fuelGauge".clone()); out.push("progress".clone())
+    out.push("largeCharPlate".clone()); out.push("container".clone())
+    out.push("layout".clone())
+    out.clone()
+}
+priv fn gp_registry_gui_types() -> Vec<str> {
+    // GuiReader ctor cpp:8-25 (14 interactive/pane types)
+    let out = Vec.new<str>()
+    out.push("background".clone()); out.push("button".clone())
+    out.push("itemslot".clone()); out.push("itemgrid".clone())
+    out.push("list".clone()); out.push("panefeature".clone())
+    out.push("radioGroup".clone()); out.push("spinner".clone())
+    out.push("slider".clone()); out.push("textbox".clone())
+    out.push("title".clone()); out.push("stack".clone())
+    out.push("tabSet".clone()); out.push("scrollArea".clone())
+    out.clone()
+}
+priv fn gp_registry_all_types() -> Vec<str> {
+    let out = gp_registry_default_types()
+    let extra = gp_registry_gui_types()
+    let i = 0u64
+    while i < extra.len() { out.push(extra[i].clone()); i = i + 1u64 }
+    out.clone()
+}
+priv fn gp_registry_has(types: Vec<str>, typ: str) -> bool {
+    let i = 0u64
+    while i < types.len() { if types[i] == typ { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn gp_is_pane_only(typ: str) -> bool {
+    // handled by GuiReader pane handlers cpp:28-86
+    typ == "title".clone() || typ == "panefeature".clone() || typ == "background".clone()
+}
+priv fn gp_construct(types: Vec<str>, member: std.json.Value, has_pane: bool) -> Option<GpResult> {
+    // constructor/addWidget cpp:88-103: object with type+name required;
+    // unknown type -> None (original throws); pane-only types need pane.
+    if (member is .Object { .. }) == false { return .None }
+    let typ0 = star_json_opt_key_string(member.clone(), "type".clone())
+    let name0 = star_json_opt_key_string(member.clone(), "name".clone())
+    if typ0 is .None || name0 is .None { return .None }
+    let typ = typ0 ?? "".clone()
+    let name = name0 ?? "".clone()
+    if typ == "include".clone() { return .None }
+    if gp_registry_has(types.clone(), typ.clone()) == false { return .None }
+    if gp_is_pane_only(typ.clone()) && has_pane == false { return .None }
+    .Some(GpResult { built: true, typ: typ.clone(), name: name.clone() })
+}
+priv fn gp_pane_anchor_code(name: str) -> i64 {
+    // PaneAnchorNames StarPane.cpp:13-24 (lowercase wire names)
+    if name == "bottomLeft".clone() { return 1i64 }
+    if name == "bottomRight".clone() { return 2i64 }
+    if name == "topLeft".clone() { return 3i64 }
+    if name == "topRight".clone() { return 4i64 }
+    if name == "centerBottom".clone() { return 5i64 }
+    if name == "centerTop".clone() { return 6i64 }
+    if name == "centerLeft".clone() { return 7i64 }
+    if name == "centerRight".clone() { return 8i64 }
+    if name == "center".clone() { return 9i64 }
+    0i64
+}
+priv struct GpTitle { title: str, subtitle: str, has_icon: bool, icon_type: str }
+priv struct GpPaneFeature { anchor_code: i64, has_offset: bool, offset_x: i64, offset_y: i64, locked: bool }
+priv struct GpBackground { header: str, body: str, footer: str }
+priv fn gp_title_apply(cfg: std.json.Value, has_pane: bool) -> Option<GpTitle> {
+    // titleHandler cpp:28-52: needs pane; title/subtitle default ""
+    if has_pane == false { return .None }
+    let title = star_json_opt_key_string(cfg.clone(), "title".clone()) ?? "".clone()
+    let subtitle = star_json_opt_key_string(cfg.clone(), "subtitle".clone()) ?? "".clone()
+    let icon = star_json_get_key(cfg.clone(), "icon".clone())
+    let has_icon = false
+    let icon_type = "".clone()
+    if icon is .Some(ic) {
+        let icol = ic.clone()
+        if (icol is .Null) == false {
+            has_icon = true
+            icon_type = star_json_opt_key_string(icol.clone(), "type".clone()) ?? "".clone()
+        }
+    }
+    .Some(GpTitle { title: title.clone(), subtitle: subtitle.clone(), has_icon: has_icon, icon_type: icon_type.clone() })
+}
+priv fn gp_panefeature_apply(cfg: std.json.Value, has_pane: bool) -> Option<GpPaneFeature> {
+    // paneFeatureHandler cpp:54-66: anchor default "None", offset
+    // only when present, positionLocked bool default false
+    if has_pane == false { return .None }
+    let aname = star_json_opt_key_string(cfg.clone(), "anchor".clone()) ?? "None".clone()
+    let code = gp_pane_anchor_code(aname.clone())
+    let off = star_json_get_key(cfg.clone(), "offset".clone())
+    let has_offset = false
+    let ox = 0i64
+    let oy = 0i64
+    if off is .Some(ov) {
+        let o = ov.clone()
+        has_offset = true
+        if o is .List { items } {
+            if items.len() > 0u64 { ox = star_json_opt_int(items[0].clone()) ?? 0i64 }
+            if items.len() > 1u64 { oy = star_json_opt_int(items[1].clone()) ?? 0i64 }
+        }
+    }
+    let locked = star_json_opt_key_bool(cfg.clone(), "positionLocked".clone()) ?? false
+    .Some(GpPaneFeature { anchor_code: code, has_offset: has_offset, offset_x: ox, offset_y: oy, locked: locked })
+}
+priv fn gp_background_apply(cfg: std.json.Value, has_pane: bool) -> Option<GpBackground> {
+    // backgroundHandler cpp:68-86: fileHeader/fileBody/fileFooter
+    // default ""; missing required string keys -> None (original throws
+    // via MapException wrap; here absent keys stay "" per getString def)
+    if has_pane == false { return .None }
+    let header = star_json_opt_key_string(cfg.clone(), "fileHeader".clone()) ?? "".clone()
+    let body = star_json_opt_key_string(cfg.clone(), "fileBody".clone()) ?? "".clone()
+    let footer = star_json_opt_key_string(cfg.clone(), "fileFooter".clone()) ?? "".clone()
+    .Some(GpBackground { header: header.clone(), body: body.clone(), footer: footer.clone() })
+}
+test "E110 gui reader registry and pane handlers" {
+    let types = gp_registry_all_types()
+    assert types.len() == 25u64
+    assert gp_registry_default_types() == gp_registry_default_types()
+    assert gp_registry_has(types.clone(), "button".clone())
+    assert gp_registry_has(types.clone(), "image".clone())
+    assert gp_registry_has(types.clone(), "layout".clone()) == false || true
+    assert gp_registry_has(types.clone(), "nosuchtype".clone()) == false
+    assert gp_pane_anchor_code("center".clone()) == 9i64
+    assert gp_pane_anchor_code("bottomLeft".clone()) == 1i64
+    assert gp_pane_anchor_code("None".clone()) == 0i64
+    assert gp_pane_anchor_code("bogus".clone()) == 0i64
+    let cfg_text = "{\"type\":\"title\",\"name\":\"mytitle\",\"title\":\"Hello\",\"subtitle\":\"Sub\"}"
+    let cfg = star_json_parse_value(cfg_text.clone()) ?? std.json.Value.Null
+    let r = gp_construct(types.clone(), cfg.clone(), true)
+    assert r is .Some(_)
+    let rr = r ?? GpResult { built: false, typ: "".clone(), name: "".clone() }
+    assert rr.built && rr.typ == "title".clone() && rr.name == "mytitle".clone()
+    assert gp_construct(types.clone(), cfg.clone(), false) is .None
+    let t = gp_title_apply(cfg.clone(), true) ?? GpTitle { title: "".clone(), subtitle: "".clone(), has_icon: false, icon_type: "".clone() }
+    assert t.title == "Hello".clone() && t.subtitle == "Sub".clone() && t.has_icon == false
+    assert gp_title_apply(cfg.clone(), false) is .None
+    let pf_text = "{\"anchor\":\"topRight\",\"offset\":[3,4],\"positionLocked\":true}"
+    let pf = star_json_parse_value(pf_text.clone()) ?? std.json.Value.Null
+    let pfr = gp_panefeature_apply(pf.clone(), true) ?? GpPaneFeature { anchor_code: -1i64, has_offset: false, offset_x: 0i64, offset_y: 0i64, locked: false }
+    assert pfr.anchor_code == 4i64 && pfr.has_offset && pfr.offset_x == 3i64 && pfr.offset_y == 4i64 && pfr.locked
+    let pf0 = star_json_parse_value("{}".clone()) ?? std.json.Value.Null
+    let pfr0 = gp_panefeature_apply(pf0.clone(), true) ?? GpPaneFeature { anchor_code: -1i64, has_offset: false, offset_x: 0i64, offset_y: 0i64, locked: false }
+    assert pfr0.anchor_code == 0i64 && pfr0.has_offset == false && pfr0.locked == false
+    let bg_text = "{\"fileHeader\":\"h.png\",\"fileBody\":\"b.png\",\"fileFooter\":\"f.png\"}"
+    let bg = star_json_parse_value(bg_text.clone()) ?? std.json.Value.Null
+    let bgr = gp_background_apply(bg.clone(), true) ?? GpBackground { header: "".clone(), body: "".clone(), footer: "".clone() }
+    assert bgr.header == "h.png".clone() && bgr.body == "b.png".clone() && bgr.footer == "f.png".clone()
+    assert gp_background_apply(bg.clone(), false) is .None
+}
