@@ -41,7 +41,7 @@ Mask/blend image references are resolved through a caller-supplied name-to-image
 
 ## Deferred
 
-- RecentColors 256-entry memo (pure performance, result-identical).
+- RecentColors 256-entry memo — ported in E42/M07n (`recent_apply_hue/sat/val` threaded through imgop_apply_per_pixel kinds 2/3/4; result-identical).
 - Replace bitmap fast path and replace-blend chain — ported in E41/M07m (rect path is result-identical).
 - 3-byte-per-pixel input conversion to RGBA32 at processImageOperation entry — ported in E37/M07k.
 - `colorDirectivesFromConfig` JSON-array entry handling — ported in E36/M07j (`imgop_color_directives_from_config`).

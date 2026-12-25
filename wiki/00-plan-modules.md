@@ -180,3 +180,5 @@
 - E40 M07l: border semi-transparent exactness (linear-mix + outline alpha shaping) — wiki/m07l-border-semi-transparent.md
 
 - E41 M07m: replace-blend chain + blend bounding box (processReplaceBlendChain) — wiki/m07m-replace-blend-chain.md
+
+- E42 M07n: RecentColors 256-entry memo for hue/saturation/brightness — wiki/m07n-recent-colors.md
