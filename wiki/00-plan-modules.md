@@ -295,3 +295,4 @@
 - E142/M04z BlockAllocator model (block pool + freelist, family Data per type tag, empty-block eviction, multi fallback): done, gate 205/205.
 - E143/M04aa SmallVector/StaticVector models (stack/heap capacity growth max(old*2,need), StaticVectorSizeException as ok=false, resize message quirk m_size+size): done, gate 206/206.
 - E144/M04ab MultiArray model (row-major storageIndex, resize/copy overlap via subCopy, checked at/set as Option/flag, setResize growth, print): done, gate 207/207.
+- E145/M04ac OrderedSet/OrderedHashSet model (insert/add/back/front moves, replace, take/remove ends as Option/flag, sort, intersection in argument order, bug-compatible addFront append): done, gate 208/208.
