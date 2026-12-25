@@ -24830,3 +24830,1318 @@ test "M15d path controller" {
     assert pm.1 is .Some(_)
     assert pm.2 is .None
 }
+// ----- E78/M20b: WorldStorage sector loading core -----
+// Source: game/StarWorldStorage.hpp (305 lines) + .cpp (927 lines);
+// geometry: StarTileSectorArray.hpp:174-208 + StarSectorArray2D.hpp
+// (sectorFor/sectorRange/sectorCorner); WorldSectorSize=32
+// (StarGameTypes.hpp:118). No BTreeDatabase IO, no real tile/entity
+// arrays, no generator facade: the DB is a Vec of (5-byte key, bytes)
+// chunks keyed by Vec<u8> equality; tile payloads are opaque bytes
+// (ServerTile codec deferred); entities are (uniqueId, position,
+// keepAlive, persistent, payload=VJson) rows; generation steps and
+// load-level changes are injected outcome lists - documented.
+priv fn ws_sector_size() -> i64 { 32i64 }
+priv struct WsSector { x: i64, y: i64 }
+priv fn ws_sector_new(x: i64, y: i64) -> WsSector { WsSector { x: x, y: y } }
+priv fn ws_sector_eq(a: WsSector, b: WsSector) -> bool { a.x == b.x && a.y == b.y }
+priv fn ws_sector_valid(w: i64, h: i64, s: WsSector) -> bool { s.x >= 0i64 && s.y >= 0i64 && s.x < (w + 31i64) / 32i64 && s.y < (h + 31i64) / 32i64 }
+priv fn ws_sector_corner(s: WsSector) -> (i64, i64) { (s.x * 32i64, s.y * 32i64) }
+priv fn ws_sector_region(w: i64, h: i64, s: WsSector) -> RectI {
+    let c = ws_sector_corner(s.clone())
+    let rw = if 32i64 < w - c.0 { 32i64 } else { w - c.0 }
+    let rh = if 32i64 < h - c.1 { 32i64 } else { h - c.1 }
+    RectI { x0: c.0, y0: c.1, x1: c.0 + rw, y1: c.1 + rh }
+}
+priv fn ws_pmod(a: i64, m: i64) -> i64 { if m == 0i64 { a } else { pmod_i64(a, m) } }
+priv fn ws_sector_for(w: i64, h: i64, px: i64, py: i64) -> WsSector {
+    // sectorFor cpp:174-175: x wraps via pmod(worldW), y plain cast
+    let wx = ws_pmod(px, w)
+    let uy = if py < 0i64 { py / 32i64 - 1i64 } else { py / 32i64 }
+    WsSector { x: wx / 32i64, y: uy }
+}
+priv fn ws_sectors_for_region(w: i64, h: i64, r: RectI) -> Vec<WsSector> {
+    // validSectorsFor (TileSectorArray.hpp:184-196): yClampRect then
+    // splitRect wrap in x; sectorRange per split; column-major order
+    let out = Vec.new<WsSector>()
+    if w <= 0i64 || h <= 0i64 { return out }
+    // yClampRect (StarTileSectorArray.cpp splitRect/yClampRect area):
+    // clamp y into [0,h]; an empty clamped rect yields no sectors
+    let y0 = if r.y0 < 0i64 { 0i64 } else if r.y0 > h { h } else { r.y0 }
+    let y1 = if r.y1 < 0i64 { 0i64 } else if r.y1 > h { h } else { r.y1 }
+    if r.x1 <= r.x0 || y1 <= y0 { return out }
+    let splits = wg_split_rect_i(w, RectI { x0: r.x0, y0: y0, x1: r.x1, y1: y1 })
+    let si = 0u64
+    while si < splits.len() {
+        let rect = splits[si].rect.clone()
+        let minx = rect.x0 / 32i64
+        let miny = rect.y0 / 32i64
+        let maxx = (rect.x0 + (rect.x1 - rect.x0) + 31i64) / 32i64
+        let maxy = (rect.y0 + (rect.y1 - rect.y0) + 31i64) / 32i64
+        let sx = minx
+        while sx < maxx {
+            let sy = miny
+            while sy < maxy {
+                let s = WsSector { x: sx, y: sy }
+                if ws_sector_valid(w, h, s.clone()) { out.push(s.clone()) }
+                sy = sy + 1i64
+            }
+            sx = sx + 1i64
+        }
+        si = si + 1u64
+    }
+    out
+}
+priv fn ws_adjacent_sectors(w: i64, h: i64, s: WsSector) -> Vec<WsSector> {
+    // adjacentSectors cpp:856-859: validSectorsFor(sectorRegion padded
+    // by WorldSectorSize on every side); includes the sector itself
+    let reg = ws_sector_region(w, h, s.clone())
+    let padded = RectI { x0: reg.x0 - 32i64, y0: reg.y0 - 32i64, x1: reg.x1 + 32i64, y1: reg.y1 + 32i64 }
+    ws_sectors_for_region(w, h, padded.clone())
+}
+priv fn ws_belongs(w: i64, h: i64, s: WsSector, pos: V2) -> bool {
+    // belongsInSector cpp:611-614: sectorRegion belongs(limit(pos));
+    // limit clamps x into [0,w] via wrap geometry - here x wraps via
+    // pmod (documented approximation of WorldGeometry::limit)
+    let reg = ws_sector_region(w, h, s.clone())
+    let lx = if w > 0i64 { pmod_i64(pos.x.to_i64(), w).to_f64() + (pos.x - pos.x.to_i64().to_f64()) } else { pos.x }
+    let ly = pos.y
+    lx >= reg.x0.to_f64() && lx < reg.x1.to_f64() && ly >= reg.y0.to_f64() && ly < reg.y1.to_f64()
+}
+priv fn ws_chunk_key(store_type: u8, s: WsSector) -> Vec<u8> {
+    // 5-byte keys (cpp:439-583): u8 StoreType + u16be sector coords;
+    // Metadata key is the lone type byte padded by the DB keySize=5
+    // (documented: here the key is exactly 1 byte)
+    let o = ds_w_u8(Vec.new<u8>(), store_type)
+    let o2 = ds_w_u16be(o, s.x.to_u16())
+    ds_w_u16be(o2, s.y.to_u16())
+}
+priv fn ws_metadata_key() -> Vec<u8> { ds_w_u8(Vec.new<u8>(), 0u8) }
+priv fn ws_tile_key(s: WsSector) -> Vec<u8> { ws_chunk_key(1u8, s.clone()) }
+priv fn ws_entity_key(s: WsSector) -> Vec<u8> { ws_chunk_key(2u8, s.clone()) }
+priv fn ws_sector_unique_key(s: WsSector) -> Vec<u8> { ws_chunk_key(4u8, s.clone()) }
+// ----- xxHash32 (StarXXHash.hpp:170-179 over extern/xxhash.h; seed 0) -----
+@overflow(wrap)
+priv fn xxh32_rotl(x: u32, r: u32) -> u32 { (x << r) | (x >> (32u32 - r)) }
+@overflow(wrap)
+priv fn xxh32_round(acc: u32, val: u32) -> u32 {
+    // XXH32_round (xxhash.h:2285-2290): acc += val*P2; rotl13; acc *= P1
+    let a = acc + (val * 2246822519u32)
+    let b = xxh32_rotl(a, 13u32)
+    b * 2654435761u32
+}
+priv fn xxh32_read32(bs: Vec<u8>, pos: u64) -> u32 {
+    let b0 = bs[pos].to_u32()
+    let b1 = bs[pos + 1u64].to_u32()
+    let b2 = bs[pos + 2u64].to_u32()
+    let b3 = bs[pos + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+@overflow(wrap)
+priv fn xxh32(bs: Vec<u8>) -> u32 {
+    let len = bs.len()
+    let p1 = 2654435761u32
+    let p2 = 2246822519u32
+    let p3 = 3266489917u32
+    let p4 = 668265263u32
+    let p5 = 374761393u32
+    let h: u32 = 0u32
+    let pos = 0u64
+    if len >= 16u64 {
+        let v1 = p1 + p2
+        let v2 = p2
+        let v3 = 0u32
+        let v4 = 0u32 - p1
+        let limit = len - 16u64
+        while pos <= limit {
+            v1 = xxh32_round(v1, xxh32_read32(bs.clone(), pos))
+            v2 = xxh32_round(v2, xxh32_read32(bs.clone(), pos + 4u64))
+            v3 = xxh32_round(v3, xxh32_read32(bs.clone(), pos + 8u64))
+            v4 = xxh32_round(v4, xxh32_read32(bs.clone(), pos + 12u64))
+            pos = pos + 16u64
+        }
+        h = xxh32_rotl(v1, 1u32) + xxh32_rotl(v2, 7u32) + xxh32_rotl(v3, 12u32) + xxh32_rotl(v4, 18u32)
+    } else {
+        h = p5
+    }
+    h = h + len.to_u32()
+    while pos + 4u64 <= len {
+        h = h + (xxh32_read32(bs.clone(), pos) * p3)
+        h = xxh32_rotl(h, 17u32) * p4
+        pos = pos + 4u64
+    }
+    while pos < len {
+        h = h + (bs[pos].to_u32() * p5)
+        h = xxh32_rotl(h, 11u32) * p1
+        pos = pos + 1u64
+    }
+    let h2 = h
+    h2 = h2 ^ (h2 >> 15u32)
+    h2 = h2 * p2
+    h2 = h2 ^ (h2 >> 13u32)
+    h2 = h2 * p3
+    h2 = h2 ^ (h2 >> 16u32)
+    h2
+}
+priv fn ws_unique_key(unique_id: str) -> Vec<u8> {
+    // uniqueIndexKey cpp:550-555: u8 type + u32 xxHash32(id) written as
+    // native uint32 (BE in this port DS writer - documented)
+    let o = ds_w_u8(Vec.new<u8>(), 3u8)
+    ds_w_u32be(o, xxh32(bytes_of_str(unique_id.clone())))
+}
+priv fn ws_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() { if a[i] != b[i] { return false }; i = i + 1u64 }
+    true
+}
+priv fn ws_db_get(chunks: Vec<(Vec<u8>, Vec<u8>)>, key: Vec<u8>) -> Option<Vec<u8>> {
+    let i = 0u64
+    while i < chunks.len() {
+        let e = chunks[i].clone()
+        if ws_bytes_eq(e.0.clone(), key.clone()) { return .Some(e.1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn ws_db_put(chunks: Vec<(Vec<u8>, Vec<u8>)>, key: Vec<u8>, val: Vec<u8>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let i = 0u64
+    let replaced = false
+    while i < chunks.len() {
+        let e = chunks[i].clone()
+        if ws_bytes_eq(e.0.clone(), key.clone()) {
+            out.push((key.clone(), val.clone()))
+            replaced = true
+        } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if replaced == false { out.push((key.clone(), val.clone())) }
+    out
+}
+priv fn ws_db_remove(chunks: Vec<(Vec<u8>, Vec<u8>)>, key: Vec<u8>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let i = 0u64
+    while i < chunks.len() {
+        let e = chunks[i].clone()
+        if ws_bytes_eq(e.0.clone(), key.clone()) == false { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    out
+}// ----- chunk codecs (cpp:439-603; containers VLQ-count prefixed,
+// StarDataStream.hpp:328-389; Vec2 written componentwise,
+// StarDataStreamExtra.hpp:42-54; floats BE, DataStream.cpp:12) -----
+priv fn ws_compress(data: Vec<u8>) -> Vec<u8> { png_zlib_deflate(data.clone()) }
+priv fn ws_decompress(data: Vec<u8>) -> Option<Vec<u8>> { png_inflate_zlib(data.clone()) }
+priv fn ws_w_v2f(data: Vec<u8>, v: V2) -> Vec<u8> { ds_w_f32be(ds_w_f32be(data.clone(), v.x.to_f32()), v.y.to_f32()) }
+priv fn ws_r_v2f(mr: DsR) -> (DsR, Option<V2>) {
+    let a = dsr_f32be(mr.clone())
+    if a.1 is .None { return (mr.clone(), .None) }
+    let b = dsr_f32be(a.0.clone())
+    if b.1 is .None { return (mr.clone(), .None) }
+    (b.0.clone(), .Some(V2 { x: (a.1 ?? 0.0f32).to_f64(), y: (b.1 ?? 0.0f32).to_f64() }))
+}
+priv fn ws_write_subver(data: Vec<u8>, vj: VJson) -> Vec<u8> {
+    // writeSubVersioning cpp:43-51: u32 SubVersioning=1 + JsonObject
+    // {"subVersions": {...}} (u32 written LE like vj_file_write)
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("subVersions".clone(), vj_subs_to_json(vj.subs.clone())))
+    let wrap = vj_obj_build(entries.clone())
+    ds_w_json(ds_w_u32le(data.clone(), 1u32), wrap.clone())
+}
+priv fn ws_read_subver(mr: DsR, vj: VJson) -> (DsR, VJson) {
+    // readSubVersioning cpp:52-65: atEnd -> unchanged; marker 1 ->
+    // merge subVersions from the trailing Json object
+    if dsr_remaining(mr.clone()) == 0u64 { return (mr.clone(), vj.clone()) }
+    let s = dsr_u32le(mr.clone())
+    if s.1 is .None { return (mr.clone(), vj.clone()) }
+    if (s.1 ?? 0u32) != 1u32 { return (s.0.clone(), vj.clone()) }
+    let sj = dsr_json_value(s.0.clone())
+    if sj.1 is .None { return (s.0.clone(), vj.clone()) }
+    let subs_json = star_json_get_key(sj.1 ?? std.json.Value.Null, "subVersions".clone())
+    let add = vj_subs_from_json(subs_json ?? std.json.Value.Null)
+    let out = vj.clone()
+    let i = 0u64
+    while i < add.len() {
+        let e = add[i].clone()
+        out.subs = vj_map_set(out.subs.clone(), e.0.clone(), e.1)
+        i = i + 1u64
+    }
+    (sj.0.clone(), out.clone())
+}
+priv fn ws_vj_write_full(data: Vec<u8>, vj: VJson) -> Vec<u8> {
+    // operator<< VersionedJson cpp:120-125 + writeSubVersioning
+    let body = ds_append(Vec.new<u8>(), vj_write(vj.clone()))
+    ws_write_subver(ds_append(data.clone(), body.clone()), vj.clone())
+}
+priv fn ws_vj_read_full(mr: DsR) -> (DsR, Option<VJson>) {
+    let r = vj_read_from(mr.clone())
+    if r.1 is .None { return (r.0.clone(), .None) }
+    let vj = r.1 ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    let s = ws_read_subver(r.0.clone(), vj.clone())
+    (s.0.clone(), .Some(s.1.clone()))
+}
+priv struct WsEnt { uid: str, pos: V2, keep: bool, persist: bool, payload: VJson }
+priv fn ws_empty_vj() -> VJson { VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() } }
+priv fn ws_ent_new(uid: str, pos: V2, keep: bool, persist: bool, payload: VJson) -> WsEnt { WsEnt { uid: uid.clone(), pos: pos.clone(), keep: keep, persist: persist, payload: payload.clone() } }
+priv fn ws_entity_write(ents: Vec<WsEnt>) -> Vec<u8> {
+    // writeEntitySector cpp:481-488: container of VersionedJson
+    // (model fields uid/pos/keep/persist precede each payload -
+    // documented: the original reads them from the entity json)
+    let o = ds_w_vlq_u(Vec.new<u8>(), ents.len())
+    let i = 0u64
+    while i < ents.len() {
+        let e = ents[i].clone()
+        let o1 = ds_w_str_vlq(o.clone(), e.uid.clone())
+        let o2 = ws_w_v2f(o1, e.pos.clone())
+        let o3 = ds_w_bool(o2, e.keep)
+        let o4 = ds_w_bool(o3, e.persist)
+        o = ws_vj_write_full(o4, e.payload.clone())
+        i = i + 1u64
+    }
+    ws_compress(o.clone())
+}
+priv fn ws_entity_read(data: Vec<u8>) -> Vec<WsEnt> {
+    let out = Vec.new<WsEnt>()
+    let raw0 = ws_decompress(data.clone())
+    if raw0 is .None { return out }
+    let raw = raw0 ?? Vec.new<u8>()
+    let sc = dsr_vlq_u(dsr_new(raw.clone()))
+    if sc.1 is .None { return Vec.new<WsEnt>() }
+    let mr0 = sc.0.clone()
+    let count = sc.1 ?? 0u64
+    let mr = mr0.clone()
+    let i = 0u64
+    while i < count {
+        let su = dsr_str_vlq(mr.clone())
+        if su.1 is .None { return Vec.new<WsEnt>() }
+        mr = su.0.clone()
+        let sp = ws_r_v2f(mr.clone())
+        if sp.1 is .None { return Vec.new<WsEnt>() }
+        mr = sp.0.clone()
+        let sk = dsr_bool(mr.clone())
+        if sk.1 is .None { return Vec.new<WsEnt>() }
+        mr = sk.0.clone()
+        let spe = dsr_bool(mr.clone())
+        if spe.1 is .None { return Vec.new<WsEnt>() }
+        mr = spe.0.clone()
+        let sv = ws_vj_read_full(mr.clone())
+        if sv.1 is .None { return Vec.new<WsEnt>() }
+        mr = sv.0.clone()
+        out.push(WsEnt { uid: su.1 ?? "".clone(), pos: sp.1 ?? V2 { x: 0.0, y: 0.0 }, keep: sk.1 ?? false, persist: spe.1 ?? false, payload: sv.1 ?? ws_empty_vj() })
+        i = i + 1u64
+    }
+    out
+}
+priv fn ws_tile_write(gen: i64, ver: u64, payload: Vec<u8>) -> Vec<u8> {
+    // writeTileSector cpp:538-548: vuwrite generationLevel +
+    // tileSerializationVersion, then per-tile ServerTile writes
+    // (model: opaque payload bytes with VLQ length - documented)
+    let o = ds_w_vlq_u(Vec.new<u8>(), gen.to_u64())
+    let o2 = ds_w_vlq_u(o, ver)
+    let o3 = ds_w_vlq_u(o2, payload.len())
+    ws_compress(ds_append(o3, payload.clone()))
+}
+priv fn ws_tile_read(data: Vec<u8>) -> Option<(i64, u64, Vec<u8>)> {
+    let raw0 = ws_decompress(data.clone())
+    if raw0 is .None { return .None }
+    let raw = raw0 ?? Vec.new<u8>()
+    let sg = dsr_vlq_u(dsr_new(raw.clone()))
+    if sg.1 is .None { return .None }
+    let sv = dsr_vlq_u(sg.0.clone())
+    if sv.1 is .None { return .None }
+    let sl = dsr_vlq_u(sv.0.clone())
+    if sl.1 is .None { return .None }
+    let n = sl.1 ?? 0u64
+    let start = sl.0.pos
+    if start + n > raw.len() { return .None }
+    let payload = Vec.new<u8>()
+    let i = 0u64
+    while i < n { payload.push(raw[start + i]); i = i + 1u64 }
+    .Some(((sg.1 ?? 0u64).to_i64(), sv.1 ?? 0u64, payload.clone()))
+}
+priv struct WsUniqueEntry { uid: str, sector: WsSector, pos: V2 }
+priv fn ws_unique_write(entries: Vec<WsUniqueEntry>) -> Vec<u8> {
+    // writeUniqueIndexStore cpp:567-575: map container of
+    // (String, (u16be sector, Vec2F position))
+    let o = ds_w_vlq_u(Vec.new<u8>(), entries.len())
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let o1 = ds_w_str_vlq(o.clone(), e.uid.clone())
+        let o2 = ds_w_u16be(o1, e.sector.x.to_u16())
+        let o3 = ds_w_u16be(o2, e.sector.y.to_u16())
+        o = ws_w_v2f(o3, e.pos.clone())
+        i = i + 1u64
+    }
+    ws_compress(o.clone())
+}
+priv fn ws_unique_read(data: Vec<u8>) -> Vec<WsUniqueEntry> {
+    let out = Vec.new<WsUniqueEntry>()
+    let raw0 = ws_decompress(data.clone())
+    if raw0 is .None { return out }
+    let raw = raw0 ?? Vec.new<u8>()
+    let sc = dsr_vlq_u(dsr_new(raw.clone()))
+    if sc.1 is .None { return Vec.new<WsUniqueEntry>() }
+    let count = sc.1 ?? 0u64
+    let mr = sc.0.clone()
+    let i = 0u64
+    while i < count {
+        let su = dsr_str_vlq(mr.clone())
+        if su.1 is .None { return Vec.new<WsUniqueEntry>() }
+        mr = su.0.clone()
+        let sx = dsr_u16be(mr.clone())
+        if sx.1 is .None { return Vec.new<WsUniqueEntry>() }
+        mr = sx.0.clone()
+        let sy = dsr_u16be(mr.clone())
+        if sy.1 is .None { return Vec.new<WsUniqueEntry>() }
+        mr = sy.0.clone()
+        let sp = ws_r_v2f(mr.clone())
+        if sp.1 is .None { return Vec.new<WsUniqueEntry>() }
+        mr = sp.0.clone()
+        out.push(WsUniqueEntry { uid: su.1 ?? "".clone(), sector: WsSector { x: (sx.1 ?? 0u16).to_i64(), y: (sy.1 ?? 0u16).to_i64() }, pos: sp.1 ?? V2 { x: 0.0, y: 0.0 } })
+        i = i + 1u64
+    }
+    out
+}
+priv fn ws_sector_uniques_write(uids: Vec<str>) -> Vec<u8> {
+    // writeSectorUniqueStore cpp:589-591: container of String
+    let o = ds_w_vlq_u(Vec.new<u8>(), uids.len())
+    let i = 0u64
+    while i < uids.len() { o = ds_w_str_vlq(o.clone(), uids[i].clone()); i = i + 1u64 }
+    ws_compress(o.clone())
+}
+priv fn ws_sector_uniques_read(data: Vec<u8>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw0 = ws_decompress(data.clone())
+    if raw0 is .None { return out }
+    let raw = raw0 ?? Vec.new<u8>()
+    let sc = dsr_vlq_u(dsr_new(raw.clone()))
+    if sc.1 is .None { return Vec.new<str>() }
+    let count = sc.1 ?? 0u64
+    let mr = sc.0.clone()
+    let i = 0u64
+    while i < count {
+        let su = dsr_str_vlq(mr.clone())
+        if su.1 is .None { return Vec.new<str>() }
+        mr = su.0.clone()
+        out.push(su.1 ?? "".clone())
+        i = i + 1u64
+    }
+    out
+}
+priv fn ws_metadata_write(w: i64, h: i64, meta: VJson) -> Vec<u8> {
+    // writeWorldMetadata cpp:455-462: Vec2U + VersionedJson +
+    // subVersioning, compressed
+    let o = ds_w_u32be(Vec.new<u8>(), w.to_u32())
+    let o2 = ds_w_u32be(o, h.to_u32())
+    ws_compress(ws_vj_write_full(o2, meta.clone()))
+}
+priv fn ws_metadata_read(data: Vec<u8>) -> Option<(i64, i64, VJson)> {
+    let raw0 = ws_decompress(data.clone())
+    if raw0 is .None { return .None }
+    let raw = raw0 ?? Vec.new<u8>()
+    let sw = dsr_u32be(dsr_new(raw.clone()))
+    if sw.1 is .None { return .None }
+    let sh = dsr_u32be(sw.0.clone())
+    if sh.1 is .None { return .None }
+    let sv = ws_vj_read_full(sh.0.clone())
+    if sv.1 is .None { return .None }
+    .Some(((sw.1 ?? 0u32).to_i64(), (sh.1 ?? 0u32).to_i64(), sv.1 ?? ws_empty_vj()))
+}// ----- sector state model (SectorMetadata hpp:216-222; levels
+// hpp:21-39: Load None0/Tiles1/Entities2; Gen None0/BaseTiles1/
+// MicroDungeons2/CaveLiquid3/Finalize4=Complete/Terraform5) -----
+priv struct WsMeta { sector: WsSector, load: i64, gen: i64, ttl: f64 }
+priv struct WsGenQ { sector: WsSector, ttl: f64 }
+priv struct WsStorage { w: i64, h: i64, chunks: Vec<(Vec<u8>, Vec<u8>)>, metas: Vec<WsMeta>, genq: Vec<WsGenQ>, live: Vec<WsEnt>, tiles: Vec<(WsSector, Vec<u8>)>, tile_ver: u64, ttl_lo: f64, ttl_hi: f64, genq_ttl: f64, floating: bool, gen_log: Vec<(WsSector, i64)> }
+priv fn ws_rand_ttl(s: WsStorage, frac: f64) -> f64 {
+    // randomizedSectorTTL cpp:616-618 with injected unit fraction
+    // (Random::randf(lo,hi) analogue): lo + frac*(hi-lo)
+    let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    s.ttl_lo + f * (s.ttl_hi - s.ttl_lo)
+}
+priv fn ws_with_chunks(s: WsStorage, v: Vec<(Vec<u8>, Vec<u8>)>) -> WsStorage { WsStorage { w: s.w, h: s.h, chunks: v.clone(), metas: s.metas.clone(), genq: s.genq.clone(), live: s.live.clone(), tiles: s.tiles.clone(), tile_ver: s.tile_ver, ttl_lo: s.ttl_lo, ttl_hi: s.ttl_hi, genq_ttl: s.genq_ttl, floating: s.floating, gen_log: s.gen_log.clone() } }
+priv fn ws_with_metas(s: WsStorage, v: Vec<WsMeta>) -> WsStorage { WsStorage { w: s.w, h: s.h, chunks: s.chunks.clone(), metas: v.clone(), genq: s.genq.clone(), live: s.live.clone(), tiles: s.tiles.clone(), tile_ver: s.tile_ver, ttl_lo: s.ttl_lo, ttl_hi: s.ttl_hi, genq_ttl: s.genq_ttl, floating: s.floating, gen_log: s.gen_log.clone() } }
+priv fn ws_with_live(s: WsStorage, v: Vec<WsEnt>) -> WsStorage { WsStorage { w: s.w, h: s.h, chunks: s.chunks.clone(), metas: s.metas.clone(), genq: s.genq.clone(), live: v.clone(), tiles: s.tiles.clone(), tile_ver: s.tile_ver, ttl_lo: s.ttl_lo, ttl_hi: s.ttl_hi, genq_ttl: s.genq_ttl, floating: s.floating, gen_log: s.gen_log.clone() } }
+priv fn ws_with_tiles(s: WsStorage, v: Vec<(WsSector, Vec<u8>)>) -> WsStorage { WsStorage { w: s.w, h: s.h, chunks: s.chunks.clone(), metas: s.metas.clone(), genq: s.genq.clone(), live: s.live.clone(), tiles: v.clone(), tile_ver: s.tile_ver, ttl_lo: s.ttl_lo, ttl_hi: s.ttl_hi, genq_ttl: s.genq_ttl, floating: s.floating, gen_log: s.gen_log.clone() } }
+priv fn ws_meta_idx(metas: Vec<WsMeta>, sec: WsSector) -> i64 {
+    let i = 0u64
+    while i < metas.len() {
+        if ws_sector_eq(metas[i].sector.clone(), sec.clone()) { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn ws_meta_get(s: WsStorage, sec: WsSector) -> Option<WsMeta> {
+    let idx = ws_meta_idx(s.metas.clone(), sec.clone())
+    if idx < 0i64 { return .None }
+    .Some(s.metas[idx.to_u64()].clone())
+}
+priv fn ws_meta_upsert(s: WsStorage, m: WsMeta) -> WsStorage {
+    let idx = ws_meta_idx(s.metas.clone(), m.sector.clone())
+    let out = s.metas.clone()
+    if idx < 0i64 { out.push(m.clone()) } else { out[idx.to_u64()] = m.clone() }
+    ws_with_metas(s.clone(), out.clone())
+}
+priv fn ws_meta_ensure(s: WsStorage, sec: WsSector) -> WsStorage {
+    // m_sectorMetadata[sector] default-constructs (cpp:436-437)
+    if ws_meta_idx(s.metas.clone(), sec.clone()) >= 0i64 { return s.clone() }
+    ws_meta_upsert(s.clone(), WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 })
+}
+priv fn ws_meta_remove(s: WsStorage, sec: WsSector) -> WsStorage {
+    let out = Vec.new<WsMeta>()
+    let i = 0u64
+    while i < s.metas.len() {
+        let m = s.metas[i].clone()
+        if ws_sector_eq(m.sector.clone(), sec.clone()) == false { out.push(m.clone()) }
+        i = i + 1u64
+    }
+    ws_with_metas(s.clone(), out.clone())
+}
+priv fn ws_tiles_get(s: WsStorage, sec: WsSector) -> Option<Vec<u8>> {
+    let i = 0u64
+    while i < s.tiles.len() {
+        let e = s.tiles[i].clone()
+        if ws_sector_eq(e.0.clone(), sec.clone()) { return .Some(e.1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn ws_tiles_set(s: WsStorage, sec: WsSector, payload: Vec<u8>) -> WsStorage {
+    let out = Vec.new<(WsSector, Vec<u8>)>()
+    let i = 0u64
+    let replaced = false
+    while i < s.tiles.len() {
+        let e = s.tiles[i].clone()
+        if ws_sector_eq(e.0.clone(), sec.clone()) {
+            out.push((sec.clone(), payload.clone()))
+            replaced = true
+        } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if replaced == false { out.push((sec.clone(), payload.clone())) }
+    ws_with_tiles(s.clone(), out.clone())
+}
+priv fn ws_tiles_remove(s: WsStorage, sec: WsSector) -> WsStorage {
+    let out = Vec.new<(WsSector, Vec<u8>)>()
+    let i = 0u64
+    while i < s.tiles.len() {
+        let e = s.tiles[i].clone()
+        if ws_sector_eq(e.0.clone(), sec.clone()) == false { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    ws_with_tiles(s.clone(), out.clone())
+}
+priv fn ws_new(w: i64, h: i64, ttl_lo: f64, ttl_hi: f64, genq_ttl: f64) -> WsStorage {
+    // create-world ctor cpp:52-66: metadata chunk written + commit
+    let meta = VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    let chunks = Vec.new<(Vec<u8>, Vec<u8>)>()
+    chunks.push((ws_metadata_key(), ws_metadata_write(w, h, meta.clone())))
+    WsStorage { w: w, h: h, chunks: chunks.clone(), metas: Vec.new<WsMeta>(), genq: Vec.new<WsGenQ>(), live: Vec.new<WsEnt>(), tiles: Vec.new<(WsSector, Vec<u8>)>(), tile_ver: 0u64, ttl_lo: ttl_lo, ttl_hi: ttl_hi, genq_ttl: genq_ttl, floating: false, gen_log: Vec.new<(WsSector, i64)>() }
+}
+priv fn ws_open(chunks: Vec<(Vec<u8>, Vec<u8>)>, ttl_lo: f64, ttl_hi: f64, genq_ttl: f64) -> Option<WsStorage> {
+    // open-existing ctor cpp:68-77 / chunks ctor cpp:79-93
+    let raw = ws_db_get(chunks.clone(), ws_metadata_key())
+    if raw is .None { return .None }
+    let meta = ws_metadata_read(raw ?? Vec.new<u8>())
+    if meta is .None { return .None }
+    let mm = meta ?? (0i64, 0i64, ws_empty_vj())
+    .Some(WsStorage { w: mm.0, h: mm.1, chunks: chunks.clone(), metas: Vec.new<WsMeta>(), genq: Vec.new<WsGenQ>(), live: Vec.new<WsEnt>(), tiles: Vec.new<(WsSector, Vec<u8>)>(), tile_ver: 0u64, ttl_lo: ttl_lo, ttl_hi: ttl_hi, genq_ttl: genq_ttl, floating: false, gen_log: Vec.new<(WsSector, i64)>() })
+}
+priv fn ws_world_metadata(s: WsStorage) -> Option<VJson> {
+    let raw = ws_db_get(s.chunks.clone(), ws_metadata_key())
+    if raw is .None { return .None }
+    let meta = ws_metadata_read(raw ?? Vec.new<u8>())
+    if meta is .None { return .None }
+    .Some((meta ?? (0i64, 0i64, ws_empty_vj())).2.clone())
+}
+priv fn ws_set_world_metadata(s: WsStorage, meta: VJson) -> WsStorage {
+    // setWorldMetadata cpp:106-108
+    ws_with_chunks(s.clone(), ws_db_put(s.chunks.clone(), ws_metadata_key(), ws_metadata_write(s.w, s.h, meta.clone())))
+}
+priv fn ws_sector_load_level(s: WsStorage, sec: WsSector) -> i64 {
+    // sectorLoadLevel cpp:135-137 (absent -> None=0)
+    let m = ws_meta_get(s.clone(), sec.clone())
+    if m is .Some(mm) { return mm.load }
+    0i64
+}
+priv fn ws_sector_gen_level(s: WsStorage, sec: WsSector) -> Option<i64> {
+    // sectorGenerationLevel cpp:139-143 (absent -> Nothing)
+    let m = ws_meta_get(s.clone(), sec.clone())
+    if m is .Some(mm) { return .Some(mm.gen) }
+    .None
+}
+priv fn ws_sector_active(s: WsStorage, sec: WsSector) -> bool {
+    // sectorActive cpp:145-151: Loaded && Complete
+    let m = ws_meta_get(s.clone(), sec.clone())
+    if m is .Some(mm) { return mm.load == 2i64 && mm.gen == 4i64 }
+    false
+}
+priv fn ws_sector_ttl(s: WsStorage, sec: WsSector) -> Option<f64> {
+    let m = ws_meta_get(s.clone(), sec.clone())
+    if m is .Some(mm) { return .Some(mm.ttl) }
+    .None
+}
+priv fn ws_set_sector_ttl(s: WsStorage, sec: WsSector, v: f64) -> (WsStorage, bool) {
+    // setSectorTimeToLive cpp:215-221: false when absent
+    let idx = ws_meta_idx(s.metas.clone(), sec.clone())
+    if idx < 0i64 { return (s.clone(), false) }
+    let m = s.metas[idx.to_u64()].clone()
+    let nm = WsMeta { sector: sec.clone(), load: m.load, gen: m.gen, ttl: v }
+    (ws_meta_upsert(s.clone(), nm.clone()), true)
+}
+priv fn ws_in_region_rect(w: i64, h: i64, sec: WsSector, pos: V2) -> bool {
+    // entityQuery(RectF(sectorRegion)) membership (modelled as
+    // half-open rect contains - documented)
+    let reg = ws_sector_region(w, h, sec.clone())
+    pos.x >= reg.x0.to_f64() && pos.x < reg.x1.to_f64() && pos.y >= reg.y0.to_f64() && pos.y < reg.y1.to_f64()
+}// ----- unique index (cpp:861-925) -----
+priv fn ws_unique_get(s: WsStorage, uid: str) -> Option<WsUniqueEntry> {
+    let raw = ws_db_get(s.chunks.clone(), ws_unique_key(uid.clone()))
+    if raw is .None { return .None }
+    let entries = ws_unique_read(raw ?? Vec.new<u8>())
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if e.uid == uid { return .Some(e.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn ws_unique_set(s: WsStorage, entry: WsUniqueEntry) -> WsStorage {
+    // setUniqueIndexEntry cpp:900-911: skip when identical
+    let raw = ws_db_get(s.chunks.clone(), ws_unique_key(entry.uid.clone()))
+    let entries0 = Vec.new<WsUniqueEntry>()
+    if raw is .Some(b) { entries0 = ws_unique_read(b.clone()) }
+    let entries = entries0.clone()
+    let i = 0u64
+    let found = -1i64
+    while i < entries.len() {
+        if entries[i].uid == entry.uid { found = i.to_i64(); break }
+        i = i + 1u64
+    }
+    if found >= 0i64 {
+        let old = entries[found.to_u64()].clone()
+        if ws_sector_eq(old.sector.clone(), entry.sector.clone()) && old.pos.x == entry.pos.x && old.pos.y == entry.pos.y { return s.clone() }
+        let out_entries = entries.clone()
+        out_entries[found.to_u64()] = entry.clone()
+        return ws_with_chunks(s.clone(), ws_db_put(s.chunks.clone(), ws_unique_key(entry.uid.clone()), ws_unique_write(out_entries.clone())))
+    }
+    let with_new = entries.clone()
+    with_new.push(entry.clone())
+    ws_with_chunks(s.clone(), ws_db_put(s.chunks.clone(), ws_unique_key(entry.uid.clone()), ws_unique_write(with_new.clone())))
+}
+priv fn ws_unique_remove(s: WsStorage, uid: str, sec: WsSector) -> WsStorage {
+    // removeUniqueIndexEntry cpp:913-925: only when sector matches
+    let raw = ws_db_get(s.chunks.clone(), ws_unique_key(uid.clone()))
+    if raw is .None { return s.clone() }
+    let entries = ws_unique_read(raw ?? Vec.new<u8>())
+    let cur = ws_unique_get(s.clone(), uid.clone())
+    if cur is .None { return s.clone() }
+    let ce = cur ?? WsUniqueEntry { uid: "".clone(), sector: WsSector { x: 0i64, y: 0i64 }, pos: V2 { x: 0.0, y: 0.0 } }
+    if ws_sector_eq(ce.sector.clone(), sec.clone()) == false { return s.clone() }
+    let out = Vec.new<WsUniqueEntry>()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if e.uid != uid { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if out.len() == 0u64 { return ws_with_chunks(s.clone(), ws_db_remove(s.chunks.clone(), ws_unique_key(uid.clone()))) }
+    ws_with_chunks(s.clone(), ws_db_put(s.chunks.clone(), ws_unique_key(uid.clone()), ws_unique_write(out.clone())))
+}
+priv fn ws_update_sector_uniques(s: WsStorage, sec: WsSector, entries: Vec<WsUniqueEntry>) -> WsStorage {
+    // updateSectorUniques cpp:861-879
+    let st = s.clone()
+    let cur = st.clone()
+    let raw = ws_db_get(cur.chunks.clone(), ws_sector_unique_key(sec.clone()))
+    if raw is .Some(b) {
+        let old_uids = ws_sector_uniques_read(b.clone())
+        let i = 0u64
+        while i < old_uids.len() {
+            let uid = old_uids[i].clone()
+            let kept = false
+            let j = 0u64
+            while j < entries.len() {
+                if entries[j].uid == uid { kept = true }
+                j = j + 1u64
+            }
+            if kept == false { cur = ws_unique_remove(cur.clone(), uid.clone(), sec.clone()) }
+            i = i + 1u64
+        }
+    }
+    let i2 = 0u64
+    while i2 < entries.len() { cur = ws_unique_set(cur.clone(), entries[i2].clone()); i2 = i2 + 1u64 }
+    if entries.len() == 0u64 { return ws_with_chunks(cur.clone(), ws_db_remove(cur.chunks.clone(), ws_sector_unique_key(sec.clone()))) }
+    let uids = Vec.new<str>()
+    let i3 = 0u64
+    while i3 < entries.len() { uids.push(entries[i3].uid.clone()); i3 = i3 + 1u64 }
+    ws_with_chunks(cur.clone(), ws_db_put(cur.chunks.clone(), ws_sector_unique_key(sec.clone()), ws_sector_uniques_write(uids.clone())))
+}
+priv fn ws_merge_sector_uniques(s: WsStorage, sec: WsSector, entries: Vec<WsUniqueEntry>) -> WsStorage {
+    // mergeSectorUniques cpp:881-892
+    let cur = s.clone()
+    let i = 0u64
+    while i < entries.len() { cur = ws_unique_set(cur.clone(), entries[i].clone()); i = i + 1u64 }
+    let raw = ws_db_get(cur.chunks.clone(), ws_sector_unique_key(sec.clone()))
+    let uids = Vec.new<str>()
+    let existing = Vec.new<str>()
+    if raw is .Some(b) { existing = ws_sector_uniques_read(b.clone()) }
+    uids = existing.clone()
+    let i2 = 0u64
+    while i2 < entries.len() {
+        let uid = entries[i2].uid.clone()
+        let has = false
+        let j = 0u64
+        while j < uids.len() { if uids[j] == uid { has = true }; j = j + 1u64 }
+        if has == false { uids.push(uid.clone()) }
+        i2 = i2 + 1u64
+    }
+    if uids.len() == 0u64 { return ws_with_chunks(cur.clone(), ws_db_remove(cur.chunks.clone(), ws_sector_unique_key(sec.clone()))) }
+    ws_with_chunks(cur.clone(), ws_db_put(cur.chunks.clone(), ws_sector_unique_key(sec.clone()), ws_sector_uniques_write(uids.clone())))
+}
+priv fn ws_find_unique(s: WsStorage, uid: str) -> Option<V2> {
+    // findUniqueEntity cpp:223-236: live entity first; else index
+    // entry only when its sector is below Entities load level
+    let i = 0u64
+    while i < s.live.len() {
+        let e = s.live[i].clone()
+        if e.uid == uid && uid != "".clone() { return .Some(e.pos.clone()) }
+        i = i + 1u64
+    }
+    let entry = ws_unique_get(s.clone(), uid.clone())
+    if entry is .Some(en) {
+        let ee = en.clone()
+        if ws_sector_load_level(s.clone(), ee.sector.clone()) < 2i64 { return .Some(ee.pos.clone()) }
+    }
+    .None
+}
+priv fn ws_live_has_uid(s: WsStorage, uid: str) -> bool {
+    let i = 0u64
+    while i < s.live.len() {
+        if s.live[i].uid == uid { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn ws_live_find(s: WsStorage, uid: str) -> Option<WsEnt> {
+    let i = 0u64
+    while i < s.live.len() {
+        let e = s.live[i].clone()
+        if e.uid == uid { return .Some(e.clone()) }
+        i = i + 1u64
+    }
+    .None
+}// ----- load / generate / unload / tick -----
+priv fn ws_load_to(s: WsStorage, sec: WsSector, target: i64, frac: f64, depth: i64) -> WsStorage {
+    // loadSectorToLevel cpp:665-730 (recursive step loop; adjacent
+    // sectors are brought to the step-down level first)
+    if ws_sector_valid(s.w, s.h, sec.clone()) == false { return s.clone() }
+    let cur = ws_meta_ensure(s.clone(), sec.clone())
+    let st = cur.clone()
+    let meta = ws_meta_get(st.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    if meta.load >= target { return st.clone() }
+    let ttl = ws_rand_ttl(st.clone(), frac)
+    let m0 = WsMeta { sector: sec.clone(), load: meta.load, gen: meta.gen, ttl: ttl }
+    let with_ttl = ws_meta_upsert(st.clone(), m0.clone())
+    let guard = 0u64
+    let out_s = with_ttl.clone()
+    while guard < 8u64 {
+        guard = guard + 1u64
+        let cur_meta = ws_meta_get(out_s.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+        if cur_meta.load >= target { break }
+        let step = cur_meta.load + 1i64
+        let down = step - 1i64
+        if down != 0i64 {
+            let adjs = ws_adjacent_sectors(out_s.w, out_s.h, sec.clone())
+            let ai = 0u64
+            while ai < adjs.len() {
+                out_s = ws_load_to(out_s.clone(), adjs[ai].clone(), down, frac, depth + 1i64)
+                ai = ai + 1u64
+            }
+        }
+        if step == 1i64 {
+            let m_pre = ws_meta_get(out_s.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+            let raw = ws_db_get(out_s.chunks.clone(), ws_tile_key(sec.clone()))
+            if raw is .Some(bytes) {
+                let tr = ws_tile_read(bytes.clone())
+                if tr is .Some(t) {
+                    let tt = t.clone()
+                    out_s = ws_tiles_set(out_s.clone(), sec.clone(), tt.2.clone())
+                    let m1 = WsMeta { sector: sec.clone(), load: m_pre.load, gen: tt.0, ttl: m_pre.ttl }
+                    out_s = ws_meta_upsert(out_s.clone(), m1.clone())
+                } else {
+                    if ws_tiles_get(out_s.clone(), sec.clone()) is .None { out_s = ws_tiles_set(out_s.clone(), sec.clone(), Vec.new<u8>()) }
+                }
+            } else {
+                if ws_tiles_get(out_s.clone(), sec.clone()) is .None { out_s = ws_tiles_set(out_s.clone(), sec.clone(), Vec.new<u8>()) }
+            }
+            let m2 = ws_meta_get(out_s.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+            out_s = ws_meta_upsert(out_s.clone(), WsMeta { sector: sec.clone(), load: 1i64, gen: m2.gen, ttl: m2.ttl })
+        }
+        if step == 2i64 {
+            let m_pre2 = ws_meta_get(out_s.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+            let raw2 = ws_db_get(out_s.chunks.clone(), ws_entity_key(sec.clone()))
+            let ents = Vec.new<WsEnt>()
+            if raw2 is .Some(b2) { ents = ws_entity_read(b2.clone()) }
+            let live2 = out_s.live.clone()
+            let ei = 0u64
+            while ei < ents.len() { live2.push(ents[ei].clone()); ei = ei + 1u64 }
+            out_s = ws_with_live(out_s.clone(), live2.clone())
+            let read_uniques = Vec.new<WsUniqueEntry>()
+            let ri = 0u64
+            while ri < ents.len() {
+                let e = ents[ri].clone()
+                if e.uid != "".clone() { read_uniques.push(WsUniqueEntry { uid: e.uid.clone(), sector: sec.clone(), pos: e.pos.clone() }) }
+                ri = ri + 1u64
+            }
+            out_s = ws_update_sector_uniques(out_s.clone(), sec.clone(), read_uniques.clone())
+            let m3 = ws_meta_get(out_s.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+            out_s = ws_meta_upsert(out_s.clone(), WsMeta { sector: sec.clone(), load: 2i64, gen: m3.gen, ttl: m3.ttl })
+            let _ = m_pre2
+        }
+    }
+    out_s.clone()
+}
+// ----- generation (cpp:620-663) -----
+priv fn ws_gen_to(s: WsStorage, sec: WsSector, target: i64, limit: i64, frac: f64, depth: i64) -> (WsStorage, bool, i64) {
+    // generateSectorToLevel limit is usize in the original; here a
+    // negative limit means unlimited (std::numeric_limits max)
+    if ws_sector_valid(s.w, s.h, sec.clone()) == false { return (s.clone(), false, 0i64) }
+    if depth > 64i64 { return (s.clone(), false, 0i64) }
+    let loaded = ws_load_to(s.clone(), sec.clone(), 2i64, frac, depth + 1i64)
+    let meta = ws_meta_get(loaded.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    if target == 4i64 && meta.gen == 5i64 {
+        // terraformSector outcome: flag returns to Complete (cpp:628-633)
+        let ttl = ws_rand_ttl(loaded.clone(), frac)
+        let done = ws_meta_upsert(loaded.clone(), WsMeta { sector: sec.clone(), load: meta.load, gen: 4i64, ttl: ttl })
+        let log = done.gen_log.clone()
+        log.push((sec.clone(), 5i64))
+        let with_log = WsStorage { w: done.w, h: done.h, chunks: done.chunks.clone(), metas: done.metas.clone(), genq: done.genq.clone(), live: done.live.clone(), tiles: done.tiles.clone(), tile_ver: done.tile_ver, ttl_lo: done.ttl_lo, ttl_hi: done.ttl_hi, genq_ttl: done.genq_ttl, floating: done.floating, gen_log: log.clone() }
+        return (with_log.clone(), true, 1i64)
+    }
+    if meta.gen >= target { return (loaded.clone(), true, 0i64) }
+    let ttl2 = ws_rand_ttl(loaded.clone(), frac)
+    let st = ws_meta_upsert(loaded.clone(), WsMeta { sector: sec.clone(), load: meta.load, gen: meta.gen, ttl: ttl2 })
+    let total = 0i64
+    let cur = st.clone()
+    let guard = 0u64
+    while guard < 16u64 {
+        guard = guard + 1u64
+        let cm = ws_meta_get(cur.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+        if cm.gen >= target { break }
+        let cur_gen = cm.gen + 1i64
+        let down = cur_gen - 1i64
+        if down != 0i64 {
+            let adjs = ws_adjacent_sectors(cur.w, cur.h, sec.clone())
+            let ai = 0u64
+            let failed = false
+            while ai < adjs.len() {
+                let remaining = if limit < 0i64 { -1i64 } else { limit - total }
+                let r = ws_gen_to(cur.clone(), adjs[ai].clone(), down, remaining, frac, depth + 1i64)
+                cur = r.0.clone()
+                total = total + r.2
+                if r.1 == false { failed = true }
+                if limit >= 0i64 && total >= limit { failed = true }
+                if failed { break }
+                ai = ai + 1u64
+            }
+            if failed { return (cur.clone(), false, total) }
+        }
+        let gm = ws_meta_get(cur.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+        cur = ws_meta_upsert(cur.clone(), WsMeta { sector: sec.clone(), load: gm.load, gen: cur_gen, ttl: gm.ttl })
+        let log2 = cur.gen_log.clone()
+        log2.push((sec.clone(), cur_gen))
+        cur = WsStorage { w: cur.w, h: cur.h, chunks: cur.chunks.clone(), metas: cur.metas.clone(), genq: cur.genq.clone(), live: cur.live.clone(), tiles: cur.tiles.clone(), tile_ver: cur.tile_ver, ttl_lo: cur.ttl_lo, ttl_hi: cur.ttl_hi, genq_ttl: cur.genq_ttl, floating: cur.floating, gen_log: log2.clone() }
+        total = total + 1i64
+        if limit >= 0i64 && total >= limit {
+            let fm = ws_meta_get(cur.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+            return (cur.clone(), fm.gen == target, total)
+        }
+    }
+    (cur.clone(), true, total)
+}
+priv fn ws_overlap_alive(s: WsStorage, sec: WsSector) -> bool {
+    // entitiesOverlap (cpp:743-754): entities overlapping this sector
+    // but belonging elsewhere keep it alive while their own sector
+    // has TTL > 0
+    let i = 0u64
+    while i < s.live.len() {
+        let e = s.live[i].clone()
+        if ws_in_region_rect(s.w, s.h, sec.clone(), e.pos.clone()) && ws_belongs(s.w, s.h, sec.clone(), e.pos.clone()) == false {
+            let own = ws_sector_for(s.w, s.h, e.pos.x.to_i64(), e.pos.y.to_i64())
+            if ws_sector_valid(s.w, s.h, own.clone()) {
+                let m = ws_meta_get(s.clone(), own.clone())
+                if m is .Some(mm) { if mm.ttl > 0.0 { return true } }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+priv fn ws_unload_to(s: WsStorage, sec: WsSector, target: i64, force: bool) -> (WsStorage, bool) {
+    // unloadSectorToLevel cpp:732-817; target Loaded(2) -> true
+    if ws_sector_valid(s.w, s.h, sec.clone()) == false { return (s.clone(), true) }
+    if target == 2i64 { return (s.clone(), true) }
+    let cur = ws_meta_ensure(s.clone(), sec.clone())
+    let overlap = ws_overlap_alive(cur.clone(), sec.clone())
+    let meta = ws_meta_get(cur.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    let to_store = Vec.new<WsEnt>()
+    let to_remove = Vec.new<WsEnt>()
+    let i = 0u64
+    while i < cur.live.len() {
+        let e = cur.live[i].clone()
+        if ws_in_region_rect(cur.w, cur.h, sec.clone(), e.pos.clone()) {
+            if ws_belongs(cur.w, cur.h, sec.clone(), e.pos.clone()) {
+                if e.keep && force == false { return (cur.clone(), false) }
+                if e.persist { to_store.push(e.clone()) } else { to_remove.push(e.clone()) }
+            }
+        }
+        i = i + 1u64
+    }
+    let live2 = Vec.new<WsEnt>()
+    let li = 0u64
+    while li < cur.live.len() {
+        let e = cur.live[li].clone()
+        let dropped = false
+        let ri = 0u64
+        while ri < to_remove.len() { if to_remove[ri].uid == e.uid && to_remove[ri].pos.x == e.pos.x && to_remove[ri].pos.y == e.pos.y { dropped = true }; ri = ri + 1u64 }
+        let si = 0u64
+        while si < to_store.len() { if to_store[si].uid == e.uid && to_store[si].pos.x == e.pos.x && to_store[si].pos.y == e.pos.y { dropped = true }; si = si + 1u64 }
+        if dropped == false { live2.push(e.clone()) }
+        li = li + 1u64
+    }
+    let st = ws_with_live(cur.clone(), live2.clone())
+    let has_store_work = meta.load == 2i64 || to_store.len() > 0u64
+    if has_store_work {
+        let existing = Vec.new<WsEnt>()
+        if meta.load < 2i64 {
+            let raw = ws_db_get(st.chunks.clone(), ws_entity_key(sec.clone()))
+            if raw is .Some(b) { existing = ws_entity_read(b.clone()) }
+        }
+        let merged = existing.clone()
+        let mi = 0u64
+        while mi < to_store.len() { merged.push(to_store[mi].clone()); mi = mi + 1u64 }
+        st = ws_with_chunks(st.clone(), ws_db_put(st.chunks.clone(), ws_entity_key(sec.clone()), ws_entity_write(merged.clone())))
+        let uniques = Vec.new<WsUniqueEntry>()
+        let ui = 0u64
+        while ui < to_store.len() {
+            let e2 = to_store[ui].clone()
+            if e2.uid != "".clone() { uniques.push(WsUniqueEntry { uid: e2.uid.clone(), sector: sec.clone(), pos: e2.pos.clone() }) }
+            ui = ui + 1u64
+        }
+        if meta.load < 2i64 { st = ws_merge_sector_uniques(st.clone(), sec.clone(), uniques.clone()) } else { st = ws_update_sector_uniques(st.clone(), sec.clone(), uniques.clone()) }
+        if meta.load == 2i64 {
+            let m_now = ws_meta_get(st.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+            st = ws_meta_upsert(st.clone(), WsMeta { sector: sec.clone(), load: 1i64, gen: m_now.gen, ttl: m_now.ttl })
+        }
+    }
+    if target == 0i64 {
+        let m_now2 = ws_meta_get(st.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+        if m_now2.load > 0i64 && overlap == false {
+            let payload = ws_tiles_get(st.clone(), sec.clone()) ?? Vec.new<u8>()
+            st = ws_with_chunks(st.clone(), ws_db_put(st.chunks.clone(), ws_tile_key(sec.clone()), ws_tile_write(m_now2.gen, st.tile_ver, payload.clone())))
+            st = ws_tiles_remove(st.clone(), sec.clone())
+            st = ws_meta_remove(st.clone(), sec.clone())
+            return (st.clone(), true)
+        }
+        return (st.clone(), false)
+    }
+    (st.clone(), true)
+}// ----- tick / queue / sync / chunks (cpp:175-249, 251-274,
+// 276-362, 364-423) -----
+priv fn ws_queue_activation(s: WsStorage, sec: WsSector, frac: f64) -> WsStorage {
+    // queueSectorActivation cpp:175-185: reset TTL when present;
+    // skip when fully loaded+complete; else front of generation queue
+    let cur = s.clone()
+    let m = ws_meta_get(cur.clone(), sec.clone())
+    if m is .Some(mm) {
+        let mmm = mm.clone()
+        let ttl = ws_rand_ttl(cur.clone(), frac)
+        cur = ws_meta_upsert(cur.clone(), WsMeta { sector: sec.clone(), load: mmm.load, gen: mmm.gen, ttl: ttl })
+        if mmm.load == 2i64 && mmm.gen == 4i64 { return cur.clone() }
+    }
+    let q = Vec.new<WsGenQ>()
+    q.push(WsGenQ { sector: sec.clone(), ttl: cur.genq_ttl })
+    let i = 0u64
+    while i < cur.genq.len() {
+        let e = cur.genq[i].clone()
+        if ws_sector_eq(e.sector.clone(), sec.clone()) == false { q.push(e.clone()) }
+        i = i + 1u64
+    }
+    WsStorage { w: cur.w, h: cur.h, chunks: cur.chunks.clone(), metas: cur.metas.clone(), genq: q.clone(), live: cur.live.clone(), tiles: cur.tiles.clone(), tile_ver: cur.tile_ver, ttl_lo: cur.ttl_lo, ttl_hi: cur.ttl_hi, genq_ttl: cur.genq_ttl, floating: cur.floating, gen_log: cur.gen_log.clone() }
+}
+priv fn ws_generate_queue(s: WsStorage, limit: i64, frac: f64) -> (WsStorage, i64) {
+    // generateQueue cpp:251-274: front-first; stop when the limit is
+    // spent; drop finished entries (negative limit = unlimited)
+    let cur = s.clone()
+    let remaining = limit
+    let guard = 0u64
+    while guard < 1024u64 {
+        guard = guard + 1u64
+        if cur.genq.len() == 0u64 { break }
+        if remaining >= 0i64 && remaining == 0i64 { break }
+        let front = cur.genq[0].clone()
+        let r = ws_gen_to(cur.clone(), front.sector.clone(), 4i64, remaining, frac, 0i64)
+        cur = r.0.clone()
+        if r.1 {
+            let q2 = Vec.new<WsGenQ>()
+            let qi = 1u64
+            while qi < cur.genq.len() { q2.push(cur.genq[qi].clone()); qi = qi + 1u64 }
+            cur = WsStorage { w: cur.w, h: cur.h, chunks: cur.chunks.clone(), metas: cur.metas.clone(), genq: q2.clone(), live: cur.live.clone(), tiles: cur.tiles.clone(), tile_ver: cur.tile_ver, ttl_lo: cur.ttl_lo, ttl_hi: cur.ttl_hi, genq_ttl: cur.genq_ttl, floating: cur.floating, gen_log: cur.gen_log.clone() }
+        }
+        if remaining >= 0i64 { remaining = remaining - r.2 }
+        if r.1 == false && r.2 == 0i64 { break }
+    }
+    (cur.clone(), remaining)
+}
+priv fn ws_load_sector(s: WsStorage, sec: WsSector, frac: f64) -> WsStorage {
+    // loadSector cpp:153-162: load to Loaded + randomized TTL
+    let loaded = ws_load_to(s.clone(), sec.clone(), 2i64, frac, 0i64)
+    let r = ws_set_sector_ttl(loaded.clone(), sec.clone(), ws_rand_ttl(loaded.clone(), frac))
+    r.0.clone()
+}
+priv fn ws_activate_sector(s: WsStorage, sec: WsSector, frac: f64) -> WsStorage {
+    // activateSector cpp:164-173: generate to Complete + TTL
+    let r = ws_gen_to(s.clone(), sec.clone(), 4i64, -1i64, frac, 0i64)
+    let gen = r.0.clone()
+    let t = ws_set_sector_ttl(gen.clone(), sec.clone(), ws_rand_ttl(gen.clone(), frac))
+    t.0.clone()
+}
+priv fn ws_terraform_sector(s: WsStorage, sec: WsSector, frac: f64) -> Option<WsStorage> {
+    // triggerTerraformSector cpp:187-203: load, generate if needed,
+    // flag Terraform(5); None when metadata unavailable
+    let loaded = ws_load_to(s.clone(), sec.clone(), 2i64, frac, 0i64)
+    let m = ws_meta_get(loaded.clone(), sec.clone())
+    if m is .None { return .None }
+    let mm = m ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    let gen = loaded.clone()
+    if mm.gen < 4i64 { gen = ws_gen_to(loaded.clone(), sec.clone(), 4i64, -1i64, frac, 0i64).0.clone() }
+    let gm = ws_meta_get(gen.clone(), sec.clone())
+    if gm is .None { return .None }
+    let gmm = gm ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    .Some(ws_meta_upsert(gen.clone(), WsMeta { sector: sec.clone(), load: gmm.load, gen: 5i64, ttl: gmm.ttl }))
+}
+priv fn ws_sync_sector(s: WsStorage, sec: WsSector) -> WsStorage {
+    // syncSector cpp:819-854: entities (when >= Entities) then tiles
+    // (when >= Tiles), without unloading
+    if ws_sector_valid(s.w, s.h, sec.clone()) == false { return s.clone() }
+    let cur = ws_meta_ensure(s.clone(), sec.clone())
+    let meta = ws_meta_get(cur.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    let st = cur.clone()
+    if meta.load >= 2i64 {
+        let stored = Vec.new<WsEnt>()
+        let i = 0u64
+        while i < st.live.len() {
+            let e = st.live[i].clone()
+            if ws_in_region_rect(st.w, st.h, sec.clone(), e.pos.clone()) && ws_belongs(st.w, st.h, sec.clone(), e.pos.clone()) && e.persist { stored.push(e.clone()) }
+            i = i + 1u64
+        }
+        st = ws_with_chunks(st.clone(), ws_db_put(st.chunks.clone(), ws_entity_key(sec.clone()), ws_entity_write(stored.clone())))
+        let uniques = Vec.new<WsUniqueEntry>()
+        let ui = 0u64
+        while ui < stored.len() {
+            let e2 = stored[ui].clone()
+            if e2.uid != "".clone() { uniques.push(WsUniqueEntry { uid: e2.uid.clone(), sector: sec.clone(), pos: e2.pos.clone() }) }
+            ui = ui + 1u64
+        }
+        st = ws_update_sector_uniques(st.clone(), sec.clone(), uniques.clone())
+    }
+    if meta.load >= 1i64 {
+        let payload = ws_tiles_get(st.clone(), sec.clone()) ?? Vec.new<u8>()
+        st = ws_with_chunks(st.clone(), ws_db_put(st.chunks.clone(), ws_tile_key(sec.clone()), ws_tile_write(meta.gen, st.tile_ver, payload.clone())))
+    }
+    st.clone()
+}
+priv fn ws_sync(s: WsStorage) -> WsStorage {
+    // sync cpp:394-404: sync every tracked sector (commit modelled
+    // by the chunks vector itself)
+    let st = s.clone()
+    let i = 0u64
+    while i < st.metas.len() { st = ws_sync_sector(st.clone(), st.metas[i].sector.clone()); i = i + 1u64 }
+    st.clone()
+}
+priv fn ws_unload_all(s: WsStorage, force: bool, tries: i64) -> WsStorage {
+    // unloadAll cpp:364-392: bounded entity-unload retries to Tiles,
+    // then every sector to None
+    let st = s.clone()
+    let t = 0i64
+    while t < tries {
+        t = t + 1i64
+        let i = 0u64
+        while i < st.metas.len() { st = ws_unload_to(st.clone(), st.metas[i].sector.clone(), 1i64, force).0.clone(); i = i + 1u64 }
+        if force == false || st.live.len() == 0u64 { break }
+    }
+    let j = 0u64
+    while j < st.metas.len() {
+        let sec = st.metas[j].sector.clone()
+        st = ws_unload_to(st.clone(), sec.clone(), 0i64, force).0.clone()
+        j = j + 1u64
+    }
+    st.clone()
+}
+priv fn ws_tick(s: WsStorage, dt: f64, frac: f64) -> (WsStorage, i64, i64) {
+    // tick cpp:276-362: queue TTL expiry (<=0 erased), sector TTL
+    // countdown, then per-sector keep-alive / unload / zombie pass;
+    // returns (storage, unloaded, skipped)
+    let st = s.clone()
+    // generation queue countdown + expiry
+    let q1 = Vec.new<WsGenQ>()
+    let qi = 0u64
+    while qi < st.genq.len() {
+        let e = st.genq[qi].clone()
+        let nt = e.ttl - dt
+        if nt > 0.0 { q1.push(WsGenQ { sector: e.sector.clone(), ttl: nt }) }
+        qi = qi + 1u64
+    }
+    st = WsStorage { w: st.w, h: st.h, chunks: st.chunks.clone(), metas: st.metas.clone(), genq: q1.clone(), live: st.live.clone(), tiles: st.tiles.clone(), tile_ver: st.tile_ver, ttl_lo: st.ttl_lo, ttl_hi: st.ttl_hi, genq_ttl: st.genq_ttl, floating: st.floating, gen_log: st.gen_log.clone() }
+    // sector TTL countdown
+    let mi = 0u64
+    while mi < st.metas.len() {
+        let m = st.metas[mi].clone()
+        st = ws_meta_upsert(st.clone(), WsMeta { sector: m.sector.clone(), load: m.load, gen: m.gen, ttl: m.ttl - dt })
+        mi = mi + 1u64
+    }
+    let unloaded = 0i64
+    let skipped = 0i64
+    let si = 0u64
+    while si < st.metas.len() {
+        si = si + 1u64
+        let m = ws_meta_get(st.clone(), st.metas[(si - 1u64)].sector.clone()) ?? WsMeta { sector: st.metas[(si - 1u64)].sector.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+        let sec = m.sector.clone()
+        let needs_unload = m.ttl <= 0.0
+        if needs_unload == false && m.load == 2i64 { continue }
+        // keep-alive / zombie scan over entities in the region
+        let keep_alive = false
+        let zombies = Vec.new<WsEnt>()
+        let ei = 0u64
+        while ei < st.live.len() {
+            let e = st.live[ei].clone()
+            if ws_in_region_rect(st.w, st.h, sec.clone(), e.pos.clone()) && ws_belongs(st.w, st.h, sec.clone(), e.pos.clone()) {
+                if keep_alive == false && e.keep { keep_alive = true } else if m.load < 2i64 { zombies.push(e.clone()) }
+            }
+            ei = ei + 1u64
+        }
+        if keep_alive {
+            let r = ws_set_sector_ttl(st.clone(), sec.clone(), ws_rand_ttl(st.clone(), frac))
+            st = r.0.clone()
+        } else if needs_unload {
+            let ru = ws_unload_to(st.clone(), sec.clone(), 0i64, false)
+            st = ru.0.clone()
+            if ru.1 { unloaded = unloaded + 1i64 } else { skipped = skipped + 1i64 }
+        } else if zombies.len() > 0u64 {
+            let zstore = Vec.new<WsEnt>()
+            let zremove = Vec.new<WsEnt>()
+            let zi = 0u64
+            while zi < zombies.len() {
+                let ze = zombies[zi].clone()
+                if ze.persist { zstore.push(ze.clone()) } else { zremove.push(ze.clone()) }
+                zi = zi + 1u64
+            }
+            let remaining = Vec.new<WsEnt>()
+            let ri2 = 0u64
+            while ri2 < st.live.len() {
+                let e2 = st.live[ri2].clone()
+                let gone = false
+                let a = 0u64
+                while a < zremove.len() { if zremove[a].uid == e2.uid && zremove[a].pos.x == e2.pos.x && zremove[a].pos.y == e2.pos.y { gone = true }; a = a + 1u64 }
+                let b = 0u64
+                while b < zstore.len() { if zstore[b].uid == e2.uid && zstore[b].pos.x == e2.pos.x && zstore[b].pos.y == e2.pos.y { gone = true }; b = b + 1u64 }
+                if gone == false { remaining.push(e2.clone()) }
+                ri2 = ri2 + 1u64
+            }
+            st = ws_with_live(st.clone(), remaining.clone())
+            if zstore.len() > 0u64 {
+                let existing = Vec.new<WsEnt>()
+                let raw = ws_db_get(st.chunks.clone(), ws_entity_key(sec.clone()))
+                if raw is .Some(bb) { existing = ws_entity_read(bb.clone()) }
+                let merged = existing.clone()
+                let mm2 = 0u64
+                while mm2 < zstore.len() { merged.push(zstore[mm2].clone()); mm2 = mm2 + 1u64 }
+                st = ws_with_chunks(st.clone(), ws_db_put(st.chunks.clone(), ws_entity_key(sec.clone()), ws_entity_write(merged.clone())))
+                let uniques = Vec.new<WsUniqueEntry>()
+                let ui2 = 0u64
+                while ui2 < zstore.len() {
+                    let ze2 = zstore[ui2].clone()
+                    if ze2.uid != "".clone() { uniques.push(WsUniqueEntry { uid: ze2.uid.clone(), sector: sec.clone(), pos: ze2.pos.clone() }) }
+                    ui2 = ui2 + 1u64
+                }
+                st = ws_merge_sector_uniques(st.clone(), sec.clone(), uniques.clone())
+            }
+        }
+    }
+    (st.clone(), unloaded, skipped)
+}
+priv fn ws_load_unique(s: WsStorage, uid: str, frac: f64) -> (WsStorage, bool) {
+    // loadUniqueEntity cpp:238-249: live hit -> true at once; else
+    // load the indexed sector and report live presence
+    if ws_live_has_uid(s.clone(), uid.clone()) { return (s.clone(), true) }
+    let entry = ws_unique_get(s.clone(), uid.clone())
+    if entry is .Some(en) {
+        let ee = en.clone()
+        let loaded = ws_load_sector(s.clone(), ee.sector.clone(), frac)
+        return (loaded.clone(), ws_live_has_uid(loaded.clone(), uid.clone()))
+    }
+    (s.clone(), false)
+}
+priv struct WsChunkUpd { key: Vec<u8>, val: Option<Vec<u8>> }
+priv fn ws_chunks_diff(old_c: Vec<(Vec<u8>, Vec<u8>)>, new_c: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<WsChunkUpd> {
+    // getWorldChunksUpdate cpp:17-29: deletions -> None, changes -> Some(value)
+    // Some(value)
+    let out = Vec.new<WsChunkUpd>()
+    let i = 0u64
+    while i < old_c.len() {
+        let e = old_c[i].clone()
+        if ws_db_get(new_c.clone(), e.0.clone()) is .None { out.push(WsChunkUpd { key: e.0.clone(), val: .None }) }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < new_c.len() {
+        let e2 = new_c[j].clone()
+        let oldv = ws_db_get(old_c.clone(), e2.0.clone())
+        if oldv is .None { out.push(WsChunkUpd { key: e2.0.clone(), val: .Some(e2.1.clone()) }) } else if ws_bytes_eq(oldv ?? Vec.new<u8>(), e2.1.clone()) == false { out.push(WsChunkUpd { key: e2.0.clone(), val: .Some(e2.1.clone()) }) }
+        j = j + 1u64
+    }
+    out
+}
+priv fn ws_read_chunks(s: WsStorage) -> (WsStorage, Vec<(Vec<u8>, Vec<u8>)>) {
+    // readChunks cpp:406-423: sync all, then full chunk copy
+    let synced = ws_sync(s.clone())
+    (synced.clone(), synced.chunks.clone())
+}
+// M20b world storage
+test "M20b world storage" {
+    // sector geometry (StarSectorArray2D + TileSectorArray)
+    let s00 = ws_sector_for(1024i64, 512i64, 5i64, 7i64)
+    assert s00.x == 0i64 && s00.y == 0i64
+    let s_wrap = ws_sector_for(1024i64, 512i64, 1025i64, 33i64)
+    assert s_wrap.x == 0i64 && s_wrap.y == 1i64
+    let reg = ws_sector_region(100i64, 70i64, WsSector { x: 3i64, y: 2i64 })
+    assert reg.x0 == 96i64 && reg.x1 == 100i64 && reg.y0 == 64i64 && reg.y1 == 70i64
+    let corner_secs = ws_sectors_for_region(1024i64, 512i64, RectI { x0: 1022i64, y0: 0i64, x1: 1026i64, y1: 40i64 })
+    assert corner_secs.len() == 4u64
+    let adj = ws_adjacent_sectors(1024i64, 512i64, WsSector { x: 5i64, y: 5i64 })
+    assert adj.len() == 9u64
+    let adj_corner = ws_adjacent_sectors(1024i64, 512i64, WsSector { x: 0i64, y: 0i64 })
+    assert adj_corner.len() == 6u64
+    // keys (cpp:439-583)
+    assert ws_metadata_key().len() == 1u64
+    assert ws_tile_key(WsSector { x: 1i64, y: 2i64 }).len() == 5u64
+    assert ws_tile_key(WsSector { x: 1i64, y: 2i64 })[0] == 1u8
+    assert ws_unique_key("abc".clone()) != ws_unique_key("abd".clone())
+    // xxhash32 known vectors (seed 0)
+    assert xxh32(Vec.new<u8>()) == 46947589u32
+    assert xxh32(bytes_of_str("a".clone())) == 1426945110u32
+    assert xxh32(bytes_of_str("abc".clone())) == 852579327u32
+    // chunk codecs round-trip
+    let back1 = ws_tile_read(ws_tile_write(3i64, 7u64, bytes_of_str("tiles".clone())))
+    assert back1 is .Some(_)
+    let th = ws_tile_read(ws_tile_write(3i64, 7u64, bytes_of_str("tiles".clone()))) ?? (0i64, 0u64, Vec.new<u8>())
+    assert th.0 == 3i64 && th.1 == 7u64
+    let th2 = ws_tile_read(ws_tile_write(3i64, 7u64, bytes_of_str("tiles".clone()))) ?? (0i64, 0u64, Vec.new<u8>())
+    assert bytes_to_str(th2.2.clone()) == "tiles".clone()
+    let ue = Vec.new<WsUniqueEntry>()
+    ue.push(WsUniqueEntry { uid: "u1".clone(), sector: WsSector { x: 1i64, y: 2i64 }, pos: V2 { x: 1.0, y: 2.0 } })
+    let u_back = ws_unique_read(ws_unique_write(ue.clone()))
+    assert u_back.len() == 1u64
+    assert u_back[0].uid == "u1".clone()
+    let su_back = ws_sector_uniques_read(ws_sector_uniques_write(Vec.new<str>()))
+    assert su_back.len() == 0u64
+    // new world: metadata present (cpp:52-66)
+    let st0 = ws_new(1024i64, 512i64, 10.0, 20.0, 30.0)
+    assert ws_world_metadata(st0.clone()) is .Some(_)
+    let opened = ws_open(st0.chunks.clone(), 10.0, 20.0, 30.0)
+    assert opened is .Some(_)
+    let ow = opened ?? st0.clone()
+    assert ow.w == 1024i64 && ow.h == 512i64
+    // tile chunk present -> load to Tiles adopts generation level
+    let sec = WsSector { x: 2i64, y: 2i64 }
+    let chunks1 = ws_db_put(st0.chunks.clone(), ws_tile_key(sec.clone()), ws_tile_write(4i64, 1u64, bytes_of_str("rock".clone())))
+    let st1 = ws_with_chunks(st0.clone(), chunks1.clone())
+    let loaded1 = ws_load_to(st1.clone(), sec.clone(), 1i64, 0.5, 0i64)
+    assert ws_sector_load_level(loaded1.clone(), sec.clone()) == 1i64
+    let gl = ws_sector_gen_level(loaded1.clone(), sec.clone())
+    assert gl == .Some(4i64)
+    assert bytes_to_str(ws_tiles_get(loaded1.clone(), sec.clone()) ?? Vec.new<u8>()) == "rock".clone()
+    // entity chunk with a unique entity round-trips through load
+    let ent = WsEnt { uid: "hero".clone(), pos: V2 { x: 70.0, y: 70.0 }, keep: false, persist: true, payload: ws_empty_vj() }
+    let ents = Vec.new<WsEnt>()
+    ents.push(ent.clone())
+    let st2 = ws_with_chunks(st0.clone(), ws_db_put(st0.chunks.clone(), ws_entity_key(sec.clone()), ws_entity_write(ents.clone())))
+    let loaded2 = ws_load_to(st2.clone(), sec.clone(), 2i64, 0.5, 0i64)
+    assert ws_sector_load_level(loaded2.clone(), sec.clone()) == 2i64
+    assert ws_live_find(loaded2.clone(), "hero".clone()) is .Some(_)
+    let fpos = ws_find_unique(loaded2.clone(), "hero".clone())
+    assert fpos is .Some(_)
+    let fp = fpos ?? V2 { x: 0.0, y: 0.0 }
+    assert fp.x == 70.0 && fp.y == 70.0
+    // loadUnique reloads the sector when not live (cpp:238-249)
+    let st2b = ws_with_metas(ws_with_live(loaded2.clone(), Vec.new<WsEnt>()), Vec.new<WsMeta>())
+    let lu = ws_load_unique(st2b.clone(), "hero".clone(), 0.5)
+    assert lu.1
+    // generation to Complete + active (cpp:620-663, 145-151)
+    let gen = ws_activate_sector(st1.clone(), sec.clone(), 0.5)
+    assert ws_sector_active(gen.clone(), sec.clone())
+    assert ws_sector_gen_level(gen.clone(), sec.clone()) == .Some(4i64)
+    let ttl = ws_sector_ttl(gen.clone(), sec.clone())
+    assert ttl is .Some(_)
+    let tv = ttl ?? 0.0
+    assert tv == 15.0
+    // terraform flag + completion (cpp:187-203, 628-633)
+    let tf = ws_terraform_sector(gen.clone(), sec.clone(), 0.5)
+    assert tf is .Some(_)
+    let tfst = tf ?? gen.clone()
+    assert ws_sector_gen_level(tfst.clone(), sec.clone()) == .Some(5i64)
+    let done_tf = ws_gen_to(tfst.clone(), sec.clone(), 4i64, -1i64, 0.5, 0i64)
+    assert done_tf.1 && done_tf.2 == 1i64
+    assert ws_sector_gen_level(done_tf.0.clone(), sec.clone()) == .Some(4i64)
+    // queue + generateQueue with a zero budget (cpp:175-185, 251-274)
+    let qsec = WsSector { x: 4i64, y: 4i64 }
+    let qs = ws_queue_activation(gen.clone(), qsec.clone(), 0.5)
+    assert qs.genq.len() == 1u64
+    let gq0 = ws_generate_queue(qs.clone(), 0i64, 0.5)
+    assert gq0.0.genq.len() == 1u64
+    let gq1 = ws_generate_queue(qs.clone(), -1i64, 0.5)
+    assert gq1.0.genq.len() == 0u64
+    assert ws_sector_active(gq1.0.clone(), qsec.clone())
+    // tick: TTL expiry unloads, keep-alive holds (cpp:276-362)
+    let tk = ws_tick(gen.clone(), 100.0, 0.5)
+    assert ws_meta_get(tk.0.clone(), sec.clone()) is .None
+    assert tk.1 >= 1i64
+    let keeper = WsEnt { uid: "".clone(), pos: V2 { x: 70.0, y: 70.0 }, keep: true, persist: true, payload: ws_empty_vj() }
+    let with_keeper = ws_with_live(gen.clone(), Vec.new<WsEnt>())
+    let livek = with_keeper.live.clone()
+    livek.push(keeper.clone())
+    let with_keeper2 = ws_with_live(with_keeper.clone(), livek.clone())
+    let tk2 = ws_tick(with_keeper2.clone(), 100.0, 0.5)
+    assert ws_meta_get(tk2.0.clone(), sec.clone()) is .Some(_)
+    // queue TTL expiry (cpp:279-282)
+    let tq = ws_tick(qs.clone(), 100.0, 0.5)
+    assert tq.0.genq.len() == 0u64
+    // sync persists tiles+entities without unloading (cpp:819-854)
+    let syn = ws_sync(loaded2.clone())
+    assert ws_sector_load_level(syn.clone(), sec.clone()) == 2i64
+    assert ws_db_get(syn.chunks.clone(), ws_tile_key(sec.clone())) is .Some(_)
+    assert ws_db_get(syn.chunks.clone(), ws_entity_key(sec.clone())) is .Some(_)
+    // unloadAll removes tracking metadata (cpp:364-392)
+    let ua = ws_unload_all(loaded2.clone(), true, 1i64)
+    assert ws_meta_get(ua.clone(), sec.clone()) is .None
+    // chunk diff (cpp:17-29)
+    let old_c = st0.chunks.clone()
+    let upd = ws_chunks_diff(old_c.clone(), syn.chunks.clone())
+    assert upd.len() >= 1u64
+    let diff_del = ws_chunks_diff(syn.chunks.clone(), old_c.clone())
+    let has_none = false
+    let di = 0u64
+    while di < diff_del.len() { if diff_del[di].val is .None { has_none = true }; di = di + 1u64 }
+    assert has_none
+    // helpers audit: size/new/ent_new/set metadata/read chunks
+    assert ws_sector_size() == 32i64
+    let sn = ws_sector_new(3i64, 4i64)
+    assert sn.x == 3i64 && sn.y == 4i64
+    let en2 = ws_ent_new("e2".clone(), V2 { x: 1.0, y: 2.0 }, false, true, ws_empty_vj())
+    assert en2.uid == "e2".clone() && en2.persist
+    let sm = ws_set_world_metadata(syn.clone(), ws_empty_vj())
+    assert ws_db_get(sm.chunks.clone(), ws_metadata_key()) is .Some(_)
+    let rc = ws_read_chunks(syn.clone())
+    assert rc.1.len() == rc.0.chunks.len()
+}
