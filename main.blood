@@ -33730,3 +33730,225 @@ test "E129 static random weighted pool" {
     assert dr == 0i64
     let _i32 = srand_i32(9u64)
 }
+
+// ----- E130/M04n: TtlCache model over E128 LRU -----
+// Source: StarTtlCache.hpp:79-198 (TtlCacheBase over
+// LruCache<Key, pair<int64_t, Value>>: set stamps
+// monotonicMilliseconds + randInt(-smear, smear);
+// ptr refreshes stamp iff ttlUpdateEnabled; get:
+// inner LRU get with pair(0, produced), then stamps
+// iff first==0 or ttlUpdateEnabled; cleanup:
+// currentTime-value.first > ttl removes, refresh-
+// Filter matches get stamped to currentTime and
+// survive; maxSize defaults NPos (unbounded as
+// model: u64::MAX). Model: entries str->(stamp,
+// value) i64 pairs in the E128 ordered list shape;
+// time and smear jitter are injected values.
+priv struct TtcEntry { stamp: i64, v: i64 }
+priv struct TtcCache { keys: Vec<str>, entries: Vec<TtcEntry>, ttl: i64, smear: i64, max_size: u64, update_enabled: bool }
+priv fn ttc_new(ttl0: i64, smear0: i64, max_size0: u64, upd0: bool) -> TtcCache {
+    let ms = if max_size0 < 1u64 { 1u64 } else { max_size0 }
+    TtcCache { keys: Vec.new<str>(), entries: Vec.new<TtcEntry>(), ttl: ttl0.clone(), smear: smear0.clone(), max_size: ms, update_enabled: upd0.clone() }
+}
+priv fn ttc_index_of(c: TtcCache, k: str) -> i64 {
+    let i = 0u64
+    while i < c.keys.len() { if c.keys[i].clone() == k.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn ttc_stamp(c: TtcCache, now_ms: i64, jitter: i64) -> i64 {
+    // Time::monotonicMilliseconds() +
+    // Random::randInt(-smear, smear): jitter
+    // injected (clamped to [-smear, smear])
+    let j = jitter.clone()
+    let lo = 0i64 - c.smear.clone()
+    let hi = c.smear.clone()
+    let jj = if j < lo.clone() { lo.clone() } else { if j > hi.clone() { hi.clone() } else { j } }
+    now_ms.clone() + jj
+}
+priv fn ttc_touch_back(c0: TtcCache, ix: u64) -> TtcCache {
+    let c = c0.clone()
+    let k = c.keys[ix].clone()
+    let e = c.entries[ix].clone()
+    let nk = Vec.new<str>()
+    let ne = Vec.new<TtcEntry>()
+    let i = 0u64
+    while i < c.keys.len() {
+        if i != ix { nk.push(c.keys[i].clone()); ne.push(c.entries[i].clone()) }
+        i = i + 1u64
+    }
+    nk.push(k); ne.push(e)
+    let c2 = c0.clone()
+    c2.keys = nk; c2.entries = ne
+    c2
+}
+priv fn ttc_set(c0: TtcCache, k: str, v: i64, now_ms: i64, jitter: i64) -> TtcCache {
+    let c = c0.clone()
+    let stamp = ttc_stamp(c.clone(), now_ms.clone(), jitter.clone())
+    let ix = ttc_index_of(c.clone(), k.clone())
+    if ix >= 0i64 {
+        c.entries[ix.to_u64()] = TtcEntry { stamp: stamp, v: v.clone() }
+        return ttc_touch_back(c.clone(), ix.to_u64())
+    }
+    c.keys.push(k.clone()); c.entries.push(TtcEntry { stamp: stamp, v: v.clone() })
+    c
+}
+priv fn ttc_ptr(c0: TtcCache, k: str, now_ms: i64, jitter: i64) -> (TtcCache, Option<i64>) {
+    let ix = ttc_index_of(c0.clone(), k.clone())
+    if ix < 0i64 { return (c0.clone(), .None) }
+    let v = c0.entries[ix.to_u64()].clone().v
+    let c1 = ttc_touch_back(c0.clone(), ix.to_u64())
+    if c0.update_enabled == false { return (c1, .Some(v)) }
+    let c = c1.clone()
+    let stamp = ttc_stamp(c0.clone(), now_ms.clone(), jitter.clone())
+    let nix = ttc_index_of(c.clone(), k.clone())
+    let e0 = c.entries[nix.to_u64()].clone()
+    c.entries[nix.to_u64()] = TtcEntry { stamp: stamp, v: e0.v.clone() }
+    (c, .Some(v))
+}
+priv fn ttc_get(c0: TtcCache, k: str, produced: i64, now_ms: i64, jitter: i64) -> (TtcCache, i64) {
+    // get(): inner LRU trims to maxSize-1 first;
+    // miss stamps pair(0, produced) then stamps
+    // because first==0; hit stamps iff
+    // ttlUpdateEnabled
+    let c = c0.clone()
+    let limit = if c.max_size.clone() == 0u64 { 0u64 } else { c.max_size.clone() - 1u64 }
+    while c.keys.len() > limit.clone() {
+        let nk = Vec.new<str>()
+        let ne = Vec.new<TtcEntry>()
+        let i = 1u64
+        while i < c.keys.len() { nk.push(c.keys[i].clone()); ne.push(c.entries[i].clone()); i = i + 1u64 }
+        c.keys = nk; c.entries = ne
+    }
+    let ix = ttc_index_of(c.clone(), k.clone())
+    if ix >= 0i64 {
+        let old = c.entries[ix.to_u64()].clone()
+        let back = ttc_touch_back(c.clone(), ix.to_u64())
+        let needs = old.stamp.clone() == 0i64 || c.update_enabled.clone()
+        if needs == false { return (back, old.v.clone()) }
+        let stamp = ttc_stamp(c.clone(), now_ms.clone(), jitter.clone())
+        let nix = ttc_index_of(back.clone(), k.clone())
+        let b2 = back.clone()
+        b2.entries[nix.to_u64()] = TtcEntry { stamp: stamp, v: old.v.clone() }
+        return (b2, old.v.clone())
+    }
+    let stamp = ttc_stamp(c.clone(), now_ms.clone(), jitter.clone())
+    c.keys.push(k.clone()); c.entries.push(TtcEntry { stamp: stamp, v: produced.clone() })
+    (c, produced.clone())
+}
+priv fn ttc_remove(c0: TtcCache, k: str) -> (TtcCache, bool) {
+    let ix = ttc_index_of(c0.clone(), k.clone())
+    if ix < 0i64 { return (c0.clone(), false) }
+    let nk = Vec.new<str>()
+    let ne = Vec.new<TtcEntry>()
+    let i = 0u64
+    while i < c0.keys.len() {
+        if i != ix.to_u64() { nk.push(c0.keys[i].clone()); ne.push(c0.entries[i].clone()) }
+        i = i + 1u64
+    }
+    let c = c0.clone()
+    c.keys = nk; c.entries = ne
+    (c, true)
+}
+priv fn ttc_cleanup(c0: TtcCache, now_ms: i64, refresh_v: Option<i64>) -> TtcCache {
+    // cleanup(refreshFilter) (hpp:187-198): match ->
+    // stamp=currentTime and survive; otherwise
+    // now-stamp>ttl removes (including no-filter)
+    let nk = Vec.new<str>()
+    let ne = Vec.new<TtcEntry>()
+    let i = 0u64
+    while i < c0.keys.len() {
+        let e = c0.entries[i].clone()
+        let keep = true
+        let stamp = e.stamp.clone()
+        let matched = false
+        let _m = matched
+        if refresh_v is .Some(rv) {
+            if e.v.clone() == rv.clone() { stamp = now_ms.clone() }
+            if e.v.clone() != rv.clone() && now_ms.clone() - e.stamp.clone() > c0.ttl.clone() { keep = false }
+        } else if now_ms.clone() - e.stamp.clone() > c0.ttl.clone() { keep = false }
+        if keep { nk.push(c0.keys[i].clone()); ne.push(TtcEntry { stamp: stamp, v: e.v.clone() }) }
+        i = i + 1u64
+    }
+    let c = c0.clone()
+    c.keys = nk; c.entries = ne
+    c
+}
+priv fn ttc_values(c: TtcCache) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < c.entries.len() { out.push(c.entries[i].clone().v.clone()); i = i + 1u64 }
+    out
+}
+priv fn ttc_keys(c: TtcCache) -> Vec<str> { c.keys.clone() }
+priv fn ttc_current_size(c: TtcCache) -> u64 { c.keys.len() }
+priv fn ttc_time_to_live(c: TtcCache) -> i64 { c.ttl.clone() }
+priv fn ttc_set_ttl(c0: TtcCache, ttl: i64) -> TtcCache { let c = c0.clone(); c.ttl = ttl.clone(); c }
+priv fn ttc_time_smear(c: TtcCache) -> i64 { c.smear.clone() }
+priv fn ttc_set_smear(c0: TtcCache, smear: i64) -> TtcCache { let c = c0.clone(); c.smear = smear.clone(); c }
+priv fn ttc_update_enabled(c: TtcCache) -> bool { c.update_enabled.clone() }
+priv fn ttc_set_update(c0: TtcCache, on: bool) -> TtcCache { let c = c0.clone(); c.update_enabled = on.clone(); c }
+priv fn ttc_max_size(c: TtcCache) -> u64 { c.max_size.clone() }
+priv fn ttc_set_max_size(c0: TtcCache, sz: u64) -> TtcCache {
+    let c = c0.clone()
+    c.max_size = if sz < 1u64 { 1u64 } else { sz }
+    while c.keys.len() > c.max_size.clone() {
+        let nk = Vec.new<str>()
+        let ne = Vec.new<TtcEntry>()
+        let i = 1u64
+        while i < c.keys.len() { nk.push(c.keys[i].clone()); ne.push(c.entries[i].clone()); i = i + 1u64 }
+        c.keys = nk; c.entries = ne
+    }
+    c
+}
+priv fn ttc_clear(c0: TtcCache) -> TtcCache { let c = c0.clone(); c.keys = Vec.new<str>(); c.entries = Vec.new<TtcEntry>(); c }
+priv fn ttc_remove_where(c0: TtcCache, drop_v: i64) -> TtcCache {
+    let nk = Vec.new<str>()
+    let ne = Vec.new<TtcEntry>()
+    let i = 0u64
+    while i < c0.keys.len() {
+        if c0.entries[i].clone().v.clone() != drop_v.clone() { nk.push(c0.keys[i].clone()); ne.push(c0.entries[i].clone()) }
+        i = i + 1u64
+    }
+    let c = c0.clone()
+    c.keys = nk; c.entries = ne
+    c
+}
+test "E130 ttl cache model" {
+    let c0 = ttc_new(10000i64, 1000i64, 18446744073709551615u64, true)
+    assert ttc_time_to_live(c0.clone()) == 10000i64 && ttc_time_smear(c0.clone()) == 1000i64 && ttc_update_enabled(c0.clone())
+    let c1 = ttc_set(c0.clone(), "a".clone(), 1i64, 5000i64, 0i64)
+    assert ttc_index_of(c1.clone(), "a".clone()) == 0i64 && c1.entries[0].clone().stamp == 5000i64 && c1.entries[0].clone().v == 1i64
+    let c2 = ttc_set(c1.clone(), "b".clone(), 2i64, 5000i64, 7000i64)
+    assert c2.entries[1].clone().stamp == 6000i64
+    let p1 = ttc_ptr(c2.clone(), "a".clone(), 9000i64, 0i64)
+    assert (p1.1 ?? 0i64) == 1i64 && p1.0.entries[1].clone().stamp == 9000i64
+    let c3 = ttc_set_update(c2.clone(), false)
+    let p2 = ttc_ptr(c3.clone(), "a".clone(), 9000i64, 0i64)
+    assert p2.0.entries[1].clone().stamp == 5000i64
+    let g1 = ttc_get(c2.clone(), "c".clone(), 3i64, 1000i64, 0i64)
+    assert g1.1 == 3i64 && g1.0.entries[2].clone().stamp == 1000i64
+    let g2 = ttc_get(g1.0.clone(), "a".clone(), 99i64, 2000i64, 0i64)
+    assert g2.1 == 1i64 && g2.0.entries[g2.0.keys.len() - 1u64].clone().stamp == 2000i64
+    let cl1 = ttc_cleanup(c2.clone(), 16000i64, .None)
+    assert ttc_current_size(cl1.clone()) == 1u64
+    let cl2 = ttc_cleanup(c2.clone(), 16000i64, .Some(1i64))
+    assert ttc_current_size(cl2.clone()) == 2u64 && cl2.entries[0].clone().stamp == 16000i64
+    let vs = ttc_values(c2.clone())
+    assert vs.len() == 2u64 && vs[0] == 1i64 && vs[1] == 2i64
+    let ks = ttc_keys(c2.clone())
+    assert ks[0] == "a".clone() && ks[1] == "b".clone()
+    let rw = ttc_remove_where(c2.clone(), 2i64)
+    assert ttc_current_size(rw.clone()) == 1u64
+    let rmv = ttc_remove(c2.clone(), "a".clone())
+    assert rmv.1 && ttc_current_size(rmv.0.clone()) == 1u64
+    let st = ttc_set_ttl(c2.clone(), 42i64)
+    assert ttc_time_to_live(st.clone()) == 42i64
+    let ss = ttc_set_smear(c2.clone(), 5i64)
+    assert ttc_time_smear(ss.clone()) == 5i64
+    let sm = ttc_set_max_size(c2.clone(), 1u64)
+    assert ttc_current_size(sm.clone()) == 1u64 && ttc_max_size(sm.clone()) == 1u64
+    let clr = ttc_clear(c2.clone())
+    assert ttc_current_size(clr.clone()) == 0u64
+}
