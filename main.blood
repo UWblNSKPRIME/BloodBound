@@ -942,6 +942,135 @@ test "star vlq and lenient base64" {
     let hb = star_hex_encode_lossy_nibbles("0a0Azz1")
     assert hb.len() == 3u64 && hb[0] == 10u8 && hb[1] == 10u8 && hb[2] == 0u8
 }
+/// M06a: StarJson semantics over Blood std.json.Value.
+/// Original Json (StarJson.hpp:31-49): Type enum Null/Float/Bool/Int/String/
+/// Array/Object (values 0..6). typeName/typeFromName (StarJson.cpp:11-50):
+/// names are exactly "float","bool","int","string","array","object","null"
+/// (typeFromName throws on unknown; default of typeName is "null").
+/// Conversions (StarJson.cpp:181-234): Float and Int are mutually convertible
+/// via C-style cast (truncation toward zero); other types throw — here an
+/// explicit Option None is returned instead of an exception. opt* (:264-315):
+/// Null -> None, otherwise the plain conversion. operator== (:52-74):
+/// Float vs Int compares BOTH toDouble and toInt.
+/// Blood's std.json.Value stores numbers as exact text in ONE Number kind
+/// (no separate Int/Float types), so "Int-ness" here means the text parses
+/// to an exact i64, mirroring the original's stored representation choice:
+/// builders from_i64 make Int values, from_f64 make Float values; parsed
+/// numbers classify by whether as_i64 succeeds on a plain integer text.
+/// Deferred to M06b+: parse/parseJson entry points (parser differences),
+/// JsonPatch/JsonPath, FormattedJson, builder.
+priv fn star_json_type_name(v: std.json.Value) -> str {
+    if v is .Null { return "null" }
+    if v is .Bool { .. } { return "bool" }
+    if v is .Str { .. } { return "string" }
+    if v is .List { .. } { return "array" }
+    if v is .Object { .. } { return "object" }
+    if v.as_i64() is .Some(_) { "int" } else { "float" }
+}
+priv fn star_json_type_from_name(name: str) -> Option<str> {
+    if name == "float" || name == "bool" || name == "int" || name == "string" || name == "array" || name == "object" || name == "null" {
+        .Some(name.clone())
+    } else { .None }
+}
+priv fn star_json_is_null(v: std.json.Value) -> bool { v is .Null }
+priv fn star_json_opt_double(v: std.json.Value) -> Option<f64> {
+    if v is .Null { return .None }
+    if v is .Number { .. } { return v.as_f64() }
+    .None
+}
+/// toInt: C-style (int64_t)double cast — truncation toward zero via as_f64,
+/// NOT the exact-parse of as_i64.
+priv fn star_json_opt_int(v: std.json.Value) -> Option<i64> {
+    if v is .Null { return .None }
+    if v is .Number { .. } {
+        let f = v.as_f64()
+        if f is .Some(x) { return .Some(x.to_i64()) }
+        return .None
+    }
+    .None
+}
+/// toUInt: Int branch wraps int64->uint64 (StarJson.cpp:213); Blood f64.to_u64
+/// saturates at 0 for negatives, so negatives go through i64 first.
+priv fn star_json_opt_uint(v: std.json.Value) -> Option<u64> {
+    if v is .Null { return .None }
+    if v is .Number { .. } {
+        let ii = v.as_i64()
+        if ii is .Some(n) { return .Some(n.to_u64()) }
+        let f = v.as_f64()
+        if f is .Some(x) {
+            if x >= 0.0 { return .Some(x.to_u64()) }
+            return .Some((x.to_i64()).to_u64())
+        }
+        return .None
+    }
+    .None
+}
+priv fn star_json_opt_bool(v: std.json.Value) -> Option<bool> {
+    if v is .Null { return .None }
+    v.as_bool()
+}
+priv fn star_json_opt_string(v: std.json.Value) -> Option<str> {
+    if v is .Null { return .None }
+    v.as_str()
+}
+/// opt(): Null -> None, anything else -> the value itself (StarJson.cpp:264-268).
+priv fn star_json_opt_present(v: std.json.Value) -> Option<std.json.Value> {
+    if v is .Null { return .None }
+    .Some(v.clone())
+}
+/// Cross-type numeric equality (StarJson.cpp:54): toDouble AND toInt.
+priv fn star_json_number_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    let da = star_json_opt_double(a)
+    let db = star_json_opt_double(b)
+    let ia = star_json_opt_int(a)
+    let ib = star_json_opt_int(b)
+    if da is .Some(x) && db is .Some(y) && ia is .Some(p) && ib is .Some(q) {
+        x == y && p == q
+    } else { false }
+}
+priv fn sj_opt_f64_or(o: Option<f64>, def: f64) -> f64 { if o is .Some(v) { v } else { def } }
+priv fn sj_opt_i64_or(o: Option<i64>, def: i64) -> i64 { if o is .Some(v) { v } else { def } }
+priv fn sj_opt_u64_or(o: Option<u64>, def: u64) -> u64 { if o is .Some(v) { v } else { def } }
+priv fn sj_opt_bool_or(o: Option<bool>, def: bool) -> bool { if o is .Some(v) { v } else { def } }
+priv fn sj_opt_str_or(o: Option<str>, def: str) -> str { if o is .Some(v) { v.clone() } else { def.clone() } }
+
+test "star json layer" {
+    let n_int = std.json.Value.from_i64(3)
+    let n_float = std.json.Value.from_f64(2.5)
+    let n_int_as_float = std.json.Value.from_f64(2.0)
+    let b_true = std.json.Value.Bool { value: true }
+    let s_hi = std.json.Value.Str { value: "hi" }
+    let v_null = std.json.Value.Null
+    assert star_json_type_name(n_int.clone()) == "int"
+    assert star_json_type_name(n_float.clone()) == "float"
+    assert star_json_type_name(b_true.clone()) == "bool"
+    assert star_json_type_name(s_hi.clone()) == "string"
+    assert star_json_type_name(v_null.clone()) == "null"
+    assert star_json_is_null(v_null) == true
+    assert star_json_is_null(n_int.clone()) == false
+    assert sj_opt_str_or(star_json_type_from_name("float"), "x") == "float"
+    assert star_json_type_from_name("bogus") is .None
+    assert sj_opt_f64_or(star_json_opt_double(n_int.clone()), -1.0) == 3.0
+    assert sj_opt_f64_or(star_json_opt_double(n_float.clone()), -1.0) == 2.5
+    assert star_json_opt_double(s_hi.clone()) is .None
+    assert star_json_opt_double(v_null.clone()) is .None
+    assert sj_opt_i64_or(star_json_opt_int(n_float.clone()), -1) == 2
+    assert sj_opt_i64_or(star_json_opt_int(std.json.Value.from_f64(-2.9)), -1) == -2
+    assert sj_opt_i64_or(star_json_opt_int(n_int.clone()), -1) == 3
+    assert star_json_opt_int(b_true.clone()) is .None
+    assert sj_opt_u64_or(star_json_opt_uint(std.json.Value.from_i64(-1)), 9u64) == 0xFFFFFFFFFFFFFFFFu64
+    assert sj_opt_bool_or(star_json_opt_bool(b_true.clone()), false) == true
+    assert star_json_opt_bool(n_int.clone()) is .None
+    assert star_json_opt_bool(v_null.clone()) is .None
+    assert sj_opt_str_or(star_json_opt_string(s_hi.clone()), "d") == "hi"
+    assert star_json_opt_string(n_int.clone()) is .None
+    assert star_json_opt_present(v_null.clone()) is .None
+    assert star_json_opt_present(n_int.clone()) is .Some(_)
+    assert star_json_number_eq(std.json.Value.from_i64(2), n_int_as_float.clone()) == true
+    assert star_json_number_eq(std.json.Value.from_i64(2), n_float.clone()) == false
+    assert star_json_number_eq(std.json.Value.from_i64(3), n_float.clone()) == false
+    assert star_json_number_eq(std.json.Value.from_f64(2.9), std.json.Value.from_i64(2)) == false
+}
 test "vectors" {
     let a = v2_new(1.0, 2.0)
     let b = v2_new(3.0, 4.0)
