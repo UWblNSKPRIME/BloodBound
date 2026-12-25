@@ -182,3 +182,5 @@
 - E41 M07m: replace-blend chain + blend bounding box (processReplaceBlendChain) — wiki/m07m-replace-blend-chain.md
 
 - E42 M07n: RecentColors 256-entry memo for hue/saturation/brightness — wiki/m07n-recent-colors.md
+
+- E43 M14g: PathController-following states/velocities (tickMaster path branch) — wiki/m14g-path-following.md

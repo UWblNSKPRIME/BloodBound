@@ -18418,6 +18418,79 @@ priv fn actor_facing(c: ActorCtrl, mods: ActorMods, updated_dir: i64, path_facin
     if updated_dir != 0 { return updated_dir }
     path_facing
 }
+// ----- E43/M14g: PathController-following branch of tickMaster -----
+// Source: StarActorMovementController.cpp:749-799 (tickMaster path branch),
+// :1248-1356 (PathController::move), PlatformerAStarTypes.hpp Action enum.
+// The A* search itself (findPath/explore, world queries) is NOT ported;
+// its outcome here is the injected (curAction, pathFacing, hasPath) triple
+// plus the already-computed edge velocity request. Action codes:
+// 0 Walk, 1 Jump, 2 Arc, 3 Drop, 4 Swim, 5 Fly, 6 Land; -1 = none.
+priv fn actor_path_velocities(action: i64, delta: V2, src_vel: V2, tgt_vel: V2, jump_supp: bool, run: bool, pars: ActorParams, mods: ActorMods, cur_vel: V2, dt: f64) -> Option<(V2, V2)> {
+    let dn = v2_normalized(delta.clone())
+    if action == 1 {
+        if jump_supp { return .None }
+        return .Some((src_vel.clone(), tgt_vel.clone()))
+    }
+    if action == 2 {
+        return .Some((src_vel.clone(), tgt_vel.clone()))
+    }
+    if action == 3 {
+        return .Some((V2 { x: 0.0, y: 0.0 }, tgt_vel.clone()))
+    }
+    if action == 5 {
+        let vm = v2_mag(cur_vel.clone())
+        let sp: f64 = if vm == 0.0 { 0.0 } else { (cur_vel.x / vm) * dn.x + (cur_vel.y / vm) * dn.y }
+        let acc = (pars.air_force ?? 0.0) / (pars.mass ?? 1.0)
+        let flyv = pars.fly_speed ?? 0.0
+        let along: f64 = if sp + acc * dt < flyv { sp + acc * dt } else { flyv }
+        let sv = v2_scale(dn.clone(), along)
+        return .Some((sv.clone(), sv.clone()))
+    }
+    if action == 4 {
+        let sv = v2_scale(dn.clone(), (pars.fly_speed ?? 0.0) * (1.0 - (pars.liquid_imped ?? 0.0)))
+        return .Some((sv.clone(), sv.clone()))
+    }
+    if action == 0 {
+        let base: f64 = if run { pars.run_speed ?? 0.0 } else { pars.walk_speed ?? 0.0 }
+        let sv = v2_scale(dn.clone(), base * mods.speed_mult)
+        return .Some((sv.clone(), sv.clone()))
+    }
+    .Some((V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }))
+}
+priv fn actor_path_states(s: ActorStates, action: i64, run_ctrl: bool, vel_y: f64, in_liquid: bool, ctrl_face: Option<i64>, path_face: i64, cur_facing: i64) -> (ActorStates, bool) {
+    let st = ActorStates { walking: s.walking, running: s.running, crouching: s.crouching, flying: s.flying, falling: s.falling, can_jump: s.can_jump, jumping: s.jumping, ground_movement: s.ground_movement, liquid_movement: s.liquid_movement, moving_dir: s.moving_dir, facing_dir: s.facing_dir }
+    let on_ground = false
+    if action >= 0 {
+        st.walking = action == 0 && !run_ctrl
+        st.running = action == 0 && run_ctrl
+        st.flying = action == 5 || action == 4
+        st.falling = (action == 2 && vel_y < 0.0) || action == 3
+        st.jumping = action == 2 && vel_y >= 0.0
+        on_ground = action == 0 || action == 3 || action == 1
+        if action == 6 || action == 1 {
+            st.liquid_movement = in_liquid
+            st.ground_movement = !in_liquid
+            on_ground = !in_liquid && on_ground
+        } else {
+            st.liquid_movement = action == 4
+            st.ground_movement = !(action == 2 || action == 4)
+        }
+    } else {
+        st.walking = false
+        st.running = false
+    }
+    let facing: i64 = if ctrl_face is .Some(cf) { cf } else if path_face != 0i64 { path_face } else { cur_facing }
+    st.facing_dir = facing
+    let pf: i64 = if path_face != 0 { path_face } else { cur_facing }
+    st.moving_dir = pf
+    (st, on_ground)
+}
+priv fn actor_path_tick(s: ActorStates, action: i64, run_ctrl: bool, vel_y: f64, in_liquid: bool, ctrl_face: Option<i64>, path_face: i64, cur_facing: i64, applied_force: bool, pathfinding: bool) -> Option<(ActorStates, bool)> {
+    if applied_force { return .None }
+    if pathfinding { return .None }
+    let r = actor_path_states(s.clone(), action, run_ctrl, vel_y, in_liquid, ctrl_face.clone(), path_face, cur_facing)
+    .Some(r.clone())
+}
 priv fn actor_states_after(s: ActorStates, pars: ActorParams, c: ActorCtrl, running: bool, ground_sustain_ready: bool, vel_y: f64, rejump_ready: bool, in_liquid: bool) -> ActorStates {
     let gm = ground_sustain_ready == false
     let st = ActorStates { walking: s.walking, running: s.running, crouching: s.crouching, flying: false, falling: false, can_jump: s.can_jump, jumping: s.jumping, ground_movement: gm, liquid_movement: in_liquid, moving_dir: s.moving_dir, facing_dir: s.facing_dir }
@@ -18732,4 +18805,63 @@ test "M07n recent colors memo" {
     let v0 = image_opt_pix4b(image_get_vec4(valimg.clone(), 0, 0), Pix4B { r: 99, g: 99, b: 99, a: 99 })
     let v1 = image_opt_pix4b(image_get_vec4(valimg.clone(), 1, 0), Pix4B { r: 99, g: 99, b: 99, a: 99 })
     assert v0.r == v1.r && v0.g == v1.g && v0.b == v1.b
+}
+
+test "M14g path following states" {
+    let js = star_json_parse_value("{\"walkSpeed\": 5, \"runSpeed\": 9, \"flySpeed\": 8, \"airForce\": 240, \"mass\": 2}")
+    let pars = ap_from_json(js ?? std.json.Value.Null)
+    let mods = am_defaults()
+    let s0 = astates_new()
+    // Walk + run control
+    let r1 = actor_path_states(s0.clone(), 0i64, true, 0.0, false, .None, -1i64, 0i64)
+    assert r1.0.running && !r1.0.walking && r1.1 && r1.0.ground_movement && !r1.0.liquid_movement
+    assert r1.0.facing_dir == -1i64 && r1.0.moving_dir == -1i64
+    // Walk, airborne-ish vel, control face wins
+    let r2 = actor_path_states(s0.clone(), 0i64, false, -3.0, false, .Some(1i64), -1i64, 0i64)
+    assert r2.0.walking && !r2.0.running && r2.0.facing_dir == 1i64 && r2.0.moving_dir == -1i64
+    // Fly / Swim
+    let rf = actor_path_states(s0.clone(), 5i64, false, 0.0, false, .None, 0i64, 1i64)
+    assert rf.0.flying && rf.0.ground_movement && !rf.1 && rf.0.moving_dir == 1i64
+    let rs = actor_path_states(s0.clone(), 4i64, false, 0.0, true, .None, 0i64, 1i64)
+    assert rs.0.flying && rs.0.liquid_movement && !rs.0.ground_movement
+    // Arc falling vs jumping by vel_y sign
+    let ra1 = actor_path_states(s0.clone(), 2i64, false, -1.0, false, .None, 0i64, 0i64)
+    let ra2 = actor_path_states(s0.clone(), 2i64, false, 1.0, false, .None, 0i64, 0i64)
+    assert ra1.0.falling && !ra1.0.jumping && !ra1.0.ground_movement
+    assert ra2.0.jumping && !ra2.0.falling
+    // Drop / Land / Jump ground logic
+    let rd = actor_path_states(s0.clone(), 3i64, false, -1.0, false, .None, 0i64, 0i64)
+    assert rd.0.falling && rd.1 && rd.0.ground_movement
+    let rl = actor_path_states(s0.clone(), 6i64, false, 0.0, true, .None, 0i64, 0i64)
+    assert rl.0.ground_movement == false && rl.0.liquid_movement && !rl.1
+    let rj = actor_path_states(s0.clone(), 1i64, false, 5.0, false, .None, 0i64, 0i64)
+    assert rj.0.ground_movement && rj.1
+    let rj2 = actor_path_states(s0.clone(), 1i64, false, 5.0, true, .None, 0i64, 0i64)
+    assert rj2.0.liquid_movement && !rj2.1
+    // no action -> walking/running cleared
+    let rn = actor_path_states(s0.clone(), -1i64, true, 0.0, false, .None, 0i64, 1i64)
+    assert !rn.0.walking && !rn.0.running && rn.0.facing_dir == 1i64
+    // tick gating: applied force region or still pathfinding -> None (falls through to normal movement)
+    assert actor_path_tick(s0.clone(), 0i64, false, 0.0, false, .None, 0i64, 0i64, true, false) is .None
+    assert actor_path_tick(s0.clone(), 0i64, false, 0.0, false, .None, 0i64, 0i64, false, true) is .None
+    assert actor_path_tick(s0.clone(), 0i64, false, 0.0, false, .None, 0i64, 0i64, false, false) is .Some(_)
+    // velocities per action
+    let delta = V2 { x: 2.0, y: 0.0 }
+    let z = V2 { x: 0.0, y: 0.0 }
+    let vw = actor_path_velocities(0i64, delta.clone(), z.clone(), z.clone(), false, false, pars.clone(), mods.clone(), z.clone(), 0.1)
+    assert vw is .Some(_)
+    let vw2 = vw ?? (z.clone(), z.clone())
+    assert vw2.0.x == 5.0 && vw2.0.y == 0.0 && vw2.0.x == vw2.1.x
+    let vr = actor_path_velocities(0i64, delta.clone(), z.clone(), z.clone(), false, true, pars.clone(), mods.clone(), z.clone(), 0.1) ?? (z.clone(), z.clone())
+    assert vr.0.x == 9.0
+    assert actor_path_velocities(1i64, delta.clone(), z.clone(), z.clone(), true, false, pars.clone(), mods.clone(), z.clone(), 0.1) is .None
+    let arc_src = V2 { x: 1.0, y: 2.0 }
+    let arc = actor_path_velocities(2i64, delta.clone(), arc_src.clone(), V2 { x: 3.0, y: 4.0 }, false, false, pars.clone(), mods.clone(), z.clone(), 0.1) ?? (z.clone(), z.clone())
+    assert arc.0.y == 2.0 && arc.1.y == 4.0
+    let drop = actor_path_velocities(3i64, delta.clone(), arc_src.clone(), V2 { x: 0.0, y: -3.0 }, false, false, pars.clone(), mods.clone(), z.clone(), 0.1) ?? (z.clone(), z.clone())
+    assert drop.0.y == 0.0 && drop.1.y == -3.0
+    let swim = actor_path_velocities(4i64, delta.clone(), z.clone(), z.clone(), false, false, pars.clone(), mods.clone(), z.clone(), 0.1) ?? (z.clone(), z.clone())
+    assert swim.0.x == 8.0
+    let fly0 = actor_path_velocities(5i64, delta.clone(), z.clone(), z.clone(), false, false, pars.clone(), mods.clone(), V2 { x: 0.0, y: 0.0 }, 0.5) ?? (z.clone(), z.clone())
+    assert fly0.0.x == 8.0 && fly0.0.x == fly0.1.x
 }
