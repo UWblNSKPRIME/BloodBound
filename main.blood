@@ -26909,3 +26909,131 @@ test "E81 TileDamage family" {
     assert (sb.pct - s2.pct).abs() < 0.0000001f32 && sb.factor == s2.factor && sb.dtype == s2.dtype
     assert sb.src.x == 10.0 && sb.src.y == 20.0
 }
+
+// ----- E82 M20h: tileAreaBrush + EntityTileDamageStatus -----
+priv fn tds_brush(range: f64, center: V2, square: bool) -> Vec<V2> {
+    // tileAreaBrush cpp:9-33: Vec2I list as f64 pairs, sorted by
+    // (magnitudeSquared, pos) like the std::tie comparator
+    let out = Vec.new<V2>()
+    if range == 0.0 { return out }
+    let wr = range * (if square { 1.0 } else { 2.0 }) + (if square { 0.0 } else { 1.0 })
+    let off_x = (-wr / 2.0) + center.x
+    let off_y = (-wr / 2.0) + center.y
+    let iox = off_x.round()
+    let ioy = off_y.round()
+    let xs = Vec.new<V2>()
+    let xi = 0i64
+    while xi.to_f64() < wr {
+        let yi = 0i64
+        while yi.to_f64() < wr {
+            let fc_x = xi.to_f64() + 0.5 + (-wr / 2.0)
+            let fc_y = yi.to_f64() + 0.5 + (-wr / 2.0)
+            let keep = square || (fc_x * fc_x + fc_y * fc_y).sqrt() <= range
+            if keep { xs.push(V2 { x: xi.to_f64() + iox, y: yi.to_f64() + ioy }) }
+            yi = yi + 1i64
+        }
+        xi = xi + 1i64
+    }
+    // stable insertion sort by (magSq, x, y) - small lists only
+    let si = 1u64
+    while si < xs.len() {
+        let key = xs[si].clone()
+        let km = key.x * key.x + key.y * key.y
+        let mutj = si
+        while mutj > 0u64 {
+            let prev = xs[mutj - 1u64].clone()
+            let pm = prev.x * prev.x + prev.y * prev.y
+            let before = pm > km || (pm == km && (prev.x > key.x || (prev.x == key.x && prev.y > key.y)))
+            if before == false { break }
+            xs[mutj] = prev.clone()
+            mutj = mutj - 1u64
+        }
+        xs[mutj] = key.clone()
+        si = si + 1u64
+    }
+    xs.clone()
+}
+// EntityTileDamageStatus (cpp:255-329) over NegFloat base 0.001 with
+// interpolator, NegFieldU-versioned bool, and a raw u8 enum field.
+priv struct ETds { pct: NegFloat, factor: NegFloat, harvested_flag: bool, dtype: u8 }
+priv fn etds_new() -> ETds {
+    let p1 = negfloat_set_interpolator(negfloat_with_base(negfloat_new(0.0), 0.001))
+    let p2 = negfloat_set_interpolator(negfloat_with_base(negfloat_new(0.0), 0.001))
+    ETds { pct: p1.clone(), factor: p2.clone(), harvested_flag: false, dtype: 0u8 }
+}
+priv fn etds_reset(s: ETds) -> ETds {
+    let a = ETds { pct: negfloat_set(s.pct.clone(), 0.0), factor: negfloat_set(s.factor.clone(), 0.0), harvested_flag: false, dtype: s.dtype }
+    a.clone()
+}
+priv fn etds_pct(s: ETds) -> f64 { negfloat_presented(s.pct.clone()) }
+priv fn etds_factor(s: ETds) -> f64 { negfloat_presented(s.factor.clone()) }
+priv fn etds_effect_pct(s: ETds) -> f64 {
+    let c = if etds_factor(s.clone()) < 0.0 { 0.0 } else { if etds_factor(s.clone()) > 1.0 { 1.0 } else { etds_factor(s.clone()) } };
+    c * etds_pct(s.clone())
+}
+priv fn etds_healthy(s: ETds) -> bool { etds_pct(s.clone()) <= 0.0 }
+priv fn etds_damaged(s: ETds) -> bool { etds_pct(s.clone()) > 0.0 }
+priv fn etds_protected(s: ETds) -> bool { s.dtype == 0u8 }
+priv fn etds_dead(s: ETds) -> bool { etds_pct(s.clone()) >= 1.0 && s.dtype != 0u8 }
+priv fn etds_damage(s0: ETds, p: TileDmgParams, d: TileDmg) -> ETds {
+    // cpp:285-293; params are f32 there, here widened to f64
+    let delta = tdp_damage_done(p.clone(), d.clone()).to_f64() / p.total_health.to_f64()
+    let np = etds_pct(s0.clone()) + delta
+    let clamped = if np > 1.0 { 1.0 } else { np };
+    let s = ETds { pct: negfloat_set(s0.pct.clone(), clamped), factor: s0.factor.clone(), harvested_flag: d.harvest >= p.req_harvest, dtype: d.dtype };
+    if delta > 0.0 { return ETds { pct: s.pct.clone(), factor: negfloat_set(s.factor.clone(), p.max_effect.to_f64()), harvested_flag: s.harvested_flag, dtype: s.dtype } }
+    s.clone()
+}
+priv fn etds_recover(s0: ETds, p: TileDmgParams, dt: f64) -> ETds {
+    // cpp:295-308: no-op when healthy or dead
+    if etds_healthy(s0.clone()) || etds_dead(s0.clone()) { return s0.clone() }
+    let np = etds_pct(s0.clone()) - (p.recovery.to_f64() * dt / p.total_health.to_f64())
+    let nf = etds_factor(s0.clone()) - dt
+    let s = ETds { pct: negfloat_set(s0.pct.clone(), np), factor: negfloat_set(s0.factor.clone(), nf), harvested_flag: s0.harvested_flag, dtype: s0.dtype };
+    if np <= 0.0 {
+        return ETds { pct: negfloat_set(s.pct.clone(), 0.0), factor: negfloat_set(s.factor.clone(), 0.0), harvested_flag: s.harvested_flag, dtype: 0u8 };
+    }
+    s.clone()
+}
+
+// E82 brush + entity tile damage status
+test "E82 brush+entity tile damage" {
+    assert tds_brush(0.0, V2 { x: 0.0, y: 0.0 }, false).len() == 0u64
+    // square range 1 around origin: wr=1, offset=round(-0.5)= -0? f64 round(-0.5)=-1 in Blood? use centre 10,10
+    let sq = tds_brush(1.0, V2 { x: 10.0, y: 10.0 }, true)
+    assert sq.len() == 1u64
+    assert (sq[0].x - 10.0).abs() < 0.000001 && (sq[0].y - 10.0).abs() < 0.000001
+    // circle range 1: wr = 1*2+1 = 3, offset round(-1.5+10)=round(8.5)=9 (half away from zero)
+    let ci = tds_brush(1.0, V2 { x: 10.0, y: 10.0 }, false)
+    assert ci.len() == 5u64
+    // corners (mag sqrt2>1) excluded; sorted by magSq of final pos, then (x,y)
+    assert ci[0].x == 9.0 && ci[0].y == 10.0
+    assert ci[1].x == 10.0 && ci[1].y == 9.0
+    assert ci[2].x == 10.0 && ci[2].y == 10.0
+    assert ci[4].x == 11.0 && ci[4].y == 10.0
+    // entity status lifecycle mirrors TileDamageStatus
+    let ft = Vec.new<u8>()
+    ft.push(2u8)
+    let fv = Vec.new<f32>()
+    fv.push(0.5f32)
+    let par = TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: 1.0f32, req_harvest: 2u64, max_effect: 1.5f32, total_health: 50.0f32 }
+    let e0 = etds_new()
+    assert etds_healthy(e0.clone()) && etds_protected(e0.clone())
+    let d = TileDmg { dtype: 2u8, amount_f: 12.5f32, harvest: 3u64 }
+    let e1 = etds_damage(e0.clone(), par.clone(), d.clone());
+    assert (etds_pct(e1.clone()) - 0.125).abs() < 0.0000001
+    assert e1.harvested_flag && e1.dtype == 2u8 && etds_damaged(e1.clone())
+    assert (etds_factor(e1.clone()) - 1.5).abs() < 0.0000001
+    assert (etds_effect_pct(e1.clone()) - 0.125).abs() < 0.0000001
+    let e2 = etds_recover(e1.clone(), par.clone(), 0.5);
+    assert (etds_pct(e2.clone()) - 0.115).abs() < 0.0000001
+    let e3 = etds_reset(e2.clone());
+    assert (etds_pct(e3.clone())).abs() < 0.0000001 && e3.harvested_flag == false
+    // dead blocks recovery
+    let big = TileDmg { dtype: 2u8, amount_f: 1000.0f32, harvest: 9u64 }
+    let e4 = etds_damage(e2.clone(), par.clone(), big.clone());
+    assert etds_dead(e4.clone());
+    let e5 = etds_recover(e4.clone(), par.clone(), 10.0);
+    assert (etds_pct(e5.clone()) - 1.0).abs() < 0.0000001
+}
+
