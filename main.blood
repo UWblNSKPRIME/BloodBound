@@ -9195,3 +9195,119 @@ test "M13b perlin 3d" {
     let e = perlin_get3(pl.clone(), 1.0, 2.0, 3.0)
     assert e == perlin_get3(pl.clone(), 1.0, 2.0, 3.0)
 }
+
+// --- M24b: Logger sink registry + routing + line formatting ---
+// Source: StarLogging.hpp/.cpp (LogSink/StdoutLogSink/FileLogSink/Logger).
+// Headless: sinks are data (kind tag + level + accumulated lines); file
+// sink writes into an in-memory buffer instead of StarFile (no FS side
+// effects in tests; real file binding deferred). Mutex omitted (single
+// threaded model like the rest of the port). Static registry modeled as
+// an explicit value threaded through calls.
+priv struct LogSink { kind: i64, level: i64, lines: Vec<str>, filename: str, truncate: bool }
+priv fn sink_stdout() -> LogSink { LogSink { kind: 0i64, level: 1i64, lines: Vec.new<str>(), filename: "".clone(), truncate: false } }
+priv fn sink_file(filename: str, level: i64, truncate: bool) -> LogSink {
+    // cpp ctor: open(Write|Append|Truncate?) then setLevel(level)
+    LogSink { kind: 1i64, level: level, lines: Vec.new<str>(), filename: filename.clone(), truncate: truncate }
+}
+priv fn sink_set_level(s: LogSink, level: i64) -> LogSink { LogSink { kind: s.kind, level: level, lines: s.lines.clone(), filename: s.filename.clone(), truncate: s.truncate } }
+priv fn sink_format_stdout(level: i64, msg: str) -> str {
+    // StdoutLogSink::log: coutf("[{level}] {msg}\n")
+    let b = std.text.Builder.new()
+    b.push_str("[".clone()); b.push_str(log_level_name(level)); b.push_str("] ".clone()); b.push_str(msg.clone()); b.push_str("\n".clone())
+    b.finish()
+}
+priv fn sink_format_file(ts: str, level: i64, msg: str) -> str {
+    // FileLogSink::log: "[{time}] [{level}] {msg}\n" with injected timestamp
+    // (cpp Time::printCurrentDateAndTime("<hours>:<minutes>:<seconds>.<millis>"))
+    let b = std.text.Builder.new()
+    b.push_str("[".clone()); b.push_str(ts.clone()); b.push_str("] [".clone()); b.push_str(log_level_name(level)); b.push_str("] ".clone()); b.push_str(msg.clone()); b.push_str("\n".clone())
+    b.finish()
+}
+priv fn sink_dispatch(s: LogSink, level: i64, msg: str, ts: str) -> LogSink {
+    // deliver iff sink level <= msg level (Logger::log inner guard)
+    if s.level > level { return s.clone() }
+    let ns = s.clone()
+    if s.kind == 1i64 { ns.lines.push(sink_format_file(ts.clone(), level, msg.clone())) } else { ns.lines.push(sink_format_stdout(level, msg.clone())) }
+    ns
+}
+priv fn sink_levels_of(sinks: Vec<LogSink>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < sinks.len() {
+        out.push(sinks[i].level)
+        i = i + 1u64
+    }
+    out
+}
+priv fn log_refresh_table(sinks: Vec<LogSink>) -> Vec<bool> {
+    // refreshLoggable: filled false; for each sink, mark [level..4)
+    loggable_for_levels(sink_levels_of(sinks))
+}
+priv fn log_dispatch(sinks: Vec<LogSink>, level: i64, msg: str, ts: str) -> (Vec<LogSink>, Vec<bool>) {
+    // Logger::log: if loggable(level) then each sink with level<=msg logs.
+    // Returns updated sinks + refreshed table (for cache-parity tests).
+    let tab = log_refresh_table(sinks.clone())
+    let out = sinks.clone()
+    if log_is_enabled(tab.clone(), level) {
+        let i = 0u64
+        while i < out.len() {
+            out[i] = sink_dispatch(out[i].clone(), level, msg.clone(), ts.clone())
+            i = i + 1u64
+        }
+    }
+    (out, tab)
+}
+priv fn log_add_sink(sinks: Vec<LogSink>, s: LogSink) -> Vec<LogSink> {
+    let out = sinks.clone()
+    out.push(s.clone())
+    out
+}
+priv fn log_remove_stdout(sinks: Vec<LogSink>) -> Vec<LogSink> {
+    // removeStdoutSink: erase the (first) stdout sink; ids modeled by kind 0
+    let out = Vec.new<LogSink>()
+    let dropped = false
+    let i = 0u64
+    while i < sinks.len() {
+        let s = sinks[i].clone()
+        if s.kind == 0i64 && dropped == false { dropped = true } else { out.push(s.clone()) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn log_default_sinks() -> Vec<LogSink> {
+    // s_sinks{s_stdoutSink}; s_loggable = {F,T,T,T}
+    let o = Vec.new<LogSink>()
+    o.push(sink_stdout())
+    o
+}
+test "M24b logger sinks" {
+    let sinks = log_default_sinks()
+    let tab0 = log_refresh_table(sinks.clone())
+    assert tab0[0] == false && tab0[1] && tab0[2] && tab0[3]
+    // Info >= Debug(0): debug msg not loggable, nothing delivered
+    let r0 = log_dispatch(sinks.clone(), 0i64, "dbg".clone(), "12:00:00.000".clone())
+    assert r0.0[0].lines.len() == 0u64
+    // Warn msg -> stdout line "[Warn] hello\n"
+    let r1 = log_dispatch(sinks.clone(), 2i64, "hello".clone(), "12:00:01.500".clone())
+    assert r1.0[0].lines.len() == 1u64 && r1.0[0].lines[0] == "[Warn] hello\n"
+    // add Warn-level file sink: Debug still not loggable; Error reaches both
+    let sinks2 = log_add_sink(sinks.clone(), sink_file("game.log".clone(), 2i64, true))
+    let r2 = log_dispatch(sinks2.clone(), 3i64, "boom".clone(), "12:00:02.000".clone())
+    assert r2.0[0].lines.len() == 1u64 && r2.0[1].lines.len() == 1u64
+    assert r2.0[1].lines[0] == "[12:00:02.000] [Error] boom\n"
+    // Info msg reaches stdout only (file sink level is Warn)
+    let r3 = log_dispatch(sinks2.clone(), 1i64, "note".clone(), "12:00:03.000".clone())
+    assert r3.0[0].lines.len() == 1u64 && r3.0[1].lines.len() == 0u64
+    // remove stdout -> only file sink remains; Debug-level set raises table
+    let sinks3 = log_remove_stdout(sinks2.clone())
+    assert sinks3.len() == 1u64 && sinks3[0].kind == 1i64
+    let sinks4 = log_add_sink(sinks.clone(), sink_set_level(sink_stdout(), 0i64))
+    let tab4 = log_refresh_table(sinks4.clone())
+    assert tab4[0] && tab4[1]
+    // setLevel on file sink then dispatch respects new level
+    let fs = sink_set_level(sink_file("x.log".clone(), 3i64, false), 1i64)
+    let one = Vec.new<LogSink>()
+    one.push(fs.clone())
+    let r5 = log_dispatch(one.clone(), 1i64, "hi".clone(), "t".clone())
+    assert r5.0[0].lines.len() == 1u64 && r5.0[0].lines[0] == "[t] [Info] hi\n"
+}
