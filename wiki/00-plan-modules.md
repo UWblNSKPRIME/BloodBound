@@ -128,3 +128,5 @@
 - E13 `M25b`: zstd frame decoder subset (Raw/RLE блоки, magic/FHD/FCS, без compressed-блоков и без проверки xxhash) — `wiki/m25b-zstd-subset.md`. Полный zstd (FSE/Huffman compressed blocks + CompressionStream) отложен: нет zstd в Blood std.
 
 - E14 `M25c`: xxhash64 целиком, проверка zstd content-checksum в декодере, `zstd_compress` (Raw-блоки, single-segment, FCS, опц. checksum) — `wiki/m25c-xxhash-zstd-encode.md`. Compressed-блоки типа 2 и zstd-сжатие по-прежнему отложены.
+
+- E15 `M25d`: неблокирующий Poll-цикл на std.sys.Poll (wait_readable, poll_pump, set_nonblocking, accept_nonblocking), тест на sim — `wiki/m25d-tcp-poll.md`.
