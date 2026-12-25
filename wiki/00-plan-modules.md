@@ -168,3 +168,5 @@
 - E34 M14f: Actor fly/ambulation/facing/anchor branch (StarActorMovementController.cpp:698-993) — wiki/m14f-actor-fly-ambulate.md
 
 - E35 M17d: itemConfig builder step (injected Lua outcome) + recipe default duration — wiki/m17d-builder-duration.md
+
+- E36 M07j: colorDirectivesFromConfig JSON-array (strings + palette-swap objects) — wiki/m07j-color-directives-config.md
