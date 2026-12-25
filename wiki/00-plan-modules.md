@@ -204,3 +204,5 @@
 - E53 M17f: item instantiation pipeline (tryCreateItem unwrap/merge/builder/dispatch/setCount, perfectlygenericitem fallback, rebuild injection) + descriptor cache key - wiki/m17f-item-instantiation.md
 
 - E54 M17g: asset scan (addItemSet table/duplicates, scanRecipes skip-broken, addObjectDropItem, addBlueprints synthetic, addCodexes synthetic) - wiki/m17g-asset-scan.md
+
+- E55 M17h: item aging (ageItem + agingScripts relativization) + applyAugment as injected Lua outcomes - wiki/m17h-aging-augment.md

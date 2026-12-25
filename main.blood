@@ -5444,6 +5444,62 @@ priv fn idb_add_codexes(db0: ItemDb, codex_default_cfg: std.json.Value, codexes:
     db
 }
 
+// ----- E55/M17h: item aging + augment application (StarItemDatabase.cpp:401-450) -----
+// Both hooks are Lua script invocations in the original; here they
+// are injected outcomes, mirroring E35/M17d builder modelling.
+// ageItem (:425-450): null item -> false; no agingScripts on the
+// item data -> false; script outcome (descriptor JSON, aging) ->
+// if the aged descriptor differs from the original, re-instantiate
+// via the E53 pipeline and return true, else false unchanged.
+// The aging outcome is modelled as Option<SDesc> per script name:
+// missing entry or .None = no result (original: invoke failed).
+// aging_scripts are read from the item config itemAgingScripts list
+// made directory-relative (cpp:587-591) - modelled by
+// idb_aging_scripts_of reading the merged config of the entry.
+// applyAugment (:401-423): null item -> unchanged; script outcome
+// (Option<(descriptorJson, Option<consumed>)>): non-null descriptor
+// result -> augment consumed count = consumed ?? 1 (cpp:416
+// .value(1)), item replaced by re-instantiation; null/failed
+// outcome -> item unchanged and nothing consumed.
+priv fn idb_aging_scripts_of(cfg: std.json.Value, directory: str) -> Vec<str> {
+    let raw = idb_str_list(star_json_opt_key(cfg.clone(), "itemAgingScripts".clone()) ?? std.json.Value.Null)
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < raw.len() {
+        let mut_rel = raw[i].clone()
+        // AssetPath::relativeTo(directory, p): strip directory prefix if present
+        let p = mut_rel.clone()
+        if p.len() >= directory.len() && idb_str_slice(p.clone(), 0u64, directory.len()) == directory { p = idb_str_slice(p.clone(), directory.len(), p.len()) }
+        out.push(p.clone())
+        i = i + 1u64
+    }
+    out
+}
+priv fn idb_age_item(db: ItemDb, item: Option<SItem>, cfg: std.json.Value, directory: str, assets: std.json.Value, custom: std.json.Value, outcomes: Vec<BuilderOutcome>, outcome: Option<SDesc>) -> (Option<SItem>, bool) {
+    if item is .None { return (.None, false) }
+    let it = item ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    let scripts = idb_aging_scripts_of(cfg.clone(), directory.clone())
+    if scripts.len() == 0u64 { return (.Some(it.clone()), false) }
+    if outcome is .None { return (.Some(it.clone()), false) }
+    let aged = outcome ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let orig = SDesc { name: it.name.clone(), params: it.params.clone(), count: it.count }
+    if desc_equal(aged.clone(), orig.clone()) { return (.Some(it.clone()), false) }
+    let re = idb_instantiate(db.clone(), aged.clone(), assets.clone(), custom.clone(), directory.clone(), outcomes.clone(), .None)
+    if re is .Some(rit) { return (.Some(rit.clone()), true) }
+    (.Some(it.clone()), false)
+}
+priv fn idb_apply_augment(db: ItemDb, item: Option<SItem>, outcome: Option<(SDesc, Option<u64>)>) -> (Option<SItem>, u64) {
+    if item is .None { return (.None, 0u64) }
+    let it = item ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    if outcome is .None { return (.Some(it.clone()), 0u64) }
+    let pair = outcome ?? (SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, .None)
+    let consumed = pair.1 ?? 1u64
+    let nd = pair.0.clone()
+    if desc_is_null(nd.clone()) { return (.Some(it.clone()), 0u64) }
+    let _ = db
+    (.Some(item_new(nd.name.clone(), nd.params.clone(), nd.count, it.max_stack)), consumed)
+}
+
 test "M17b item database" {
     let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
     let cfg1 = star_json_parse_value("{\"itemName\":\"stone\",\"shortdescription\":\"Stone\",\"itemTags\":[\"rock\"]}").clone()
@@ -21071,4 +21127,44 @@ test "M17g asset scan and synthetic items" {
     let db6 = idb_add_codexes(db5.clone(), star_json_parse_value("{\"defaultItemConfig\":{} }") ?? std.json.Value.Null, cx.clone())
     assert idb_has(db6.clone(), "myth-codex".clone()) && idb_type(db6.clone(), "myth-codex".clone()) == .Some(18i64)
     assert str_replace_all("a<item>b<item>c".clone(), "<item>".clone(), "X".clone()) == "aXbXc".clone()
+}
+
+test "M17h aging and augment" {
+    let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
+    let cfg1 = star_json_parse_value("{\"itemName\":\"stone\",\"shortdescription\":\"Stone\"}") ?? std.json.Value.Null
+    let db1 = idb_entry_from_config(db0.clone(), 2i64, cfg1.clone(), "/items/stone.matitem".clone()) ?? db0.clone()
+    let empty = empty_json_obj()
+    let assets = star_json_parse_value("{\"rarity\":\"common\"}") ?? std.json.Value.Null
+    let itcfg = star_json_parse_value("{\"itemAgingScripts\":[\"/items/age.lua\",\"rel.lua\"]}") ?? std.json.Value.Null
+    let scripts = idb_aging_scripts_of(itcfg.clone(), "/items/".clone())
+    assert scripts.len() == 2u64 && scripts[0] == "age.lua".clone() && scripts[1] == "rel.lua".clone()
+    let it = item_new("stone".clone(), "{}".clone(), 5u64, 999u64)
+    // null item -> false
+    let r0 = idb_age_item(db1.clone(), .None, itcfg.clone(), "/items/".clone(), assets.clone(), empty.clone(), Vec.new<BuilderOutcome>(), .Some(SDesc { name: "stone".clone(), params: "{}".clone(), count: 9u64 }))
+    assert r0.1 == false && r0.0 is .None
+    // no aging scripts -> false
+    let r1 = idb_age_item(db1.clone(), .Some(it.clone()), empty.clone(), "/items/".clone(), assets.clone(), empty.clone(), Vec.new<BuilderOutcome>(), .Some(SDesc { name: "stone".clone(), params: "{}".clone(), count: 9u64 }))
+    assert r1.1 == false
+    // identical outcome -> false, unchanged
+    let r2 = idb_age_item(db1.clone(), .Some(it.clone()), itcfg.clone(), "/items/".clone(), assets.clone(), empty.clone(), Vec.new<BuilderOutcome>(), .Some(SDesc { name: "stone".clone(), params: "{}".clone(), count: 5u64 }))
+    assert r2.1 == false
+    // changed outcome -> re-instantiated, true
+    let r3 = idb_age_item(db1.clone(), .Some(it.clone()), itcfg.clone(), "/items/".clone(), assets.clone(), empty.clone(), Vec.new<BuilderOutcome>(), .Some(SDesc { name: "stone".clone(), params: "{}".clone(), count: 9u64 }))
+    assert r3.1 == true
+    let r3v = r3.0 ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    assert r3v.count == 9u64 && r3v.name == "stone".clone()
+    // augment: null item -> unchanged, consumed 0
+    let a0 = idb_apply_augment(db1.clone(), .None, .Some((SDesc { name: "stone".clone(), params: "{}".clone(), count: 1u64 }, .Some(1u64))))
+    assert a0.1 == 0u64 && a0.0 is .None
+    // failed outcome -> unchanged, consumed 0
+    let a1 = idb_apply_augment(db1.clone(), .Some(it.clone()), .None)
+    assert a1.1 == 0u64 && (a1.0 ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)).count == 5u64
+    // ok outcome, consumed absent -> 1 (cpp .value(1))
+    let a2 = idb_apply_augment(db1.clone(), .Some(it.clone()), .Some((SDesc { name: "stone".clone(), params: "{\"up\":1}".clone(), count: 2u64 }, .None)))
+    assert a2.1 == 1u64
+    let a2v = a2.0 ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    assert a2v.name == "stone".clone() && a2v.count == 2u64 && a2v.params == "{\"up\":1}".clone()
+    // explicit consumed forwarded
+    let a3 = idb_apply_augment(db1.clone(), .Some(it.clone()), .Some((SDesc { name: "stone".clone(), params: "{}".clone(), count: 1u64 }, .Some(3u64))))
+    assert a3.1 == 3u64
 }

@@ -13,3 +13,5 @@ Sources: game/StarItemDatabase.cpp:576-601 (addItemSet), :603-637 (addObjectDrop
 
 ## Test
 "M17g asset scan and synthetic items": table len 23 + first/last, path split, set add + duplicate-set rejection, recipes valid+broken (1 kept), object drop (type 3, friendly, duplicate None), blueprint synthetic (has + type 17) + idempotent second call, codex synthetic (has + type 18), str_replace_all.
+
+Aging scripts data now consumed by M17h (wiki/m17h-aging-augment.md).
