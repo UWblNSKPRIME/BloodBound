@@ -32476,3 +32476,158 @@ test "E121 lua converter maybe container map" {
     let mkbad = lkv_raw_set(mk2.clone(), lua_str("c".clone()), lua_table(Vec.new<LuaVal>()))
     assert lconv_map_str_i64(mkbad.clone()) is .None
 }
+
+// ----- E122/M19l: Json converter wrappers + jcont ops -----
+// Source: StarLua.cpp:153-207 (LuaConverter<Json>
+// to: Nil->Json(), bool/int/float/string direct,
+// table->tableToJsonContainer, else None;
+// JsonObject::to: Object ok, empty Array -> empty
+// Object, else None; JsonArray::to symmetric),
+// :1473-1497 (jarrayCreate/jobjectCreate/
+// jarray/jobject: insert metatable or fresh empty
+// container table), :1500-1563 (jcontRemove:
+// clear __nils entry + rawSet Nil; jcontSize:
+// hintList from __typehint==1 and int-only keys,
+// elemCount vs highestIndex; jcontResize: drop
+// entries past target in __nils and table, then
+// re-set target slot), :1565-1579 (asInteger:
+// LuaInt direct; LuaFloat only if exactly integral).
+// Container<->table core already in E48
+// (lua_json_container_to_table / lkv_table_to_json).
+priv fn ljv_as_integer(v: LuaVal) -> Option<i64> {
+    if v.tag.clone() == 2i64 { return .Some(v.i.clone()) }
+    if v.tag.clone() == 3i64 {
+        let t = v.f.clone().to_i64()
+        if t.to_f64() == v.f.clone() { return .Some(t.clone()) }
+        return .None
+    }
+    .None
+}
+priv fn ljv_to(v: LuaVal, kv: Option<LuaKV>) -> Option<std.json.Value> {
+    // LuaConverter<Json>::to (cpp:153-173)
+    if v.tag.clone() == 5i64 {
+        if kv is .Some(k) { return lkv_table_to_json(k.clone()) }
+        return .None
+    }
+    lkv_scalar_to_json(v.clone())
+}
+priv fn ljv_obj_to(v: std.json.Value) -> Option<std.json.Value> {
+    // LuaConverter<JsonObject>::to (cpp:179-190)
+    let j = v.clone()
+    if j is .Object { keys, values } { return .Some(std.json.Value.Object { keys: keys.clone(), values: values.clone() }) }
+    if j is .List { items } {
+        if items.len() == 0u64 { return .Some(std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }) }
+        return .None
+    }
+    .None
+}
+priv fn ljv_arr_to(v: std.json.Value) -> Option<std.json.Value> {
+    // LuaConverter<JsonArray>::to (cpp:196-207)
+    let j = v.clone()
+    if j is .List { items } { return .Some(std.json.Value.List { items: items.clone() }) }
+    if j is .Object { keys, values } {
+        if keys.len() == 0u64 { return .Some(std.json.Value.List { items: std.buf.new<std.json.Value>() }) }
+        return .None
+    }
+    .None
+}
+priv fn ljv_jarray_create() -> LuaKV { lua_json_container_to_table(std.json.Value.List { items: std.buf.new<std.json.Value>() }) }
+priv fn ljv_jobject_create() -> LuaKV { lua_json_container_to_table(std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }) }
+priv fn ljv_jarray(kv: Option<LuaKV>) -> LuaKV {
+    // jarray (cpp:1481-1488): table given -> retag
+    // metatable as Array; else fresh empty array table
+    if kv is .Some(k) { return lkv_insert_json_mt(k.clone(), 1i64) }
+    ljv_jarray_create()
+}
+priv fn ljv_jobject(kv: Option<LuaKV>) -> LuaKV {
+    if kv is .Some(k) { return lkv_insert_json_mt(k.clone(), 2i64) }
+    ljv_jobject_create()
+}
+priv fn ljv_remove(kv: LuaKV, key: LuaVal) -> LuaKV {
+    // jcontRemove (cpp:1500-1507): __nils entry -> Nil
+    // (raw set), then table rawSet Nil. Our __nils is
+    // tracked by nil_keys: setting non-nil clears the
+    // mark (lkv_newindex) and the Nil value is stored.
+    let step1 = if kv.has_mt.clone() { lkv_newindex(kv.clone(), key.clone(), lua_nil()) } else { kv.clone() }
+    ltab_raw_set(step1.clone(), key.clone(), lua_nil())
+}
+priv fn ljv_size(kv: LuaKV) -> u64 {
+    // jcontSize (cpp:1509-1543): typehint==1 and all
+    // keys integer >= 0 -> highestIndex, else count
+    let hint_list = kv.typehint.clone() == 1i64
+    let elem = 0u64
+    let highest = 0u64
+    let i = 0u64
+    while i < kv.nil_keys.len() {
+        let r = ljv_as_integer(kv.nil_keys[i].clone())
+        if r is .Some(n) { if n.clone() >= 0i64 && n.clone().to_u64() > highest.clone() { highest = n.clone().to_u64() } }
+        elem = elem + 1u64
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < kv.keys.len() {
+        let r2 = ljv_as_integer(kv.keys[j].clone())
+        if r2 is .Some(m) { if m.clone() >= 0i64 && m.clone().to_u64() > highest.clone() { highest = m.clone().to_u64() } } else { let _hint = hint_list.clone() }
+        elem = elem + 1u64
+        j = j + 1u64
+    }
+    if hint_list { highest.clone() } else { elem.clone() }
+}
+priv fn ljv_resize(kv: LuaKV, target: u64) -> LuaKV {
+    // jcontResize (cpp:1545-1563): __nils and table
+    // entries with int key > target are set Nil; then
+    // table[target] re-set to its current (non-raw)
+    // value -- modelled as raw re-set of the same value.
+    let out0 = kv.clone()
+    let i = 0u64
+    while i < out0.keys.len() {
+        let r = ljv_as_integer(out0.keys[i].clone())
+        if r is .Some(n) { if n.clone() > 0i64 && n.clone().to_u64() > target.clone() { out0 = ltab_raw_set(out0.clone(), out0.keys[i].clone(), lua_nil()) } }
+        i = i + 1u64
+    }
+    let cur = ltab_raw_get(out0.clone(), lua_int(target.clone().to_i64()))
+    ltab_raw_set(out0.clone(), lua_int(target.clone().to_i64()), cur.clone())
+}
+test "E122 json converter wrappers and jcont" {
+    assert (ljv_as_integer(lua_int(5i64)) ?? -1i64) == 5i64
+    assert (ljv_as_integer(lua_float(3.0)) ?? -1i64) == 3i64
+    assert ljv_as_integer(lua_float(3.5)) is .None
+    assert ljv_as_integer(lua_str("3".clone())) is .None
+    assert ljv_as_integer(lua_nil()) is .None && ljv_as_integer(lua_bool(true)) is .None
+    assert ljv_to(lua_nil(), .None) == .Some(std.json.Value.Null)
+    assert ljv_to(lua_int(9i64), .None) == .Some(std.json.Value.from_i64(9i64))
+    assert ljv_to(lua_float(1.5), .None) == .Some(std.json.Value.from_f64(1.5))
+    assert ljv_to(lua_function(1i64), .None) is .None
+    let jt = ljv_jarray_create()
+    assert jt.has_mt && jt.typehint == 1i64
+    let jo = ljv_jobject_create()
+    assert jo.has_mt && jo.typehint == 2i64
+    assert ljv_jarray(.None).typehint == 1i64 && ljv_jobject(.None).typehint == 2i64
+    let retag = ljv_jobject(.Some(jt.clone()))
+    assert retag.typehint == 2i64 && retag.has_mt
+    let empty_obj = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let empty_lst = std.json.Value.List { items: std.buf.new<std.json.Value>() }
+    assert ljv_obj_to(empty_lst.clone()) == .Some(empty_obj.clone())
+    assert ljv_arr_to(empty_obj.clone()) == .Some(empty_lst.clone())
+    assert ljv_obj_to(std.json.Value.from_i64(1i64)) is .None
+    assert ljv_arr_to(std.json.Value.from_i64(1i64)) is .None
+    let one_lst = std.json.Value.List { items: std.buf.new<std.json.Value>() }
+    let one_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    one_items.push(std.json.Value.from_i64(1i64))
+    let one_lst = std.json.Value.List { items: one_items }
+    assert ljv_obj_to(one_lst.clone()) is .None
+    let arr2 = ljv_jarray_create()
+    let arr3 = lkv_raw_set(arr2.clone(), lua_int(1i64), lua_int(10i64))
+    let arr4 = lkv_raw_set(arr3.clone(), lua_int(2i64), lua_int(20i64))
+    let arr5 = lkv_raw_set(arr4.clone(), lua_int(3i64), lua_int(30i64))
+    assert ljv_size(arr5.clone()) == 3u64
+    let rs = ljv_resize(arr5.clone(), 2u64)
+    assert ltab_raw_get(rs.clone(), lua_int(3i64)).tag == 0i64 && ltab_raw_get(rs.clone(), lua_int(2i64)).clone().i == 20i64
+    let rm = ljv_remove(arr5.clone(), lua_int(2i64))
+    assert ltab_raw_get(rm.clone(), lua_int(2i64)).tag == 0i64
+    let plain = lkv_raw_set(lkv_new(), lua_str("a".clone()), lua_int(1i64))
+    assert ljv_size(plain.clone()) == 1u64
+    let tv = lua_val_from_kv(arr5.clone())
+    let jt2 = ljv_to(tv.clone(), .Some(arr5.clone()))
+    assert jt2 is .Some
+}

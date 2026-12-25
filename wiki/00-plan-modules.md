@@ -272,3 +272,4 @@
 - E119 M19i: LuaTable ops model (wiki/m19i-luatable-ops-model.md) - get/set/contains/remove/length/raw/iterate/metatable over LuaKV (StarLua.hpp:177-225, 1709-1766; StarLua.cpp:802-916); __newindex redirect documented as divergence; stale deferred notes (V2/Maybe/Algorithm) corrected.
 - E120 M19j: LuaValue print + refs (wiki/m19j-luavalue-print-refs.md) - operator<< branches, LuaReference tie-eq, LuaString view eq, FromFunctionReturn shapes (StarLua.cpp:8-38; StarLua.hpp:1142-1210, 1618-1706).
 - E121 M19k: LuaConverter wrapper rules (wiki/m19k-luaconverter-rules.md) - bool never-fails, Maybe<T> Nil/fail shapes, container/map fail-on-any (StarLua.hpp:753-765, 951-1053); scalar rules already in M19.
+- E122 M19l: Json converter wrappers + jcont (wiki/m19l-json-converter-jcont.md) - asInteger, Json/Object/Array to-rules, jarray/jobject create+retag, jcontRemove/Size/Resize (StarLua.cpp:137-207, 1351-1579); container cores already in E48.
