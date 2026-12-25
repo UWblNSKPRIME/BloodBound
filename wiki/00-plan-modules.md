@@ -300,3 +300,4 @@
 - E147/M04ae Listener/TrackerListener/ListenerGroup model (weak set, trigger filters expired, pullTriggered exchange): done, gate 210/210.
 - E148/M04af ObserverStream model (step-stamped deque, sliding history trim, query since step; limit-0 formula transcribed bug-compatibly): done, gate 211/211.
 - E149/M04ag ShellParser model (explicit cursor, backslash escapes, \uXXXX with surrogate pairing, trailing-space empty-token quirk): done, gate 212/212. See wiki/m04ag-shellparser.md.
+- E150/M04ah StarCasting helpers (convert PointerConvertException messages, rconvert flag, asWeak identity; is/as already in E138): done, gate 213/213. See wiki/m04ah-casting.md.
