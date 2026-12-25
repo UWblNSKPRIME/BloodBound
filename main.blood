@@ -22847,3 +22847,239 @@ test "M24d rpcpromise" {
     let pd2 = rpk_autofail_destroy(k1.clone(), pk.clone())
     assert (rp_result(pd2.clone()) ?? 0.0) == 9.0
 }
+// ----- E72/M24e: JsonRpc model (StarJsonRpc.hpp 51 lines + .cpp 116) -----
+// Wire/behaviour faithfully modelled over std.json.Value:
+// invokeRemote assigns ++id (from 0), queues {command:request,id,handler,
+// arguments}, registers a pending keeper (cpp:36-49). send() writes the
+// pending LIST as a container and clears it (cpp:55-64); empty -> empty
+// bytes. receive() reads a list: command=request dispatches to a handler
+// (unknown handler or handler failure -> queues {command:fail,id} and
+// logs; success queues {command:response,id,result}); command=response
+// fulfills the pending keeper with result; command=fail fulfills it with
+// EMPTY OBJECT {} (cpp:104-110 - note: fulfill, not fail). Unknown ids
+// are logged and skipped. Handler functions are function values in the
+// original; modelled here as injected outcomes: handler_tags maps
+// name -> tag, and dispatch outcomes are supplied per-call via
+// handler_results/has_result (documented convention). Promise values
+// are Json: RpcPJ mirrors RpcP with a Json payload.
+priv fn jrpc_empty_obj() -> std.json.Value { std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+priv struct RpcPJ { kind: i64, value: std.json.Value, error: str, chained: Option<RpcPJ>, has_chain: bool }
+priv fn rpj_pending() -> RpcPJ { RpcPJ { kind: 0i64, value: std.json.Value.Null, error: "".clone(), chained: .None, has_chain: false } }
+priv fn rpj_fulfilled(v: std.json.Value) -> RpcPJ { RpcPJ { kind: 1i64, value: v.clone(), error: "".clone(), chained: .None, has_chain: false } }
+priv fn rpj_failed(e: str) -> RpcPJ { RpcPJ { kind: 2i64, value: std.json.Value.Null, error: e.clone(), chained: .None, has_chain: false } }
+priv fn rpj_finished(p: RpcPJ) -> bool {
+    if p.has_chain { let inner = p.chained ?? rpj_pending(); return rpj_finished(inner.clone()) }
+    p.kind != 0i64
+}
+priv fn rpj_result(p: RpcPJ) -> Option<std.json.Value> {
+    if p.has_chain { let inner = p.chained ?? rpj_pending(); return rpj_result(inner.clone()) }
+    if p.kind == 1i64 { return .Some(p.value.clone()) }
+    .None
+}
+priv fn rpj_fulfill(p: RpcPJ, v: std.json.Value) -> RpcPJ {
+    if rpj_finished(p.clone()) { return p.clone() }
+    rpj_fulfilled(v.clone())
+}
+priv struct JsonRpcS { handler_names: Vec<str>, handler_tags: Vec<i64>, pending_ids: Vec<u64>, pending_promises: Vec<RpcPJ>, out_msgs: Vec<std.json.Value>, next_id: u64 }
+priv fn jrpc_new() -> JsonRpcS { JsonRpcS { handler_names: Vec.new<str>(), handler_tags: Vec.new<i64>(), pending_ids: Vec.new<u64>(), pending_promises: Vec.new<RpcPJ>(), out_msgs: Vec.new<std.json.Value>(), next_id: 0u64 } }
+priv fn jrpc_handler_idx(s: JsonRpcS, name: str) -> i64 {
+    let i = 0u64
+    while i < s.handler_names.len() {
+        if s.handler_names[i] == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn jrpc_register(s: JsonRpcS, name: str, tag: i64) -> Option<JsonRpcS> {
+    if jrpc_handler_idx(s.clone(), name.clone()) >= 0i64 { return .None }
+    let ns = s.handler_names.clone()
+    let ts = s.handler_tags.clone()
+    ns.push(name.clone())
+    ts.push(tag)
+    .Some(JsonRpcS { handler_names: ns, handler_tags: ts, pending_ids: s.pending_ids.clone(), pending_promises: s.pending_promises.clone(), out_msgs: s.out_msgs.clone(), next_id: s.next_id })
+}
+priv fn jrpc_remove_handler(s: JsonRpcS, name: str) -> Option<JsonRpcS> {
+    let idx = jrpc_handler_idx(s.clone(), name.clone())
+    if idx < 0i64 { return .None }
+    let ns = Vec.new<str>()
+    let ts = Vec.new<i64>()
+    let i = 0u64
+    while i < s.handler_names.len() {
+        if i != idx.to_u64() { ns.push(s.handler_names[i].clone()); ts.push(s.handler_tags[i]) }
+        i = i + 1u64
+    }
+    .Some(JsonRpcS { handler_names: ns, handler_tags: ts, pending_ids: s.pending_ids.clone(), pending_promises: s.pending_promises.clone(), out_msgs: s.out_msgs.clone(), next_id: s.next_id })
+}
+priv fn jrpc_clear_handlers(s: JsonRpcS) -> JsonRpcS { JsonRpcS { handler_names: Vec.new<str>(), handler_tags: Vec.new<i64>(), pending_ids: s.pending_ids.clone(), pending_promises: s.pending_promises.clone(), out_msgs: s.out_msgs.clone(), next_id: s.next_id } }
+priv fn jrpc_invoke(s: JsonRpcS, handler: str, arguments: std.json.Value) -> (JsonRpcS, RpcPJ, u64) {
+    let id = s.next_id
+    let msg = jp_obj_set(jp_obj_set(jp_obj_set(jp_obj_set(jrpc_empty_obj(), "command", std.json.Value.Str("request".clone())), "id", std.json.Value.from_u64(id)), "handler", std.json.Value.Str(handler.clone())), "arguments", arguments.clone())
+    let msgs = s.out_msgs.clone()
+    msgs.push(msg.clone())
+    let ids = s.pending_ids.clone()
+    let prs = s.pending_promises.clone()
+    ids.push(id)
+    prs.push(rpj_pending())
+    (JsonRpcS { handler_names: s.handler_names.clone(), handler_tags: s.handler_tags.clone(), pending_ids: ids, pending_promises: prs, out_msgs: msgs, next_id: id + 1u64 }, rpj_pending(), id)
+}
+priv fn jrpc_send_pending(s: JsonRpcS) -> bool { s.out_msgs.len() > 0u64 }
+priv fn jrpc_send(s: JsonRpcS) -> (JsonRpcS, Vec<u8>) {
+    if s.out_msgs.len() == 0u64 { return (s.clone(), Vec.new<u8>()) }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < s.out_msgs.len() { items.push(s.out_msgs[i].clone()); i = i + 1u64 }
+    let arr = std.json.Value.List { items: move items }
+    let out = ds_w_json(Vec.new<u8>(), arr.clone())
+    (JsonRpcS { handler_names: s.handler_names.clone(), handler_tags: s.handler_tags.clone(), pending_ids: s.pending_ids.clone(), pending_promises: s.pending_promises.clone(), out_msgs: Vec.new<std.json.Value>(), next_id: s.next_id }, out)
+}
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() {
+            if keys[i] == key { return values[i].clone() }
+            i = i + 1u64
+        }
+        return std.json.Value.Null
+    }
+    std.json.Value.Null
+}
+priv fn jrpc_apply_response(s: JsonRpcS, id: u64, result: std.json.Value) -> (JsonRpcS, bool) {
+    let idx = 0u64
+    let mut_found = false
+    while idx < s.pending_ids.len() {
+        if s.pending_ids[idx] == id { mut_found = true; break }
+        idx = idx + 1u64
+    }
+    if !mut_found { return (s.clone(), false) }
+    let ids = Vec.new<u64>()
+    let prs = Vec.new<RpcPJ>()
+    let i = 0u64
+    while i < s.pending_ids.len() {
+        if i != idx { ids.push(s.pending_ids[i]); prs.push(s.pending_promises[i].clone()) }
+        i = i + 1u64
+    }
+    let fulfilled = rpj_fulfill(rpj_pending(), result.clone())
+    let _keep = fulfilled.clone()
+    (JsonRpcS { handler_names: s.handler_names.clone(), handler_tags: s.handler_tags.clone(), pending_ids: ids, pending_promises: prs, out_msgs: s.out_msgs.clone(), next_id: s.next_id }, true)
+}
+priv fn jrpc_receive(s: JsonRpcS, data: Vec<u8>, handler_results: Vec<std.json.Value>, handler_ok: Vec<bool>) -> (JsonRpcS, Option<RpcPJ>, bool) {
+    // returns (state, last fulfilled promise if any, found_any_response)
+    // handler_results/handler_ok are indexed by handler_tags order (injected outcomes).
+    if data.len() == 0u64 { return (s.clone(), .None, false) }
+    let parsed = dsr_json_value(dsr_new(data.clone()))
+    let root = parsed.1 ?? std.json.Value.Null
+    let items = Vec.new<std.json.Value>()
+    if root is .List { items: its } {
+        let i = 0u64
+        while i < its.len() { items.push(its[i].clone()); i = i + 1u64 }
+    }
+    let cur = s.clone()
+    let mut_last: Option<RpcPJ> = .None
+    let mut_found = false
+    let k = 0u64
+    while k < items.len() {
+        let req = items[k].clone()
+        let cmd = jget(req.clone(), "command")
+        let cmd_s = if cmd is .Str(cs) { cs } else { "".clone() }
+        if cmd_s == "request" {
+            let hname_v = jget(req.clone(), "handler")
+            let hname = if hname_v is .Str(hs) { hs } else { "".clone() }
+            let id_v = jget(req.clone(), "id")
+            let hidx = jrpc_handler_idx(cur.clone(), hname.clone())
+            if hidx < 0i64 {
+                let fail = jp_obj_set(jp_obj_set(jrpc_empty_obj(), "command", std.json.Value.Str("fail".clone())), "id", id_v.clone())
+                cur.out_msgs = cur.out_msgs.clone()
+                let ms = cur.out_msgs.clone()
+                ms.push(fail)
+                cur = JsonRpcS { handler_names: cur.handler_names.clone(), handler_tags: cur.handler_tags.clone(), pending_ids: cur.pending_ids.clone(), pending_promises: cur.pending_promises.clone(), out_msgs: ms, next_id: cur.next_id }
+            } else {
+                let ti = cur.handler_tags[hidx.to_u64()]
+                let ok = if ti >= 0i64 && ti.to_u64() < handler_ok.len() { handler_ok[ti.to_u64()] } else { false }
+                if ok {
+                    let rv = if ti >= 0i64 && ti.to_u64() < handler_results.len() { handler_results[ti.to_u64()].clone() } else { std.json.Value.Null }
+                    let resp = jp_obj_set(jp_obj_set(jp_obj_set(jrpc_empty_obj(), "command", std.json.Value.Str("response".clone())), "id", id_v.clone()), "result", rv.clone())
+                    let ms2 = cur.out_msgs.clone()
+                    ms2.push(resp)
+                    cur = JsonRpcS { handler_names: cur.handler_names.clone(), handler_tags: cur.handler_tags.clone(), pending_ids: cur.pending_ids.clone(), pending_promises: cur.pending_promises.clone(), out_msgs: ms2, next_id: cur.next_id }
+                } else {
+                    let fail2 = jp_obj_set(jp_obj_set(jrpc_empty_obj(), "command", std.json.Value.Str("fail".clone())), "id", id_v.clone())
+                    let ms3 = cur.out_msgs.clone()
+                    ms3.push(fail2)
+                    cur = JsonRpcS { handler_names: cur.handler_names.clone(), handler_tags: cur.handler_tags.clone(), pending_ids: cur.pending_ids.clone(), pending_promises: cur.pending_promises.clone(), out_msgs: ms3, next_id: cur.next_id }
+                }
+            }
+        } else if cmd_s == "response" {
+            let id_v2 = jget(req.clone(), "id")
+            let idn = if id_v2 is .Number { id_v2.as_u64() ?? 0u64 } else { 0u64 }
+            let res = jget(req.clone(), "result")
+            let applied = jrpc_apply_response(cur.clone(), idn, res.clone())
+            if applied.1 { mut_found = true; mut_last = .Some(rpj_fulfill(rpj_pending(), res.clone())) }
+            cur = applied.0.clone()
+        } else if cmd_s == "fail" {
+            let id_v3 = jget(req.clone(), "id")
+            let idn3 = if id_v3 is .Number { id_v3.as_u64() ?? 0u64 } else { 0u64 }
+            let empty_obj = jrpc_empty_obj()
+            let applied3 = jrpc_apply_response(cur.clone(), idn3, empty_obj.clone())
+            if applied3.1 { mut_found = true; mut_last = .Some(rpj_fulfilled(empty_obj.clone())) }
+            cur = applied3.0.clone()
+        }
+        k = k + 1u64
+    }
+    (cur, mut_last, mut_found)
+}
+
+test "M24e jsonrpc" {
+    let s0 = jrpc_new()
+    assert jrpc_send_pending(s0.clone()) == false
+    let (s1, _e1) = jrpc_send(s0.clone())
+    assert jrpc_send_pending(s1.clone()) == false
+    // register handler; duplicate -> None (cpp:14-15 throws)
+    let s2 = jrpc_register(s0.clone(), "add", 0i64) ?? s0.clone()
+    assert jrpc_register(s2.clone(), "add", 1i64) is .None
+    // invoke: id 0 assigned, request queued
+    let args = jp_obj_set(jrpc_empty_obj(), "a", std.json.Value.from_i64(1i64))
+    let (s3, prom, id) = jrpc_invoke(s2.clone(), "add", args.clone())
+    assert id == 0u64 && jrpc_send_pending(s3.clone()) && rpj_finished(prom.clone()) == false
+    // send: bytes produced, queue cleared
+    let (s4, wire) = jrpc_send(s3.clone())
+    assert wire.len() > 0u64 && jrpc_send_pending(s4.clone()) == false
+    // peer receives request, replies response with result 3
+    let peer = jrpc_register(jrpc_new(), "add", 0i64) ?? jrpc_new()
+    let hr = Vec.new<std.json.Value>()
+    hr.push(std.json.Value.from_i64(3i64))
+    let hok = Vec.new<bool>()
+    hok.push(true)
+    let (peer2, _lp, _lf) = jrpc_receive(peer.clone(), wire.clone(), hr.clone(), hok.clone())
+    assert jrpc_send_pending(peer2.clone())
+    let (peer3, resp_wire) = jrpc_send(peer2.clone())
+    assert jrpc_send_pending(peer3.clone()) == false
+    // back home: response fulfills pending promise with result
+    let (s5, last, found) = jrpc_receive(s4.clone(), resp_wire.clone(), hr.clone(), hok.clone())
+    assert found && rpj_finished(last ?? rpj_pending())
+    assert s5.pending_ids.len() == 0u64
+    let rv = rpj_result(last ?? rpj_pending()) ?? std.json.Value.Null
+    assert rv.as_i64() == .Some(3i64)
+    // unknown handler -> fail queued; caller fulfills with empty object
+    let (s6, _p6, id6) = jrpc_invoke(s2.clone(), "nope", std.json.Value.Null)
+    let (s7, wire6) = jrpc_send(s6.clone())
+    let peer4 = jrpc_register(jrpc_new(), "add", 0i64) ?? jrpc_new()
+    let (peer5, _lp5, _lf5) = jrpc_receive(peer4.clone(), wire6.clone(), hr.clone(), hok.clone())
+    let (_peer6, fail_wire) = jrpc_send(peer5.clone())
+    assert fail_wire.len() > 0u64
+    let (s8, last8, found8) = jrpc_receive(s7.clone(), fail_wire.clone(), hr.clone(), hok.clone())
+    assert found8 && s8.pending_ids.len() == 0u64
+    // fail fulfills (not fails) with empty object {} - cpp:107
+    let rv8 = rpj_result(last8 ?? rpj_pending()) ?? std.json.Value.Null
+    if rv8 is .Object { keys: k8, values: _v8 } { assert k8.len() == 0u64 } else { assert false }
+    // remove/clear handlers
+    let s9 = jrpc_remove_handler(s2.clone(), "add") ?? s2.clone()
+    assert jrpc_handler_idx(s9.clone(), "add") == -1i64
+    assert jrpc_remove_handler(s9.clone(), "add") is .None
+    let s10 = jrpc_clear_handlers(s2.clone())
+    assert s10.handler_names.len() == 0u64
+    let rj = rpj_failed("rjerr")
+    assert rj.kind == 2i64 && rpj_finished(rj.clone()) && (rpj_result(rj.clone()) is .None)
+    // empty receive is a no-op
+    let (s11, l11, f11) = jrpc_receive(s2.clone(), Vec.new<u8>(), hr.clone(), hok.clone())
+    assert f11 == false && l11 is .None && s11.next_id == s2.next_id
+}

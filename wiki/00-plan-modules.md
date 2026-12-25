@@ -222,3 +222,4 @@
 - E69 M22p: NetCompatibilityRules (protocol 21, admin flag, version-only equality, allows gate) - wiki/m22p-netcompat.md
 - E70 M19d: LuaCallbacks registry model (copy/remove/merge semantics, setCallbacks guard) - wiki/m19d-lua-callbacks.md
 - E71 M24d: RpcPromise model (pending/fulfilled/failed/chained states, keeper once-only ops, wrap, autofail destroy) - wiki/m24d-rpcpromise.md
+- E72 M24e: JsonRpc model (request/response/fail containers, pending keepers, fail fulfills with {}) - wiki/m24e-jsonrpc.md
