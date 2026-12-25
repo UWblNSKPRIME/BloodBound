@@ -310,3 +310,4 @@
 - E157/M04ao IODevice + InputEvent (base IO device defaults, key/mouse/controller enum names, KeyMod bits, flat event structs): done, gate 220/220. See wiki/m04ao-iodevice-inputevent.md.
 - E158/M04ap DataStreamDevices + WorkerPool (function/IODevice/buffer/external streams, pool queue/handle/promise outcome model): done, gate 221/221. See wiki/m04ap-datastreamdevices-workerpool.md.
 - E159/M04aq NetImpl + UtilityLuaBindings (socket error/address glue model, formatLua, static-random hashing, callback registry names, embed entry points): done, gate 222/222. See wiki/m04aq-netimpl-utilityluabindings.md.
+- E160/M04ar Pythonic (any/all, slice, range iterator, enumerate, zip over i64 Vecs): done, gate 223/223. See wiki/m04ar-pythonic.md.
