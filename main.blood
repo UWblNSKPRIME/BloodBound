@@ -28550,3 +28550,273 @@ test "E98 tile packets" {
     let eusg = eus.1 ?? (0u64, Vec.new<EntDelta>())
     assert eusg.0 == 9u64 && eusg.1.len() == 2u64 && eusg.1[0].entity_id == 10i64 && eusg.1[1].entity_id == -3i64 && eusg.1[1].delta.len() == 0u64
 }
+
+// ----- E99/M22u: tile modification + wire packets -----
+// TileModification = MVariant<PlaceMaterial, PlaceMod, PlaceMaterialColor, PlaceLiquid>
+// (StarTileModification.hpp:10-47). MVariant wire = u8 index tag + payload
+// (StarDataStreamExtra.hpp MVariant operators). Port: tagged i64 kind + fields.
+// PlaceMaterial layer-byte quirk (cpp:9-16 read / 25-31 write): byte>1 encodes
+// collisionOverride=(byte-1) with layer Foreground; write emits override+1
+// only when override!=None AND layer==Foreground, else raw layer byte.
+priv struct PlaceMaterial { layer: u8, material: u16, hue: Option<u8>, override_kind: u8 }
+priv struct PlaceMod { layer: u8, mod_id: u16, hue: Option<u8> }
+priv struct PlaceLiquid { liquid: u8, level: f32 }
+priv struct TileMod { kind: i64, mat: PlaceMaterial, pmod: PlaceMod, color: u8, liq: PlaceLiquid }
+priv fn tm_place_material_write(data: Vec<u8>, m: PlaceMaterial) -> Vec<u8> {
+    let byte = if m.override_kind != 0u8 && m.layer == 0u8 { m.override_kind.clone() + 1u8 } else { m.layer.clone() }
+    ds_maybe_u8(ds_w_u16be(ds_w_u8(data.clone(), byte.clone()), m.material.clone()), m.hue.clone())
+}
+priv fn ds_maybe_u8(data: Vec<u8>, v: Option<u8>) -> Vec<u8> {
+    if v is .Some(x) { ds_w_u8(ds_w_bool(data.clone(), true), x.clone()) } else { ds_w_bool(data.clone(), false) }
+}
+priv fn dsr_maybe_u8(mr: DsR) -> (DsR, Option<Option<u8>>) {
+    let s = dsr_bool(mr.clone())
+    if s.1 is .Some(pr) {
+        if pr {
+            let s2 = dsr_u8(s.0.clone())
+            if s2.1 is .Some(x) { return (s2.0.clone(), .Some(.Some(x.clone()))) }
+        } else {
+            return (s.0.clone(), .Some(.None))
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn tm_place_material_read(mr: DsR) -> (DsR, Option<PlaceMaterial>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(byte) {
+        let layer = if byte > 1u8 { 0u8 } else { byte.clone() }
+        let ovr = if byte > 1u8 { byte.clone() - 1u8 } else { 0u8 }
+        let s2 = dsr_u16be(s1.0.clone())
+        if s2.1 is .Some(mat) {
+            let s3 = dsr_maybe_u8(s2.0.clone())
+            if s3.1 is .Some(h) { return (s3.0.clone(), .Some(PlaceMaterial { layer: layer.clone(), material: mat.clone(), hue: h.clone(), override_kind: ovr.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn tm_place_mod_write(data: Vec<u8>, m: PlaceMod) -> Vec<u8> { ds_maybe_u8(ds_w_u16be(ds_w_u8(data.clone(), m.layer.clone()), m.mod_id.clone()), m.hue.clone()) }
+priv fn tm_place_mod_read(mr: DsR) -> (DsR, Option<PlaceMod>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(layer) {
+        let s2 = dsr_u16be(s1.0.clone())
+        if s2.1 is .Some(mid) {
+            let s3 = dsr_maybe_u8(s2.0.clone())
+            if s3.1 is .Some(h) { return (s3.0.clone(), .Some(PlaceMod { layer: layer.clone(), mod_id: mid.clone(), hue: h.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn tm_place_color_write(data: Vec<u8>, layer: u8, color: u8) -> Vec<u8> { ds_w_u8(ds_w_u8(data.clone(), layer.clone()), color.clone()) }
+priv fn tm_place_color_read(mr: DsR) -> (DsR, Option<(u8, u8)>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(layer) {
+        let s2 = dsr_u8(s1.0.clone())
+        if s2.1 is .Some(col) { return (s2.0.clone(), .Some((layer.clone(), col.clone()))) }
+    }
+    (mr.clone(), .None)
+}
+priv fn tm_place_liquid_write(data: Vec<u8>, m: PlaceLiquid) -> Vec<u8> { ds_w_f32be(ds_w_u8(data.clone(), m.liquid.clone()), m.level.clone()) }
+priv fn tm_place_liquid_read(mr: DsR) -> (DsR, Option<PlaceLiquid>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(lid) {
+        let s2 = dsr_f32be(s1.0.clone())
+        if s2.1 is .Some(lv) { return (s2.0.clone(), .Some(PlaceLiquid { liquid: lid.clone(), level: lv.clone() })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn tm_write(data: Vec<u8>, t: TileMod) -> Vec<u8> {
+    let o = ds_w_u8(data.clone(), t.kind.to_u8())
+    if t.kind == 0i64 { return tm_place_material_write(o.clone(), t.mat.clone()) }
+    if t.kind == 1i64 { return tm_place_mod_write(o.clone(), t.pmod.clone()) }
+    if t.kind == 2i64 { return tm_place_color_write(o.clone(), t.mat.layer.clone(), t.color.clone()) }
+    tm_place_liquid_write(o.clone(), t.liq.clone())
+}
+priv fn tm_read(mr: DsR) -> (DsR, Option<TileMod>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(tag) {
+        if tag == 0u8 {
+            let s2 = tm_place_material_read(s1.0.clone())
+            if s2.1 is .Some(m) { return (s2.0.clone(), .Some(TileMod { kind: 0i64, mat: m.clone(), pmod: PlaceMod { layer: 0u8, mod_id: 0u16, hue: .None }, color: 0u8, liq: PlaceLiquid { liquid: 0u8, level: 0.0f32 } })) }
+        }
+        if tag == 1u8 {
+            let s2 = tm_place_mod_read(s1.0.clone())
+            if s2.1 is .Some(m) { return (s2.0.clone(), .Some(TileMod { kind: 1i64, mat: PlaceMaterial { layer: 0u8, material: 0u16, hue: .None, override_kind: 0u8 }, pmod: m.clone(), color: 0u8, liq: PlaceLiquid { liquid: 0u8, level: 0.0f32 } })) }
+        }
+        if tag == 2u8 {
+            let s2 = tm_place_color_read(s1.0.clone())
+            if s2.1 is .Some(p) { return (s2.0.clone(), .Some(TileMod { kind: 2i64, mat: PlaceMaterial { layer: p.0.clone(), material: 0u16, hue: .None, override_kind: 0u8 }, pmod: PlaceMod { layer: 0u8, mod_id: 0u16, hue: .None }, color: p.1.clone(), liq: PlaceLiquid { liquid: 0u8, level: 0.0f32 } })) }
+        }
+        if tag == 3u8 {
+            let s2 = tm_place_liquid_read(s1.0.clone())
+            if s2.1 is .Some(m) { return (s2.0.clone(), .Some(TileMod { kind: 3i64, mat: PlaceMaterial { layer: 0u8, material: 0u16, hue: .None, override_kind: 0u8 }, pmod: PlaceMod { layer: 0u8, mod_id: 0u16, hue: .None }, color: 0u8, liq: m.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv struct TileModEntry { pos: Vec2IPair, tm: TileMod }
+priv fn tm_list_write(data: Vec<u8>, entries: Vec<TileModEntry>) -> Vec<u8> {
+    let mut_o = ds_w_vlq_u(data.clone(), entries.len())
+    let i2 = 0u64
+    while i2 < entries.len() { mut_o = tm_write(ds_w_vec2i(mut_o.clone(), entries[i2].pos.clone()), entries[i2].tm.clone()); i2 = i2 + 1u64 }
+    mut_o.clone()
+}
+priv fn tm_list_read(mr: DsR) -> (DsR, Option<Vec<TileModEntry>>) {
+    let s1 = dsr_vlq_u(mr.clone())
+    if s1.1 is .Some(n) {
+        let out = Vec.new<TileModEntry>()
+        let r_cur = s1.0.clone()
+        let i2 = 0u64
+        let ok = true
+        while i2 < n {
+            let e1 = dsr_vec2i(r_cur.clone())
+            if e1.1 is .Some(pos) {
+                let e2 = tm_read(e1.0.clone())
+                if e2.1 is .Some(t) { out.push(TileModEntry { pos: pos.clone(), tm: t.clone() }); r_cur = e2.0.clone() } else { ok = false; i2 = n }
+            } else { ok = false; i2 = n }
+            i2 = i2 + 1u64
+        }
+        if ok { return (r_cur.clone(), .Some(out.clone())) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_tile_mod_failure_write(data: Vec<u8>, entries: Vec<TileModEntry>) -> Vec<u8> { tm_list_write(data.clone(), entries.clone()) }
+priv fn pkt_tile_mod_failure_read(mr: DsR) -> (DsR, Option<Vec<TileModEntry>>) { tm_list_read(mr.clone()) }
+priv fn pkt_modify_tile_list_write(data: Vec<u8>, entries: Vec<TileModEntry>, allow_overlap: bool) -> Vec<u8> { ds_w_bool(tm_list_write(data.clone(), entries.clone()), allow_overlap.clone()) }
+priv fn pkt_modify_tile_list_read(mr: DsR) -> (DsR, Option<(Vec<TileModEntry>, bool)>) {
+    let s1 = tm_list_read(mr.clone())
+    if s1.1 is .Some(es) {
+        let s2 = dsr_bool(s1.0.clone())
+        if s2.1 is .Some(b) { return (s2.0.clone(), .Some((es.clone(), b.clone()))) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_replace_tile_list_write(data: Vec<u8>, entries: Vec<TileModEntry>, td: TileDmg, apply_damage: bool, ver_ge7: bool) -> Vec<u8> {
+    let o = ds_append(tm_list_write(data.clone(), entries.clone()), td_write(td.clone()))
+    if ver_ge7 { return ds_w_bool(o.clone(), apply_damage.clone()) }
+    o.clone()
+}
+priv fn pkt_replace_tile_list_read(mr: DsR, ver_ge7: bool) -> (DsR, Option<(Vec<TileModEntry>, TileDmg, bool)>) {
+    let s1 = tm_list_read(mr.clone())
+    if s1.1 is .Some(es) {
+        let s2 = td_read(s1.0.clone())
+        if s2.1 is .Some(d) {
+            if ver_ge7 {
+                let s3 = dsr_bool(s2.0.clone())
+                if s3.1 is .Some(b) { return (s3.0.clone(), .Some((es.clone(), d.clone(), b.clone()))) }
+            } else {
+                return (s2.0.clone(), .Some((es.clone(), d.clone(), false)))
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_damage_tile_group_write(data: Vec<u8>, positions: Vec<Vec2IPair>, layer: u8, src_x: f32, src_y: f32, td: TileDmg, src_ent: Option<i64>) -> Vec<u8> {
+    let mut_o = ds_w_vlq_u(data.clone(), positions.len())
+    let i2 = 0u64
+    while i2 < positions.len() { mut_o = ds_w_vec2i(mut_o.clone(), positions[i2].clone()); i2 = i2 + 1u64 }
+    let o = ds_w_f32be(ds_w_f32be(ds_w_u8(mut_o.clone(), layer.clone()), src_x.clone()), src_y.clone())
+    ds_maybe_i64(ds_append(o.clone(), td_write(td.clone())), src_ent.clone())
+}
+priv fn pkt_damage_tile_group_read(mr: DsR) -> (DsR, Option<(Vec<Vec2IPair>, u8, f32, f32, TileDmg, Option<i64>)>) {
+    let s1 = dsr_vlq_u(mr.clone())
+    if s1.1 is .Some(n) {
+        let poss = Vec.new<Vec2IPair>()
+        let r_cur = s1.0.clone()
+        let i2 = 0u64
+        let ok = true
+        while i2 < n {
+            let e = dsr_vec2i(r_cur.clone())
+            if e.1 is .Some(p) { poss.push(p.clone()); r_cur = e.0.clone() } else { ok = false; i2 = n }
+            i2 = i2 + 1u64
+        }
+        if ok {
+            let s2 = dsr_u8(r_cur.clone())
+            if s2.1 is .Some(layer) {
+                let s3 = dsr_f32be(s2.0.clone())
+                if s3.1 is .Some(sx) {
+                    let s4 = dsr_f32be(s3.0.clone())
+                    if s4.1 is .Some(sy) {
+                        let s5 = td_read(s4.0.clone())
+                        if s5.1 is .Some(td) {
+                            let s6 = dsr_maybe_i64(s5.0.clone())
+                            if s6.1 is .Some(se) { return (s6.0.clone(), .Some((poss.clone(), layer.clone(), sx.clone(), sy.clone(), td.clone(), se.clone()))) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv struct WireConn { x: i64, y: i64, node_index: u64 }
+priv struct WireNodeT { direction: u8, node_index: u64 }
+priv fn wire_conn_write(data: Vec<u8>, c: WireConn) -> Vec<u8> { ds_w_vlq_u(ds_w_pos_vi(data.clone(), c.x.clone(), c.y.clone()), c.node_index.clone()) }
+priv fn wire_conn_read(mr: DsR) -> (DsR, Option<WireConn>) {
+    let s1 = dsr_pos_vi(mr.clone())
+    if s1.1 is .Some(p) {
+        let s2 = dsr_vlq_u(s1.0.clone())
+        if s2.1 is .Some(ni) { return (s2.0.clone(), .Some(WireConn { x: p.x.clone(), y: p.y.clone(), node_index: ni.clone() })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn wire_node_write(data: Vec<u8>, n: WireNodeT) -> Vec<u8> { ds_w_vlq_u(ds_w_u8(data.clone(), n.direction.clone()), n.node_index.clone()) }
+priv fn wire_node_read(mr: DsR) -> (DsR, Option<WireNodeT>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(d) {
+        let s2 = dsr_vlq_u(s1.0.clone())
+        if s2.1 is .Some(ni) { return (s2.0.clone(), .Some(WireNodeT { direction: d.clone(), node_index: ni.clone() })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_connect_wire_write(data: Vec<u8>, out_c: WireConn, in_c: WireConn) -> Vec<u8> { wire_conn_write(wire_conn_write(data.clone(), out_c.clone()), in_c.clone()) }
+priv fn pkt_connect_wire_read(mr: DsR) -> (DsR, Option<(WireConn, WireConn)>) {
+    let s1 = wire_conn_read(mr.clone())
+    if s1.1 is .Some(a) {
+        let s2 = wire_conn_read(s1.0.clone())
+        if s2.1 is .Some(b) { return (s2.0.clone(), .Some((a.clone(), b.clone()))) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_disconnect_all_wires_write(data: Vec<u8>, pos: Vec2IPair, n: WireNodeT) -> Vec<u8> { wire_node_write(ds_pos_vi_wrap(data.clone(), pos.clone()), n.clone()) }
+priv fn pkt_disconnect_all_wires_read(mr: DsR) -> (DsR, Option<(Vec2IPair, WireNodeT)>) {
+    let s1 = dsr_pos_vi(mr.clone())
+    if s1.1 is .Some(p) {
+        let s2 = wire_node_read(s1.0.clone())
+        if s2.1 is .Some(n) { return (s2.0.clone(), .Some((p.clone(), n.clone()))) }
+    }
+    (mr.clone(), .None)
+}
+
+// E99 tile modification packets
+test "E99 tile modification packets" {
+    let empty_mat = PlaceMaterial { layer: 0u8, material: 0u16, hue: .None, override_kind: 0u8 }
+    let emp = TileMod { kind: 0i64, mat: empty_mat.clone(), pmod: PlaceMod { layer: 0u8, mod_id: 0u16, hue: .None }, color: 0u8, liq: PlaceLiquid { liquid: 0u8, level: 0.0f32 } }
+    let entries = Vec.new<TileModEntry>()
+    entries.push(TileModEntry { pos: Vec2IPair { x: 1i64, y: 2i64 }, tm: emp.clone() })
+    entries.push(TileModEntry { pos: Vec2IPair { x: -1i64, y: 3i64 }, tm: TileMod { kind: 3i64, mat: empty_mat.clone(), pmod: PlaceMod { layer: 0u8, mod_id: 0u16, hue: .None }, color: 0u8, liq: PlaceLiquid { liquid: 5u8, level: 0.75f32 } } })
+    let tf = pkt_tile_mod_failure_read(dsr_new(pkt_tile_mod_failure_write(Vec.new<u8>(), entries.clone())))
+    assert tf.1 is .Some(_) && (tf.1 ?? Vec.new<TileModEntry>()).len() == 2u64
+    let mtl = pkt_modify_tile_list_read(dsr_new(pkt_modify_tile_list_write(Vec.new<u8>(), entries.clone(), true)))
+    assert mtl.1 is .Some(_)
+    let mtlg = mtl.1 ?? (Vec.new<TileModEntry>(), false)
+    assert mtlg.1 == true
+    let td = TileDmg { dtype: 2u8, amount_f: 10.0f32, harvest: 0u64 }
+    let rtl = pkt_replace_tile_list_read(dsr_new(pkt_replace_tile_list_write(Vec.new<u8>(), entries.clone(), td.clone(), true, true)), true)
+    assert rtl.1 is .Some(_)
+    let rtl_old = pkt_replace_tile_list_read(dsr_new(pkt_replace_tile_list_write(Vec.new<u8>(), entries.clone(), td.clone(), true, false)), false)
+    assert rtl_old.1 is .Some(_)
+    let poss = Vec.new<Vec2IPair>()
+    poss.push(Vec2IPair { x: 4i64, y: 5i64 })
+    let dtg = pkt_damage_tile_group_read(dsr_new(pkt_damage_tile_group_write(Vec.new<u8>(), poss.clone(), 1u8, 1.5f32, 2.5f32, td.clone(), .Some(42i64))))
+    assert dtg.1 is .Some(_)
+    let dtgg = dtg.1 ?? (Vec.new<Vec2IPair>(), 0u8, 0.0f32, 0.0f32, td.clone(), .None)
+    assert dtgg.1 == 1u8 && dtgg.5 == .Some(42i64)
+    let cw = pkt_connect_wire_read(dsr_new(pkt_connect_wire_write(Vec.new<u8>(), WireConn { x: 1i64, y: 2i64, node_index: 0u64 }, WireConn { x: 3i64, y: 4i64, node_index: 5u64 })))
+    assert cw.1 is .Some(_)
+    let cwg = cw.1 ?? (WireConn { x: 0i64, y: 0i64, node_index: 0u64 }, WireConn { x: 0i64, y: 0i64, node_index: 0u64 })
+    assert cwg.1.node_index == 5u64
+    let dw = pkt_disconnect_all_wires_read(dsr_new(pkt_disconnect_all_wires_write(Vec.new<u8>(), Vec2IPair { x: -2i64, y: 9i64 }, WireNodeT { direction: 1u8, node_index: 3u64 })))
+    assert dw.1 is .Some(_)
+    let dwg = dw.1 ?? (Vec2IPair { x: 0i64, y: 0i64 }, WireNodeT { direction: 0u8, node_index: 0u64 })
+    assert dwg.0.x == -2i64 && dwg.1.node_index == 3u64
+}
