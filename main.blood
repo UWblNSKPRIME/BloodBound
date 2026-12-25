@@ -13930,3 +13930,212 @@ test "M12b mat3 ops" {
     let half_len = (ortho2.m10 * ortho2.m10 + ortho2.m11 * ortho2.m11 + ortho2.m12 * ortho2.m12).sqrt()
     assert (half_len - 1.0).abs() < 0.000001
 }
+
+// ----- E18/M06i: FormattedJson whitespace-style detection on insert -----
+// Original StarFormattedJson.cpp: WhitespaceStyle detectWhitespace (:146-195
+// approx: reference = nearest ValueElement; empty container -> concat of all
+// whitespace + "  " if newline), insertWhitespace/insertWithWhitespace
+// (:210-232), insertWithCommaAndFormatting (:234-258), objectInsert (:455-469),
+// array insert/append (:319-343). Existing fj_set_key/fj_prepend_key/
+// fj_array_append inserted bare elements (documented M06g gap); these helpers
+// re-implement the style logic over the Vec<FjElem> stream (tags 0 value,
+// 1 key, 2 whitespace, 3 colon, 4 comma) and the ops below use them. fj_finish
+// rebuilds the Json value from the element stream.
+priv struct FjStyle { before_key: str, before_colon: str, before_value: str, before_comma: str }
+priv fn fj_ws_elem(ws: str) -> FjElem { FjElem { tag: 2i64, key: "".clone(), ws: ws.clone(), sub: fj_scalar_null() } }
+priv fn fj_last_index_of_tag(elems: Vec<FjElem>, pos: u64, tag: i64) -> i64 {
+    let p = pos
+    while p > 0u64 {
+        if elems[p - 1u64].tag == tag { return (p - 1u64).to_i64() }
+        p = p - 1u64
+    }
+    -1i64
+}
+priv fn fj_index_of_tag(elems: Vec<FjElem>, pos: u64, tag: i64) -> i64 {
+    let p = pos
+    while p < elems.len() {
+        if elems[p].tag == tag { return p.to_i64() }
+        p = p + 1u64
+    }
+    -1i64
+}
+priv fn fj_concat_ws(elems: Vec<FjElem>, from: u64, to: u64) -> str {
+    let b = std.text.Builder.new()
+    let i = from
+    while i < to && i < elems.len() {
+        if elems[i].tag == 2i64 { b.push_str(elems[i].ws.clone()) }
+        i = i + 1u64
+    }
+    b.finish()
+}
+priv fn fj_str_contains_nl(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i] == 10u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn fj_str_concat2(a: str, b: str) -> str {
+    let sb = std.text.Builder.new()
+    sb.push_str(a.clone())
+    sb.push_str(b.clone())
+    sb.finish()
+}
+priv fn fj_detect_style(elems: Vec<FjElem>, insert_loc: u64, array: bool) -> FjStyle {
+    let value_loc = fj_last_index_of_tag(elems.clone(), insert_loc, 0i64)
+    if value_loc < 0i64 { value_loc = fj_index_of_tag(elems.clone(), insert_loc, 0i64) }
+    if value_loc < 0i64 {
+        let before_value = fj_concat_ws(elems.clone(), 0u64, elems.len())
+        if fj_str_contains_nl(before_value.clone()) { before_value = fj_str_concat2(before_value.clone(), "  ".clone()) }
+        if array { return FjStyle { before_key: "".clone(), before_colon: "".clone(), before_value: before_value.clone(), before_comma: "".clone() } }
+        return FjStyle { before_key: before_value.clone(), before_colon: "".clone(), before_value: "".clone(), before_comma: "".clone() }
+    }
+    let vl = value_loc.to_u64()
+    let before_comma = "".clone()
+    let comma_loc = fj_index_of_tag(elems.clone(), vl, 4i64)
+    if comma_loc >= 0i64 { before_comma = fj_concat_ws(elems.clone(), vl + 1u64, comma_loc.to_u64()) }
+    let colon_loc = fj_last_index_of_tag(elems.clone(), vl, 3i64)
+    if colon_loc >= 0i64 {
+        let cl = colon_loc.to_u64()
+        let before_value = fj_concat_ws(elems.clone(), cl + 1u64, vl)
+        let key_loc = fj_last_index_of_tag(elems.clone(), cl, 1i64)
+        let before_colon = if key_loc >= 0i64 { fj_concat_ws(elems.clone(), key_loc.to_u64() + 1u64, cl) } else { "".clone() }
+        let prev_value_loc = if key_loc >= 0i64 { fj_last_index_of_tag(elems.clone(), key_loc.to_u64(), 0i64) } else { -1i64 }
+        if prev_value_loc < 0i64 { prev_value_loc = 0i64 }
+        let before_key = fj_concat_ws(elems.clone(), prev_value_loc.to_u64(), if key_loc >= 0i64 { key_loc.to_u64() } else { 0u64 })
+        return FjStyle { before_key: before_key.clone(), before_colon: before_colon.clone(), before_value: before_value.clone(), before_comma: before_comma.clone() }
+    }
+    let prev_value_loc = fj_last_index_of_tag(elems.clone(), vl, 0i64)
+    if prev_value_loc < 0i64 { prev_value_loc = 0i64 }
+    let before_value = fj_concat_ws(elems.clone(), prev_value_loc.to_u64(), vl)
+    FjStyle { before_key: "".clone(), before_colon: "".clone(), before_value: before_value.clone(), before_comma: before_comma.clone() }
+}
+priv fn fj_insert_at(elems: Vec<FjElem>, at: u64, elem: FjElem) -> Vec<FjElem> {
+    let out = Vec.new<FjElem>()
+    let i = 0u64
+    while i < at && i < elems.len() { out.push(elems[i].clone()); i = i + 1u64 }
+    out.push(elem.clone())
+    let j = at
+    while j < elems.len() { out.push(elems[j].clone()); j = j + 1u64 }
+    out
+}
+priv fn fj_insert_ws_at(elems: Vec<FjElem>, at: u64, ws: str) -> (Vec<FjElem>, u64) {
+    if ws.len() == 0u64 { return (elems.clone(), at) }
+    let out = fj_insert_at(elems.clone(), at, fj_ws_elem(ws.clone()))
+    (out, at + 1u64)
+}
+priv fn fj_insert_with_style(elems: Vec<FjElem>, at: u64, style: FjStyle, elem: FjElem) -> (Vec<FjElem>, u64) {
+    let cur = elems.clone()
+    let p = at
+    if elem.tag == 0i64 { let r = fj_insert_ws_at(cur.clone(), p, style.before_value.clone()); cur = r.0.clone(); p = r.1 }
+    if elem.tag == 1i64 { let r = fj_insert_ws_at(cur.clone(), p, style.before_key.clone()); cur = r.0.clone(); p = r.1 }
+    if elem.tag == 3i64 { let r = fj_insert_ws_at(cur.clone(), p, style.before_colon.clone()); cur = r.0.clone(); p = r.1 }
+    if elem.tag == 4i64 { let r = fj_insert_ws_at(cur.clone(), p, style.before_comma.clone()); cur = r.0.clone(); p = r.1 }
+    let out = fj_insert_at(cur.clone(), p, elem.clone())
+    (out, p + 1u64)
+}
+priv fn fj_comma_elem() -> FjElem { FjElem { tag: 4i64, key: "".clone(), ws: "".clone(), sub: fj_scalar_null() } }
+priv fn fj_colon_elem() -> FjElem { FjElem { tag: 3i64, key: "".clone(), ws: "".clone(), sub: fj_scalar_null() } }
+priv fn fj_key_elem(k: str) -> FjElem { FjElem { tag: 1i64, key: k.clone(), ws: "".clone(), sub: fj_scalar_null() } }
+priv fn fj_insert_with_comma(elems: Vec<FjElem>, loc: u64, array: bool, items: Vec<FjElem>) -> Vec<FjElem> {
+    let last = fj_last_index_of_tag(elems.clone(), loc, 0i64)
+    let at = if last < 0i64 { 0u64 } else { last.to_u64() + 1u64 }
+    let empty = fj_last_index_of_tag(elems.clone(), elems.len(), 0i64) < 0i64
+    let append_comma = at == 0u64 && empty == false
+    let prepend_comma = append_comma == false && empty == false
+    let style = fj_detect_style(elems.clone(), at, array)
+    let cur = elems.clone()
+    let p = at
+    if prepend_comma { let r = fj_insert_with_style(cur.clone(), p, style.clone(), fj_comma_elem()); cur = r.0.clone(); p = r.1 }
+    let i = 0u64
+    while i < items.len() {
+        let r = fj_insert_with_style(cur.clone(), p, style.clone(), items[i].clone())
+        cur = r.0.clone(); p = r.1
+        i = i + 1u64
+    }
+    if append_comma { let r = fj_insert_with_style(cur.clone(), p, style.clone(), fj_comma_elem()); cur = r.0.clone(); p = r.1 }
+    cur
+}
+priv fn fj_set_key_styled(f: Fj, key: str, value: Fj) -> Option<Fj> {
+    if f.typ != 1i64 { return .None }
+    if fj_contains(f.clone(), key.clone()) { return fj_set_key(f.clone(), key.clone(), value.clone()) }
+    let items = Vec.new<FjElem>()
+    items.push(fj_key_elem(key.clone()))
+    items.push(fj_colon_elem())
+    items.push(fj_elem_value(value.clone()))
+    let elems = fj_insert_with_comma(f.elems.clone(), f.elems.len(), false, items.clone())
+    .Some(fj_finish(1i64, elems.clone()))
+}
+priv fn fj_prepend_key_styled(f: Fj, key: str, value: Fj) -> Option<Fj> {
+    if f.typ != 1i64 { return .None }
+    if fj_contains(f.clone(), key.clone()) { return fj_set_key(f.clone(), key.clone(), value.clone()) }
+    let items = Vec.new<FjElem>()
+    items.push(fj_key_elem(key.clone()))
+    items.push(fj_colon_elem())
+    items.push(fj_elem_value(value.clone()))
+    let elems = fj_insert_with_comma(f.elems.clone(), 0u64, false, items.clone())
+    .Some(fj_finish(1i64, elems.clone()))
+}
+priv fn fj_array_append_styled(f: Fj, value: Fj) -> Option<Fj> {
+    if f.typ != 2i64 { return .None }
+    let items = Vec.new<FjElem>()
+    items.push(fj_elem_value(value.clone()))
+    let elems = fj_insert_with_comma(f.elems.clone(), f.elems.len(), true, items.clone())
+    .Some(fj_finish(2i64, elems.clone()))
+}
+priv fn fj_array_insert_styled(f: Fj, idx: u64, value: Fj) -> Option<Fj> {
+    if f.typ != 2i64 { return .None }
+    let count = 0u64
+    let loc = f.elems.len()
+    let i = 0u64
+    while i < f.elems.len() {
+        if f.elems[i].tag == 0i64 {
+            if count == idx { loc = i }
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    if idx > count { return .None }
+    let items = Vec.new<FjElem>()
+    items.push(fj_elem_value(value.clone()))
+    let elems = fj_insert_with_comma(f.elems.clone(), loc, true, items.clone())
+    .Some(fj_finish(2i64, elems.clone()))
+}
+test "M06i formatted json whitespace insert" {
+    let src = "{\n  \"a\": 1,\n  \"b\": 2\n}"
+    let f_o = fj_parse_top(src.clone(), false)
+    assert f_o is .Some(_)
+    let f = f_o ?? fj_scalar_null()
+    let cval = fj_from_value(star_json_parse_value("3".clone()) ?? std.json.Value.Null)
+    let f2_o = fj_set_key_styled(f.clone(), "c".clone(), cval.clone())
+    assert f2_o is .Some(_)
+    let f2 = f2_o ?? fj_scalar_null()
+    assert fj_contains(f2.clone(), "c".clone())
+    assert fj_size(f2.clone()) == 3u64
+    assert fj_repr(f2.clone()) == "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}"
+    let f0 = fj_from_value(star_json_parse_value("{}".clone()) ?? std.json.Value.Null)
+    let f0b = fj_set_key_styled(f0.clone(), "x".clone(), cval.clone()) ?? fj_scalar_null()
+    assert fj_contains(f0b.clone(), "x".clone())
+    let arr_src = "[\n  1,\n  2\n]"
+    let a_o = fj_parse_top(arr_src.clone(), false)
+    assert a_o is .Some(_)
+    let a = a_o ?? fj_scalar_null()
+    let a2_o = fj_array_append_styled(a.clone(), cval.clone())
+    assert a2_o is .Some(_)
+    let a2 = a2_o ?? fj_scalar_null()
+    assert fj_size(a2.clone()) == 3u64
+    assert fj_repr(a2.clone()) == "[\n  1,\n  2,\n  3\n]"
+    let a3_o = fj_array_insert_styled(a.clone(), 0u64, cval.clone())
+    assert a3_o is .Some(_)
+    let a3 = a3_o ?? fj_scalar_null()
+    assert fj_size(a3.clone()) == 3u64
+    assert fj_repr(a3.clone()) == "[\n  3,\n  1,\n  2\n]"
+    let fpre_o = fj_prepend_key_styled(f.clone(), "z".clone(), cval.clone())
+    assert fpre_o is .Some(_)
+    let fpre = fpre_o ?? fj_scalar_null()
+    assert fj_contains(fpre.clone(), "z".clone()) && fj_size(fpre.clone()) == 3u64
+    let first = fj_get_index(a3.clone(), 0u64)
+    if first is .Some(v0) { assert (star_json_opt_int(v0.val.clone()) ?? 0i64) == 3i64 }
+}

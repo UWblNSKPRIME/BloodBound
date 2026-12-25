@@ -134,3 +134,5 @@
 - E16 `M08b`: SAT/directional SAT, convexHull (monotone chain), Rect containsEpsilon — `wiki/m08b-sat-hull.md`.
 
 - E17 `M12b`: Matrix3 rotate/translate/scale (global), orthogonalize (Gram-Schmidt), trace, eq/scalar ops — `wiki/m12b-mat3-ops.md`.
+
+- E18 `M06i`: FormattedJson whitespace-style detection on insert (detectWhitespace + styled set/prepend/array insert/append) — `wiki/m06i-formatted-json-ws.md`.
