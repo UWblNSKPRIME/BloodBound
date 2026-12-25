@@ -15501,3 +15501,162 @@ test "M22g dynamic group interpolation" {
     assert negi_find(ge.clone(), 1u64) == .Some(0u64)
     assert negi_presented(ge.g.clone(), ge.clone(), 0u64) == 3000.0
 }
+
+// ----- E27/M14c: Actor jump profile + jump state -----
+// Original: game/StarActorMovementController.hpp:15-37, .cpp:11-53
+// (ActorJumpProfile from Json / toJson / merge with rhs winning),
+// ActorMovementModifiers (:118-142, combine = addition + OR flags;
+// note the comment says "modifier of 0.0 is 0%" but the ctor default
+// in .cpp is 1.0f as seen in the modifier config read), jump logic in
+// tickMaster .cpp:826-955, 966-992. The near-ground poly check
+// (:875-880) is injected as near_ground_collides; pathfinding/anchor/
+// fly branches stay out of scope (documented).
+priv struct JumpProfile { speed: Option<f64>, control_force: Option<f64>, initial_pct: Option<f64>, hold_time: Option<f64>, total_hold: Option<f64>, multi: Option<bool>, rejump_delay: Option<f64>, auto_jump: Option<bool>, coll_cancel: Option<bool> }
+priv struct JumpParams { min_sustain: f64, max_sustain: f64, ground_check_dist: f64, liquid_pct_for_jump: f64, liquid_impedance: f64, air_mult: f64, liquid_mult: f64, jump_suppressed: bool }
+priv struct JumpState { ctrl_jump: bool, ctrl_anyway: bool, last_ctrl_jump: bool, jumping: bool, can_jump: bool, ground_sustain: GameTimer, rejump: GameTimer, hold: Option<GameTimer> }
+priv fn jp_opt_f(v: std.json.Value, key: str) -> Option<f64> { star_json_opt_key_double(v.clone(), key.clone()) }
+priv fn jp_opt_b(v: std.json.Value, key: str) -> Option<bool> { star_json_opt_key_bool(v.clone(), key.clone()) }
+priv fn jp_from_json(v: std.json.Value) -> JumpProfile {
+    JumpProfile { speed: jp_opt_f(v.clone(), "jumpSpeed".clone()), control_force: jp_opt_f(v.clone(), "jumpControlForce".clone()), initial_pct: jp_opt_f(v.clone(), "jumpInitialPercentage".clone()), hold_time: jp_opt_f(v.clone(), "jumpHoldTime".clone()), total_hold: jp_opt_f(v.clone(), "jumpTotalHoldTime".clone()), multi: jp_opt_b(v.clone(), "multiJump".clone()), rejump_delay: jp_opt_f(v.clone(), "reJumpDelay".clone()), auto_jump: jp_opt_b(v.clone(), "autoJump".clone()), coll_cancel: jp_opt_b(v.clone(), "collisionCancelled".clone()) }
+}
+priv fn jp_empty() -> JumpProfile { JumpProfile { speed: .None, control_force: .None, initial_pct: .None, hold_time: .None, total_hold: .None, multi: .None, rejump_delay: .None, auto_jump: .None, coll_cancel: .None } }
+priv fn jp_maybe_f(a: Option<f64>, b: Option<f64>) -> Option<f64> { let r = b; if r is .Some(x) { .Some(x) } else { a } }
+priv fn jp_maybe_b(a: Option<bool>, b: Option<bool>) -> Option<bool> { let r = b; if r is .Some(x) { .Some(x) } else { a } }
+priv fn jp_merge(a: JumpProfile, b: JumpProfile) -> JumpProfile {
+    // merge = rhs (.cpp:39-53, incremented struct fields via orMaybe)
+    JumpProfile { speed: jp_maybe_f(a.speed.clone(), b.speed.clone()), control_force: jp_maybe_f(a.control_force.clone(), b.control_force.clone()), initial_pct: jp_maybe_f(a.initial_pct.clone(), b.initial_pct.clone()), hold_time: jp_maybe_f(a.hold_time.clone(), b.hold_time.clone()), total_hold: jp_maybe_f(a.total_hold.clone(), b.total_hold.clone()), multi: jp_maybe_b(a.multi.clone(), b.multi.clone()), rejump_delay: jp_maybe_f(a.rejump_delay.clone(), b.rejump_delay.clone()), auto_jump: jp_maybe_b(a.auto_jump.clone(), b.auto_jump.clone()), coll_cancel: jp_maybe_b(a.coll_cancel.clone(), b.coll_cancel.clone()) }
+}
+priv fn jp_to_json(p: JumpProfile) -> std.json.Value {
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("jumpSpeed".clone(), jp_side(p.speed.clone())))
+    entries.push(("jumpControlForce".clone(), jp_side(p.control_force.clone())))
+    entries.push(("jumpInitialPercentage".clone(), jp_side(p.initial_pct.clone())))
+    entries.push(("jumpHoldTime".clone(), jp_side(p.hold_time.clone())))
+    entries.push(("jumpTotalHoldTime".clone(), jp_side(p.total_hold.clone())))
+    entries.push(("multiJump".clone(), jp_side_b(p.multi.clone())))
+    entries.push(("reJumpDelay".clone(), jp_side(p.rejump_delay.clone())))
+    entries.push(("autoJump".clone(), jp_side_b(p.auto_jump.clone())))
+    entries.push(("collisionCancelled".clone(), jp_side_b(p.coll_cancel.clone())))
+    vj_obj_build(entries.clone())
+}
+priv fn jp_side(v: Option<f64>) -> std.json.Value {
+    if v is .Some(x) { std.json.Value.from_f64(x) } else { std.json.Value.Null }
+}
+priv fn jp_side_b(v: Option<bool>) -> std.json.Value {
+    if v is .Some(x) { if x { std.json.Value.Bool { value: true } } else { std.json.Value.Bool { value: false } } } else { std.json.Value.Null }
+}
+priv fn v2_set_y(v: V2, y: f64) -> V2 { V2 { x: v.x, y: y } }
+priv fn jump_reset(j: JumpState) -> JumpState { JumpState { ctrl_jump: false, ctrl_anyway: false, last_ctrl_jump: j.last_ctrl_jump, jumping: false, can_jump: false, ground_sustain: j.ground_sustain.clone(), rejump: j.rejump.clone(), hold: .None } }
+priv fn jump_tick_ground_sustain(j: JumpState, dt: f64, on_ground: bool, near_ground_collides: bool, pars: JumpParams) -> JumpState {
+    let t1 = gtimer_tick(j.ground_sustain.clone(), dt.to_f32())
+    let gs = t1.0.clone()
+    if on_ground {
+        return JumpState { ctrl_jump: j.ctrl_jump, ctrl_anyway: j.ctrl_anyway, last_ctrl_jump: j.last_ctrl_jump, jumping: j.jumping, can_jump: j.can_jump, ground_sustain: gtimer_new(pars.max_sustain.to_f32()), rejump: j.rejump.clone(), hold: j.hold.clone() }
+    }
+    if gtimer_ready(gs.clone()) == false && pars.ground_check_dist > 0.0 && (pars.max_sustain - gs.timer.to_f64()) > pars.min_sustain {
+        if near_ground_collides == false {
+            return JumpState { ctrl_jump: j.ctrl_jump, ctrl_anyway: j.ctrl_anyway, last_ctrl_jump: j.last_ctrl_jump, jumping: j.jumping, can_jump: j.can_jump, ground_sustain: gtimer_new(0.0f32), rejump: j.rejump.clone(), hold: j.hold.clone() }
+        }
+    }
+    JumpState { ctrl_jump: j.ctrl_jump, ctrl_anyway: j.ctrl_anyway, last_ctrl_jump: j.last_ctrl_jump, jumping: j.jumping, can_jump: j.can_jump, ground_sustain: gs.clone(), rejump: j.rejump.clone(), hold: j.hold.clone() }
+}
+priv fn jump_apply(p: MoveParams, st: MoveState, j: JumpState, dt: f64, pars: JumpParams, prof: JumpProfile, collision_corr_y: f64) -> (MoveState, JumpState) {
+    let dt32 = dt.to_f32()
+    let j1 = jump_tick_ground_sustain(j.clone(), dt, st.on_ground, pars.liquid_pct_for_jump >= 0.0, pars.clone())
+    let standing_jumpable = gtimer_ready(j1.ground_sustain.clone()) == false
+    let ctrl = j1.ctrl_jump && (pars.jump_suppressed == false || j1.ctrl_anyway)
+    let auto = prof.auto_jump ?? false
+    let multi = prof.multi ?? false
+    let rejump_ready = gtimer_ready(j1.rejump.clone())
+    let hold_ready = if j1.hold is .Some(h) { gtimer_ready(h) } else { false }
+    let hold_exists = if j1.hold is .Some(h) { true } else { false }
+    let start_jump = rejump_ready && ctrl && (auto || j1.last_ctrl_jump == false) && (standing_jumpable || multi || j1.ctrl_anyway)
+    let coll_cancel = prof.coll_cancel ?? false
+    let hold_jump = start_jump == false && j1.jumping && ctrl && (hold_exists == false || hold_ready == false) && (coll_cancel == false || collision_corr_y >= 0.0)
+    if start_jump {
+        let rejump = gtimer_new((prof.rejump_delay ?? 0.0).to_f32())
+        let hold_new: Option<GameTimer> = if (prof.hold_time ?? -1.0) >= 0.0 { .Some(gtimer_new((prof.hold_time ?? 0.0).to_f32())) } else { .None }
+        let boost = (prof.speed ?? 0.0) * (prof.initial_pct ?? 0.0) * pars.air_mult
+        let vel2 = move_set_velocity(p.clone(), v2_set_y(st.vel.clone(), st.vel.y + boost))
+        let st2 = MoveState { pos: st.pos.clone(), vel: vel2.clone(), surf_vel: st.surf_vel.clone(), surf_pos: st.surf_pos.clone(), resting: st.resting, rest_ticks: st.rest_ticks, colliding: st.colliding, stuck: st.stuck, null_colliding: st.null_colliding, on_ground: st.on_ground, sticking: st.sticking, correction: st.correction.clone(), surface_slope: st.surface_slope.clone() }
+        let j2 = JumpState { ctrl_jump: j1.ctrl_jump, ctrl_anyway: j1.ctrl_anyway, last_ctrl_jump: j1.last_ctrl_jump, jumping: true, can_jump: j1.can_jump, ground_sustain: gtimer_new(0.0f32), rejump: rejump.clone(), hold: hold_new }
+        return (st2.clone(), j2.clone())
+    }
+    if hold_jump {
+        let r1 = gtimer_tick(j1.rejump.clone(), dt32)
+        let hold2: Option<GameTimer> = if j1.hold is .Some(h) { .Some(gtimer_tick(h, dt32).0.clone()) } else { .None }
+        let target = (prof.speed ?? 0.0) * pars.air_mult
+        let force = (prof.control_force ?? 0.0) * pars.air_mult
+        let vel3 = move_approach_along_angle(p.clone(), st.vel.clone(), 1.5707963267948966, target, force, false, dt)
+        let st3 = MoveState { pos: st.pos.clone(), vel: vel3.clone(), surf_vel: st.surf_vel.clone(), surf_pos: st.surf_pos.clone(), resting: st.resting, rest_ticks: st.rest_ticks, colliding: st.colliding, stuck: st.stuck, null_colliding: st.null_colliding, on_ground: st.on_ground, sticking: st.sticking, correction: st.correction.clone(), surface_slope: st.surface_slope.clone() }
+        let j3 = JumpState { ctrl_jump: j1.ctrl_jump, ctrl_anyway: j1.ctrl_anyway, last_ctrl_jump: j1.last_ctrl_jump, jumping: j1.jumping, can_jump: j1.can_jump, ground_sustain: j1.ground_sustain.clone(), rejump: r1.0.clone(), hold: hold2 }
+        return (st3.clone(), j3.clone())
+    }
+    let r2 = gtimer_tick(j1.rejump.clone(), dt32)
+    let j4 = JumpState { ctrl_jump: j1.ctrl_jump, ctrl_anyway: j1.ctrl_anyway, last_ctrl_jump: j1.last_ctrl_jump, jumping: false, can_jump: j1.can_jump, ground_sustain: j1.ground_sustain.clone(), rejump: r2.0.clone(), hold: j1.hold.clone() }
+    (st.clone(), j4.clone())
+}
+priv fn jump_finish(j: JumpState) -> JumpState {
+    let can = gtimer_ready(j.rejump.clone()) && gtimer_ready(j.ground_sustain.clone()) == false
+    JumpState { ctrl_jump: false, ctrl_anyway: false, last_ctrl_jump: j.ctrl_jump, jumping: j.jumping, can_jump: can, ground_sustain: j.ground_sustain.clone(), rejump: j.rejump.clone(), hold: j.hold.clone() }
+}
+priv fn jump_params_default() -> JumpParams { JumpParams { min_sustain: 0.0, max_sustain: 0.0, ground_check_dist: 0.0, liquid_pct_for_jump: 1.0, liquid_impedance: 0.0, air_mult: 1.0, liquid_mult: 1.0, jump_suppressed: false } }
+priv fn jump_state_new() -> JumpState { JumpState { ctrl_jump: false, ctrl_anyway: false, last_ctrl_jump: false, jumping: false, can_jump: false, ground_sustain: gtimer_default(), rejump: gtimer_default(), hold: .None } }
+
+test "M14c actor jump" {
+    let prof = jp_from_json(star_json_parse_value("{\"jumpSpeed\": 10, \"jumpControlForce\": 100, \"jumpInitialPercentage\": 0.5, \"jumpHoldTime\": 0.3, \"reJumpDelay\": 0.2, \"multiJump\": false, \"autoJump\": false, \"collisionCancelled\": false}") ?? std.json.Value.Null)
+    assert prof.speed == .Some(10.0)
+    assert prof.multi == .Some(false)
+    let merged = jp_merge(prof.clone(), jp_empty())
+    assert merged.speed == .Some(10.0)
+    let merged2 = jp_merge(prof.clone(), jp_from_json(star_json_parse_value("{\"jumpSpeed\": 9}") ?? std.json.Value.Null))
+    assert merged2.speed == .Some(9.0)
+    let js = jp_to_json(prof.clone())
+    assert star_json_opt_key_double(js.clone(), "jumpSpeed".clone()) == .Some(10.0)
+    let pd = jump_params_default()
+    assert pd.air_mult == 1.0
+    let jr = jump_reset(jump_state_new())
+    assert jr.ctrl_jump == false
+    let pars = JumpParams { min_sustain: 0.05, max_sustain: 0.2, ground_check_dist: 0.1, liquid_pct_for_jump: 1.0, liquid_impedance: 0.0, air_mult: 1.0, liquid_mult: 1.0, jump_suppressed: false }
+    let mp = MoveParams { mass: 1.0, speed_limit: .None, gravity_mult: 0.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false }
+    let st = MoveState { pos: V2 { x: 0.0, y: 0.0 }, vel: V2 { x: 0.0, y: 0.0 }, surf_vel: V2 { x: 0.0, y: 0.0 }, surf_pos: V2 { x: 0.0, y: 0.0 }, resting: false, rest_ticks: 0i64, colliding: false, stuck: false, null_colliding: false, on_ground: true, sticking: false, correction: V2 { x: 0.0, y: 0.0 }, surface_slope: V2 { x: 1.0, y: 0.0 } }
+    let mutj = jump_state_new()
+    mutj.ctrl_jump = true
+    let r1 = jump_apply(mp.clone(), st.clone(), mutj.clone(), 0.016, pars.clone(), prof.clone(), 0.0)
+    assert r1.1.jumping
+    assert r1.0.vel.y == 5.0
+    assert gtimer_ready(r1.1.rejump.clone()) == false
+    assert r1.1.hold is .Some(_)
+    // second tick held: approach toward speed 10
+    let r2 = jump_apply(mp.clone(), r1.0.clone(), r1.1.clone(), 0.016, pars.clone(), prof.clone(), 0.0)
+    assert r2.1.jumping
+    assert r2.0.vel.y > 5.0
+    let fin = jump_finish(r2.1.clone())
+    assert fin.last_ctrl_jump == true
+    assert fin.ctrl_jump == false
+    // release: not jumping next apply
+    let r3 = jump_apply(mp.clone(), r2.0.clone(), fin.clone(), 0.016, pars.clone(), prof.clone(), 0.0)
+    assert r3.1.jumping == false
+    // autoJump allows held start
+    let prof_auto = jp_merge(prof.clone(), jp_from_json(star_json_parse_value("{\"autoJump\": true}") ?? std.json.Value.Null))
+    let ja = jump_state_new()
+    ja.ctrl_jump = true
+    ja.last_ctrl_jump = true
+    let ra = jump_apply(mp.clone(), st.clone(), ja.clone(), 0.016, pars.clone(), prof_auto.clone(), 0.0)
+    assert ra.1.jumping
+    // suppressed blocks start unless anyway
+    let pars_s = JumpParams { min_sustain: 0.05, max_sustain: 0.2, ground_check_dist: 0.1, liquid_pct_for_jump: 1.0, liquid_impedance: 0.0, air_mult: 1.0, liquid_mult: 1.0, jump_suppressed: true }
+    let jsup = jump_state_new()
+    jsup.ctrl_jump = true
+    let rsup = jump_apply(mp.clone(), st.clone(), jsup.clone(), 0.016, pars_s.clone(), prof.clone(), 0.0)
+    assert rsup.1.jumping == false
+    let jsup2 = jump_state_new()
+    jsup2.ctrl_jump = true
+    jsup2.ctrl_anyway = true
+    let rsup2 = jump_apply(mp.clone(), st.clone(), jsup2.clone(), 0.016, pars_s.clone(), prof.clone(), 0.0)
+    assert rsup2.1.jumping
+    // liquid speed scaling handled by caller via profile speed already scaled; here just check sustain timer on ground
+    let jg = jump_tick_ground_sustain(jump_state_new(), 0.016, true, true, pars.clone())
+    assert gtimer_ready(jg.ground_sustain.clone()) == false
+    assert jg.ground_sustain.time == 0.2f32
+}
