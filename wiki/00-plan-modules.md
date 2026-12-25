@@ -132,3 +132,5 @@
 - E15 `M25d`: неблокирующий Poll-цикл на std.sys.Poll (wait_readable, poll_pump, set_nonblocking, accept_nonblocking), тест на sim — `wiki/m25d-tcp-poll.md`.
 
 - E16 `M08b`: SAT/directional SAT, convexHull (monotone chain), Rect containsEpsilon — `wiki/m08b-sat-hull.md`.
+
+- E17 `M12b`: Matrix3 rotate/translate/scale (global), orthogonalize (Gram-Schmidt), trace, eq/scalar ops — `wiki/m12b-mat3-ops.md`.
