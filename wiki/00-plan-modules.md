@@ -156,3 +156,5 @@
 - E27 `M14c`: Actor jump profile + jump state (start/hold, sustain timers, suppression) — `wiki/m14c-actor-jump.md`.
 
 - E28 `M14d`: Actor movement parameters + modifiers (Maybe merge, JSON, combine) — `wiki/m14d-actor-params.md`.
+
+- E29 `M14e`: Actor params/jump-profile/modifiers DS serialization (Maybe form, groundMovement omitted like original) — `wiki/m14e-actor-params-ds.md`.
