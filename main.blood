@@ -38653,3 +38653,140 @@ test "E151 pathembed securerandom memory model" {
     assert mem_allocator_name(0i64) == "plain".clone() && mem_allocator_name(1i64) == "jemalloc".clone() && mem_allocator_name(2i64) == "mimalloc".clone() && mem_allocator_name(3i64) == "rpmalloc".clone()
     assert mem_freed_with_size(1i64) && mem_freed_with_size(2i64) && mem_freed_with_size(0i64) == false && mem_freed_with_size(3i64) == false
 }
+
+// ----- E152/M04aj: RandomSource tail + global Random -----
+// Sources: StarRandom.hpp:1-215 + StarRandom.cpp:1-347 read
+// in full. Core MWC step already ported (rs_new/rs_gen32/
+// rs_randu64/rs_randuint/rs_randint_range, main.blood:2194-2231).
+// This tail adds the remaining RandomSource methods and the
+// global Random namespace. Global seed production
+// (produceRandomSeed: monotonic ticks * 1099511628211 xor
+// C rand()) is OS-dependent and injected via rnd_global_init;
+// the C++ srand(seed) side effect is not modelled. Mutex is
+// a no-op in this single-threaded model (as E116/M24b).
+// randInt/randUInt range throws become flag+message;
+// randFrom on empty throws RandomException -> code -1.
+@overflow(wrap)
+priv fn rs_randi32(r: RandSrc) -> (i32, RandSrc) { let g = rs_gen32(r.clone())
+    (g.0.to_i32(), g.1.clone()) }
+@overflow(wrap)
+priv fn rs_randf01(r: RandSrc) -> (f64, RandSrc) { let g = rs_gen32(r.clone())
+    ((g.0 & 2147483647u64).to_f64() / 2147483648.0, g.1.clone()) }
+@overflow(wrap)
+priv fn rs_randd01(r: RandSrc) -> (f64, RandSrc) { let a = rs_randu64(r.clone())
+    ((a.0 & 9223372036854775807u64).to_f64() / 9223372036854775808.0, a.1.clone()) }
+priv fn rs_randd_range(r: RandSrc, lo: f64, hi: f64) -> (f64, RandSrc, i64) { if hi < lo.clone() { return (0.0, r.clone(), -1i64) }
+    let a = rs_randd01(r.clone())
+    (a.0.clone() * (hi.clone() - lo.clone()) + lo.clone(), a.1.clone(), 1i64) }
+priv fn rs_bound_msg(what: str) -> str { let o = "Maximum bound in ".clone()
+    o.push(what.clone())
+    o.push(" must be >= minimum bound!".clone())
+    o.clone() }
+priv fn rs_randint_range_checked(r: RandSrc, lo: i64, hi: i64) -> (i64, RandSrc, i64) { if hi < lo.clone() { return (0i64, r.clone(), -1i64) }
+    let a = rs_randint_range(r.clone(), lo.clone(), hi.clone())
+    (a.0.clone(), a.1.clone(), 1i64) }
+priv fn rs_randuint_range_checked(r: RandSrc, lo: u64, hi: u64) -> (u64, RandSrc, i64) { if hi < lo.clone() { return (0u64, r.clone(), -1i64) }
+    let a = rs_randuint(r.clone(), hi.clone() - lo.clone())
+    (a.0.clone() + lo.clone(), a.1.clone(), 1i64) }
+priv fn rs_randb(r: RandSrc) -> (bool, RandSrc) { let g = rs_gen32(r.clone())
+    rs_parity_step(g.clone(), g.0.clone()) }
+priv fn rs_parity_loop(v0: u64, parity: bool) -> bool { let v = v0.clone()
+    let p = parity.clone()
+    let v2 = v.clone()
+    if v2.clone() == 0u64 { return p.clone() }
+    rs_parity_cons(v.clone(), p.clone()) }
+priv fn rs_parity_cons(v: u64, p: bool) -> bool { let p2 = if p.clone() { false } else { true }
+    let v2 = v.clone() & (v.clone() - 1u64)
+    rs_parity_next(v2.clone(), p2.clone()) }
+priv fn rs_parity_next(v: u64, p: bool) -> bool { if v.clone() == 0u64 { return p.clone() }
+    rs_parity_loop(v.clone(), p.clone()) }
+priv fn rs_parity_step(g: (u64, RandSrc), v: u64) -> (bool, RandSrc) { let par = rs_parity_loop(v.clone(), false)
+    (par.clone(), g.1.clone()) }
+priv fn rs_rand_bytes(r: RandSrc, len: u64) -> (Vec<u8>, RandSrc) { rs_rand_bytes_fill(r.clone(), len.clone(), Vec.new<u8>()) }
+priv fn rs_rand_bytes_fill(r: RandSrc, len: u64, acc0: Vec<u8>) -> (Vec<u8>, RandSrc) { if len.clone() == 0u64 { return (acc0.clone(), r.clone()) }
+    let g = rs_gen32(r.clone())
+    rs_rand_bytes_take(g.clone(), len.clone(), acc0.clone(), 0u64) }
+priv fn rs_rand_bytes_take(g: (u64, RandSrc), len: u64, acc0: Vec<u8>, i: u64) -> (Vec<u8>, RandSrc) { let acc = acc0.clone()
+    let rem = len.clone()
+    if i.clone() < 4u64 && rem.clone() > 0u64 { let byte = ((g.0.clone() >> (i.clone() * 8u64)) & 255u64).to_u8()
+        acc.push(byte.clone())
+        return rs_rand_bytes_cont(g.clone(), rem.clone() - 1u64, acc.clone(), i.clone() + 1u64) }
+    (acc.clone(), g.1.clone()) }
+priv fn rs_rand_bytes_cont(g: (u64, RandSrc), len: u64, acc: Vec<u8>, i: u64) -> (Vec<u8>, RandSrc) { if len.clone() == 0u64 { return (acc.clone(), g.1.clone()) }
+    if i.clone() >= 4u64 { return rs_rand_bytes_fill(g.1.clone(), len.clone(), acc.clone()) }
+    rs_rand_bytes_take(g.clone(), len.clone(), acc.clone(), i.clone()) }
+@overflow(wrap)
+priv fn rs_add_entropy(r: RandSrc, seed0: u64) -> RandSrc { let a = rs_randu64(r.clone())
+    rs_add_entropy_xor(a.1.clone(), seed0.clone() ^ a.0.clone(), r.clone()) }
+@overflow(wrap)
+priv fn rs_add_entropy_xor(r1: RandSrc, seed: u64, r0: RandSrc) -> RandSrc { let d = r1.data.clone()
+    d[0] = d[0].clone() ^ (seed.clone() & 4294967295u64)
+    d[1] = d[1].clone() ^ (((seed.clone() >> 32u64) ^ seed.clone()) & 4294967295u64)
+    let j = 2u64
+    while j < 256u64 { d[j] = d[j].clone() ^ ((69069u64 * d[j - 2u64].clone() + 362437u64) & 4294967295u64); j = j + 1u64 }
+    RandSrc { data: d.clone(), carry: (r0.carry.clone() ^ seed.clone()) % 809430660u64, index: r1.index.clone() } }
+priv fn rs_nrandd(r: RandSrc, stddev: f64, mean: f64) -> (f64, RandSrc) { let a = rs_randd01(r.clone())
+    let r1 = a.1.clone()
+    let rand1 = a.0.clone() * 2.0 - 1.0
+    let b = rs_randd01(r1.clone())
+    let rand2 = b.0.clone() * 2.0 - 1.0
+    rs_nrandd_step(b.1.clone(), rand1.clone(), rand2.clone(), stddev.clone(), mean.clone()) }
+priv fn rs_nrandd_step(r: RandSrc, rand1: f64, rand2: f64, stddev: f64, mean: f64) -> (f64, RandSrc) { let ds = rand1.clone() * rand1.clone() + rand2.clone() * rand2.clone()
+    if ds.clone() >= 1.0 { let a = rs_randd01(r.clone())
+        let nr1 = a.0.clone() * 2.0 - 1.0
+        let c = rs_randd01(a.1.clone())
+        let nr2 = c.0.clone() * 2.0 - 1.0
+        return rs_nrandd_step(c.1.clone(), nr1.clone(), nr2.clone(), stddev.clone(), mean.clone()) }
+    let mapping = (-2.0 * ds.clone().ln() / ds.clone()).sqrt()
+    (rand1.clone() * mapping.clone() * stddev.clone() + mean.clone(), r.clone()) }
+priv fn rs_stochastic_round(r: RandSrc, val: f64) -> (i64, RandSrc) { let fpart = val.clone() - val.clone().floor()
+    let a = rs_randd01(r.clone())
+    if a.0.clone() < fpart.clone() { return (val.clone().ceil().to_i64(), a.1.clone()) }
+    (val.clone().floor().to_i64(), a.1.clone()) }
+priv struct RndGlobal { seed: i64, src: RandSrc }
+priv fn rnd_global_init(seed: u64) -> RndGlobal { RndGlobal { seed: 1i64, src: rs_new(seed.clone()) } }
+priv fn rnd_global_rand_d(g: RndGlobal) -> (f64, RndGlobal) { let a = rs_randd01(g.src.clone())
+    (a.0.clone(), RndGlobal { seed: g.seed.clone(), src: a.1.clone() }) }
+priv fn rnd_global_produce_seed(ticks: i64, c_rand_hi: i64, c_rand_lo: i64) -> u64 { let s0 = ticks.clone() * 1099511628211i64
+    let x = ((c_rand_hi.clone() << 32i64) | c_rand_lo.clone())
+    (s0.clone() ^ x.clone()).to_u64() }
+test "E152 randomsource tail model" {
+    let r0 = rs_new(42u64)
+    let f0 = rs_randf01(r0.clone())
+    assert f0.0.clone() >= 0.0 && f0.0.clone() < 1.0
+    let d0 = rs_randd01(r0.clone())
+    assert d0.0.clone() >= 0.0 && d0.0.clone() < 1.0
+    let rr = rs_randd_range(r0.clone(), 2.0, 5.0)
+    assert rr.2 == 1i64 && rr.0.clone() >= 2.0 && rr.0.clone() < 5.0
+    let rbad = rs_randd_range(r0.clone(), 5.0, 2.0)
+    assert rbad.2 == -1i64 && rs_bound_msg("randd".clone()) == "Maximum bound in randd must be >= minimum bound!".clone()
+    let ir = rs_randint_range_checked(r0.clone(), 3i64, 3i64)
+    assert ir.2 == 1i64 && ir.0 == 3i64
+    let ibad = rs_randint_range_checked(r0.clone(), 5i64, 3i64)
+    assert ibad.2 == -1i64 && rs_bound_msg("randInt".clone()) == "Maximum bound in randInt must be >= minimum bound!".clone()
+    let ur = rs_randuint_range_checked(r0.clone(), 7u64, 7u64)
+    assert ur.2 == 1i64 && ur.0 == 7u64
+    let pb = rs_randb(r0.clone())
+    assert pb.1.carry.clone() >= 0u64
+    assert rs_parity_loop(0u64, false) == false
+    assert rs_parity_loop(1u64, false)
+    assert rs_parity_loop(3u64, false) == false
+    assert rs_parity_loop(7u64, false)
+    let by = rs_rand_bytes(r0.clone(), 9u64)
+    assert by.0.len() == 9u64
+    let by0 = rs_rand_bytes(r0.clone(), 0u64)
+    assert by0.0.len() == 0u64
+    let ae = rs_add_entropy(r0.clone(), 12345u64)
+    assert ae.data.len() == 256u64 && ae.carry.clone() < 809430660u64
+    let nr = rs_nrandd(r0.clone(), 1.0, 0.0)
+    assert nr.1.carry.clone() >= 0u64
+    let sro = rs_stochastic_round(r0.clone(), 5.0)
+    assert sro.0 == 5i64
+    let g = rnd_global_init(7u64)
+    let gd = rnd_global_rand_d(g.clone())
+    assert gd.0.clone() >= 0.0 && gd.0.clone() < 1.0 && gd.1.seed == 1i64
+    let ps = rnd_global_produce_seed(1000i64, 3i64, 4i64)
+    assert ps.clone() == ((1000i64 * 1099511628211i64) ^ ((3i64 << 32i64) | 4i64)).to_u64()
+    let i32v = rs_randi32(r0.clone())
+    assert i32v.1.data.len() == 256u64
+}
