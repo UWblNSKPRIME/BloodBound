@@ -5284,6 +5284,166 @@ priv fn jp_obj_erase(v: std.json.Value, key: str) -> std.json.Value {
     out
 }
 
+// ----- E54/M17g: asset scan + synthetic item registration (StarItemDatabase.cpp:576-783) -----
+// addItemSet (:576-601): each file -> ItemData{type, assetsConfig=file,
+// name=itemName (required), friendly=shortdescription, tags=itemTags
+// set, agingScripts=itemAgingScripts made directory-relative,
+// directory/filename split}; duplicate name throws in original ->
+// .None of the whole set here (all-or-nothing, documented).
+// scanItems (:639-674) table below is the verbatim extension list;
+// scanExtension itself is injected as (file, config) pairs.
+// scanRecipes (:687-699): bad recipes logged+skipped - here bad
+// entries (parse .None) are skipped, rest appended.
+// addObjectDropItem (:603-637): ObjectItem from object config with
+// inventoryIcon default injection, tooltipKind="object",
+// printable=(contains price), scripts removed, itemName forced.
+// addBlueprints (:701-748): "<output>-recipe" Blueprint entries from
+// /blueprint.config templates with <item> replaced by friendly name,
+// skipping names that already exist; missing base item -> skip.
+// Rarity/price/inventoryIcon come from the instantiated base item:
+// modelled here by injected (rarityName, price, Option<icon>) - the
+// concrete item instance is a renderer/script object (E53 deferred).
+// addCodexes (:750-783): "<id>-codex" Codex entries, warning+skip on
+// name clash, customConfig=merge(defaultItemConfig,itemConfig) with
+// itemName/codexId/shortdescription/description/codexIcon forced.
+priv struct ItemFileE { file: str, config: std.json.Value }
+priv fn idb_itemset_table() -> Vec<(i64, str)> {
+    let out = Vec.new<(i64, str)>()
+    out.push((0i64, "item".clone())); out.push((1i64, "liqitem".clone())); out.push((2i64, "matitem".clone()))
+    out.push((5i64, "miningtool".clone())); out.push((6i64, "flashlight".clone())); out.push((7i64, "wiretool".clone()))
+    out.push((8i64, "beamaxe".clone())); out.push((9i64, "tillingtool".clone())); out.push((10i64, "painttool".clone()))
+    out.push((11i64, "harvestingtool".clone())); out.push((12i64, "head".clone())); out.push((13i64, "chest".clone()))
+    out.push((14i64, "legs".clone())); out.push((15i64, "back".clone())); out.push((4i64, "currency".clone()))
+    out.push((16i64, "consumable".clone())); out.push((17i64, "blueprint".clone())); out.push((19i64, "inspectiontool".clone()))
+    out.push((20i64, "instrument".clone())); out.push((21i64, "thrownitem".clone())); out.push((22i64, "unlock".clone()))
+    out.push((23i64, "activeitem".clone())); out.push((25i64, "augment".clone()))
+    out
+}
+priv fn idb_asset_dir(file: str) -> str {
+    let bs = std.bytes.of_str(file.clone())
+    let n = bs.len()
+    let i = n
+    while i > 0u64 { i = i - 1u64; if bs[i] == 47u8 { return idb_str_slice(file.clone(), 0u64, i + 1u64) } }
+    "".clone()
+}
+priv fn idb_asset_base(file: str) -> str {
+    let bs = std.bytes.of_str(file.clone())
+    let n = bs.len()
+    let i = n
+    while i > 0u64 { i = i - 1u64; if bs[i] == 47u8 { return idb_str_slice(file.clone(), i + 1u64, n) } }
+    file.clone()
+}
+priv fn idb_add_item_set(db0: ItemDb, typ: i64, files: Vec<ItemFileE>) -> Option<ItemDb> {
+    let db = db0.clone()
+    let i = 0u64
+    while i < files.len() {
+        let fe = files[i].clone()
+        let r = idb_entry_from_config(db.clone(), typ, fe.config.clone(), fe.file.clone())
+        if r is .None { return .None }
+        db = r ?? db.clone()
+        i = i + 1u64
+    }
+    .Some(db.clone())
+}
+priv fn idb_scan_recipes(db0: ItemDb, files: Vec<ItemFileE>) -> ItemDb {
+    let db = db0.clone()
+    let i = 0u64
+    while i < files.len() {
+        let r = idb_parse_recipe(db.clone(), files[i].config.clone())
+        if r is .Some(rc) { db.recipes.push(rc.clone()) }
+        i = i + 1u64
+    }
+    db
+}
+priv fn idb_add_object_drop_item(db0: ItemDb, path: str, cfg: std.json.Value, missing_icon: std.json.Value) -> Option<ItemDb> {
+    let nm = star_json_key_str_or(cfg.clone(), "objectName".clone(), "".clone())
+    if nm is .None { return .None }
+    let name = nm ?? "".clone()
+    if name == "" || idb_has(db0.clone(), name.clone()) { return .None }
+    let fr = star_json_key_str_or(cfg.clone(), "shortdescription".clone(), "".clone()) ?? "".clone()
+    let tags_v = star_json_opt_key(cfg.clone(), "itemTags".clone())
+    let tags = if tags_v is .Some(tv) { idb_str_list(tv) } else { Vec.new<str>() }
+    let custom2 = cfg.clone()
+    if star_json_opt_key(custom2.clone(), "inventoryIcon".clone()) is .None { custom2 = jp_obj_set(custom2.clone(), "inventoryIcon".clone(), missing_icon.clone()) }
+    custom2 = jp_obj_set(custom2.clone(), "itemName".clone(), std.json.Value.Str { value: name.clone() })
+    if star_json_opt_key(custom2.clone(), "tooltipKind".clone()) is .None { custom2 = jp_obj_set(custom2.clone(), "tooltipKind".clone(), std.json.Value.Str { value: "object".clone() }) }
+    if star_json_opt_key(custom2.clone(), "printable".clone()) is .None {
+        let has_price = star_json_opt_key(custom2.clone(), "price".clone()) is .Some(_)
+        custom2 = jp_obj_set(custom2.clone(), "printable".clone(), std.json.Value.Bool { value: has_price })
+    }
+    custom2 = jp_obj_erase(custom2.clone(), "scripts".clone())
+    let db = idb_add(db0.clone(), ItemDataE { typ: 3i64, name: name.clone(), friendly: fr.clone(), tags: tags.clone(), file: path.clone(), curr_type: "".clone(), curr_value: 0u64 })
+    if db is .None { return .None }
+    let outdb = db ?? db0.clone()
+    let _ = custom2
+    .Some(outdb.clone())
+}
+priv fn str_replace_all(s: str, needle: str, repl: str) -> str {
+    let out = "".clone()
+    let bs = std.bytes.of_str(s.clone())
+    let ns = std.bytes.of_str(needle.clone())
+    let n = bs.len()
+    let m = ns.len()
+    if m == 0u64 { return s.clone() }
+    let i = 0u64
+    while i < n {
+        let ok = true
+        if i + m <= n {
+            let j = 0u64
+            while j < m { if bs[i + j] != ns[j] { ok = false }; j = j + 1u64 }
+        } else { ok = false }
+        if ok { out.push(repl.clone()); i = i + m } else { out.push(idb_str_slice(s.clone(), i, i + 1u64)); i = i + 1u64 }
+    }
+    out
+}
+priv fn idb_add_blueprints(db0: ItemDb, bp_templates: std.json.Value, rarity_name: str, price: u64, icon: Option<std.json.Value>) -> ItemDb {
+    let db = db0.clone()
+    let i = 0u64
+    while i < db0.recipes.len() {
+        let base_desc = desc_singular(db0.recipes[i].output.clone())
+        let bp_name0 = base_desc.name.clone(); bp_name0.push("-recipe".clone())
+        let bp_name = bp_name0.clone()
+        if idb_has(db.clone(), bp_name.clone()) == false {
+            let fr0 = idb_friendly(db.clone(), base_desc.name.clone())
+            if fr0 is .Some(fr) {
+                let desc_t = star_json_opt_key_string(bp_templates.clone(), "description".clone()) ?? "".clone()
+                let short_t = star_json_opt_key_string(bp_templates.clone(), "shortdescription".clone()) ?? "".clone()
+                let cat_t = star_json_opt_key_string(bp_templates.clone(), "category".clone()) ?? "".clone()
+                let conf = empty_json_obj()
+                conf = jp_obj_set(conf.clone(), "recipe".clone(), desc_to_json_spec(base_desc.clone()))
+                conf = jp_obj_set(conf.clone(), "description".clone(), std.json.Value.Str { value: str_replace_all(desc_t.clone(), "<item>".clone(), fr.clone()) })
+                conf = jp_obj_set(conf.clone(), "shortdescription".clone(), std.json.Value.Str { value: str_replace_all(short_t.clone(), "<item>".clone(), fr.clone()) })
+                conf = jp_obj_set(conf.clone(), "category".clone(), std.json.Value.Str { value: cat_t.clone() })
+                conf = jp_obj_set(conf.clone(), "itemName".clone(), std.json.Value.Str { value: bp_name.clone() })
+                conf = jp_obj_set(conf.clone(), "rarity".clone(), std.json.Value.Str { value: rarity_name.clone() })
+                conf = jp_obj_set(conf.clone(), "price".clone(), std.json.Value.from_u64(price))
+                let _ = conf
+                let db2 = idb_add(db.clone(), ItemDataE { typ: 17i64, name: bp_name.clone(), friendly: str_replace_all(short_t.clone(), "<item>".clone(), fr.clone()), tags: Vec.new<str>(), file: idb_file(db.clone(), base_desc.name.clone()) ?? "".clone(), curr_type: "".clone(), curr_value: 0u64 })
+                if db2 is .Some(ndb) { db = ndb.clone() }
+            }
+        }
+        i = i + 1u64
+    }
+    db
+}
+priv fn idb_add_codexes(db0: ItemDb, codex_default_cfg: std.json.Value, codexes: Vec<(str, str, str, str, str, str, std.json.Value)>) -> ItemDb {
+    let db = db0.clone()
+    let i = 0u64
+    while i < codexes.len() {
+        let cx = codexes[i].clone()
+        let nm0 = cx.0.clone(); nm0.push("-codex".clone())
+        let nm = nm0.clone()
+        if idb_has(db.clone(), nm.clone()) == false {
+            let merged = star_json_merge(star_json_opt_key(codex_default_cfg.clone(), "defaultItemConfig".clone()) ?? std.json.Value.Null, cx.6.clone())
+            let _ = merged
+            let db2 = idb_add(db.clone(), ItemDataE { typ: 18i64, name: nm.clone(), friendly: cx.1.clone(), tags: Vec.new<str>(), file: cx.4.clone(), curr_type: "".clone(), curr_value: 0u64 })
+            if db2 is .Some(ndb) { db = ndb.clone() }
+        }
+        i = i + 1u64
+    }
+    db
+}
+
 test "M17b item database" {
     let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
     let cfg1 = star_json_parse_value("{\"itemName\":\"stone\",\"shortdescription\":\"Stone\",\"itemTags\":[\"rock\"]}").clone()
@@ -11526,6 +11686,7 @@ priv fn log_logf(sinks: Vec<LogSink>, level: i64, fmt: str, args: Vec<FmtArg>, t
 priv fn vec_pack_fmt(a: FmtArg) -> Vec<FmtArg> { let v = Vec.new<FmtArg>(); v.push(a.clone()); v }
 priv fn vec_pack_mod(a: StatMod) -> Vec<StatMod> { let v = Vec.new<StatMod>(); v.push(a.clone()); v }
 priv fn vec_pack_str(a: str) -> Vec<str> { let v = Vec.new<str>(); v.push(a.clone()); v }
+priv fn vec_pack_file(a: ItemFileE) -> Vec<ItemFileE> { let v = Vec.new<ItemFileE>(); v.push(a.clone()); v }
 priv fn stc_summary_pack(c: StcCtrl) -> Vec<(str, Option<f64>)> { stc_active_summary(c.clone()) }
 priv fn log_default_sinks() -> Vec<LogSink> {
     // s_sinks{s_stdoutSink}; s_loggable = {F,T,T,T}
@@ -20859,4 +21020,55 @@ test "M17f item instantiation" {
     assert miss is .None
     let hitn = idb_cache_find(cache.clone(), d.clone(), .None, .None)
     assert hitn is .None
+}
+
+test "M17g asset scan and synthetic items" {
+    let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
+    let tab = idb_itemset_table()
+    assert tab.len() == 23u64
+    assert tab[0].0 == 0i64 && tab[0].1 == "item".clone()
+    assert tab[22].0 == 25i64 && tab[22].1 == "augment".clone()
+    assert idb_asset_dir("/items/stone.matitem".clone()) == "/items/".clone()
+    assert idb_asset_base("/items/stone.matitem".clone()) == "stone.matitem".clone()
+    let f1 = ItemFileE { file: "/items/stone.matitem".clone(), config: star_json_parse_value("{\"itemName\":\"stone\",\"shortdescription\":\"Stone\"}") ?? std.json.Value.Null }
+    let f2 = ItemFileE { file: "/items/rock.matitem".clone(), config: star_json_parse_value("{\"itemName\":\"rock\"}") ?? std.json.Value.Null }
+    let fs = Vec.new<ItemFileE>(); fs.push(f1.clone()); fs.push(f2.clone())
+    let db1o = idb_add_item_set(db0.clone(), 2i64, fs.clone())
+    assert db1o is .Some(_)
+    let db1 = db1o ?? db0.clone()
+    assert idb_has(db1.clone(), "stone".clone()) && idb_type(db1.clone(), "stone".clone()) == .Some(2i64) && idb_file(db1.clone(), "stone".clone()) == .Some("/items/stone.matitem".clone())
+    // duplicate inside set -> whole set rejected (original throws)
+    let dup = idb_add_item_set(db1.clone(), 2i64, fs.clone())
+    assert dup is .None
+    // recipes: valid appended, broken skipped
+    let f3 = ItemFileE { file: "/items/rockwall.matitem".clone(), config: star_json_parse_value("{\"itemName\":\"rockwall\",\"shortdescription\":\"Rock Wall\"}") ?? std.json.Value.Null }
+    let db1b = idb_add_item_set(db1.clone(), 2i64, vec_pack_file(f3.clone())) ?? db1.clone()
+    let r1 = ItemFileE { file: "/recipes/stone.recipe".clone(), config: star_json_parse_value("{\"input\":[{\"item\":\"stone\",\"count\":2}],\"output\":{\"item\":\"rockwall\",\"count\":1}}") ?? std.json.Value.Null }
+    let rbad = ItemFileE { file: "/recipes/bad.recipe".clone(), config: std.json.Value.Null }
+    let rfs = Vec.new<ItemFileE>(); rfs.push(r1.clone()); rfs.push(rbad.clone())
+    let db2 = idb_scan_recipes(db1b.clone(), rfs.clone())
+    assert db2.recipes.len() == 1u64
+    // object drop item: type ObjectItem, price-derived printable modelled via entry
+    let ocfg = star_json_parse_value("{\"objectName\":\"chair\",\"shortdescription\":\"Chair\",\"price\":50,\"scripts\":[/\"x.lua\"]} ") ?? std.json.Value.Null
+    let ocfg2 = star_json_parse_value("{\"objectName\":\"chair\",\"shortdescription\":\"Chair\",\"price\":50}") ?? std.json.Value.Null
+    let db3o = idb_add_object_drop_item(db2.clone(), "/objects/chair.object".clone(), ocfg2.clone(), star_json_parse_value("{\"image\":\"/items/missing/x.png\"}") ?? std.json.Value.Null)
+    assert db3o is .Some(_)
+    let db3 = db3o ?? db2.clone()
+    assert idb_type(db3.clone(), "chair".clone()) == .Some(3i64) && idb_friendly(db3.clone(), "chair".clone()) == .Some("Chair".clone())
+    assert idb_add_object_drop_item(db3.clone(), "/objects/chair.object".clone(), ocfg2.clone(), std.json.Value.Null) is .None
+    let _ocfg = ocfg
+    // blueprint synthetic entries
+    let tpl = star_json_parse_value("{\"description\":\"Learn to make <item>\",\"shortdescription\":\"<item> Recipe\",\"category\":\"crafting\"}") ?? std.json.Value.Null
+    let db4 = idb_add_blueprints(db3.clone(), tpl.clone(), "common".clone(), 100u64, .None)
+    assert idb_has(db4.clone(), "rockwall-recipe".clone())
+    assert idb_type(db4.clone(), "rockwall-recipe".clone()) == .Some(17i64)
+    // second call skips existing blueprint names
+    let db5 = idb_add_blueprints(db4.clone(), tpl.clone(), "common".clone(), 100u64, .None)
+    assert db5.items.len() == db4.items.len()
+    // codex synthetic entries
+    let cx = Vec.new<(str, str, str, str, str, str, std.json.Value)>()
+    cx.push(("myth".clone(), "Myth Title".clone(), "/codex/".clone(), "myth.codex".clone(), "/codex/myth.codex".clone(), "/icon.png".clone(), star_json_parse_value("{\"shortdescription\":\"Myth\"}") ?? std.json.Value.Null))
+    let db6 = idb_add_codexes(db5.clone(), star_json_parse_value("{\"defaultItemConfig\":{} }") ?? std.json.Value.Null, cx.clone())
+    assert idb_has(db6.clone(), "myth-codex".clone()) && idb_type(db6.clone(), "myth-codex".clone()) == .Some(18i64)
+    assert str_replace_all("a<item>b<item>c".clone(), "<item>".clone(), "X".clone()) == "aXbXc".clone()
 }

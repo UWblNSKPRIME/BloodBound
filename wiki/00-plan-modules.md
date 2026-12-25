@@ -202,3 +202,5 @@
 - E52 M18b: StatusController core (persistent categories over StatCollection groups, ephemeral refresh/blocking/tick, stepped history, diskStore/Load) - wiki/m18b-status-controller.md
 
 - E53 M17f: item instantiation pipeline (tryCreateItem unwrap/merge/builder/dispatch/setCount, perfectlygenericitem fallback, rebuild injection) + descriptor cache key - wiki/m17f-item-instantiation.md
+
+- E54 M17g: asset scan (addItemSet table/duplicates, scanRecipes skip-broken, addObjectDropItem, addBlueprints synthetic, addCodexes synthetic) - wiki/m17g-asset-scan.md

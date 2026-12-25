@@ -14,3 +14,5 @@ Concrete Item subclasses and their script/Lua initialization, Rebuilder on-disk 
 
 ## Test
 "M17f item instantiation": stone instantiate (name/count/params), count clamp 5000->999, unknown name -> perfectlygenericitem fallback with shortdescription=ghostitem and genericItemStorage present, perfectlygenericitem unwrap to inner stone with outer count preserved, cache put/find hit + different-seed miss + None-level miss.
+
+Filesystem scan + synthetic registration ported in M17g (wiki/m17g-asset-scan.md).
