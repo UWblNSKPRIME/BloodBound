@@ -7034,7 +7034,7 @@ test "maybe" {
 /// M04b: StarAlgorithm subset (StarAlgorithm.hpp, 656 lines). Concrete f64/i64
 /// specializations of the no-comparator, fixed-operation subset; function-as-value
 /// generics (compose/filter/transform/zipWith/sortByComputedValue ported in M04d), iterator
-/// adapters, FinallyGuard and the metaprogramming block are deferred (no drop-in
+/// adapters + FinallyGuard ported in E105/M04g (explicit scope-exit model); metaprogramming block deferred (no drop-in
 /// Blood analog without inventing APIs).
 /// identity :20-25; sum :281-284 = fold1(plus), product :286-289 = fold1(multiplies).
 /// fold1 :85-102: empty -> value_type{} == 0 — so product([]) == 0, NOT 1 (quirk kept).
@@ -30443,4 +30443,94 @@ test "E104 world start + subworld packets" {
     pkts.push(SubPkt { ptype: 22u8, payload: inner.clone() })
     let csw = pkt_client_subworld_packets_read(dsr_new(pkt_client_subworld_packets_write(Vec.new<u8>(), 9u16, pkts.clone())))
     assert csw.1 is .Some(_)
+}
+
+// ----- E105/M04g: StarAlgorithm FinallyGuard + iterator adapters -----
+// FinallyGuard (StarAlgorithm.hpp:449-481): ctor dismiss=false, move transfers and cancels
+// source, dtor runs functor unless dismissed, cancel() sets dismiss. Blood has no RAII
+// destructors and fn values cannot capture, so scope exit is explicit: finally_guard_destroy
+// is the destructor step. FunctionOutputIterator (:343-388): *it = v calls f(v).
+// FunctionInputIterator (:392-424): *it calls f(). ReverseWrapper (:427-446): rbegin..rend.
+// take<T> (:327-331): move out, leave default. take over Option mirrors that exactly.
+priv struct FinallyGuard { f: fn() -> i64, dismiss: bool }
+priv fn fin_guard_new(f: fn() -> i64) -> FinallyGuard { FinallyGuard { f: f, dismiss: false } }
+priv fn fin_guard_active(g: FinallyGuard) -> bool { g.dismiss == false }
+priv fn fin_guard_cancel(g: FinallyGuard) -> FinallyGuard { FinallyGuard { f: g.f.clone(), dismiss: true } }
+priv fn fin_guard_move(g: FinallyGuard) -> (FinallyGuard, FinallyGuard) {
+    let moved = FinallyGuard { f: g.f.clone(), dismiss: g.dismiss.clone() }
+    (moved.clone(), fin_guard_cancel(g.clone()))
+}
+priv fn fin_guard_destroy(g: FinallyGuard) -> i64 {
+    if g.dismiss { 0i64 } else {
+        let f = g.f.clone()
+        f()
+    }
+}
+priv fn fin_scope(f: fn() -> i64, dismiss: bool) -> i64 { fin_guard_destroy(FinallyGuard { f: f, dismiss: dismiss }) }
+priv fn out_iter_apply_i64(xs: Vec<i64>, f: fn(i64) -> i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i2 = 0u64
+    while i2 < xs.len() { out.push(f(xs[i2].clone())); i2 = i2 + 1u64 }
+    out.clone()
+}
+priv fn in_iter_deref_i64(next: fn(i64) -> (i64, Option<i64>), state: i64) -> (i64, Option<i64>) { next(state.clone()) }
+// Caller-bounded collect (original relies on the consumer to stop); limit is the Blood safety bound.
+priv fn in_iter_collect_i64(next: fn(i64) -> (i64, Option<i64>), seed: i64, limit: u64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let state = seed.clone()
+    let i2 = 0u64
+    let done = false
+    while done == false && i2 < limit {
+        let step = next(state.clone())
+        state = step.0.clone()
+        if step.1 is .Some(v) { out.push(v.clone()) } else { done = true }
+        i2 = i2 + 1u64
+    }
+    out.clone()
+}
+priv fn rev_iter_collect_i64(xs: Vec<i64>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let n = xs.len()
+    let i2 = 0u64
+    while i2 < n { out.push(xs[n - 1u64 - i2.clone()]); i2 = i2 + 1u64 }
+    out.clone()
+}
+priv fn rev_iter_nth_i64(xs: Vec<i64>, i2: u64) -> Option<i64> {
+    if i2 < xs.len() { .Some(xs[xs.len() - 1u64 - i2.clone()].clone()) } else { .None }
+}
+priv fn some_take_i64(m: Option<i64>) -> (Option<i64>, Option<i64>) { (m.clone(), .None) }
+priv fn fin_fn_seven() -> i64 { 7i64 }
+priv fn iter_step_inc3(s: i64) -> (i64, Option<i64>) {
+    let n = s + 1i64
+    if n <= 3i64 { (n.clone(), .Some(n.clone())) } else { (n.clone(), .None) }
+}
+priv fn iter_double(v: i64) -> i64 { v * 2i64 }
+
+// E105 algorithm finally/iterators
+test "E105 algorithm finally/iterators" {
+    let g = fin_guard_new(fin_fn_seven)
+    assert fin_guard_active(g.clone())
+    assert fin_guard_destroy(g.clone()) == 7i64
+    let gc = fin_guard_cancel(g.clone())
+    assert fin_guard_active(gc.clone()) == false
+    assert fin_guard_destroy(gc.clone()) == 0i64
+    let mv = fin_guard_move(g.clone())
+    assert fin_guard_destroy(mv.0.clone()) == 7i64
+    assert fin_guard_destroy(mv.1.clone()) == 0i64
+    assert fin_scope(fin_fn_seven, false) == 7i64
+    assert fin_scope(fin_fn_seven, true) == 0i64
+    let xs = Vec.new<i64>()
+    xs.push(1i64); xs.push(2i64); xs.push(3i64)
+    let doubled = out_iter_apply_i64(xs.clone(), iter_double)
+    assert doubled.len() == 3u64 && doubled[1] == 4i64
+    let collected = in_iter_collect_i64(iter_step_inc3, 0i64, 100u64)
+    assert collected.len() == 3u64 && collected[2] == 3i64
+    let one = in_iter_deref_i64(iter_step_inc3, 0i64)
+    assert one.1 == .Some(1i64)
+    let rev = rev_iter_collect_i64(xs.clone())
+    assert rev.len() == 3u64 && rev[0] == 3i64 && rev[2] == 1i64
+    assert rev_iter_nth_i64(xs.clone(), 0u64) == .Some(3i64)
+    assert rev_iter_nth_i64(xs.clone(), 5u64) is .None
+    let tk = some_take_i64(.Some(42i64))
+    assert tk.0 == .Some(42i64) && tk.1 is .None
 }
