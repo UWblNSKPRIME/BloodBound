@@ -279,3 +279,4 @@
 - E126 M04j: StarLexicalCast model (wiki/m04j-lexical-cast.md) - bool strncmp-prefix quirks (empty reads true), error text, whole-token numeric casts (StarLexicalCast.hpp:16-65; .cpp:5-34).
 - E127 M04k: StarSha256 port (wiki/m04k-sha256.md) - full SHA-256 (K table decimal literals, wrap u32), Sha256Hasher re-init-after-compute, one-shot digests (StarSha256.hpp:8-39; .cpp:18-258).
 - E128 M04l: OrderedMap + LruCache model (wiki/m04l-orderedmap-lru.md) - order-list map (insert/set/merge/toBack/splice, pairs() bugcompat) + LRU clamp/trim-before-lookup (StarOrderedMap.hpp:9-646; StarLruCache.hpp:62-144).
+- E129 M04m: StarStaticRandom (u64 path) + WeightedPool (wiki/m04m-static-random-weighted-pool.md) - XXH64-seeded staticRandomDouble, add-skip-nonpositive, cumulative select, selectUniques ++seed (StarStaticRandom.hpp:19-93; StarWeightedPool.hpp:54-191).

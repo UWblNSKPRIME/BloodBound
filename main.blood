@@ -33583,3 +33583,150 @@ test "E128 ordered map lru cache" {
     let lvs = lru_values(d2.clone())
     assert lvs.len() == 2u64 && lvs[0] == 1i64 && lvs[1] == 2i64
 }
+
+// ----- E129/M04m: StarStaticRandom (u64 seed path) + WeightedPool -----
+// Source: StarStaticRandom.hpp:19-93 (staticRandomHash64
+// seeds XXH64 with 1997293021376312589 and pushes the
+// single u64 value little-endian (xxHash64Push,
+// StarXXHash.hpp:86-98); staticRandomDouble =
+// (hash & 0x7fffffffffffffff) / 9223372036854775808.0;
+// staticRandomFloat/U32 analogously with XXH32 seed
+// 2938728349 (:75-77)); StarWeightedPool.hpp:54-191
+// (add ignores weight<=0, selectIndex(target) walks
+// cumulative weight/total with target<=accumulated,
+// footer fallthrough to last index, selectUniques
+// hashes ++seed repeatedly into a Set then emits in
+// set order -- modelled as ascending index order,
+// flagged divergence). Model: the streaming XXH64
+// state seeded once, pushed the 8 LE bytes of the
+// seed value via existing xxh64 with seed... note
+// existing xxh64(data, seed) is the one-shot seeded
+// form, matching XXH64(data, seed) exactly.
+@overflow(wrap)
+priv fn xxh64_seed(data: Vec<u8>, seed: u64) -> u64 { xxh64(data.clone(), seed.clone()) }
+priv fn srand_hash64_u64(seed: u64) -> u64 {
+    let b = Vec.new<u8>()
+    let i = 0u64
+    while i < 8u64 { b.push(((seed >> (i * 8u64)) & 255u64).to_u8()); i = i + 1u64 }
+    xxh64_seed(b.clone(), 1997293021376312589u64)
+}
+priv fn srand_u64(seed: u64) -> u64 { srand_hash64_u64(seed.clone()) }
+priv fn srand_d(seed: u64) -> f64 {
+    // staticRandomDouble over a single u64 push
+    let h = srand_hash64_u64(seed.clone())
+    (h & 9223372036854775807u64).to_f64() / 9223372036854775808.0
+}
+@overflow(wrap)
+priv fn srand_i32(seed: u64) -> i32 { srand_hash64_u64(seed.clone()).to_i32() }
+priv fn srand_f64_range(lo: f64, hi: f64, seed: u64) -> f64 {
+    srand_d(seed.clone()) * (hi.clone() - lo.clone()) + lo.clone()
+}
+priv struct WpItem { w: f64, v: i64 }
+priv struct WeightedPoolS { items: Vec<WpItem>, total: f64 }
+priv fn wp_new() -> WeightedPoolS { WeightedPoolS { items: Vec.new<WpItem>(), total: 0.0 } }
+priv fn wp_add(p0: WeightedPoolS, weight: f64, v: i64) -> WeightedPoolS {
+    if weight.clone() <= 0.0 { return p0.clone() }
+    let p = p0.clone()
+    p.items.push(WpItem { w: weight.clone(), v: v.clone() })
+    p.total = p.total.clone() + weight.clone()
+    p
+}
+priv fn wp_clear(p0: WeightedPoolS) -> WeightedPoolS { WeightedPoolS { items: Vec.new<WpItem>(), total: 0.0 } }
+priv fn wp_size(p: WeightedPoolS) -> u64 { p.items.len() }
+priv fn wp_empty(p: WeightedPoolS) -> bool { p.items.len() == 0u64 }
+priv fn wp_total(p: WeightedPoolS) -> f64 { p.total.clone() }
+priv fn wp_item_at(p: WeightedPoolS, ix: u64) -> i64 { p.items[ix].clone().v }
+priv fn wp_weight_at(p: WeightedPoolS, ix: u64) -> f64 { p.items[ix].clone().w }
+priv fn wp_select_index_target(p: WeightedPoolS, target: f64) -> i64 {
+    // selectIndex(double) (hpp:168-191): -1 models
+    // NPos on empty
+    if p.items.len() == 0u64 { return -1i64 }
+    let acc = 0.0
+    let i = 0u64
+    while i < p.items.len() {
+        acc = acc + p.items[i].clone().w.clone() / p.total.clone()
+        if target.clone() <= acc { return i.to_i64() }
+        i = i + 1u64
+    }
+    (p.items.len() - 1u64).to_i64()
+}
+priv fn wp_select_index_d(p: WeightedPoolS, target: f64) -> i64 { wp_select_index_target(p.clone(), target.clone()) }
+priv fn wp_select_index_seed(p: WeightedPoolS, ix_seed: u64) -> i64 {
+    wp_select_index_target(p.clone(), srand_d(ix_seed.clone()))
+}
+priv fn wp_select_seed(p: WeightedPoolS, ix_seed: u64) -> i64 {
+    if p.items.len() == 0u64 { return 0i64 }
+    let ix = wp_select_index_seed(p.clone(), ix_seed.clone())
+    if ix < 0i64 { 0i64 } else { p.items[ix.to_u64()].clone().v }
+}
+priv fn wp_select_idx(p: WeightedPoolS, ix_seed: u64) -> i64 { wp_select_index_seed(p.clone(), ix_seed.clone()) }
+priv fn wp_select_uniques(p: WeightedPoolS, want0: u64, seed0: u64) -> Vec<i64> {
+    // selectUniques (hpp:141-150): target = min(want,
+    // size); repeatedly selectIndex(++seed) into a
+    // set; DIVERGENCE: emission order ascending
+    // index (original Set iteration order)
+    let want = if want0 < p.items.len() { want0 } else { p.items.len() }
+    let chosen = Vec.new<i64>()
+    let seed = seed0.clone()
+    while chosen.len() < want.clone() {
+        seed = seed + 1u64
+        let ix = wp_select_index_seed(p.clone(), seed.clone())
+        if ix >= 0i64 {
+            let already = false
+            let j = 0u64
+            while j < chosen.len() { if chosen[j].clone() == ix.clone() { already = true }
+                j = j + 1u64
+            }
+            if already == false { chosen.push(ix.clone()) }
+        }
+    }
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < chosen.len() { out.push(p.items[chosen[i].to_u64()].clone().v); i = i + 1u64 }
+    out
+}
+test "E129 static random weighted pool" {
+    let h1 = srand_u64(42u64)
+    let h2 = srand_u64(42u64)
+    assert h1 == h2
+    let d1 = srand_d(42u64)
+    assert d1 >= 0.0 && d1 < 1.0
+    let r1 = srand_f64_range(2.0, 4.0, 7u64)
+    assert r1 >= 2.0 && r1 < 4.0
+    let p0 = wp_new()
+    assert wp_empty(p0.clone()) && wp_size(p0.clone()) == 0u64 && wp_total(p0.clone()) == 0.0
+    let p1 = wp_add(p0.clone(), 0.0, 99i64)
+    assert wp_size(p1.clone()) == 0u64
+    let p2 = wp_add(p1.clone(), -3.0, 88i64)
+    assert wp_size(p2.clone()) == 0u64
+    let p3 = wp_add(p2.clone(), 1.0, 10i64)
+    let p4 = wp_add(p3.clone(), 1.0, 20i64)
+    let p5 = wp_add(p4.clone(), 2.0, 30i64)
+    assert wp_size(p5.clone()) == 3u64 && wp_total(p5.clone()) == 4.0
+    assert wp_item_at(p5.clone(), 0u64) == 10i64 && wp_item_at(p5.clone(), 2u64) == 30i64
+    assert wp_weight_at(p5.clone(), 1u64) == 1.0
+    assert wp_select_index_target(p5.clone(), 0.0) == 0i64
+    assert wp_select_index_target(p5.clone(), 0.25) == 0i64
+    assert wp_select_index_target(p5.clone(), 0.2500001) == 1i64
+    assert wp_select_index_target(p5.clone(), 0.5) == 1i64
+    assert wp_select_index_target(p5.clone(), 0.5000001) == 2i64
+    assert wp_select_index_target(p5.clone(), 1.0) == 2i64
+    assert wp_select_index_target(p5.clone(), 2.0) == 2i64
+    let empty_ix = wp_select_index_target(p0.clone(), 0.5)
+    assert empty_ix == -1i64
+    let sd = wp_select_seed(p5.clone(), 12345u64)
+    assert sd == 10i64 || sd == 20i64 || sd == 30i64
+    let sd2 = wp_select_index_seed(p5.clone(), 12345u64)
+    assert sd2 >= 0i64 && sd2 < 3i64
+    let un = wp_select_uniques(p5.clone(), 2u64, 999u64)
+    assert un.len() == 2u64 && un[0] != un[1]
+    let unall = wp_select_uniques(p5.clone(), 99u64, 999u64)
+    assert unall.len() == 3u64
+    let cl = wp_clear(p5.clone())
+    assert wp_empty(cl.clone()) && wp_total(cl.clone()) == 0.0
+    let idxd = wp_select_idx(p5.clone(), 5u64)
+    assert idxd >= 0i64 && idxd < 3i64
+    let dr = wp_select_index_d(p5.clone(), 0.1)
+    assert dr == 0i64
+    let _i32 = srand_i32(9u64)
+}
