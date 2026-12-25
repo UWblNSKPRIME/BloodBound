@@ -162,3 +162,4 @@
 - E30 `M08e`: fixInsideOutPoly (orientation fix on JSON poly load, wired into M14d) — `wiki/m08e-fix-inside-out.md`.
 
 - E31 `M22h`: NetElement delayed basic fields (Int/UInt pending machine, Size NPos mapping, Event counters) — `wiki/m22h-delayed-fields.md`.
+- E32 M07h image scaling (scaledSize, scaleNearest incl. cropped window, bilinearPixel/scaleBilinear, bicubicPixel/scaleBicubic centred 4x4 cubic4 + [0,255] clamp, scaledCropFits; Vec4F-to-Vec4B truncation semantics) — done (wiki/m07h-image-scaling.md).
