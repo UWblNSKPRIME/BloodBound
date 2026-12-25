@@ -289,3 +289,4 @@
 - E136 M04t: Time conversions + Clock/Timer model (wiki/m04t-time-clock-timer.md) - rounded tick conversions, injected-monotonic Clock, negative-set Timer, printDuration (StarTime.hpp:10-107; StarTime.cpp:27-224).
 - E137/M04u StringView model (StrView over owned bytes; ASCII case fold; findNextBoundary two-phase transcription): done, gate 200/200.
 - E138/M04v RefPtr/RefCounter model (handle + counter store; reset/addRef semantics; is/as over a linear kind chain): done, gate 201/201.
+- E139/M04w SpatialHash2D model (str keys, i64 values, RectD rects, explicit sector map with dedup query): done, gate 202/202.
