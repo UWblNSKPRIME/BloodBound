@@ -17927,3 +17927,183 @@ priv fn vec_new_pix(p: Pix4B) -> Vec<Pix4B> { let v = Vec.new<Pix4B>(); v.push(p
 priv fn vec_new_pair(a: str, b: str) -> Vec<(str, str)> { let v = Vec.new<(str, str)>(); v.push((a.clone(), b.clone())); v }
 
 priv fn vec_new_str(s: str) -> Vec<str> { let v = Vec.new<str>(); v.push(s.clone()); v }
+
+
+// ----- E34/M14f: ActorMovementController fly/ambulation/facing branch -----
+// Original: game/StarActorMovementController.cpp:698-993 (tickMaster non-anchor
+// branch). Anchor branch (:710-723): velocity=(anchorPos-pos)/dt, physics tick,
+// setPosition(anchorPos), walk/run/crouch/fly/fall/canJump/jumping/ground/
+// liquid all false. Movement-suppression (:728-736) clears controlMove/run/
+// crouch/down/jump/fly/pathMove. Any manual control overrides pathing (:738-747),
+// path controller itself stays deferred. Liquid :826-827: liquidMovement =
+// liquidPct >= minimumLiquidPercentage dereferenced (crash-if-absent in original;
+// here absent => 1.0 default, documented); liquidImpedance=liquidImpedance*pct.
+// Fly :832-847: controlFly normalized*flySpeed (zero stays zero), liquid uses
+// liquidForce*liquidMovementModifier toward flyVel*(1-imp)*speedMod, air uses
+// airForce toward flyVel*speedMod; moving direction from flyVel.x sign;
+// groundMovementSustainTimer reset to GameTimer(0) in fly branch.
+// Non-fly ambulation :922-955: target horiz velocity = +/- run/walk*speedMod
+// (*=(1-imp) in liquid; *=moveSpeedMultiplier before), applied only if nonzero
+// and ambulationWouldAccelerate; accel = groundForce*groundMod on ground, else
+// liquidForce*liquidMod in liquid, else airForce; target = target+surfVel.x.
+// Facing :958-968: updatedMovingDirection wins; otherwise controlFace; path
+// facing last (injected). States :970-989: groundMovement=!sustain.ready;
+// running/walking/crouching only then; flying=controlFly present; falling =
+// vy<fallStatusSpeedMin && !groundMovement; canJump recomputed at end
+// (liquid profile in liquid, air otherwise; multiJump from profile).
+// Jump sub-logic itself was ported as M14c; here only the profile/modifier
+// selection (liquid profile speed scaled by (1-imp), :852-859) is provided so
+// jump_apply can consume it. Path following (:749-811) NOT ported.
+// M14f:
+priv struct ActorCtrl {
+    move_dir: i64, run: bool, crouch: bool, down: bool, jump: bool, jump_anyway: bool,
+    fly: Option<V2>, face: Option<i64>, path_move: bool, move_mult: f64
+}
+priv fn actrl_new() -> ActorCtrl { ActorCtrl { move_dir: 0, run: false, crouch: false, down: false, jump: false, jump_anyway: false, fly: .None, face: .None, path_move: false, move_mult: 1.0 } }
+priv struct ActorStates {
+    walking: bool, running: bool, crouching: bool, flying: bool, falling: bool,
+    can_jump: bool, jumping: bool, ground_movement: bool, liquid_movement: bool,
+    moving_dir: i64, facing_dir: i64
+}
+priv fn astates_new() -> ActorStates { ActorStates { walking: false, running: false, crouching: false, flying: false, falling: false, can_jump: false, jumping: false, ground_movement: false, liquid_movement: false, moving_dir: 0, facing_dir: 0 } }
+priv fn actor_apply_suppression(c: ActorCtrl, mods: ActorMods) -> ActorCtrl {
+    if mods.move_supp {
+        return ActorCtrl { move_dir: 0, run: false, crouch: false, down: false, jump: false, fly: .None, face: c.face.clone(), path_move: false, move_mult: c.move_mult, jump_anyway: c.jump_anyway }
+    }
+    c
+}
+priv fn actor_ctrl_has_manual(c: ActorCtrl) -> bool {
+    c.move_dir != 0 || c.crouch || c.down || c.jump || (c.fly is .Some(_)) || c.path_move == false && false
+}
+priv fn actor_liquid_movement(pars: ActorParams, liquid_pct: f64) -> bool {
+    let minp = pars.min_liquid_pct ?? 1.0
+    liquid_pct >= minp
+}
+priv fn actor_liquid_impedance(pars: ActorParams, liquid_pct: f64) -> f64 {
+    (pars.liquid_imped ?? 0.0) * liquid_pct
+}
+priv fn actor_fly_velocity(pars: ActorParams, ctrl_fly: V2) -> V2 {
+    if v2_mag2(ctrl_fly.clone()) != 0.0 {
+        v2_scale(v2_normalized(ctrl_fly), pars.fly_speed ?? 0.0)
+    } else { ctrl_fly }
+}
+priv fn actor_fly_apply(p: MoveParams, st: MoveState, pars: ActorParams, mods: ActorMods, ctrl_fly: V2, liquid_pct: f64, dt: f64) -> (V2, i64) {
+    let imp = actor_liquid_impedance(pars.clone(), liquid_pct)
+    let fv = actor_fly_velocity(pars.clone(), ctrl_fly.clone())
+    let in_liq = actor_liquid_movement(pars.clone(), liquid_pct)
+    let target = if in_liq {
+        v2_scale(fv.clone(), (1.0 - imp) * mods.speed_mult)
+    } else { v2_scale(fv.clone(), mods.speed_mult) }
+    let force = if in_liq { (pars.liquid_force ?? 0.0) * mods.liquid_mult } else { pars.air_force ?? 0.0 }
+    let vel = move_approach_velocity(p, st.vel.clone(), target.clone(), force, dt)
+    let dir: i64 = if fv.x > 0.0 { 1 } else if fv.x < 0.0 { -1 } else { 0 }
+    (vel, dir)
+}
+priv fn actor_ambulate_target(pars: ActorParams, mods: ActorMods, c: ActorCtrl, running: bool, liquid_pct: f64) -> f64 {
+    let t = 0.0
+    if c.move_dir == -1 {
+        t = -1.0 * (if running { (pars.run_speed ?? 0.0) * mods.speed_mult } else { (pars.walk_speed ?? 0.0) * mods.speed_mult })
+    } else if c.move_dir == 1 {
+        t = 1.0 * (if running { (pars.run_speed ?? 0.0) * mods.speed_mult } else { (pars.walk_speed ?? 0.0) * mods.speed_mult })
+    }
+    t = t * c.move_mult
+    if actor_liquid_movement(pars.clone(), liquid_pct) {
+        t = t * (1.0 - actor_liquid_impedance(pars.clone(), liquid_pct))
+    }
+    t
+}
+priv fn actor_ambulation_would_accelerate(target: f64, surf_vx: f64, vel_x: f64) -> bool {
+    (target + surf_vx).abs() > vel_x.abs() || ((target < 0.0) != (vel_x < 0.0))
+}
+priv fn actor_ambulate_apply(p: MoveParams, st: MoveState, pars: ActorParams, mods: ActorMods, c: ActorCtrl, running: bool, liquid_pct: f64, dt: f64) -> V2 {
+    let target = actor_ambulate_target(pars.clone(), mods.clone(), c.clone(), running, liquid_pct)
+    if target == 0.0 { return st.vel.clone() }
+    if actor_ambulation_would_accelerate(target, st.surf_vel.x, st.vel.x) == false { return st.vel.clone() }
+    let accel = if st.on_ground {
+        (pars.ground_force ?? 0.0) * mods.ground_mult
+    } else if actor_liquid_movement(pars.clone(), liquid_pct) {
+        (pars.liquid_force ?? 0.0) * mods.liquid_mult
+    } else { pars.air_force ?? 0.0 }
+    move_approach_along_angle(p, st.vel.clone(), 0.0, target + st.surf_vel.x, accel, false, dt)
+}
+priv fn actor_jump_profile_select(pars: ActorParams, mods: ActorMods, in_liquid: bool, liquid_impedance: f64) -> (JumpProfile, f64) {
+    if in_liquid {
+        let prof = pars.liquid_jump.clone()
+        let sp = (prof.speed ?? 0.0) * (1.0 - liquid_impedance)
+        let scaled = JumpProfile { speed: .Some(sp), control_force: prof.control_force.clone(), initial_pct: prof.initial_pct.clone(), hold_time: prof.hold_time.clone(), total_hold: prof.total_hold.clone(), multi: prof.multi.clone(), rejump_delay: prof.rejump_delay.clone(), auto_jump: prof.auto_jump.clone(), coll_cancel: prof.coll_cancel.clone() }
+        (scaled, mods.liquid_jump_mult)
+    } else {
+        (pars.air_jump.clone(), mods.air_jump_mult)
+    }
+}
+priv fn actor_facing(c: ActorCtrl, mods: ActorMods, updated_dir: i64, path_facing: i64) -> i64 {
+    if mods.facing_supp { return 0 }
+    if c.face is .Some(f) { return f }
+    if updated_dir != 0 { return updated_dir }
+    path_facing
+}
+priv fn actor_states_after(s: ActorStates, pars: ActorParams, c: ActorCtrl, running: bool, ground_sustain_ready: bool, vel_y: f64, rejump_ready: bool, in_liquid: bool) -> ActorStates {
+    let gm = ground_sustain_ready == false
+    let st = ActorStates { walking: s.walking, running: s.running, crouching: s.crouching, flying: false, falling: false, can_jump: s.can_jump, jumping: s.jumping, ground_movement: gm, liquid_movement: in_liquid, moving_dir: s.moving_dir, facing_dir: s.facing_dir }
+    if gm {
+        st.running = running && c.move_dir != 0
+        st.walking = running == false && c.move_dir != 0
+        st.crouching = c.crouch && c.move_dir == 0
+    }
+    st.flying = c.fly is .Some(_)
+    st.falling = vel_y < (pars.fall_status_min ?? 0.0) && gm == false
+    let multi = if in_liquid { pars.liquid_jump.multi ?? false } else { pars.air_jump.multi ?? false }
+    st.can_jump = rejump_ready && (ground_sustain_ready == false || multi)
+    st
+}
+priv fn actor_anchor_velocity(pos: V2, anchor_pos: V2, dt: f64) -> V2 {
+    v2_divs(v2_sub(anchor_pos, pos), dt)
+}
+priv fn actor_anchor_states() -> ActorStates {
+    ActorStates { walking: false, running: false, crouching: false, flying: false, falling: false, can_jump: false, jumping: false, ground_movement: false, liquid_movement: false, moving_dir: 0, facing_dir: 0 }
+}
+test "M14f actor fly ambulate anchor" {
+    let js = star_json_parse_value("{\"walkSpeed\": 5, \"runSpeed\": 9, \"flySpeed\": 8, \"airForce\": 120, \"groundForce\": 200, \"liquidForce\": 60, \"liquidImpedance\": 0.5, \"minimumLiquidPercentage\": 0.5, \"fallStatusSpeedMin\": -7}")
+    assert js is .Some(_)
+    let pars = ap_from_json(js ?? std.json.Value.Null)
+    let mods = am_defaults()
+    let mp = move_new(1.0)
+    let st = MoveState { pos: V2 { x: 0.0, y: 0.0 }, vel: V2 { x: 0.0, y: 0.0 }, surf_vel: V2 { x: 0.0, y: 0.0 }, surf_pos: V2 { x: 0.0, y: 0.0 }, resting: false, rest_ticks: 0i64, colliding: false, stuck: false, null_colliding: false, on_ground: false, sticking: false, correction: V2 { x: 0.0, y: 0.0 }, surface_slope: V2 { x: 1.0, y: 0.0 } }
+    let fly_ctrl = V2 { x: 3.0, y: 4.0 }
+    let fr = actor_fly_apply(mp.clone(), st.clone(), pars.clone(), mods.clone(), fly_ctrl.clone(), 0.0, 1.0 / 60.0)
+    assert fr.1 == 1
+    assert fr.0.x > 0.0 && fr.0.y > 0.0
+    let fv = actor_fly_velocity(pars.clone(), V2 { x: 0.0, y: 0.0 })
+    assert fv.x == 0.0 && fv.y == 0.0
+    let c = actrl_new()
+    c.move_dir = 1
+    c.run = true
+    let vel = actor_ambulate_apply(mp.clone(), st.clone(), pars.clone(), mods.clone(), c.clone(), true, 0.0, 1.0 / 60.0)
+    assert vel.x > 0.0
+    let c2 = actrl_new()
+    c2.move_dir = -1
+    let vel2 = actor_ambulate_apply(mp.clone(), st.clone(), pars.clone(), mods.clone(), c2.clone(), false, 1.0, 1.0 / 60.0)
+    assert vel2.x < 0.0
+    let tgt = actor_ambulate_target(pars.clone(), mods.clone(), c2.clone(), false, 1.0)
+    assert tgt == -2.5
+    let sup = am_defaults()
+    sup.move_supp = true
+    let sc = actor_apply_suppression(c.clone(), sup.clone())
+    assert sc.move_dir == 0 && sc.jump == false
+    let sel = actor_jump_profile_select(pars.clone(), mods.clone(), true, 0.5)
+    assert sel.1 == 1.0
+    let sts = actor_states_after(astates_new(), pars.clone(), c.clone(), true, false, -10.0, true, false)
+    assert sts.ground_movement == true
+    assert sts.falling == false
+    assert sts.can_jump == true
+    let anch = actor_anchor_states()
+    assert anch.flying == false && anch.can_jump == false
+    let av = actor_anchor_velocity(V2 { x: 0.0, y: 0.0 }, V2 { x: 2.0, y: 0.5 }, 0.5)
+    assert av.x == 4.0 && av.y == 1.0
+    let fc = actrl_new()
+    fc.face = .Some(-1)
+    assert actor_facing(fc.clone(), mods.clone(), 1, 1) == -1
+    assert actor_facing(actrl_new(), mods.clone(), 0, -1) == -1
+    let _hm = actor_ctrl_has_manual(c.clone())
+    assert _hm
+}
