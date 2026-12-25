@@ -233,3 +233,4 @@
 - E80 M20f: NetTile + RenderTile wire codecs (wiki/m20f-net-render-tile.md) — sentinel-shortened NetTile (EmptyMaterialId/NoModId u16be 0, VLQ dungeon), fixed 20-byte RenderTile.
 - E81 M20g: TileDamage family (wiki/m20g-tile-damage.md) — TileDamage/Parameters/Status wires + lifecycle, harmonic sum; tileAreaBrush, JSON ctor and EntityTileDamageStatus deferred.
 - E82 M20h: tileAreaBrush + EntityTileDamageStatus (wiki/m20h-brush-entity-damage.md) — brush circle/square selection + tie-sorted order, entity status over NegFloat base 0.001.
+- E83 M20i: ClientTile + PredictedTile (wiki/m20i-client-predicted-tile.md) — runtime tile state, apply template (variant passthrough quirk), liquid merge.
