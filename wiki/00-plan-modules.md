@@ -273,3 +273,4 @@
 - E120 M19j: LuaValue print + refs (wiki/m19j-luavalue-print-refs.md) - operator<< branches, LuaReference tie-eq, LuaString view eq, FromFunctionReturn shapes (StarLua.cpp:8-38; StarLua.hpp:1142-1210, 1618-1706).
 - E121 M19k: LuaConverter wrapper rules (wiki/m19k-luaconverter-rules.md) - bool never-fails, Maybe<T> Nil/fail shapes, container/map fail-on-any (StarLua.hpp:753-765, 951-1053); scalar rules already in M19.
 - E122 M19l: Json converter wrappers + jcont (wiki/m19l-json-converter-jcont.md) - asInteger, Json/Object/Array to-rules, jarray/jobject create+retag, jcontRemove/Size/Resize (StarLua.cpp:137-207, 1351-1579); container cores already in E48.
+- E123 M19m: LuaEngine create-factory model (wiki/m19m-luaengine-create-factory.md) - createString nullterm modes, createTable/ArrayTable 1-based, createContext shallow-copy + loadstring, GC tune/memory arithmetic (StarLua.cpp:482-594; StarLua.hpp:549-585).

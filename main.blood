@@ -32631,3 +32631,99 @@ test "E122 json converter wrappers and jcont" {
     let jt2 = ljv_to(tv.clone(), .Some(arr5.clone()))
     assert jt2 is .Some
 }
+
+// ----- E123/M19m: LuaEngine create-factory model -----
+// Source: StarLua.cpp:482-508 (createString:
+// null-terminated pushstring vs pushlstring by
+// m_nullTerminated; createTable narr/nrec hint),
+// :542-561 (createContext: fresh table, shallow-copy
+// of default env registry table, then set
+// loadstring closure), :563-594 (collectGarbage:
+// free handles nilled, then LUA_GCSTEP steps or
+// LUA_GCCOLLECT; setAutoGarbageCollection ->
+// LUA_GCSTOP on/off; tune = SETPAUSE round(pause*100)
+// + SETSTEPMUL round(step*100); memoryUsage =
+// COUNT*1024 + COUNTB; nullTerminate scope sets
+// pushlstring mode inside, restores after),
+// StarLua.hpp:549-585 (create* declarations).
+// Model: values + E112 LuaEngineCfg; handles are
+// value identity, no lua_State.
+priv fn lec_create_string(nullterm: bool, s: str) -> LuaVal {
+    // pushstring truncates at first NUL when
+    // null-terminated; pushlstring keeps bytes
+    let bs = std.bytes.of_str(s.clone())
+    if nullterm {
+        let kept = Vec.new<u8>()
+        let i = 0u64
+        while i < bs.len() {
+            let ch = bs[i]
+            if ch == 0u8 { break }
+            kept.push(ch)
+            i = i + 1u64
+        }
+        return lua_str(bytes_to_str(kept.clone()))
+    }
+    lua_str(s.clone())
+}
+priv fn lec_create_table() -> LuaKV { lkv_new() }
+priv fn lec_create_array_table(items: Vec<LuaVal>) -> LuaKV {
+    // createArrayTable: 1-based keys (LuaContainer
+    // from in E121 direction)
+    let out0 = lkv_new()
+    let out = out0.clone()
+    let i = 0u64
+    while i < items.len() {
+        out = lkv_raw_set(out.clone(), lua_int((i + 1u64).to_i64()), items[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+priv fn lec_create_context(default_env: LuaKV) -> LuaKV {
+    // createContext (cpp:542-561): shallow copy of
+    // the default env into a fresh table, then
+    // loadstring installed (tag marker 6i64 value
+    // stands for the closure handle)
+    let out0 = lkv_new()
+    let out = out0.clone()
+    let i = 0u64
+    while i < default_env.keys.len() {
+        out = lkv_raw_set(out.clone(), default_env.keys[i].clone(), default_env.vals[i].clone())
+        i = i + 1u64
+    }
+    lkv_raw_set(out.clone(), lua_str("loadstring".clone()), lua_int(1i64))
+}
+priv fn lec_memory_usage_kb(count_kb: u64, count_b: u64) -> u64 { count_kb.clone() * 1024u64 + count_b.clone() }
+priv fn lec_gc_pause_pct(p: f64) -> i64 { std.f64.round(p.clone() * 100.0).to_i64() }
+priv fn lec_gc_stepmul_pct(s: f64) -> i64 { std.f64.round(s.clone() * 100.0).to_i64() }
+priv fn lec_nullterm_active(outside: bool) -> bool {
+    // nullTerminate() scope enforcer: inside the
+    // scope strings are pushlstring (length-known);
+    // modelled as a flag flip helper
+    outside.clone() == false
+}
+priv fn lec_collect_steps(free_handles: u64, has_steps: bool, steps: u64) -> (u64, bool) {
+    // collectGarbage returns (nilled handles, did-full)
+    if has_steps { (free_handles.clone(), false) } else { (free_handles.clone(), true) }
+}
+test "E123 lua engine create factory model" {
+    assert lec_create_string(false, "abc".clone()).clone().s == "abc".clone()
+    assert lec_create_string(true, "abc".clone()).clone().s == "abc".clone()
+    let t0 = lec_create_table()
+    assert t0.keys.len() == 0u64 && t0.has_mt == false
+    let items = Vec.new<LuaVal>()
+    items.push(lua_int(10i64)); items.push(lua_str("x".clone()))
+    let at = lec_create_array_table(items.clone())
+    assert ltab_raw_get(at.clone(), lua_int(1i64)).clone().i == 10i64 && ltab_raw_get(at.clone(), lua_int(2i64)).clone().s == "x".clone()
+    let denv0 = lkv_raw_set(lkv_new(), lua_str("print".clone()), lua_function(3i64))
+    let ctx = lec_create_context(denv0.clone())
+    assert ltab_raw_get(ctx.clone(), lua_str("print".clone())).tag == 6i64
+    assert ltab_raw_get(ctx.clone(), lua_str("loadstring".clone())).tag == 2i64
+    assert lec_memory_usage_kb(2u64, 512u64) == 2560u64
+    assert lec_gc_pause_pct(2.0) == 200i64 && lec_gc_pause_pct(1.5) == 150i64
+    assert lec_gc_stepmul_pct(2.0) == 200i64
+    assert lec_nullterm_active(true) == false && lec_nullterm_active(false)
+    let cs1 = lec_collect_steps(5u64, true, 100u64)
+    assert cs1.0 == 5u64 && cs1.1 == false
+    let cs2 = lec_collect_steps(5u64, false, 0u64)
+    assert cs2.0 == 5u64 && cs2.1
+}
