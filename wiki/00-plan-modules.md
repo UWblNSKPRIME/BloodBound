@@ -163,3 +163,4 @@
 
 - E31 `M22h`: NetElement delayed basic fields (Int/UInt pending machine, Size NPos mapping, Event counters) — `wiki/m22h-delayed-fields.md`.
 - E32 M07h image scaling (scaledSize, scaleNearest incl. cropped window, bilinearPixel/scaleBilinear, bicubicPixel/scaleBicubic centred 4x4 cubic4 + [0,255] clamp, scaledCropFits; Vec4F-to-Vec4B truncation semantics) — done (wiki/m07h-image-scaling.md).
+- E33 M07i image processing (ImgOp tagged ops: hue/sat/brightness via M07g, fade/scanlines linear tables, setcolor, replace, alpha mask, blend mult/screen, multiply, border/outline, scale/crop/flip, string parse/print incl. fast replace, refs, palette-swap directives, optimized list fast paths) — done (wiki/m07i-image-processing.md).
