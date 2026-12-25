@@ -4693,7 +4693,7 @@ priv fn idb_desc_from_json(db: ItemDb, v: std.json.Value) -> SDesc {
     let nm = star_json_opt_key_string(v.clone(), "item".clone()) ?? star_json_opt_key_string(v.clone(), "name".clone()) ?? "".clone()
     let cnt = star_json_opt_key_uint(v.clone(), "count".clone()) ?? 1u64
     let params_o = star_json_opt_key_object(v.clone(), "parameters".clone())
-    let params = if params_o is .Some(_) { "{}" } else { "{}" }
+    let params = if params_o is .Some(po) { std.json.Value.encode(po) } else { "{}" }
     SDesc { name: nm.clone(), params: params.clone(), count: cnt }
 }
 priv fn idb_split_count(s: str) -> (str, u64) {
@@ -5754,6 +5754,156 @@ test "M09d scalar lighting" {
     c.point_lights.push(PointLightS { pos: LV2 { x: 4.5, y: 4.5 }, value: 1.0, beam: 0.00005, beam_angle: 3.1415927, beam_ambience: 0.0, as_spread: false })
     c.calculate(0u64, 0u64, 9u64, 9u64)
     assert scalar_close(c.get_light(5u64, 4u64), 0.75f32)
+}
+priv fn empty_json_obj() -> std.json.Value {
+    let ok = std.buf.new<str>()
+    let ov = std.buf.new<std.json.Value>()
+    .Object { keys: move ok, values: move ov }
+}
+// ----- M17c: ItemDescriptor spec/toJson/diskStore + itemConfig merge (StarItemDescriptor.cpp, StarItemDatabase.cpp:199-218) -----
+// params are kept as canonical JSON text (std.json encode) in SDesc.params, "{}" for empty object.
+// Builder Lua step deferred (needs Lua root); versioned diskStore wrapper deferred (loadVersionedJson).
+priv fn desc_params_obj(d: SDesc) -> std.json.Value {
+    star_json_parse_value(d.params.clone()) ?? empty_json_obj()
+}
+priv fn desc_new(name: str, count: u64, params: std.json.Value) -> Option<SDesc> {
+    let p = if star_json_is_null(params.clone()) { empty_json_obj() } else { params.clone() }
+    if (p is .Object { .. }) == false { return .None }
+    .Some(SDesc { name: name.clone(), params: std.json.Value.encode(p), count: count })
+}
+priv fn desc_is_null(d: SDesc) -> bool { d.name == "" }
+priv fn desc_is_empty(d: SDesc) -> bool { d.name == "" || d.count == 0u64 }
+priv fn desc_with_count(d: SDesc, count: u64) -> SDesc { SDesc { name: d.name.clone(), params: d.params.clone(), count: count } }
+@overflow(wrap)
+priv fn desc_multiply(d: SDesc, n: u64) -> SDesc { SDesc { name: d.name.clone(), params: d.params.clone(), count: d.count * n } }
+priv fn desc_equal(a: SDesc, b: SDesc) -> bool { a.name == b.name && a.count == b.count && a.params == b.params }
+priv fn desc_matches(a: SDesc, b: SDesc, exact: bool) -> bool {
+    if a.name != b.name { return false }
+    if exact && a.params != b.params { return false }
+    true
+}
+priv fn desc_apply_params(d: SDesc, params: std.json.Value) -> SDesc {
+    let cur = desc_params_obj(d.clone())
+    let pairs = sc_obj_pairs(params.clone())
+    let out = cur.clone()
+    let i = 0u64
+    while i < pairs.0.len() {
+        out = jp_obj_set(out.clone(), pairs.0[i].clone(), pairs.1[i].clone())
+        i = i + 1u64
+    }
+    SDesc { name: d.name.clone(), params: std.json.Value.encode(out), count: d.count }
+}
+priv fn desc_from_json_spec(spec: std.json.Value) -> Option<SDesc> {
+    let sv = star_json_opt_string(spec.clone())
+    if sv is .Some(s) { return .Some(SDesc { name: s, params: "{}".clone(), count: 1u64 }) }
+    if star_json_is_null(spec.clone()) { return .Some(SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }) }
+    if spec is .List { .. } {
+        let n0 = star_json_at(spec.clone(), 0u64)
+        let nm: Option<str> = if n0 is .Some(x) { star_json_opt_string(x) } else { .None }
+        if nm is .None { return .None }
+        let c0 = star_json_at(spec.clone(), 1u64)
+        let cnt = if c0 is .Some(x) { star_json_opt_uint(x) ?? 1u64 } else { 1u64 }
+        let p0 = star_json_at(spec.clone(), 2u64)
+        let po: Option<std.json.Value> = if p0 is .Some(x) { star_json_opt_object(x) } else { .None }
+        let d0 = desc_new(nm ?? "".clone(), cnt, po ?? empty_json_obj());
+        return d0
+    }
+    if spec is .Object { .. } {
+        let nm1 = star_json_opt_key_string(spec.clone(), "name".clone())
+        let nm: Option<str> = if nm1 is .Some(s) { .Some(s) } else { star_json_opt_key_string(spec.clone(), "item".clone()) }
+        if nm is .None { return .None }
+        let cnt = star_json_opt_key_uint(spec.clone(), "count".clone()) ?? 1u64
+        let po1 = star_json_opt_key_object(spec.clone(), "parameters".clone())
+        let po: Option<std.json.Value> = if po1 is .Some(p) { .Some(p) } else { star_json_opt_key_object(spec.clone(), "data".clone()) }
+        let d0 = desc_new(nm ?? "".clone(), cnt, po ?? empty_json_obj());
+        return d0
+    }
+    .None
+}
+priv fn desc_to_json_spec(d: SDesc) -> std.json.Value {
+    if desc_is_null(d.clone()) { return std.json.Value.Null }
+    let o = empty_json_obj()
+    let o1 = jp_obj_set(o.clone(), "name".clone(), std.json.Value.Str { value: d.name.clone() })
+    let o2 = jp_obj_set(o1.clone(), "count".clone(), std.json.Value.from_u64(d.count))
+    jp_obj_set(o2.clone(), "parameters".clone(), desc_params_obj(d.clone()))
+}
+priv fn desc_disk_store(d: SDesc) -> std.json.Value { desc_to_json_spec(d.clone()) }
+priv fn desc_load_store(v: std.json.Value) -> Option<SDesc> { desc_from_json_spec(v.clone()) }
+priv fn desc_ds_write(data: Vec<u8>, d: SDesc) -> Vec<u8> {
+    let n1 = ds_w_str_vlq(data.clone(), d.name.clone())
+    let n2 = ds_w_vlq_u(n1.clone(), d.count)
+    ds_w_json(n2.clone(), desc_params_obj(d.clone()))
+}
+priv fn desc_ds_read(data: Vec<u8>) -> Option<SDesc> {
+    let r1 = dsr_str_vlq(dsr_new(data.clone()))
+    if r1.1 is .None { return .None }
+    let r2 = dsr_vlq_u(r1.0.clone())
+    if r2.1 is .None { return .None }
+    let r3 = dsr_json_value(r2.0.clone())
+    if r3.1 is .None { return .None }
+    desc_new(r1.1 ?? "".clone(), r2.1 ?? 0u64, r3.1 ?? std.json.Value.Null)
+}
+priv struct ItemCfgRes { directory: str, config: std.json.Value, params: std.json.Value }
+priv fn item_config_build(base: Option<std.json.Value>, custom: std.json.Value, directory: str, params: std.json.Value) -> ItemCfgRes {
+    let b0 = base ?? std.json.Value.Null
+    ItemCfgRes { directory: directory.clone(), config: star_json_merge(b0.clone(), custom.clone()), params: params.clone() }
+}
+priv fn item_config_builder(res: ItemCfgRes) -> Option<str> { star_json_opt_key_string(res.config.clone(), "builder".clone()) }
+
+test "M17c descriptor and itemconfig" {
+    let empty_obj = empty_json_obj()
+    let d0 = desc_new("stone".clone(), 3u64, empty_obj.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert d0.params == "{}" && desc_is_null(d0.clone()) == false && desc_is_empty(d0.clone()) == false
+    assert desc_new("x".clone(), 1u64, std.json.Value.from_i64(5)) is .None
+    let dn = desc_new("x".clone(), 1u64, std.json.Value.Null) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert dn.params == "{}"
+    let ds1 = desc_from_json_spec(std.json.Value.Str { value: "stone".clone() }) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert ds1.name == "stone" && ds1.count == 1u64 && ds1.params == "{}"
+    let dnull = desc_from_json_spec(std.json.Value.Null) ?? SDesc { name: "z".clone(), params: "{}".clone(), count: 9u64 }
+    assert desc_is_null(dnull.clone()) == true && desc_is_empty(dnull.clone()) == true && dnull.count == 0u64
+    let arr = star_json_parse_value("[\"stone\", 7, {\"a\":1}]") ?? std.json.Value.Null
+    let da = desc_from_json_spec(arr.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert da.name == "stone" && da.count == 7u64
+    let aobj = desc_params_obj(da.clone());
+    assert star_json_opt_key_int(aobj.clone(), "a".clone()) == .Some(1i64)
+    assert desc_from_json_spec(star_json_parse_value("{\"count\":2}") ?? std.json.Value.Null) is .None
+    let itemk = desc_from_json_spec(star_json_parse_value("{\"item\":\"wood\",\"count\":4,\"data\":{\"x\":2}}") ?? std.json.Value.Null) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert itemk.name == "wood" && itemk.count == 4u64
+    assert star_json_opt_key_int(desc_params_obj(itemk.clone()), "x".clone()) == .Some(2i64)
+    let sj = desc_to_json_spec(da.clone());
+    assert star_json_opt_key_string(sj.clone(), "name".clone()) == .Some("stone")
+    assert star_json_opt_key_uint(sj.clone(), "count".clone()) == .Some(7u64)
+    let rt = desc_from_json_spec(desc_to_json_spec(da.clone())) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert desc_equal(rt.clone(), da.clone()) == true
+    assert star_json_is_null(desc_to_json_spec(dnull.clone())) == true
+    assert desc_singular(itemk.clone()).count == 1u64
+    assert desc_with_count(itemk.clone(), 9u64).count == 9u64
+    assert desc_multiply(itemk.clone(), 3u64).count == 12u64
+    assert desc_matches(itemk.clone(), desc_with_count(itemk.clone(), 1u64), false) == true
+    let other = desc_new("wood".clone(), 4u64, empty_obj.clone()) ?? itemk.clone();
+    assert desc_matches(itemk.clone(), other.clone(), true) == false
+    assert desc_matches(itemk.clone(), other.clone(), false) == true
+    let applied = desc_apply_params(d0.clone(), star_json_parse_value("{\"b\":2}") ?? std.json.Value.Null);
+    assert star_json_opt_key_int(desc_params_obj(applied.clone()), "b".clone()) == .Some(2i64)
+    let bytes = desc_ds_write(Vec.new<u8>(), da.clone());
+    let back = desc_ds_read(bytes.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert desc_equal(back.clone(), da.clone()) == true
+    assert desc_ds_read(Vec.new<u8>()) is .None
+    let base = star_json_parse_value("{\"a\":1,\"nested\":{\"x\":1,\"y\":2},\"keep\":true}") ?? std.json.Value.Null
+    let custom = star_json_parse_value("{\"nested\":{\"y\":9},\"new\":5}") ?? std.json.Value.Null
+    let res = item_config_build(.Some(base.clone()), custom.clone(), "/items/".clone(), empty_obj.clone());
+    assert res.directory == "/items/"
+    assert star_json_opt_key_int(res.config.clone(), "a".clone()) == .Some(1i64)
+    assert star_json_opt_key_int(res.config.clone(), "new".clone()) == .Some(5i64)
+    let nest = star_json_opt_key_object(res.config.clone(), "nested".clone()) ?? std.json.Value.Null
+    assert star_json_opt_key_int(nest.clone(), "y".clone()) == .Some(9i64)
+    assert star_json_opt_key_int(nest.clone(), "x".clone()) == .Some(1i64)
+    assert item_config_builder(res.clone()) is .None
+    let res2 = item_config_build(.None, star_json_parse_value("{\"builder\":\"script.lua\"}") ?? std.json.Value.Null, "".clone(), empty_obj.clone());
+    assert item_config_builder(res2.clone()) == .Some("script.lua")
+    let store = desc_disk_store(da.clone());
+    let loaded = desc_load_store(store.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert desc_equal(loaded.clone(), da.clone()) == true
 }
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
