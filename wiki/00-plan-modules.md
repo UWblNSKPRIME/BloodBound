@@ -277,3 +277,4 @@
 - E124 M19n: Lua profile/compile/loadstring model (wiki/m19n-lua-profile-compile.md) - LuaProfileEntry + call dedupe, NullEnforcer counter, compile empty-name rule, loadstring naming, eval expr/statement mode (StarLua.hpp:416-466; StarLua.cpp:130-135, 423-473, 554-557, 982-1010).
 - E125 M19o: LuaVariadic/LuaTupleReturn values (wiki/m19o-lua-variadic-tuple.md) - luaUnpack, luaTie, tuple ctor value+tags, toWrappedReturn identity (StarLua.hpp:54-98, 1201-1210); consumption side in E120.
 - E126 M04j: StarLexicalCast model (wiki/m04j-lexical-cast.md) - bool strncmp-prefix quirks (empty reads true), error text, whole-token numeric casts (StarLexicalCast.hpp:16-65; .cpp:5-34).
+- E127 M04k: StarSha256 port (wiki/m04k-sha256.md) - full SHA-256 (K table decimal literals, wrap u32), Sha256Hasher re-init-after-compute, one-shot digests (StarSha256.hpp:8-39; .cpp:18-258).
