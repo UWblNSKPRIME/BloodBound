@@ -236,3 +236,4 @@
 - E83 M20i: ClientTile + PredictedTile (wiki/m20i-client-predicted-tile.md) — runtime tile state, apply template (variant passthrough quirk), liquid merge.
 - E84 M20g2: TileDamageParameters JSON ctor/toJson (wiki/m20g2-tiledamage-json.md) — damageFactors by name, defaults, overrides, harvestLevel/requiredHarvestLevel asymmetry preserved.
 - E85 M12d: bug-compatible sequential Matrix3::invert (wiki/m12d-sequential-invert.md) — mat3_invert_orig_seq reproduces hpp:246-254 overwrite order; correct mat3_invert kept.
+- E86 M17i: itemShared seed-from-built-parameters (wiki/m17i-itemshared-seed.md) — cache key seed replaced by built params optUInt("seed") per cpp:238; M17f deferred note closed.

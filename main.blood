@@ -27261,3 +27261,54 @@ test "E85 sequential invert" {
     assert (sd.m00 - 0.5).abs() < 0.000000000001 && (sd.m11 - 0.0625).abs() < 0.000000000001 && (sd.m22 - 0.00078125).abs() < 0.000000000001
     assert mat3_eq(mat3_invert_orig_seq(dg.clone()).clone(), mat3_invert(dg.clone()).clone()) == false
 }
+
+// ----- E86 M17f-tail: itemShared seed-from-built-parameters (cpp:238) -----
+// parameters" optUInt("seed") - the buildscript may have rewritten it.
+priv fn idb_item_seed_of(it: SItem) -> Option<u64> {
+    let pars = star_json_parse_value(it.params.clone()) ?? std.json.Value.Null
+    star_json_opt_key_uint(pars.clone(), "seed".clone())
+}
+// idb_item_shared model: cache lookup with the REQUESTED (level,seed);
+// on miss, instantiate, then store under the seed read back from the
+// built parameters (cpp:238). Returns (cache, item-or-None).
+priv fn idb_item_shared(cache: Vec<ItemCacheE>, db: ItemDb, d: SDesc, level: Option<f64>, seed: Option<u64>, assets: std.json.Value, custom: std.json.Value, directory: str, outcomes: Vec<BuilderOutcome>) -> (Vec<ItemCacheE>, Option<SItem>) {
+    if d.count == 0u64 { return (cache.clone(), .None) }
+    let hit = idb_cache_find(cache.clone(), d.clone(), level.clone(), seed.clone())
+    if hit is .Some(h) { return (cache.clone(), .Some(h.clone())) }
+    let made = idb_instantiate(db.clone(), d.clone(), assets.clone(), custom.clone(), directory.clone(), outcomes.clone(), .None)
+    if made is .Some(it) {
+        let eff_seed = idb_item_seed_of(it.clone())
+        let nc = idb_cache_put(cache.clone(), d.clone(), level.clone(), eff_seed.clone(), it.clone())
+        return (nc, .Some(it.clone()))
+    }
+    (cache.clone(), .None)
+}
+
+// E86 itemShared seed-from-built-parameters
+test "E86 itemShared seed" {
+    let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
+    let db1 = idb_entry_from_config(db0.clone(), 0i64, star_json_parse_value("{\"itemName\":\"stone\",\"shortdescription\":\"Stone\"}") ?? std.json.Value.Null, "/items/stone/".clone()) ?? db0.clone()
+    let empty = empty_json_obj()
+    let assets = star_json_parse_value("{\"rarity\":\"common\",\"stack\":999}") ?? std.json.Value.Null
+    let custom = empty.clone()
+    let d = desc_new("stone".clone(), 5u64, star_json_parse_value("{\"seed\": 777}") ?? std.json.Value.Null) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    // requested seed 42, but built params carry seed=777 (via custom params)
+    let r1 = idb_item_shared(Vec.new<ItemCacheE>(), db1.clone(), d.clone(), .None, .Some(42u64), assets.clone(), custom.clone(), "/items/stone/".clone(), Vec.new<BuilderOutcome>())
+    assert r1.1 is .Some(_)
+    let itv = r1.1 ?? item_new("".clone(), "{}".clone(), 0u64, 0u64)
+    assert idb_item_seed_of(itv.clone()) == .Some(777u64)
+    // stored under the EFFECTIVE seed, not the requested one
+    assert idb_cache_find(r1.0.clone(), d.clone(), .None, .Some(777u64)) is .Some(_)
+    assert idb_cache_find(r1.0.clone(), d.clone(), .None, .Some(42u64)) is .None
+    // second call with effective seed hits the cache
+    let r2 = idb_item_shared(r1.0.clone(), db1.clone(), d.clone(), .None, .Some(777u64), assets.clone(), custom.clone(), "/items/stone/".clone(), Vec.new<BuilderOutcome>())
+    assert r2.1 is .Some(_) && r2.0.len() == 1u64
+    // no seed anywhere: stored under None, found under None
+    let dplain = desc_new("stone".clone(), 5u64, empty.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let r3 = idb_item_shared(Vec.new<ItemCacheE>(), db1.clone(), dplain.clone(), .None, .None, assets.clone(), empty.clone(), "/items/stone/".clone(), Vec.new<BuilderOutcome>())
+    assert idb_cache_find(r3.0.clone(), dplain.clone(), .None, .None) is .Some(_)
+    // empty descriptor -> None, cache untouched
+    let de = SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let r4 = idb_item_shared(Vec.new<ItemCacheE>(), db1.clone(), de.clone(), .None, .None, assets.clone(), empty.clone(), "/items/stone/".clone(), Vec.new<BuilderOutcome>())
+    assert r4.1 is .None && r4.0.len() == 0u64
+}
