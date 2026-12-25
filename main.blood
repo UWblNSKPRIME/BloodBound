@@ -570,6 +570,210 @@ test "algorithm subset" {
     let r2 = reverse_copy_i64(r1)
     assert r2[0] == 3 && r2[1] == 2 && r2[2] == 1
 }
+/// M05a: StarString/StarUnicode gaps over Blood std (map: REA sub-agent).
+/// Original: String is a UTF-8 wrapper, Char=code point, case ops ASCII-only
+/// (StarString.hpp:16-27,31-33; StarString.cpp:11-47). Blood std already covers
+/// isSpace (minus BOM), ASCII case, trim, split, begins/endsWith, utf8 encode —
+/// those are NOT duplicated here. Ported only the gaps:
+/// joinWith (StarString.cpp:49-66), titleCase (:214-226; locale isalpha pinned
+/// to ASCII-alpha), rot13 (:285-296), reverse codepoints (:266-275),
+/// surrogate pair helpers (StarUnicode.cpp:342-377),
+/// hexStringFromUtf32 (:319-340) / hexStringToUtf32 (:294-317), where
+/// hexDecode silently maps invalid chars to nibble 0 and ignores an odd
+/// trailing char (StarEncode.cpp:17-45), output hex is lowercase (:8).
+/// Throwing originals become explicit Option None here.
+priv fn star_is_space(c: u32) -> bool {
+    c == 0x20u32 || c == 0x09u32 || c == 0x0Au32 || c == 0x0Du32 || c == 0xFEFFu32
+}
+priv fn star_is_ascii_number(c: u32) -> bool { c >= 48u32 && c <= 57u32 }
+priv fn star_is_ascii_letter(c: u32) -> bool {
+    (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32)
+}
+priv fn star_to_lower_char(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+priv fn star_to_upper_char(c: u32) -> u32 {
+    if c >= 97u32 && c <= 122u32 { c - 32u32 } else { c }
+}
+priv fn star_chars_vec(s: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+priv fn star_str_from_chars(cs: Vec<u32>) -> str {
+    let b = std.text.Builder.new()
+    let n = cs.len()
+    for i in 0..n { b.push_char(std.text.Char(cs[i])) }
+    b.finish()
+}
+priv fn star_join_with(join: str, left: str, right: str) -> str {
+    if left == "" { return right.clone() }
+    if right == "" { return left.clone() }
+    let b = std.text.Builder.new()
+    b.push_str(left)
+    let left_ends = left.ends_with(join)
+    let right_begins = right.starts_with(join)
+    if left_ends && right_begins {
+        let rc = star_chars_vec(right)
+        let jc = star_chars_vec(join)
+        let skip = jc.len()
+        let n = rc.len()
+        for i in skip..n { b.push_char(std.text.Char(rc[i])) }
+    } else if left_ends || right_begins {
+        b.push_str(right)
+    } else {
+        b.push_str(join)
+        b.push_str(right)
+    }
+    b.finish()
+}
+priv fn star_title_case(s: str) -> str {
+    let b = std.text.Builder.new()
+    let cap_next: bool = true
+    for c: u32 in s.chars() {
+        let mapped = if cap_next { star_to_upper_char(c) } else { star_to_lower_char(c) }
+        b.push_char(std.text.Char(mapped))
+        cap_next = !star_is_ascii_letter(c)
+    }
+    b.finish()
+}
+priv fn star_rot13(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c: u32 in s.chars() {
+        let mapped = if (c >= 97u32 && c <= 109u32) || (c >= 65u32 && c <= 77u32) {
+            c + 13u32
+        } else if (c >= 110u32 && c <= 122u32) || (c >= 78u32 && c <= 90u32) {
+            c - 13u32
+        } else { c }
+        b.push_char(std.text.Char(mapped))
+    }
+    b.finish()
+}
+priv fn star_reverse_codepoints(s: str) -> str {
+    let cs = star_chars_vec(s)
+    let out = Vec.new<u32>()
+    let n = cs.len()
+    for i in 0..n { out.push(cs[n - 1u64 - i]) }
+    star_str_from_chars(out)
+}
+priv fn star_is_lead_surrogate(cp: u32) -> bool { cp >= 0xD800u32 && cp <= 0xDBFFu32 }
+priv fn star_is_trail_surrogate(cp: u32) -> bool { cp >= 0xDC00u32 && cp <= 0xDFFFu32 }
+/// utf32FromUtf16SurrogatePair (StarUnicode.cpp:350-362); throws -> None.
+priv fn star_utf32_from_surrogate_pair(lead: u32, trail: u32) -> Option<u32> {
+    if !star_is_lead_surrogate(lead) { return .None }
+    if !star_is_trail_surrogate(trail) { return .None }
+    .Some(((lead - 0xD800u32) << 10u32) + (trail - 0xDC00u32) + 0x10000u32)
+}
+/// utf32ToUtf16SurrogatePair (StarUnicode.cpp:364-377); cp >= 0x110000 -> None
+/// (original throws when the computed lead is invalid).
+priv fn star_utf32_to_surrogate_pair(cp: u32) -> Option<(u32, Option<u32>)> {
+    if cp >= 0x10000u32 {
+        if cp >= 0x110000u32 { return .None }
+        let v = cp - 0x10000u32
+        let lead = (v >> 10u32) + 0xD800u32
+        let trail = (v & 0x3FFu32) + 0xDC00u32
+        return .Some((lead, .Some(trail)))
+    }
+    .Some((cp, .None))
+}
+priv fn star_hex_nibble(c: u32) -> u32 {
+    if c >= 48u32 && c <= 57u32 { return c - 48u32 }
+    if c >= 97u32 && c <= 102u32 { return c - 87u32 }
+    if c >= 65u32 && c <= 70u32 { return c - 55u32 }
+    0u32
+}
+/// hexStringFromUtf32 (StarUnicode.cpp:319-340): BMP -> 4 lower hex digits,
+/// astral -> lead+trail (8 digits); cp > 0x10FFFF -> None (original throws).
+priv fn star_hex_from_utf32(cp: u32) -> Option<str> {
+    if cp > 0x10FFFFu32 { return .None }
+    let pr = star_utf32_to_surrogate_pair(cp)
+    if pr is .Some(t) {
+        let b = std.text.Builder.new()
+        let units = Vec.new<u32>()
+        units.push(t.0)
+        if t.1 is .Some(u) { units.push(u) }
+        let m = units.len()
+        for i in 0..m {
+            let unit = units[i]
+            let shifts = Vec.new<u32>()
+            shifts.push(12u32); shifts.push(8u32); shifts.push(4u32); shifts.push(0u32)
+            for j in 0..4u64 {
+                let nib = (unit >> shifts[j]) & 0xFu32
+                let d = if nib < 10u32 { 48u32 + nib } else { 87u32 + nib }
+                b.push_char(std.text.Char(d))
+            }
+        }
+        return .Some(b.finish())
+    }
+    .None
+}
+/// hexStringToUtf32 (StarUnicode.cpp:294-317): hexDecode pairs (invalid char
+/// -> nibble 0, odd trailing char ignored, StarEncode.cpp:17-45); decoded
+/// bytes > 4 -> None; left-padded big-endian value; if prev is a lead
+/// surrogate, merges as a surrogate pair.
+priv fn star_hex_to_utf32(hex: str, prev: Option<u32>) -> Option<u32> {
+    let cs = star_chars_vec(hex)
+    let pairs = cs.len() / 2u64
+    if pairs > 4u64 { return .None }
+    let value: u32 = 0u32
+    for i in 0..pairs {
+        let byt = (star_hex_nibble(cs[2u64 * i]) << 4u32) + star_hex_nibble(cs[2u64 * i + 1u64])
+        value = value * 256u32 + byt
+    }
+    if prev is .Some(p) {
+        if star_is_lead_surrogate(p) { return star_utf32_from_surrogate_pair(p, value) }
+    }
+    .Some(value)
+}
+priv fn opt_u32_or(o: Option<u32>, def: u32) -> u32 { if o is .Some(v) { v } else { def } }
+priv fn opt_str_or(o: Option<str>, def: str) -> str { if o is .Some(v) { v.clone() } else { def.clone() } }
+
+test "star strings" {
+    assert star_is_space(0xFEFFu32) == true
+    assert star_is_space(32u32) == true
+    assert star_is_space(97u32) == false
+    assert star_is_ascii_number(53u32) == true
+    assert star_is_ascii_letter(65u32) == true
+    assert star_is_ascii_letter(233u32) == false
+    assert star_to_lower_char(65u32) == 97u32
+    assert star_to_upper_char(97u32) == 65u32
+    assert star_to_lower_char(233u32) == 233u32
+    assert star_join_with("?", "", "baz") == "baz"
+    assert star_join_with("?", "foo", "bar") == "foo?bar"
+    assert star_join_with("?", "foo?", "?bar") == "foo?bar"
+    assert star_join_with("?", "foo?", "bar") == "foo?bar"
+    assert star_join_with("?", "foo", "?bar") == "foo?bar"
+    assert star_join_with("", "a", "b") == "ab"
+    assert star_join_with("--", "foo--", "--bar") == "foo--bar"
+    assert star_title_case("hello world") == "Hello World"
+    assert star_title_case("HELLO") == "Hello"
+    assert star_title_case("foo42bar") == "Foo42Bar"
+    assert star_title_case("") == ""
+    assert star_rot13("Hello, World!") == "Uryyb, Jbeyq!"
+    assert star_rot13(star_rot13("Hello, World!")) == "Hello, World!"
+    assert star_reverse_codepoints("abc") == "cba"
+    assert star_reverse_codepoints("") == ""
+    assert star_reverse_codepoints(star_rot13("abc")) == "pon"
+    assert opt_u32_or(star_utf32_from_surrogate_pair(0xD83Du32, 0xDE00u32), 0u32) == 0x1F600u32
+    assert star_utf32_from_surrogate_pair(65u32, 0xDE00u32) is .None
+    assert star_utf32_from_surrogate_pair(0xD83Du32, 65u32) is .None
+    let pr = star_utf32_to_surrogate_pair(0x1F600u32)
+    assert pr is .Some(_)
+    if pr is .Some(t) { assert t.0 == 0xD83Du32 && opt_u32_or(t.1, 0u32) == 0xDE00u32 }
+    let pr2 = star_utf32_to_surrogate_pair(65u32)
+    if pr2 is .Some(t2) { assert t2.0 == 65u32 && t2.1 is .None }
+    assert star_utf32_to_surrogate_pair(0x110000u32) is .None
+    assert opt_str_or(star_hex_from_utf32(0x41u32), "x") == "0041"
+    assert opt_str_or(star_hex_from_utf32(0x1F600u32), "x") == "d83dde00"
+    assert opt_str_or(star_hex_from_utf32(0x10FFFFu32), "x") == "dbffdfff"
+    assert star_hex_from_utf32(0x110000u32) is .None
+    assert opt_u32_or(star_hex_to_utf32("0041", .None), 0u32) == 65u32
+    assert opt_u32_or(star_hex_to_utf32("41", .None), 0u32) == 65u32
+    assert opt_u32_or(star_hex_to_utf32("041", .None), 0u32) == 4u32
+    assert opt_u32_or(star_hex_to_utf32("d83d", .None), 0u32) == 0xD83Du32
+    assert opt_u32_or(star_hex_to_utf32("de00", .Some(0xD83Du32)), 0u32) == 0x1F600u32
+    assert star_hex_to_utf32("0000000000", .None) is .None
+}
 test "vectors" {
     let a = v2_new(1.0, 2.0)
     let b = v2_new(3.0, 4.0)
