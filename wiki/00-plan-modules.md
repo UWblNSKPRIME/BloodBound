@@ -286,3 +286,4 @@
 - E133 M04q: Spline CSplineF model (wiki/m04q-spline.md) - de Casteljau pointAt, hodograph tangent, subdivided length incl begin-offset quirk, arcLenPara bisection (StarSpline.hpp:28-164).
 - E134 M04r: BiMap model str<->i64 (wiki/m04r-bimap.md) - dual-map insert/add/overwrite, remove/take both sides, asymmetric operator== (StarBiMap.hpp:15-417).
 - E135 M04s: StrongTypedef builtin model (wiki/m04s-strong-typedef.md) - explicit-from/implicit-to wrapper + wrapping comparisons (StarStrongTypedef.hpp:9-103).
+- E136 M04t: Time conversions + Clock/Timer model (wiki/m04t-time-clock-timer.md) - rounded tick conversions, injected-monotonic Clock, negative-set Timer, printDuration (StarTime.hpp:10-107; StarTime.cpp:27-224).

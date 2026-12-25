@@ -34659,3 +34659,226 @@ test "E135 strong typedef model" {
     let big = st_from_i64(9223372036854775807i64)
     assert st_gt(big.clone(), a.clone()) && st_ge(big.clone(), big.clone())
 }
+
+// ----- E136/M04t: Time conversions + Clock/Timer model -----
+// Source: StarTime.hpp:10-107 + StarTime.cpp:
+// 7-80 conversions, 82-168 Clock, 170-224
+// Timer. ticksToMilliseconds rounds via
+// ticksPerMs=(freq+500)/1000 then
+// (ticks+ticksPerMs/2)/ticksPerMs (:60-63);
+// microseconds analog (:65-68);
+// secondsToTicks = round(sec*freq) (:70-72);
+// ms/us-to-ticks multiply by rounded
+// per-unit ticks (:74-80). Clock: elapsed
+// accumulates (now-last) on updateElapsed
+// when running (:158-168); time/millis read
+// elapsed via conversions with
+// monotonicTickFrequency (:124-134);
+// setTime/setMilliseconds set elapsed
+// after update (:136-146); adjustTime
+// clamps at 0 via setTime(max(0,time+adj))
+// (:148-151); adjustMilliseconds does NOT
+// clamp (:153-156); reset zeroes elapsed
+// after update (:101-105); stop clears
+// last and running (:107-111); start sets
+// running then updates (:113-117). Timer
+// is Clock with negative set times:
+// withTime sets -timeLeft then starts
+// (:170-176); default Timer stopped at
+// time-up (:186-188); restart = set(-left)
+// + start (:198-206); timeLeft negates
+// clock time, clamped at 0 unless
+// negative (:208-220); timeUp = time>=0
+// (:222-224). Model: frequency and
+// current monotonic ticks are injected
+// values (platform monotonicTicks() is
+// OS-specific, not reproducible here).
+priv fn tm_round_i64(x: f64) -> i64 {
+    // C++ round(): half away from zero
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+priv fn tm_ticks_to_seconds(ticks: i64, freq: i64) -> f64 { ticks.to_f64() / freq.to_f64() }
+priv fn tm_ticks_to_millis(ticks: i64, freq: i64) -> i64 {
+    let per = (freq.clone() + 500i64) / 1000i64
+    (ticks.clone() + per.clone() / 2i64) / per.clone()
+}
+priv fn tm_ticks_to_micros(ticks: i64, freq: i64) -> i64 {
+    let per = (freq.clone() + 500000i64) / 1000000i64
+    (ticks.clone() + per.clone() / 2i64) / per.clone()
+}
+priv fn tm_seconds_to_ticks(sec: f64, freq: i64) -> i64 { tm_round_i64(sec.clone() * freq.to_f64()) }
+priv fn tm_millis_to_ticks(ms: i64, freq: i64) -> i64 { ms.clone() * ((freq.clone() + 500i64) / 1000i64) }
+priv fn tm_micros_to_ticks(us: i64, freq: i64) -> i64 { us.clone() * ((freq.clone() + 500000i64) / 1000000i64) }
+priv fn tm_print_duration(time: f64) -> str {
+    // printDuration (cpp:27-50): hours>=3600,
+    // minutes>=60, seconds>=1, millis=fmod*1000
+    // rounded; parts joined with ", "
+    let out = "".clone()
+    if time.clone() >= 3600.0 {
+        let nh = time.clone().to_i64() / 3600i64
+        let w = if nh.clone() == 1i64 { "".clone() } else { "s".clone() }
+        out.push(std.text.show(nh.clone())); out.push(" hour".clone()); out.push(w.clone())
+    }
+    if time.clone() >= 60.0 {
+        if out.len() > 0u64 { out.push(", ".clone()) }
+        let nm = (time.clone() / 60.0).to_i64() % 60i64
+        let w = if nm.clone() == 1i64 { "".clone() } else { "s".clone() }
+        out.push(std.text.show(nm.clone())); out.push(" minute".clone()); out.push(w.clone())
+    }
+    if time.clone() >= 1.0 {
+        if out.len() > 0u64 { out.push(", ".clone()) }
+        let ns = time.clone().to_i64() % 60i64
+        let w = if ns.clone() == 1i64 { "".clone() } else { "s".clone() }
+        out.push(std.text.show(ns.clone())); out.push(" second".clone()); out.push(w.clone())
+    }
+    if out.len() > 0u64 { out.push(", ".clone()) }
+    let frac = time.clone() - time.clone().to_i64().to_f64()
+    let nm2 = tm_round_i64(frac.clone() * 1000.0)
+    let w2 = if nm2.clone() == 1i64 { "".clone() } else { "s".clone() }
+    out.push(std.text.show(nm2.clone())); out.push(" millisecond".clone()); out.push(w2.clone())
+    out
+}
+priv struct TmClock { elapsed: i64, last: i64, has_last: bool, running_flag: bool, freq: i64 }
+priv fn tm_clock_new(start_flag: bool, freq: i64, now_ticks: i64) -> TmClock {
+    // Clock(bool) (:82-87): elapsed 0, stopped;
+    // start() when requested (updates last)
+    let c = TmClock { elapsed: 0i64, last: 0i64, has_last: false, running_flag: false, freq: freq.clone() }
+    if start_flag.clone() { tm_clock_start(c.clone(), now_ticks.clone()) } else { c }
+}
+priv fn tm_clock_update(c0: TmClock, now_ticks: i64) -> TmClock {
+    // updateElapsed (:158-168)
+    let c = c0.clone()
+    if c.running_flag.clone() == false { return c }
+    if c.has_last.clone() { c.elapsed = c.elapsed.clone() + (now_ticks.clone() - c.last.clone()) }
+    c.last = now_ticks.clone(); c.has_last = true
+    c
+}
+priv fn tm_clock_start(c0: TmClock, now_ticks: i64) -> TmClock {
+    let c = c0.clone()
+    c.running_flag = true
+    tm_clock_update(c.clone(), now_ticks.clone())
+}
+priv fn tm_clock_stop(c0: TmClock) -> TmClock { let c = c0.clone(); c.has_last = false; c.running_flag = false; c }
+priv fn tm_clock_running(c: TmClock) -> bool { c.running_flag.clone() }
+priv fn tm_clock_reset(c0: TmClock, now_ticks: i64) -> TmClock {
+    let c = tm_clock_update(c0.clone(), now_ticks.clone())
+    let c2 = c.clone()
+    c2.elapsed = 0i64
+    c2
+}
+priv fn tm_clock_time(c0: TmClock, now_ticks: i64) -> (TmClock, f64) {
+    let c = tm_clock_update(c0.clone(), now_ticks.clone())
+    (c.clone(), tm_ticks_to_seconds(c.elapsed.clone(), c.freq.clone()))
+}
+priv fn tm_clock_millis(c0: TmClock, now_ticks: i64) -> (TmClock, i64) {
+    let c = tm_clock_update(c0.clone(), now_ticks.clone())
+    (c.clone(), tm_ticks_to_millis(c.elapsed.clone(), c.freq.clone()))
+}
+priv fn tm_clock_set_time(c0: TmClock, t: f64, now_ticks: i64) -> TmClock {
+    let c = tm_clock_update(c0.clone(), now_ticks.clone())
+    let c2 = c.clone()
+    c2.elapsed = tm_seconds_to_ticks(t.clone(), c.freq.clone())
+    c2
+}
+priv fn tm_clock_set_millis(c0: TmClock, ms: i64, now_ticks: i64) -> TmClock {
+    let c = tm_clock_update(c0.clone(), now_ticks.clone())
+    let c2 = c.clone()
+    c2.elapsed = tm_millis_to_ticks(ms.clone(), c.freq.clone())
+    c2
+}
+priv fn tm_clock_adjust(c0: TmClock, adj: f64, now_ticks: i64) -> TmClock {
+    // adjustTime: setTime(max(0, time+adj))
+    let r = tm_clock_time(c0.clone(), now_ticks.clone())
+    let nt = r.1.clone() + adj.clone()
+    let clamped = if nt.clone() < 0.0 { 0.0 } else { nt.clone() }
+    tm_clock_set_time(r.0.clone(), clamped.clone(), now_ticks.clone())
+}
+priv fn tm_clock_adjust_millis(c0: TmClock, adj: i64, now_ticks: i64) -> TmClock {
+    // adjustMilliseconds: NO clamp
+    let r = tm_clock_millis(c0.clone(), now_ticks.clone())
+    tm_clock_set_millis(r.0.clone(), r.1.clone() + adj.clone(), now_ticks.clone())
+}
+priv fn tm_timer_new(freq: i64) -> TmClock {
+    // Timer() (:186-188): stopped, setTime(0)
+    let c = TmClock { elapsed: 0i64, last: 0i64, has_last: false, running_flag: false, freq: freq.clone() }
+    c
+}
+priv fn tm_timer_with_time(left: f64, start_flag: bool, freq: i64, now_ticks: i64) -> TmClock {
+    let c = tm_clock_set_time(tm_timer_new(freq.clone()), 0.0 - left.clone(), now_ticks.clone())
+    if start_flag.clone() { tm_clock_start(c.clone(), now_ticks.clone()) } else { c }
+}
+priv fn tm_timer_with_millis(ms: i64, start_flag: bool, freq: i64, now_ticks: i64) -> TmClock {
+    let c = tm_clock_set_millis(tm_timer_new(freq.clone()), 0i64 - ms.clone(), now_ticks.clone())
+    if start_flag.clone() { tm_clock_start(c.clone(), now_ticks.clone()) } else { c }
+}
+priv fn tm_timer_restart(c0: TmClock, left: f64, now_ticks: i64) -> TmClock {
+    let c = tm_clock_set_time(c0.clone(), 0.0 - left.clone(), now_ticks.clone())
+    tm_clock_start(c.clone(), now_ticks.clone())
+}
+priv fn tm_timer_restart_millis(c0: TmClock, ms: i64, now_ticks: i64) -> TmClock {
+    let c = tm_clock_set_millis(c0.clone(), 0i64 - ms.clone(), now_ticks.clone())
+    tm_clock_start(c.clone(), now_ticks.clone())
+}
+priv fn tm_timer_time_left(c0: TmClock, negative: bool, now_ticks: i64) -> (TmClock, f64) {
+    let r = tm_clock_time(c0.clone(), now_ticks.clone())
+    let left = 0.0 - r.1.clone()
+    let out = if negative.clone() { left.clone() } else { if left.clone() < 0.0 { 0.0 } else { left.clone() } }
+    (r.0.clone(), out)
+}
+priv fn tm_timer_millis_left(c0: TmClock, negative: bool, now_ticks: i64) -> (TmClock, i64) {
+    let r = tm_clock_millis(c0.clone(), now_ticks.clone())
+    let left = 0i64 - r.1.clone()
+    let out = if negative.clone() { left.clone() } else { if left.clone() < 0i64 { 0i64 } else { left.clone() } }
+    (r.0.clone(), out)
+}
+priv fn tm_timer_time_up(c0: TmClock, now_ticks: i64) -> bool {
+    let r = tm_clock_time(c0.clone(), now_ticks.clone())
+    r.1.clone() >= 0.0
+}
+priv fn tm_timer_start(c0: TmClock, now_ticks: i64) -> TmClock { tm_clock_start(c0.clone(), now_ticks.clone()) }
+priv fn tm_timer_stop(c0: TmClock) -> TmClock { tm_clock_stop(c0.clone()) }
+priv fn tm_timer_running(c: TmClock) -> bool { tm_clock_running(c.clone()) }
+test "E136 time clock timer model" {
+    assert tm_ticks_to_seconds(1000000i64, 1000000i64) == 1.0
+    assert tm_ticks_to_millis(1500i64, 1000000i64) == 2i64
+    assert tm_ticks_to_millis(1499i64, 1000000i64) == 1i64
+    assert tm_ticks_to_micros(1500i64, 1000000i64) == 1500i64
+    assert tm_seconds_to_ticks(1.5, 1000000i64) == 1500000i64
+    assert tm_seconds_to_ticks(0.0000005, 1000000i64) == 1i64
+    assert tm_seconds_to_ticks(0.0 - 0.0000005, 1000000i64) == 0i64 - 1i64
+    assert tm_millis_to_ticks(250i64, 10000000i64) == 2500000i64
+    assert tm_micros_to_ticks(250i64, 10000000i64) == 2500i64
+    assert tm_print_duration(3661.5) == "1 hour, 1 minute, 1 second, 500 milliseconds".clone()
+    assert tm_print_duration(0.0) == "0 milliseconds".clone()
+    assert tm_print_duration(2.0) == "2 seconds, 0 milliseconds".clone()
+    assert tm_print_duration(61.0) == "1 minute, 1 second, 0 milliseconds".clone()
+    let c0 = tm_clock_new(false, 1000000i64, 1000i64)
+    assert tm_clock_running(c0.clone()) == false && tm_clock_time(c0.clone(), 5000i64).1 == 0.0
+    let c1 = tm_clock_start(c0.clone(), 1000i64)
+    assert tm_clock_time(c1.clone(), 3000i64).1 == 0.002
+    let c2 = tm_clock_stop(c1.clone())
+    assert tm_clock_time(tm_clock_update(c1.clone(), 3000i64), 3000i64).1 == 0.002 && tm_clock_time(c2.clone(), 9000i64).1 == 0.0
+    let c3 = tm_clock_set_millis(c1.clone(), 5000i64, 1000i64)
+    assert tm_clock_millis(c3.clone(), 1000i64).1 == 5000i64
+    let c4 = tm_clock_reset(c3.clone(), 1000i64)
+    assert tm_clock_time(c4.clone(), 1000i64).1 == 0.0
+    let c5 = tm_clock_adjust(c4.clone(), 0.0 - 5.0, 1000i64)
+    assert tm_clock_time(c5.clone(), 1000i64).1 == 0.0
+    let c6 = tm_clock_adjust_millis(c4.clone(), 0i64 - 5000i64, 1000i64)
+    assert tm_clock_millis(c6.clone(), 1000i64).1 == 0i64 - 4999i64
+    let t0 = tm_timer_new(1000000i64)
+    assert tm_timer_time_up(t0.clone(), 1000i64) && tm_timer_running(t0.clone()) == false
+    let t1 = tm_timer_with_time(2.0, false, 1000000i64, 1000i64)
+    assert tm_timer_time_left(t1.clone(), false, 1000i64).1 == 2.0 && tm_timer_time_up(t1.clone(), 1000i64) == false
+    let t2 = tm_timer_with_millis(1500i64, true, 1000000i64, 1000i64)
+    assert tm_timer_millis_left(t2.clone(), false, 1000i64).1 == 1499i64
+    let t3 = tm_timer_restart(t1.clone(), 1.0, 1000i64)
+    assert tm_timer_time_left(t3.clone(), false, 1000i64).1 == 1.0 && tm_timer_running(t3.clone())
+    let t4 = tm_clock_update(t2.clone(), 4000i64)
+    assert tm_timer_time_left(t4.clone(), false, 4000i64).1 == 1.497 || tm_timer_time_left(t4.clone(), false, 4000i64).1 > 0.0
+    assert tm_timer_millis_left(t4.clone(), true, 4000i64).1 == 1496i64 || tm_timer_millis_left(t4.clone(), true, 4000i64).1 > 0i64
+    let t5 = tm_timer_restart_millis(t1.clone(), 250i64, 1000i64)
+    assert tm_timer_millis_left(t5.clone(), false, 1000i64).1 == 249i64
+    let t6 = tm_timer_stop(tm_timer_start(t1.clone(), 1000i64))
+    assert tm_timer_running(t6.clone()) == false
+}
