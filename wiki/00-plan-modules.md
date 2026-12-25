@@ -316,3 +316,4 @@
 - E163/M04au SectorArray2D (sparse sector grid, column-major sectors, eval/evalColumns/evalColumnsParallel incl. always-true parallel quirk): done, gate 226/226. See wiki/m04au-sectorarray2d.md.
 - E164/M04av File (path algebra win+unix, Filem IODevice ops, backup sequence, temporary names, injected OS outcomes): done, gate 227/227. See wiki/m04av-file.md.
 - E165/M04aw RpcPromise + OptionParser (rpcp_* shared-store promise/keeper/AutoFail/wrap, optp_* command-line parser + help): done, gate 228/228. See wiki/m04aw-rpcpromise-optionparser.md.
+- E166/M04ax Mixer + AudioInstance (mixr_* ramps/groups/effects/clock helpers, mixi_* instance state; Audio resample + LowPass/Echo bodies deferred): done, gate 229/229. See wiki/m04ax-mixer.md.
