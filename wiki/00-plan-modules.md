@@ -315,3 +315,4 @@
 - E162/M04at TickRateMonitor + Socket (window decay monitor, approacher incl. reset no-op quirk, socket lifecycle/poll with tv_sec bug, injected OS outcomes): done, gate 225/225. See wiki/m04at-tickrate-socket.md.
 - E163/M04au SectorArray2D (sparse sector grid, column-major sectors, eval/evalColumns/evalColumnsParallel incl. always-true parallel quirk): done, gate 226/226. See wiki/m04au-sectorarray2d.md.
 - E164/M04av File (path algebra win+unix, Filem IODevice ops, backup sequence, temporary names, injected OS outcomes): done, gate 227/227. See wiki/m04av-file.md.
+- E165/M04aw RpcPromise + OptionParser (rpcp_* shared-store promise/keeper/AutoFail/wrap, optp_* command-line parser + help): done, gate 228/228. See wiki/m04aw-rpcpromise-optionparser.md.
