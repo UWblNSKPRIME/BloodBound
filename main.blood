@@ -22733,3 +22733,117 @@ test "M19d lua callbacks" {
     let t2 = lkv_raw_get(root2.clone(), lua_str("callbacks"))
     assert (t2 ?? lua_nil()).tag == (t1 ?? lua_nil()).tag
 }
+// ----- E71/M24d: RpcPromise model (StarRpcPromise.hpp, 258 lines) -----
+// Reference semantics (shared Value) modelled as immutable state values
+// threaded through keeper ops (project convention; mutex omitted,
+// single-threaded model - documented). Instantiation: Result=f64,
+// Error=str (the default). Promise state: pending (neither set),
+// fulfilled(value), failed(error), chained(inner promise by value).
+// Keeper ops on a finished promise are no-ops returning the unchanged
+// state (original throws RpcPromiseException hpp:150-151,157 - documented).
+// Queries finished/succeeded/failed/result/error recurse into chained
+// promises (hpp:189-236). wrap (hpp:238-258) takes the transform as an
+// injected outcome pair: on success apply f to the result; on failure
+// propagate the error; on pending stay pending (documented; original
+// defers via callbacks). AutoFail keeper destructor modelled by
+// rpk_autofail_destroy: fails with "Keeper destroyed" when not done
+// (hpp:131-136).
+priv struct RpcP { kind: i64, value: f64, error: str, chained: Option<RpcP>, has_chain: bool }
+priv fn rp_pending() -> RpcP { RpcP { kind: 0i64, value: 0.0, error: "".clone(), chained: .None, has_chain: false } }
+priv fn rp_fulfilled(v: f64) -> RpcP { RpcP { kind: 1i64, value: v, error: "".clone(), chained: .None, has_chain: false } }
+priv fn rp_failed(e: str) -> RpcP { RpcP { kind: 2i64, value: 0.0, error: e.clone(), chained: .None, has_chain: false } }
+priv fn rp_chained(inner: RpcP) -> RpcP { RpcP { kind: 3i64, value: 0.0, error: "".clone(), chained: .Some(inner.clone()), has_chain: true } }
+priv fn rp_finished(p: RpcP) -> bool {
+    if p.has_chain { let inner = p.chained ?? rp_pending(); return rp_finished(inner.clone()) }
+    p.kind != 0i64
+}
+priv fn rp_succeeded(p: RpcP) -> bool {
+    if p.has_chain { let inner = p.chained ?? rp_pending(); return rp_succeeded(inner.clone()) }
+    p.kind == 1i64
+}
+priv fn rp_failed_q(p: RpcP) -> bool {
+    if p.has_chain { let inner = p.chained ?? rp_pending(); return rp_failed_q(inner.clone()) }
+    p.kind == 2i64
+}
+priv fn rp_result(p: RpcP) -> Option<f64> {
+    if p.has_chain { let inner = p.chained ?? rp_pending(); return rp_result(inner.clone()) }
+    if p.kind == 1i64 { return .Some(p.value) }
+    .None
+}
+priv fn rp_error(p: RpcP) -> Option<str> {
+    if p.has_chain { let inner = p.chained ?? rp_pending(); return rp_error(inner.clone()) }
+    if p.kind == 2i64 { return .Some(p.error.clone()) }
+    .None
+}
+priv fn rpk_fulfill(p: RpcP, v: f64) -> RpcP {
+    if rp_finished(p.clone()) { return p.clone() }
+    rp_fulfilled(v)
+}
+priv fn rpk_fail(p: RpcP, e: str) -> RpcP {
+    if rp_finished(p.clone()) { return p.clone() }
+    rp_failed(e.clone())
+}
+priv fn rpk_chain(p: RpcP, inner: RpcP) -> RpcP {
+    if rp_finished(p.clone()) { return p.clone() }
+    rp_chained(inner.clone())
+}
+priv struct RpcKeeper { done: bool }
+priv fn rpk_new() -> RpcKeeper { RpcKeeper { done: false } }
+priv fn rpk_fulfill_k(k: RpcKeeper, p: RpcP, v: f64) -> (RpcKeeper, RpcP) { (RpcKeeper { done: true }, rpk_fulfill(p.clone(), v)) }
+priv fn rpk_fail_k(k: RpcKeeper, p: RpcP, e: str) -> (RpcKeeper, RpcP) { (RpcKeeper { done: true }, rpk_fail(p.clone(), e.clone())) }
+priv fn rpk_chain_k(k: RpcKeeper, p: RpcP, inner: RpcP) -> (RpcKeeper, RpcP) { (RpcKeeper { done: true }, rpk_chain(p.clone(), inner.clone())) }
+priv fn rpk_autofail_destroy(k: RpcKeeper, p: RpcP) -> RpcP {
+    if k.done { return p.clone() }
+    rpk_fail(p.clone(), "Keeper destroyed")
+}
+priv fn rp_wrap(p: RpcP, mapped: f64, has_map: bool) -> RpcP {
+    if p.has_chain { let inner = p.chained ?? rp_pending(); return rp_wrap(inner.clone(), mapped, has_map) }
+    if p.kind == 1i64 && has_map { return rp_fulfilled(mapped) }
+    if p.kind == 2i64 { return rp_failed(p.error.clone()) }
+    rp_pending()
+}
+
+test "M24d rpcpromise" {
+    // pending: nothing finished, no result/error
+    let p0 = rp_pending()
+    assert rp_finished(p0.clone()) == false && rp_succeeded(p0.clone()) == false && rp_failed_q(p0.clone()) == false
+    assert rp_result(p0.clone()) is .None && rp_error(p0.clone()) is .None
+    // fulfill once; second fulfill/fail are no-ops (original throws)
+    let p1 = rpk_fulfill(p0.clone(), 42.0)
+    assert rp_finished(p1.clone()) && rp_succeeded(p1.clone()) && (rp_result(p1.clone()) ?? -1.0) == 42.0
+    let p1b = rpk_fulfill(p1.clone(), 1.0)
+    assert (rp_result(p1b.clone()) ?? -1.0) == 42.0
+    let p1c = rpk_fail(p1.clone(), "late")
+    assert rp_succeeded(p1c.clone()) && rp_error(p1c.clone()) is .None
+    // createFulfilled / createFailed equivalents
+    assert rp_succeeded(rp_fulfilled(3.5)) && (rp_result(rp_fulfilled(3.5)) ?? 0.0) == 3.5
+    let fe = rp_failed("boom")
+    assert rp_failed_q(fe.clone()) && (rp_error(fe.clone()) ?? "").clone() == "boom" && rp_result(fe.clone()) is .None
+    // fail from pending, then fulfill is a no-op
+    let pf = rpk_fail(rp_pending(), "net")
+    assert (rp_error(rpk_fulfill(pf.clone(), 5.0)) ?? "") == "net"
+    // chain: queries recurse into the inner promise
+    let outer = rpk_chain(rp_pending(), rp_fulfilled(7.0))
+    assert rp_finished(outer.clone()) && rp_succeeded(outer.clone()) && (rp_result(outer.clone()) ?? 0.0) == 7.0
+    let outer2 = rpk_chain(rp_pending(), rp_pending())
+    assert rp_finished(outer2.clone()) == false
+    let outer3 = rpk_chain(rp_pending(), rp_failed("inner"))
+    assert rp_failed_q(outer3.clone()) && (rp_error(outer3.clone()) ?? "") == "inner"
+    // chain/fulfill on finished promise ignored
+    assert rp_succeeded(rpk_chain(p1.clone(), rp_failed("x")))
+    // wrap: maps success, propagates failure, pending stays pending
+    assert (rp_result(rp_wrap(p1.clone(), 84.0, true)) ?? 0.0) == 84.0
+    assert (rp_error(rp_wrap(fe.clone(), 1.0, true)) ?? "") == "boom"
+    assert rp_finished(rp_wrap(rp_pending(), 1.0, true)) == false
+    // AutoFail keeper: destroy without done fails with fixed message
+    let k0 = rpk_new()
+    let pd = rpk_autofail_destroy(k0.clone(), rp_pending())
+    assert (rp_error(pd.clone()) ?? "") == "Keeper destroyed"
+    let (k1, pk) = rpk_fulfill_k(rpk_new(), rp_pending(), 9.0)
+    let (k2, pfk) = rpk_fail_k(k1.clone(), rp_pending(), "kerr")
+    assert k2.done && (rp_error(pfk.clone()) ?? "") == "kerr"
+    let (k3, pck) = rpk_chain_k(k2.clone(), rp_pending(), rp_fulfilled(4.0))
+    assert k3.done && (rp_result(pck.clone()) ?? 0.0) == 4.0
+    let pd2 = rpk_autofail_destroy(k1.clone(), pk.clone())
+    assert (rp_result(pd2.clone()) ?? 0.0) == 9.0
+}
