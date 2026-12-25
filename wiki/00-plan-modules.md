@@ -240,3 +240,4 @@
 - E87 M20j: removeNodeConnection removes ALL occurrences (wiki/m20j-wire-remove-all.md) — List::remove semantics (StarList.hpp:543-555) wired into wire_do_load; M20b multi-occurrence note closed.
 - E88 M20k: faithful tile-sector container (wiki/m20k-tile-sector-container.md) — writeTileSector order (gen, version, 1024 ServerTiles, zlib) as ws_tile_write_tiles/ws_tile_read_tiles; byte-parity with stv_sector_write at 418.
 - E89 M12e: operator<< stream output (wiki/m12e-stream-output.md) — Matrix3 rows + Vector (x, y) forms over ostream_g6 (%g-like, 6 sig digits, exp in [-4,6)); M12c stream-format note closed.
+- E90 M04e: Maybe operator</hash/ostream (wiki/m04e-maybe-compare-hash-stream.md) — Nothing<Just ordering, hash=0/hasher(contents) injected, Just (v)/Nothing stream forms; M04c deferred note closed.
