@@ -2612,16 +2612,17 @@ test "M15 direction and timers" {
 // M16: StatSet subset (StarStatSet.cpp:214-342,214-306 update two-phase;
 // StarStatusTypes.hpp:14-52 modifier kinds). Original throws on duplicate/
 // missing names and negative consume; Blood returns unchanged/0/false
-// (documented). Modifier groups are flattened (ids deferred to M18/M22).
+// (documented). Modifier groups ported in E62/M16c (SsGroup list, ascending-id order, IdMap nextId allocation).
 priv struct StatMod { kind: i64, name: str, val: f64 }
 priv struct SsBase { name: str, val: f64 }
 priv struct SsEff { name: str, base: f64, base_mod: f64, eff: f64 }
 priv struct SsRes { name: str, max_lit: Option<f64>, max_stat: Option<str>, delta_lit: Option<f64>, delta_stat: Option<str>, locked: bool, value: f64, max_value: Option<f64> }
-priv struct StatSet { base: Vec<SsBase>, mods: Vec<StatMod>, resources: Vec<SsRes> }
+priv struct SsGroup { id: u64, mods: Vec<StatMod> }
+priv struct StatSet { base: Vec<SsBase>, mods: Vec<StatMod>, resources: Vec<SsRes>, groups: Vec<SsGroup>, next_gid: u64 }
 priv fn statmod_base_mult(name: str, v: f64) -> StatMod { StatMod { kind: 0i64, name: name.clone(), val: v } }
 priv fn statmod_value(name: str, v: f64) -> StatMod { StatMod { kind: 1i64, name: name.clone(), val: v } }
 priv fn statmod_eff_mult(name: str, v: f64) -> StatMod { StatMod { kind: 2i64, name: name.clone(), val: v } }
-priv fn ss_new() -> StatSet { StatSet { base: Vec.new<SsBase>(), mods: Vec.new<StatMod>(), resources: Vec.new<SsRes>() } }
+priv fn ss_new() -> StatSet { StatSet { base: Vec.new<SsBase>(), mods: Vec.new<StatMod>(), resources: Vec.new<SsRes>(), groups: Vec.new<SsGroup>(), next_gid: 0u64 } }
 priv fn ss_find_base(s: StatSet, name: str) -> i64 {
     let i = 0u64
     while i < s.base.len() { if s.base[i].name == name { return i.to_i64() }; i = i + 1u64 }
@@ -2632,13 +2633,28 @@ priv fn ss_find_res(s: StatSet, name: str) -> i64 {
     while i < s.resources.len() { if s.resources[i].name == name { return i.to_i64() }; i = i + 1u64 }
     -1i64
 }
+/// All modifiers in compute order: flat mods (port extension, stored order)
+/// then groups in ascending-id stored order (original map iteration).
+priv fn ss_all_modifiers(s: StatSet) -> Vec<StatMod> {
+    let out = s.mods.clone()
+    let g = 0u64
+    while g < s.groups.len() {
+        let hm = s.groups[g].mods.clone()
+        let k = 0u64
+        while k < hm.len() { out.push(hm[k].clone()); k = k + 1u64 }
+        g = g + 1u64
+    }
+    out
+}
+
 priv fn ss_compute_effective(s: StatSet) -> Vec<SsEff> {
     let effs = Vec.new<SsEff>()
+    let all_mods = ss_all_modifiers(s.clone())
     let i = 0u64
     while i < s.base.len() { effs.push(SsEff { name: s.base[i].name.clone(), base: s.base[i].val, base_mod: s.base[i].val, eff: s.base[i].val }); i = i + 1u64 }
     let j = 0u64
-    while j < s.mods.len() {
-        let md = s.mods[j]
+    while j < all_mods.len() {
+        let md = all_mods[j]
         if md.kind != 2i64 {
             let k = 0u64
             let found: i64 = -1i64
@@ -2653,8 +2669,8 @@ priv fn ss_compute_effective(s: StatSet) -> Vec<SsEff> {
     let t = 0u64
     while t < effs.len() { let e = effs[t]; effs[t] = SsEff { name: e.name.clone(), base: e.base, base_mod: e.base_mod, eff: e.base_mod }; t = t + 1u64 }
     let u = 0u64
-    while u < s.mods.len() {
-        let md = s.mods[u]
+    while u < all_mods.len() {
+        let md = all_mods[u]
         if md.kind == 2i64 {
             let k = 0u64
             while k < effs.len() {
@@ -2712,13 +2728,13 @@ priv fn ss_update(s: StatSet, dt: f64) -> StatSet {
         res[i] = SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: r.locked, value: mut_val, max_value: new_max }
         i = i + 1u64
     }
-    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: res }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: res , groups: s.groups.clone(), next_gid: s.next_gid }
 }
 priv fn ss_add_stat(s: StatSet, name: str, val: f64) -> StatSet {
     if ss_find_base(s.clone(), name.clone()) != -1i64 { return s.clone() }
     let b = s.base.clone()
     b.push(SsBase { name: name.clone(), val: val })
-    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() }, 0.0)
+    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() , groups: s.groups.clone(), next_gid: s.next_gid }, 0.0)
 }
 priv fn ss_remove_stat(s: StatSet, name: str) -> StatSet {
     let idx = ss_find_base(s.clone(), name.clone())
@@ -2726,14 +2742,14 @@ priv fn ss_remove_stat(s: StatSet, name: str) -> StatSet {
     let b = Vec.new<SsBase>()
     let i = 0u64
     while i < s.base.len() { if i != idx.to_u64() { b.push(SsBase { name: s.base[i].name.clone(), val: s.base[i].val }) }; i = i + 1u64 }
-    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() }, 0.0)
+    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() , groups: s.groups.clone(), next_gid: s.next_gid }, 0.0)
 }
 priv fn ss_set_base(s: StatSet, name: str, val: f64) -> StatSet {
     let idx = ss_find_base(s.clone(), name.clone())
     if idx == -1i64 { return s.clone() }
     let b = s.base.clone()
     b[idx.to_u64()] = SsBase { name: name.clone(), val: val }
-    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() }, 0.0)
+    ss_update(StatSet { base: b, mods: s.mods.clone(), resources: s.resources.clone() , groups: s.groups.clone(), next_gid: s.next_gid }, 0.0)
 }
 priv fn ss_stat_base(s: StatSet, name: str) -> Option<f64> {
     let idx = ss_find_base(s.clone(), name.clone())
@@ -2749,17 +2765,125 @@ priv fn ss_base_names(s: StatSet) -> Vec<str> {
 priv fn ss_add_modifier(s: StatSet, md: StatMod) -> StatSet {
     let ms = s.mods.clone()
     ms.push(StatMod { kind: md.kind, name: md.name.clone(), val: md.val })
-    ss_update(StatSet { base: s.base.clone(), mods: ms, resources: s.resources.clone() }, 0.0)
+    ss_update(StatSet { base: s.base.clone(), mods: ms, resources: s.resources.clone() , groups: s.groups.clone(), next_gid: s.next_gid }, 0.0)
 }
 priv fn ss_add_modifiers(s: StatSet, mods: Vec<StatMod>) -> StatSet {
     let ms = s.mods.clone()
     let i = 0u64
     while i < mods.len() { let md = mods[i]; ms.push(StatMod { kind: md.kind, name: md.name.clone(), val: md.val }); i = i + 1u64 }
-    ss_update(StatSet { base: s.base.clone(), mods: ms, resources: s.resources.clone() }, 0.0)
+    ss_update(StatSet { base: s.base.clone(), mods: ms, resources: s.resources.clone() , groups: s.groups.clone(), next_gid: s.next_gid }, 0.0)
 }
 priv fn ss_clear_modifiers(s: StatSet) -> StatSet {
-    ss_update(StatSet { base: s.base.clone(), mods: Vec.new<StatMod>(), resources: s.resources.clone() }, 0.0)
+    ss_update(StatSet { base: s.base.clone(), mods: Vec.new<StatMod>(), resources: s.resources.clone() , groups: s.groups.clone(), next_gid: s.next_gid }, 0.0)
 }
+// ----- E62/M16c: StatModifier groups (StarStatSet.cpp:43-101; -----
+// StarIdMap.hpp:90-118 IdMap nextId/add/clear over u32 id space 0..4294967295).
+// Original throws on duplicate add / missing get; Blood returns unchanged/
+// false/None (documented, consistent with M16 header). Groups stored sorted
+// ascending by id (original Map iteration order in update loops :235,:253).
+priv fn statmod_eq(a: StatMod, b: StatMod) -> bool { a.kind == b.kind && a.name == b.name && a.val == b.val }
+priv fn modvec_eq(a: Vec<StatMod>, b: Vec<StatMod>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() { if !statmod_eq(a[i].clone(), b[i].clone()) { return false }; i = i + 1u64 }
+    true
+}
+priv fn ss_groups_eq(a: Vec<SsGroup>, b: Vec<SsGroup>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() { if a[i].id != b[i].id || !modvec_eq(a[i].mods.clone(), b[i].mods.clone()) { return false }; i = i + 1u64 }
+    true
+}
+priv fn ss_with_groups(s: StatSet, gs: Vec<SsGroup>, ng: u64) -> StatSet {
+    ss_update(StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: s.resources.clone(), groups: gs.clone(), next_gid: ng }, 0.0)
+}
+priv fn ss_group_find(s: StatSet, id: u64) -> i64 {
+    let i = 0u64
+    while i < s.groups.len() { if s.groups[i].id == id { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn ss_groups_insert_sorted(gs: Vec<SsGroup>, g: SsGroup) -> Vec<SsGroup> {
+    let out = Vec.new<SsGroup>()
+    let placed = false
+    let i = 0u64
+    while i < gs.len() {
+        if !placed && g.id < gs[i].id { out.push(g.clone()); placed = true }
+        out.push(gs[i].clone()); i = i + 1u64
+    }
+    if !placed { out.push(g.clone()) }
+    out
+}
+priv fn ss_group_cycle(x: u64) -> u64 { if x >= 4294967295u64 { 0u64 } else { x + 1u64 } }
+priv fn ss_group_alloc(s: StatSet) -> (u64, u64) {
+    // IdMap nextId (hpp:90-99): start at m_nextId, cycleIncrement past
+    // present ids; new m_nextId = cycleIncrement(chosen). Id space full case
+    // (size > max-min) not modelled (unreachable in practice).
+    let cand0 = s.next_gid
+    let cand = cand0
+    while ss_group_find(s.clone(), cand) != -1i64 { cand = ss_group_cycle(cand) }
+    (cand, ss_group_cycle(cand))
+}
+priv fn ss_group_ids(s: StatSet) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < s.groups.len() { out.push(s.groups[i].id); i = i + 1u64 }
+    out
+}
+priv fn ss_group_get(s: StatSet, id: u64) -> Option<Vec<StatMod>> {
+    let idx = ss_group_find(s.clone(), id)
+    if idx == -1i64 { .None } else { .Some(s.groups[idx.to_u64()].mods.clone()) }
+}
+priv fn ss_all_groups(s: StatSet) -> Vec<SsGroup> { s.groups.clone() }
+priv fn ss_add_group_auto(s: StatSet, mods: Vec<StatMod>) -> (StatSet, u64) {
+    // addStatModifierGroup(modifiers) cpp:43-49: IdMap auto id; update only
+    // when non-empty (pure model: compute on demand, always stored).
+    let alloc = ss_group_alloc(s.clone())
+    let gs = ss_groups_insert_sorted(s.groups.clone(), SsGroup { id: alloc.0, mods: mods.clone() })
+    (ss_with_groups(s.clone(), gs, alloc.1), alloc.0)
+}
+priv fn ss_add_group_id(s: StatSet, id: u64, mods: Vec<StatMod>) -> StatSet {
+    // addStatModifierGroup(id, modifiers) cpp:59-64; duplicate id throws in
+    // original -> unchanged here (documented).
+    if ss_group_find(s.clone(), id) != -1i64 { return s.clone() }
+    let gs = ss_groups_insert_sorted(s.groups.clone(), SsGroup { id: id, mods: mods.clone() })
+    ss_with_groups(s.clone(), gs, s.next_gid)
+}
+priv fn ss_set_group(s: StatSet, id: u64, mods: Vec<StatMod>) -> (StatSet, bool) {
+    // setStatModifierGroup cpp:66-75: get throws when missing -> (unchanged,
+    // false) here; returns true iff list changed (then update).
+    let idx = ss_group_find(s.clone(), id)
+    if idx == -1i64 { return (s.clone(), false) }
+    let gs = s.groups.clone()
+    let old = gs[idx.to_u64()].mods.clone()
+    if modvec_eq(old.clone(), mods.clone()) { return (s.clone(), false) }
+    gs[idx.to_u64()] = SsGroup { id: id, mods: mods.clone() }
+    (ss_with_groups(s.clone(), gs, s.next_gid), true)
+}
+priv fn ss_remove_group(s: StatSet, id: u64) -> (StatSet, bool) {
+    // removeStatModifierGroup cpp:77-83.
+    let idx = ss_group_find(s.clone(), id)
+    if idx == -1i64 { return (s.clone(), false) }
+    let gs = Vec.new<SsGroup>()
+    let i = 0u64
+    while i < s.groups.len() { if i != idx.to_u64() { gs.push(s.groups[i].clone()) }; i = i + 1u64 }
+    (ss_with_groups(s.clone(), gs, s.next_gid), true)
+}
+priv fn ss_clear_groups(s: StatSet) -> StatSet {
+    // clearStatModifiers cpp:85-90 + IdMap::clear resets m_nextId=min (hpp:115-118).
+    ss_with_groups(s.clone(), Vec.new<SsGroup>(), 0u64)
+}
+priv fn ss_set_all_groups(s: StatSet, gs_in: Vec<SsGroup>) -> (StatSet, bool) {
+    // setAllStatModifierGroups cpp:96-101: replace iff different. Duplicate ids
+    // cannot occur in a Map; rejected here as unchanged/false (documented).
+    let gs = Vec.new<SsGroup>()
+    let i = 0u64
+    while i < gs_in.len() { gs = ss_groups_insert_sorted(gs.clone(), gs_in[i].clone()); i = i + 1u64 }
+    let dup = gs.len() != gs_in.len()
+    if dup { return (s.clone(), false) }
+    if ss_groups_eq(s.groups.clone(), gs.clone()) { return (s.clone(), false) }
+    (ss_with_groups(s.clone(), gs, s.next_gid), true)
+}
+
 priv fn ss_effective_names(s: StatSet) -> Vec<str> {
     let effs = ss_compute_effective(s.clone())
     let out = Vec.new<str>()
@@ -2772,7 +2896,7 @@ priv fn ss_add_resource(s: StatSet, name: str, max_lit: Option<f64>, max_stat: O
     if ss_find_res(s.clone(), name.clone()) != -1i64 { return s.clone() }
     let rs = s.resources.clone()
     rs.push(SsRes { name: name.clone(), max_lit: max_lit, max_stat: max_stat.clone(), delta_lit: delta_lit, delta_stat: delta_stat.clone(), locked: false, value: 0.0, max_value: .None })
-    ss_update(StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }, 0.0)
+    ss_update(StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs , groups: s.groups.clone(), next_gid: s.next_gid }, 0.0)
 }
 priv fn ss_remove_resource(s: StatSet, name: str) -> StatSet {
     let idx = ss_find_res(s.clone(), name.clone())
@@ -2780,7 +2904,7 @@ priv fn ss_remove_resource(s: StatSet, name: str) -> StatSet {
     let rs = Vec.new<SsRes>()
     let i = 0u64
     while i < s.resources.len() { if i != idx.to_u64() { let r = s.resources[i]; rs.push(SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: r.locked, value: r.value, max_value: r.max_value }) }; i = i + 1u64 }
-    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs , groups: s.groups.clone(), next_gid: s.next_gid }
 }
 priv fn ss_is_resource(s: StatSet, name: str) -> bool { ss_find_res(s.clone(), name.clone()) != -1i64 }
 priv fn ss_resource_names(s: StatSet) -> Vec<str> {
@@ -2798,7 +2922,7 @@ priv fn ss_with_res_value(s: StatSet, idx: u64, v: f64) -> StatSet {
     let r = rs[idx]
     let nv = ss_clamp_res_value(v, r.max_value)
     rs[idx] = SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: r.locked, value: nv, max_value: r.max_value }
-    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs , groups: s.groups.clone(), next_gid: s.next_gid }
 }
 priv fn ss_set_resource_value(s: StatSet, name: str, v: f64) -> (StatSet, f64) {
     let idx = ss_find_res(s.clone(), name.clone())
@@ -2837,7 +2961,7 @@ priv fn ss_set_resource_locked(s: StatSet, name: str, locked: bool) -> StatSet {
     let rs = s.resources.clone()
     let r = rs[idx.to_u64()]
     rs[idx.to_u64()] = SsRes { name: r.name.clone(), max_lit: r.max_lit, max_stat: r.max_stat.clone(), delta_lit: r.delta_lit, delta_stat: r.delta_stat.clone(), locked: locked, value: r.value, max_value: r.max_value }
-    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs }
+    StatSet { base: s.base.clone(), mods: s.mods.clone(), resources: rs , groups: s.groups.clone(), next_gid: s.next_gid }
 }
 priv fn ss_resource_max_value(s: StatSet, name: str) -> Option<f64> {
     let idx = ss_find_res(s.clone(), name.clone())
@@ -12612,7 +12736,7 @@ priv fn sc_rebuild(col: StatCollection) -> StatCollection {
         }
         i = i + 1u64
     }
-    let st = StatSet { base: col.stats.base.clone(), mods: ms, resources: col.stats.resources.clone() }
+    let st = StatSet { base: col.stats.base.clone(), mods: ms, resources: col.stats.resources.clone() , groups: col.stats.groups.clone(), next_gid: col.stats.next_gid }
     sc_with_stats(col.clone(), ss_update(st, 0.0))
 }
 priv fn sc_add_group(col: StatCollection, id: u64, mods: Vec<StatMod>) -> StatCollection {
@@ -21470,4 +21594,71 @@ test "M22i nem pending queue" {
     // store includes pending in count
     let bytes = nem_store_bytes_pending(m2.clone())
     assert bytes.len() > 0u64
+}
+
+test "M16c stat modifier groups" {
+    let s0 = ss_add_stat(ss_new(), "power", 200.0)
+    let gmods = Vec.new<StatMod>()
+    gmods.push(statmod_base_mult("power", 1.1))
+    gmods.push(statmod_value("power", 50.0))
+    gmods.push(statmod_eff_mult("power", 2.0))
+    let ga = ss_add_group_auto(s0.clone(), gmods.clone())
+    assert ga.1 == 0u64
+    let s1 = ga.0
+    assert ss_group_ids(s1.clone()).len() == 1u64 && ss_group_ids(s1.clone())[0] == 0u64
+    // 200 -> +20 (baseMult) -> +50 (value) = 270 -> *2 (effMult) = 540
+    assert ss_effective_value(s1.clone(), "power") == 540.0
+    let gm = ss_group_get(s1.clone(), 0u64)
+    assert gm is .Some(_)
+    let gml = gm ?? Vec.new<StatMod>()
+    assert gml.len() == 3u64 && gml[0].kind == 0i64 && gml[2].kind == 2i64
+    assert ss_group_get(s1.clone(), 99u64) is .None
+    assert ss_all_groups(s1.clone()).len() == 1u64 && ss_all_groups(s1.clone())[0].id == 0u64
+    // explicit id 5 with effMult 0.5, applied after group 0 in phase 2
+    let half = Vec.new<StatMod>()
+    half.push(statmod_eff_mult("power", 0.5))
+    let s2 = ss_add_group_id(s1.clone(), 5u64, half.clone())
+    assert ss_effective_value(s2.clone(), "power") == 270.0
+    assert ss_group_ids(s2.clone()).len() == 2u64 && ss_group_ids(s2.clone())[1] == 5u64
+    // duplicate explicit id -> unchanged (original throws)
+    let s2b = ss_add_group_id(s2.clone(), 5u64, gmods.clone())
+    assert ss_effective_value(s2b.clone(), "power") == 270.0 && ss_group_ids(s2b.clone()).len() == 2u64
+    // set group 5 to 0.25 -> changed; 540*0.25 = 135
+    let quarter = Vec.new<StatMod>()
+    quarter.push(statmod_eff_mult("power", 0.25))
+    let st1 = ss_set_group(s2.clone(), 5u64, quarter.clone())
+    assert st1.1 && ss_effective_value(st1.0.clone(), "power") == 135.0
+    // set same -> unchanged false
+    let st2 = ss_set_group(st1.0.clone(), 5u64, quarter.clone())
+    assert !st2.1 && ss_effective_value(st2.0.clone(), "power") == 135.0
+    // set missing -> false
+    let st3 = ss_set_group(st1.0.clone(), 77u64, quarter.clone())
+    assert !st3.1
+    // remove group 5
+    let rm1 = ss_remove_group(st1.0.clone(), 5u64)
+    assert rm1.1 && ss_effective_value(rm1.0.clone(), "power") == 540.0
+    let rm2 = ss_remove_group(rm1.0.clone(), 5u64)
+    assert !rm2.1
+    // auto alloc skips explicit id 0 already taken, next after clear resets
+    let s3 = ss_add_group_id(ss_new(), 0u64, half.clone())
+    let ga2 = ss_add_group_auto(s3.clone(), half.clone())
+    assert ga2.1 == 1u64
+    let cl1 = ss_clear_groups(ga2.0.clone())
+    assert ss_group_ids(cl1.clone()).len() == 0u64
+    let ga3 = ss_add_group_auto(cl1.clone(), half.clone())
+    assert ga3.1 == 0u64
+    // setAll replaces; same again -> false; flat mods still apply on top
+    let all1 = Vec.new<SsGroup>()
+    let only = Vec.new<StatMod>()
+    only.push(statmod_value("power", 10.0))
+    all1.push(SsGroup { id: 7u64, mods: only.clone() })
+    let sa1 = ss_set_all_groups(s1.clone(), all1.clone())
+    assert sa1.1 && ss_effective_value(sa1.0.clone(), "power") == 210.0
+    let sa2 = ss_set_all_groups(sa1.0.clone(), all1.clone())
+    assert !sa2.1
+    let fl = ss_add_modifier(sa1.0.clone(), statmod_value("power", 30.0))
+    assert ss_effective_value(fl.clone(), "power") == 240.0
+    // clear flat keeps groups
+    let flc = ss_clear_modifiers(fl.clone())
+    assert ss_effective_value(flc.clone(), "power") == 210.0
 }
