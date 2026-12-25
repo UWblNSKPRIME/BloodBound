@@ -192,3 +192,5 @@
 - E46 M02c: toPolar/toCartesian vec2d (reflection quirk preserved) — wiki/m02c-polar.md
 
 - E48 M19c: LuaKV keyed tables + JSON container converters (__nils/__newindex/__typehint, interpretAsList) — wiki/m19c-lua-json-containers.md
+
+- E49 M24c: logf fmt subset (StarFormat strf + Logger::logf) — wiki/m24c-logf-fmt.md

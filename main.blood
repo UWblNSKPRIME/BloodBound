@@ -11134,6 +11134,213 @@ priv fn log_remove_stdout(sinks: Vec<LogSink>) -> Vec<LogSink> {
     }
     out
 }
+// ----- E49/M24c: StarFormat (fmtlib subset) + Logger::logf -----
+// Original core/StarFormat.hpp:15-45: strf(fmt,args...) -> fmt::format,
+// errors rethrown as FormatException; Logger::logf formats then
+// dispatches to sinks with level <= msg (StarLogging.hpp:161-171).
+// Subset ported: {} positional, {:spec} with width/precision/align/
+// fill/sign/zero-pad/'f','d','s','x' types, {{ and }} escapes. Args are
+// typed atoms: kind 0 str, 1 i64, 2 f64, 3 bool (like LuaVal tags 4/2/3/1).
+// Float precision uses round-half-away at the digit level (fmt uses
+// exact decimal rounding; small documented divergence).
+priv struct FmtArg { kind: i64, s: str, i: i64, f: f64, b: bool }
+priv fn fmt_str(v: str) -> FmtArg { FmtArg { kind: 0i64, s: v.clone(), i: 0i64, f: 0.0, b: false } }
+priv fn fmt_int(v: i64) -> FmtArg { FmtArg { kind: 1i64, s: "".clone(), i: v, f: 0.0, b: false } }
+priv fn fmt_float(v: f64) -> FmtArg { FmtArg { kind: 2i64, s: "".clone(), i: 0i64, f: v, b: false } }
+priv fn fmt_bool(v: bool) -> FmtArg { FmtArg { kind: 3i64, s: "".clone(), i: 0i64, f: 0.0, b: v } }
+priv fn fmt_pow10(n: i64) -> f64 {
+    let r: f64 = 1.0
+    let i: i64 = 0i64
+    while i < n { r = r * 10.0; i = i + 1i64 }
+    let j: i64 = 0i64
+    while j < -n { r = r / 10.0; j = j + 1i64 }
+    r
+}
+priv fn fmt_round_prec(v: f64, prec: i64) -> f64 {
+    let sc = fmt_pow10(prec)
+    let scaled = v * sc
+    let fl = scaled.trunc()
+    let frac = scaled - fl
+    let adj = if frac >= 0.5 { 1.0 } else if frac <= -0.5 { -1.0 } else { 0.0 }
+    (fl + adj) / sc
+}
+priv fn fmt_i64_absstr(v: i64) -> str {
+    let neg = v < 0i64
+    let mag = if neg { (-v).to_u64() } else { v.to_u64() }
+    let s = std.text.show(mag)
+    let out = "".clone()
+    if neg { out.push("-".clone()) }
+    out.push(s.clone())
+    out
+}
+priv fn fmt_hex_str(v: u64) -> str {
+    let ds = "0123456789abcdef".clone()
+    if v == 0u64 { return "0".clone() }
+    let out = "".clone()
+    let x = v
+    let b = std.text.Builder.new()
+    while x > 0u64 {
+        let d = x % 16u64
+        b.push_str(std.text.from_utf8_lossy([std.bytes.of_str("0123456789abcdef".clone())[d]].to_vec()))
+        x = x / 16u64
+    }
+    let rev = b.finish()
+    let n = rev.len()
+    let i = 0u64
+    while i < n { out.push(std.text.from_utf8_lossy(std.bytes.of_str(rev.clone())[n - 1u64 - i..(n - i)].to_vec())); i = i + 1u64 }
+    out
+}
+priv fn fmt_pad_left(s0: str, width: i64, fill: str) -> str {
+    let s = s0.clone()
+    let len = s.len().to_i64()
+    let padn = width - len
+    if padn <= 0i64 { return s }
+    let r = "".clone()
+    let i = 0i64
+    while i < padn { r.push(fill.clone()); i = i + 1i64 }
+    r.push(s.clone())
+    r
+}
+priv fn fmt_pad_right(s0: str, width: i64, fill: str) -> str {
+    let s = s0.clone()
+    let len = s.len().to_i64()
+    let padn = width - len
+    if padn <= 0i64 { return s }
+    let r = s.clone()
+    let i = 0i64
+    while i < padn { r.push(fill.clone()); i = i + 1i64 }
+    r
+}
+priv fn fmt_pad_center(s0: str, width: i64, fill: str) -> str {
+    let s = s0.clone()
+    let len = s.len().to_i64()
+    let padn = width - len
+    if padn <= 0i64 { return s }
+    let left = padn / 2i64
+    let r = "".clone()
+    let i = 0i64
+    while i < left { r.push(fill.clone()); i = i + 1i64 }
+    r.push(s.clone())
+    let j = left
+    while j < padn { r.push(fill.clone()); j = j + 1i64 }
+    r
+}
+priv fn fmt_apply_spec(a: FmtArg, spec: str) -> str {
+    let b = std.text.Builder.new()
+    let _ = b
+    let txt: str = if a.kind == 0i64 { a.clone().s.clone() } else if a.kind == 1i64 { fmt_i64_absstr(a.clone().i) } else if a.kind == 3i64 { if a.clone().b { "true".clone() } else { "false".clone() } } else { std.text.show(a.clone().f) }
+    let cs = std.bytes.of_str(spec)
+    let mut_i = 0u64
+    let _ = mut_i
+    let mut_fill: str = " ".clone()
+    let mut_align: i64 = 0i64
+    let mut_sign: i64 = 0i64
+    let mut_zero = false
+    let mut_width: i64 = 0i64
+    let mut_prec: i64 = -1i64
+    let mut_typ: i64 = 0i64
+    let n = cs.len()
+    let pos = 0u64
+    if n >= 2u64 && cs[1] == 60u8 {
+        mut_fill = std.text.from_utf8_lossy([cs[0]].to_vec())
+        mut_align = 2i64
+        pos = 2u64
+    } else if n >= 1u64 && (cs[0] == 60u8 || cs[0] == 62u8 || cs[0] == 94u8)
+    {
+        mut_align = if cs[0] == 62u8 { 1i64 } else if cs[0] == 60u8 { 2i64 } else { 3i64 }
+        pos = 1u64
+    }
+    if pos < n && cs[pos] == 43u8 { mut_sign = 1i64; pos = pos + 1u64 } else if pos < n && cs[pos] == 32u8 { mut_sign = 2i64; pos = pos + 1u64 }
+    if pos < n && cs[pos] == 45u8 { mut_sign = 3i64; pos = pos + 1u64 }
+    if pos < n && cs[pos] == 48u8 && pos + 1u64 < n && cs[pos + 1u64] >= 49u8 && cs[pos + 1u64] <= 57u8 { mut_zero = true; pos = pos + 1u64 }
+    let wnum = 0i64
+    let wseen = false
+    while pos < n && cs[pos] >= 48u8 && cs[pos] <= 57u8 { wnum = wnum * 10i64 + (cs[pos] - 48u8).to_i64(); wseen = true; pos = pos + 1u64 }
+    mut_width = wnum
+    let _ = wseen
+    if pos < n && cs[pos] == 46u8 {
+        pos = pos + 1u64
+        let pnum = 0i64
+        while pos < n && cs[pos] >= 48u8 && cs[pos] <= 57u8 { pnum = pnum * 10i64 + (cs[pos] - 48u8).to_i64(); pos = pos + 1u64 }
+        mut_prec = pnum
+    }
+    if pos < n {
+        let c = cs[pos]
+        if c == 102u8 { mut_typ = 1i64 } else if c == 100u8 { mut_typ = 2i64 } else if c == 120u8 { mut_typ = 3i64 } else if c == 115u8 { mut_typ = 4i64 }
+    }
+    let mut_body = txt.clone()
+    if mut_typ == 1i64 && a.kind == 2i64 {
+        let prec = if mut_prec >= 0i64 { mut_prec } else { 6i64 }
+        let rv = fmt_round_prec(a.clone().f, prec)
+        let neg = rv < 0.0
+        let mag = if neg { -rv } else { rv }
+        let mags = std.text.show(mag)
+        let parts = mags.split(".")
+        let intpart = parts[0].clone()
+        let frac: str = "".clone()
+        if parts.len() > 1u64 { frac = parts[1u64].clone() }
+        while frac.len().to_i64() < prec { frac.push("0".clone()) }
+        if frac.len().to_i64() > prec { frac = std.text.from_utf8_lossy(std.bytes.of_str(frac.clone())[0u64..prec.to_u64()].to_vec()) }
+        let mb0: str = if neg { "-".clone() } else { "".clone() }
+        mb0.push(intpart.clone())
+        if prec > 0i64 { mb0.push(".".clone()); mb0.push(frac.clone()) }
+        mut_body = mb0
+    } else if mut_typ == 3i64 && a.kind == 1i64 {
+        mut_body = fmt_hex_str(a.clone().i.to_u64())
+    }
+    if mut_sign == 1i64 && a.kind == 1i64 && a.clone().i >= 0i64 && std.bytes.of_str(mut_body.clone())[0u64] != 45u8 { let mb0 = "+".clone(); mb0.push(mut_body.clone()); mut_body = mb0 }
+    if mut_sign == 2i64 && a.kind == 1i64 && a.clone().i >= 0i64 { let mb0 = " ".clone(); mb0.push(mut_body.clone()); mut_body = mb0 }
+    if mut_align == 0i64 { mut_align = if a.kind == 1i64 || a.kind == 2i64 { 1i64 } else { 2i64 } }
+    if mut_zero && mut_align == 1i64 {
+        let signp = std.bytes.of_str(mut_body.clone())[0u64] == 43u8 || std.bytes.of_str(mut_body.clone())[0u64] == 45u8 || std.bytes.of_str(mut_body.clone())[0u64] == 32u8
+        if signp { mut_fill = std.text.from_utf8_lossy(std.bytes.of_str(mut_body.clone())[0u64..1u64].to_vec()) }
+        let rest = if signp { std.text.from_utf8_lossy(std.bytes.of_str(mut_body.clone())[1u64..std.bytes.of_str(mut_body.clone()).len()].to_vec()) } else { mut_body.clone() }
+        let padded = fmt_pad_left(rest.clone(), mut_width - (if signp { 1i64 } else { 0i64 }), "0".clone())
+        let sg0: str = std.text.from_utf8_lossy(std.bytes.of_str(mut_body.clone())[0u64..1u64].to_vec())
+        if signp { sg0.push(padded.clone()) }
+        let signed: str = if signp { sg0 } else { padded.clone() }
+        let _ = signed
+        return fmt_pad_right(signed.clone(), mut_width, " ".clone())
+    }
+    if mut_align == 1i64 { return fmt_pad_left(mut_body.clone(), mut_width, mut_fill.clone()) }
+    if mut_align == 3i64 { return fmt_pad_center(mut_body.clone(), mut_width, mut_fill.clone()) }
+    fmt_pad_right(mut_body.clone(), mut_width, mut_fill.clone())
+}
+priv fn fmt_format(fmt: str, args: Vec<FmtArg>) -> str {
+    let cs = std.bytes.of_str(fmt.clone())
+    let n = cs.len()
+    let out_b = std.text.Builder.new()
+    let _ = out_b
+    let out_s: str = "".clone()
+    let argi = 0u64
+    let pos = 0u64
+    while pos < n {
+        let c = cs[pos]
+        if c == 123u8 {
+            if pos + 1u64 < n && cs[pos + 1u64] == 123u8 { out_s.push("{".clone()); pos = pos + 2u64 } else {
+                pos = pos + 1u64
+                if pos < n && cs[pos] == 58u8 { pos = pos + 1u64 }
+                let spec_start = pos
+                while pos < n && cs[pos] != 125u8 { pos = pos + 1u64 }
+                let spec = std.text.from_utf8_lossy(cs[spec_start..pos].clone())
+                pos = pos + 1u64
+                if argi < args.len() { out_s.push(fmt_apply_spec(args[argi].clone(), spec.clone())) }
+                argi = argi + 1u64
+            }
+        } else if c == 125u8 {
+            if pos + 1u64 < n && cs[pos + 1u64] == 125u8 { out_s.push("}".clone()); pos = pos + 2u64 } else { out_s.push("}".clone()); pos = pos + 1u64 }
+        } else {
+            out_s.push(std.text.from_utf8_lossy([c].to_vec()))
+            pos = pos + 1u64
+        }
+    }
+    out_s
+}
+priv fn log_logf(sinks: Vec<LogSink>, level: i64, fmt: str, args: Vec<FmtArg>, ts: str) -> (Vec<LogSink>, Vec<bool>) {
+    let msg = fmt_format(fmt.clone(), args.clone())
+    log_dispatch(sinks.clone(), level, msg.clone(), ts.clone())
+}
+priv fn vec_pack_fmt(a: FmtArg) -> Vec<FmtArg> { let v = Vec.new<FmtArg>(); v.push(a.clone()); v }
 priv fn log_default_sinks() -> Vec<LogSink> {
     // s_sinks{s_stdoutSink}; s_loggable = {F,T,T,T}
     let o = Vec.new<LogSink>()
@@ -19847,4 +20054,52 @@ test "M19c lua json containers" {
     assert lua_to_json_value(lua_nil(), .None) == .Some(std.json.Value.Null)
     assert lua_to_json_value(lua_int(4i64), .None) == .Some(std.json.Value.from_i64(4))
     assert lua_to_json_value(lua_table(Vec.new<LuaVal>()), .Some(lkv_new())) == .Some(std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
+}
+
+test "M24c logf fmt format" {
+    // {} positional + typed args
+    let a0 = Vec.new<FmtArg>()
+    a0.push(fmt_str("world".clone()))
+    assert fmt_format("hello {}".clone(), a0.clone()) == "hello world"
+    let a1 = Vec.new<FmtArg>()
+    a1.push(fmt_int(42i64))
+    assert fmt_format("n={}".clone(), a1.clone()) == "n=42"
+    // escapes
+    assert fmt_format("{{x}}".clone(), Vec.new<FmtArg>()) == "{x}"
+    // width right-align (default for numbers) + left string
+    let a2 = Vec.new<FmtArg>()
+    a2.push(fmt_int(7i64))
+    assert fmt_format("{:5}".clone(), a2.clone()) == "    7"
+    let a3 = Vec.new<FmtArg>()
+    a3.push(fmt_str("ab".clone()))
+    assert fmt_format("{:<5}".clone(), a3.clone()) == "ab   "
+    assert fmt_format("{:>4}".clone(), a3.clone()) == "  ab"
+    // float precision (fmt default 6)
+    let a4 = Vec.new<FmtArg>()
+    a4.push(fmt_float(3.14159))
+    assert fmt_format("{:4.2f}".clone(), a4.clone()) == "3.14"
+    let a5 = Vec.new<FmtArg>()
+    a5.push(fmt_float(2.5))
+    assert fmt_format("{:.2f}".clone(), a5.clone()) == "2.50"
+    // zero pad keeps sign outside
+    let a6 = Vec.new<FmtArg>()
+    a6.push(fmt_int(-7i64))
+    assert fmt_format("{:05d}".clone(), a6.clone()) == "-0007"
+    // sign + hex
+    let a7 = Vec.new<FmtArg>()
+    a7.push(fmt_int(5i64))
+    assert fmt_format("{:+d}".clone(), a7.clone()) == "+5"
+    assert fmt_format("{:x}".clone(), a7.clone()) == "5"
+    let a8 = Vec.new<FmtArg>()
+    a8.push(fmt_int(255i64))
+    assert fmt_format("{:x}".clone(), a8.clone()) == "ff"
+    assert fmt_format("{}".clone(), vec_pack_fmt(fmt_bool(true))) == "true"
+    // logf end-to-end (Warn sink default Info; message below level dropped)
+    let sinks = log_default_sinks()
+    let a9 = Vec.new<FmtArg>()
+    a9.push(fmt_int(3i64))
+    let r = log_logf(sinks.clone(), 2i64, "fail {}".clone(), a9.clone(), "12:00:00.000".clone())
+    assert r.0[0].lines.len() == 1u64 && r.0[0].lines[0] == "[Warn] fail 3\n"
+    let r0 = log_logf(sinks.clone(), 0i64, "debug {}".clone(), a9.clone(), "12:00:00.000".clone())
+    assert r0.0[0].lines.len() == 0u64
 }

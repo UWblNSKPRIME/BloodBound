@@ -16,3 +16,5 @@ Source of truth: `OpenStarbound/source/core/StarLogging.hpp/.cpp` `LogSink`/`Std
 
 ## Tests
 Default table {F,T,T,T}; Debug gated out; stdout format exact; file format exact with injected ts; per-sink level gate (Info reaches stdout only when file is Warn); removeStdout; setLevel(0) raises Debug to loggable.
+
+Logger::logf + typed helpers ported in M24c (wiki/m24c-logf-fmt.md).
