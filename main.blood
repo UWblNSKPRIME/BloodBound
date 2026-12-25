@@ -41824,3 +41824,233 @@ test "E166 mixer model" {
     let lp_out = mixr_lowpass_apply(Vec.new<i64>(), 4i64, 2i64)
     assert lp_out.len() == 0u64
 }
+// E167/M04ay BTreeMixin + BTreeDatabase size policies (StarBTree.hpp:1-936, StarBTreeDatabase.hpp:1-346/.cpp split/shift bodies read). Value model over i64 keys/values: block file IO, LRU index cache and commit/rollback deferred as injected; mixin modify/find/foreach/counters transcribed.
+priv struct BtEntry { k: i64, v: i64 }
+priv struct BtLeaf { items: Vec<BtEntry>, next: i64 }
+priv struct BtIndex { level: i64, begin: i64, ptrs: Vec<i64>, keys_before: Vec<i64> }
+priv struct BtTree { root_is_leaf: bool, root: i64, leaves: Vec<BtLeaf>, indexes: Vec<BtIndex>, block_size: i64, key_size: i64 }
+priv fn bt_data_size(data_len: i64) -> i64 { if data_len.clone() < 128i64 { return data_len.clone() + 1i64 }
+    if data_len.clone() < 16384i64 { return data_len.clone() + 2i64 }
+    if data_len.clone() < 2097152i64 { return data_len.clone() + 3i64 }
+    if data_len.clone() < 268435456i64 { return data_len.clone() + 4i64 }
+    data_len.clone() + 5i64 }
+priv fn bt_leaf_size_model(items: Vec<BtEntry>, key_size: i64) -> i64 { let s = 6i64
+    let i = 0i64
+    while i < items.len().to_i64() { s = s + key_size.clone() + bt_data_size(items[i.clone().to_u64()].clone().v.clone())
+        i = i + 1i64 }
+    s.clone() }
+priv fn bt_max_index_pointers(block_size: i64, key_size: i64) -> i64 { (block_size.clone() - 11i64) / (key_size.clone() + 4i64) + 1i64 }
+priv fn bt_leaf_needs_shift_model(items: Vec<BtEntry>, block_size: i64, key_size: i64) -> bool { bt_leaf_size_model(items.clone(), key_size.clone()) < block_size.clone() / 2i64 }
+priv fn bt_index_needs_shift_model(ptr_count: i64, block_size: i64, key_size: i64) -> bool { ptr_count.clone() < (bt_max_index_pointers(block_size.clone(), key_size.clone()) + 1i64) / 2i64 }
+priv fn bt_leaf_split_index_model(items: Vec<BtEntry>, block_size: i64, key_size: i64) -> (bool, i64) { if items.len().to_i64() < 2i64 { return (false, 0i64) }
+    let size = 6i64
+    let boundary = 0i64
+    let found = false
+    let i = 0i64
+    while i < items.len().to_i64() { size = size + key_size.clone() + bt_data_size(items[i.clone().to_u64()].clone().v.clone())
+        if size.clone() > block_size.clone() - 4i64 && found.clone() == false { boundary = i.clone(); found = true }
+        i = i + 1i64 }
+    let bnd = if boundary.clone() == 0i64 { 1i64 } else { boundary.clone() };
+    if size.clone() < block_size.clone() * 2i64 - 12i64 { return (false, 0i64) }
+    (true, bnd.clone()) }
+priv fn bt_leaf_find(items: Vec<BtEntry>, key: i64) -> (i64, bool) { let size = items.len().to_i64()
+    if size.clone() == 0i64 { return (0i64, false) }
+    let len = size.clone()
+    let first = 0i64
+    let middle = 0i64
+    while len.clone() > 0i64 { let half = len.clone() / 2i64;
+        middle = first.clone() + half.clone();
+        if items[middle.clone().to_u64()].clone().k.clone() < key.clone() { first = middle.clone() + 1i64; len = len.clone() - half.clone() - 1i64 } else { len = half.clone() } }
+    (first.clone(), first.clone() < size.clone() && !(key.clone() < items[first.clone().to_u64()].clone().k.clone())) }
+priv fn bt_index_find(keys_before: Vec<i64>, key: i64) -> i64 { let n = keys_before.len().to_i64()
+    let len = n.clone()
+    let first = 1i64
+    let middle = 1i64
+    while len.clone() > 0i64 { let half = len.clone() / 2i64;
+        middle = first.clone() + half.clone();
+        if key.clone() < keys_before[(middle.clone() - 1i64).clone().to_u64()].clone() { len = half.clone() } else { first = middle.clone() + 1i64; len = len.clone() - half.clone() - 1i64 } }
+    first.clone() - 1i64 }
+priv fn bt_leaf_insert(items: Vec<BtEntry>, idx: i64, e: BtEntry) -> Vec<BtEntry> { let o = Vec.new<BtEntry>()
+    let i = 0i64
+    while i < items.len().to_i64() { if i.clone() == idx.clone() { o.push(e.clone()) }
+        o.push(items[i.clone().to_u64()].clone());
+        i = i + 1i64 }
+    if idx.clone() >= items.len().to_i64() { o.push(e.clone()) }
+    o.clone() }
+priv fn bt_leaf_remove_at(items: Vec<BtEntry>, idx: i64) -> Vec<BtEntry> { let o = Vec.new<BtEntry>()
+    let i = 0i64
+    while i < items.len().to_i64() { if i.clone() != idx.clone() { o.push(items[i.clone().to_u64()].clone()) }
+        i = i + 1i64 }
+    o.clone() }
+priv fn bt_new_tree(block_size: i64, key_size: i64) -> BtTree { let leaves = Vec.new<BtLeaf>()
+    leaves.push(BtLeaf { items: Vec.new<BtEntry>(), next: -1i64 })
+    BtTree { root_is_leaf: true, root: 0i64, leaves: leaves.clone(), indexes: Vec.new<BtIndex>(), block_size: block_size.clone(), key_size: key_size.clone() } }
+priv fn bt_leaf_at(tree: BtTree, idx: i64) -> BtLeaf { tree.leaves[idx.clone().to_u64()].clone() }
+priv fn bt_set_leaf(tree: BtTree, idx: i64, leaf: BtLeaf) -> BtTree { let o = tree.clone()
+    let i = 0i64
+    while i < o.leaves.len().to_i64() { if i.clone() == idx.clone() { o.leaves[i.clone().to_u64()] = leaf.clone() }
+        i = i + 1i64 }
+    o.clone() }
+priv fn bt_target_leaf(tree: BtTree, key: i64) -> (i64, i64) { if tree.root_is_leaf.clone() { return (tree.root.clone(), tree.root.clone()) }
+    let idxn = tree.indexes[tree.root.clone().to_u64()].clone()
+    let pos = bt_index_find(idxn.keys_before.clone(), key.clone());
+    (idxn.ptrs[pos.clone().to_u64()].clone(), pos.clone()) }
+priv fn bt_find(tree: BtTree, key: i64) -> (bool, i64) { let tl = bt_target_leaf(tree.clone(), key.clone())
+    let leaf = bt_leaf_at(tree.clone(), tl.0.clone());
+    let r = bt_leaf_find(leaf.items.clone(), key.clone());
+    if r.1.clone() { return (true, leaf.items[r.0.clone().to_u64()].clone().v.clone()) }
+    (false, 0i64) }
+priv fn bt_contains(tree: BtTree, key: i64) -> bool { let r = bt_find(tree.clone(), key.clone());
+    r.0.clone() }
+priv fn vec_btindex1(a: BtIndex) -> Vec<BtIndex> { let o = Vec.new<BtIndex>()
+    o.push(a.clone());
+    o.clone() }
+priv fn bt_insert(tree: BtTree, key: i64, val: i64) -> (BtTree, bool) { let tl = bt_target_leaf(tree.clone(), key.clone())
+    let leaf = bt_leaf_at(tree.clone(), tl.0.clone());
+    let r = bt_leaf_find(leaf.items.clone(), key.clone());
+    let found = r.1.clone()
+    let items2 = if found.clone() { bt_leaf_insert(bt_leaf_remove_at(leaf.items.clone(), r.0.clone()), r.0.clone(), BtEntry { k: key.clone(), v: val.clone() }) } else { bt_leaf_insert(leaf.items.clone(), r.0.clone(), BtEntry { k: key.clone(), v: val.clone() }) };
+    let sp = bt_leaf_split_index_model(items2.clone(), tree.block_size.clone(), tree.key_size.clone());
+    let new_leaf = leaf.clone()
+    new_leaf.items = items2.clone()
+    if sp.0.clone() == false { return (bt_set_leaf(tree.clone(), tl.0.clone(), new_leaf.clone()), found.clone()) }
+    let right_items = Vec.new<BtEntry>()
+    let left_items = Vec.new<BtEntry>()
+    let i = 0i64
+    while i < items2.len().to_i64() { if i.clone() < sp.1.clone() { left_items.push(items2[i.clone().to_u64()].clone()) } else { right_items.push(items2[i.clone().to_u64()].clone()) }
+        i = i + 1i64 }
+    let new_id = tree.leaves.len().to_i64()
+    let left_leaf = BtLeaf { items: left_items.clone(), next: new_id.clone() }
+    let t2 = bt_set_leaf(tree.clone(), tl.0.clone(), left_leaf.clone());
+    let leaves2 = t2.leaves.clone()
+    leaves2.push(BtLeaf { items: right_items.clone(), next: leaf.next.clone() });
+    let rk = right_items[0].clone().k.clone()
+    if tree.root_is_leaf.clone() { let ptrs = Vec.new<i64>()
+        ptrs.push(tl.0.clone());
+        ptrs.push(new_id.clone());
+        let kbs = Vec.new<i64>()
+        kbs.push(rk.clone());
+        let idx0 = BtIndex { level: 0i64, begin: tl.0.clone(), ptrs: ptrs.clone(), keys_before: kbs.clone() };
+        let t3 = BtTree { root_is_leaf: false, root: 0i64, leaves: leaves2.clone(), indexes: vec_btindex1(idx0.clone()), block_size: tree.block_size.clone(), key_size: tree.key_size.clone() };
+        return (t3.clone(), found.clone()) }
+    let root_idx = tree.indexes[tree.root.clone().to_u64()].clone()
+    let ptrs2 = Vec.new<i64>()
+    let kbs2 = Vec.new<i64>()
+    let j = 0i64
+    while j < root_idx.ptrs.len().to_i64() { ptrs2.push(root_idx.ptrs[j.clone().to_u64()].clone());
+        if j.clone() == tl.1.clone() { ptrs2.push(new_id.clone()) }
+        j = j + 1i64 }
+    let m = 0i64
+    while m < root_idx.keys_before.len().to_i64() { kbs2.push(root_idx.keys_before[m.clone().to_u64()].clone());
+        if m.clone() == tl.1.clone() { kbs2.push(rk.clone()) }
+        m = m + 1i64 }
+    if tl.1.clone() >= root_idx.keys_before.len().to_i64() { kbs2.push(rk.clone()) }
+    let idx1 = BtIndex { level: root_idx.level.clone(), begin: root_idx.begin.clone(), ptrs: ptrs2.clone(), keys_before: kbs2.clone() };
+    let indexes2 = Vec.new<BtIndex>()
+    let q = 0i64
+    while q < tree.indexes.len().to_i64() { if q.clone() == tree.root.clone() { indexes2.push(idx1.clone()) } else { indexes2.push(tree.indexes[q.clone().to_u64()].clone()) }
+        q = q + 1i64 }
+    let t4 = BtTree { root_is_leaf: false, root: tree.root.clone(), leaves: leaves2.clone(), indexes: indexes2.clone(), block_size: tree.block_size.clone(), key_size: tree.key_size.clone() };
+    (t4.clone(), found.clone()) }
+priv fn bt_remove(tree: BtTree, key: i64) -> (BtTree, bool) { let tl = bt_target_leaf(tree.clone(), key.clone())
+    let leaf = bt_leaf_at(tree.clone(), tl.0.clone());
+    let r = bt_leaf_find(leaf.items.clone(), key.clone());
+    if r.1.clone() == false { return (tree.clone(), false) }
+    let nl = leaf.clone()
+    nl.items = bt_leaf_remove_at(leaf.items.clone(), r.0.clone());
+    (bt_set_leaf(tree.clone(), tl.0.clone(), nl.clone()), true) }
+priv fn bt_record_count(tree: BtTree) -> i64 { let total = 0i64
+    let i = 0i64
+    while i < tree.leaves.len().to_i64() { total = total + tree.leaves[i.clone().to_u64()].clone().items.len().to_i64()
+        i = i + 1i64 }
+    total.clone() }
+priv fn bt_leaf_count(tree: BtTree) -> i64 { if tree.root_is_leaf.clone() { return 1i64 }
+    tree.leaves.len().to_i64() }
+priv fn bt_index_levels(tree: BtTree) -> i64 { if tree.root_is_leaf.clone() { return 0i64 }
+    tree.indexes[tree.root.clone().to_u64()].clone().level.clone() + 1i64 }
+priv fn bt_gather_range(tree: BtTree, lower: i64, upper: i64) -> Vec<BtEntry> { let o = Vec.new<BtEntry>()
+    let i = 0i64
+    while i < tree.leaves.len().to_i64() { let leaf = tree.leaves[i.clone().to_u64()].clone()
+        let j = 0i64
+        while j < leaf.items.len().to_i64() { let e = leaf.items[j.clone().to_u64()].clone()
+            if e.k.clone() >= lower.clone() && e.k.clone() < upper.clone() { o.push(e.clone()) }
+            j = j + 1i64 }
+        i = i + 1i64 }
+    o.clone() }
+priv fn bt_remove_range(tree: BtTree, lower: i64, upper: i64) -> (BtTree, Vec<BtEntry>) { let removed = bt_gather_range(tree.clone(), lower.clone(), upper.clone());
+    let o = tree.clone()
+    let i = 0i64
+    while i < o.leaves.len().to_i64() { let leaf = o.leaves[i.clone().to_u64()].clone()
+        let kept = Vec.new<BtEntry>()
+        let j = 0i64
+        while j < leaf.items.len().to_i64() { let e = leaf.items[j.clone().to_u64()].clone()
+            if e.k.clone() < lower.clone() || e.k.clone() >= upper.clone() { kept.push(e.clone()) }
+            j = j + 1i64 }
+        leaf.items = kept.clone()
+        o.leaves[i.clone().to_u64()] = leaf.clone()
+        i = i + 1i64 }
+    (o.clone(), removed.clone()) }
+priv fn bt_first_key(tree: BtTree) -> i64 { if tree.leaves.len() == 0u64 { return 0i64 }
+    let leaf = tree.leaves[0].clone()
+    if leaf.items.len() == 0u64 { return 0i64 }
+    leaf.items[0].clone().k.clone() }
+priv fn bt_last_key(tree: BtTree) -> i64 { if tree.leaves.len() == 0u64 { return 0i64 }
+    let leaf = tree.leaves[(tree.leaves.len().to_i64() - 1i64).clone().to_u64()].clone()
+    if leaf.items.len() == 0u64 { return 0i64 }
+    leaf.items[(leaf.items.len().to_i64() - 1i64).clone().to_u64()].clone().k.clone() }
+test "E167 btree model" {
+    assert bt_data_size(0i64) == 1i64 && bt_data_size(127i64) == 128i64 && bt_data_size(128i64) == 130i64 && bt_data_size(16384i64) == 16387i64
+    assert bt_max_index_pointers(2048i64, 4i64) == 255i64
+    let items = Vec.new<BtEntry>()
+    assert bt_leaf_size_model(items.clone(), 4i64) == 6i64
+    items.push(BtEntry { k: 10i64, v: 1i64 })
+    assert bt_leaf_size_model(items.clone(), 4i64) == 12i64
+    assert bt_leaf_needs_shift_model(items.clone(), 2048i64, 4i64) == true && bt_leaf_needs_shift_model(items.clone(), 22i64, 4i64) == false
+    assert bt_index_needs_shift_model(3i64, 2048i64, 4i64) == true && bt_index_needs_shift_model(200i64, 2048i64, 4i64) == false
+    let sp0 = bt_leaf_split_index_model(items.clone(), 2048i64, 4i64)
+    assert sp0.0.clone() == false
+    let big = Vec.new<BtEntry>()
+    let bi = 0i64
+    while bi < 30i64 { big.push(BtEntry { k: bi.clone(), v: 300i64 });
+        bi = bi + 1i64 }
+    let sp1 = bt_leaf_split_index_model(big.clone(), 2048i64, 4i64)
+    assert sp1.0.clone() && sp1.1.clone() >= 1i64 && sp1.1.clone() < 30i64
+    let e = Vec.new<BtEntry>()
+    let fi = 0i64
+    while fi < 5i64 { e.push(BtEntry { k: fi.clone() * 10i64, v: fi.clone() });
+        fi = fi + 1i64 }
+    let f0 = bt_leaf_find(e.clone(), 0i64)
+    assert f0.0.clone() == 0i64 && f0.1.clone() == true
+    let f1 = bt_leaf_find(e.clone(), 25i64)
+    assert f1.0.clone() == 3i64 && f1.1.clone() == false
+    let f2 = bt_leaf_find(e.clone(), 99i64)
+    assert f2.0.clone() == 5i64 && f2.1.clone() == false
+    let kb = Vec.new<i64>()
+    kb.push(10i64); kb.push(20i64); kb.push(30i64)
+    assert bt_index_find(kb.clone(), 5i64) == 0i64 && bt_index_find(kb.clone(), 10i64) == 1i64 && bt_index_find(kb.clone(), 35i64) == 3i64
+    let t0 = bt_new_tree(2048i64, 4i64)
+    assert t0.root_is_leaf.clone() && bt_record_count(t0.clone()) == 0i64 && bt_leaf_count(t0.clone()) == 1i64 && bt_index_levels(t0.clone()) == 0i64
+    let ins1 = bt_insert(t0.clone(), 10i64, 100i64)
+    assert ins1.1.clone() == false && bt_find(ins1.0.clone(), 10i64).1.clone() == 100i64 && bt_contains(ins1.0.clone(), 10i64)
+    let ins2 = bt_insert(ins1.0.clone(), 10i64, 200i64)
+    assert ins2.1.clone() == true && bt_find(ins2.0.clone(), 10i64).1.clone() == 200i64
+    let ins3 = bt_insert(ins2.0.clone(), 5i64, 50i64)
+    assert ins3.1.clone() == false && bt_record_count(ins3.0.clone()) == 2i64
+    let rem1 = bt_remove(ins3.0.clone(), 10i64)
+    assert rem1.1.clone() == true && bt_contains(rem1.0.clone(), 10i64) == false && bt_contains(rem1.0.clone(), 5i64)
+    let rem2 = bt_remove(rem1.0.clone(), 999i64)
+    assert rem2.1.clone() == false
+    let big_t = bt_new_tree(64i64, 4i64)
+    let cur = big_t.clone()
+    let ii = 0i64
+    while ii < 8i64 { let r = bt_insert(cur.clone(), ii.clone(), ii.clone() * 100i64);
+        cur = r.0.clone();
+        ii = ii + 1i64 }
+    assert bt_record_count(cur.clone()) == 8i64 && bt_contains(cur.clone(), 0i64) && bt_contains(cur.clone(), 7i64)
+    let gr = bt_gather_range(cur.clone(), 6i64, 8i64)
+    assert gr.len() == 2u64
+    let rr = bt_remove_range(cur.clone(), 2i64, 6i64)
+    assert rr.1.len() == 4u64 && bt_contains(rr.0.clone(), 2i64) == false && bt_contains(rr.0.clone(), 7i64)
+    assert bt_first_key(ins1.0.clone()) == 10i64 && bt_last_key(ins3.0.clone()) == 10i64
+    assert bt_index_levels(cur.clone()) >= 0i64 && bt_leaf_count(cur.clone()) >= 1i64
+}
