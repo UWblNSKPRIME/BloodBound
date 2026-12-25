@@ -37900,3 +37900,171 @@ test "E146 atomicsharedptr model" {
     let rs = asp_reset(ac.0.clone(), ac.1.clone())
     assert asp_bool(rs.1.clone()) == false && rp_count(rs.0.clone(), mk2.1.ptr.clone()) == 3i64
 }
+
+// ----- E147/M04ae: Listener / TrackerListener / ListenerGroup model -----
+// Sources: StarListener.hpp:1-65 and StarListener.cpp:1-50
+// read in full; filter() semantics verified in
+// StarAlgorithm.hpp:143-152.
+// Listener (:12-16): abstract trigger().
+// CallbackListener (:18-27, cpp:7-13): stores a
+// function-void; trigger calls it if set.
+// TrackerListener (:29-40): atomic-bool
+// triggered; trigger sets true (:60-62);
+// pullTriggered exchange(false) (:56-58).
+// ListenerGroup (:42-54): mutex + set of
+// ListenerWeakPtr (owner_less). add/remove
+// lock and insert/erase (cpp:17-25);
+// clearExpiredListeners eraseWhere expired
+// (cpp:27-30); clearAllListeners clears
+// (cpp:32-35); trigger locks and FILTERS the
+// set: lock() each weak_ptr, trigger() live
+// listeners and keep them, erase expired
+// ones (cpp:37-47 via StarAlgorithm.hpp:144-152).
+// Model: listeners live in the E138 RefPtr
+// store with kind tags (0=Callback, 1=Tracker);
+// a LstnGroupI is the ordered set of raw ptr ids
+// (insertion order stands in for owner_less
+// order; trigger order in the original is set
+// order). Tracker triggered flags live in a
+// parallel Vec inside the group. Callback
+// bodies are injected: group trigger counts
+// callback firings per listener position via
+// the fire_cbs flags (true = the stored
+// std::function was set and ran). Mutex no-op.
+// Expired weak: ptr not alive in the store.
+priv struct LstnGroupI { ptrs: Vec<i64>, triggered: Vec<bool>, callbacks: Vec<i64> }
+priv fn lstn_new_group() -> LstnGroupI { LstnGroupI { ptrs: Vec.new<i64>(), triggered: Vec.new<bool>(), callbacks: Vec.new<i64>() } }
+priv fn lstn_kind_callback() -> i64 { 0i64 }
+priv fn lstn_kind_tracker() -> i64 { 1i64 }
+priv fn lstn_make_callback(s0: RefStore, cb_id: i64) -> (RefStore, i64) { let m = rp_make(s0.clone(), lstn_kind_callback())
+    (m.0.clone(), m.1.ptr.clone()) }
+priv fn lstn_make_tracker(s0: RefStore) -> (RefStore, i64) { let m = rp_make(s0.clone(), lstn_kind_tracker())
+    (m.0.clone(), m.1.ptr.clone()) }
+priv fn lstn_group_add(g0: LstnGroupI, raw: i64, cb_id: i64) -> LstnGroupI { let f = lstn_find(g0.clone(), raw.clone())
+    if f >= 0i64 { return g0.clone() }
+    lstn_push_all(g0.clone(), raw.clone(), cb_id.clone()) }
+priv fn lstn_push_all(g0: LstnGroupI, raw: i64, cb_id: i64) -> LstnGroupI { let ptrs = g0.ptrs.clone()
+    ptrs.push(raw.clone())
+    let trigs = g0.triggered.clone()
+    trigs.push(false)
+    let cbs = g0.callbacks.clone()
+    cbs.push(cb_id.clone())
+    LstnGroupI { ptrs: ptrs, triggered: trigs, callbacks: cbs } }
+priv fn lstn_keep_at(g0: LstnGroupI, acc0: LstnGroupI, i: u64, trig_flag: bool) -> LstnGroupI { let acc = lstn_push_all(acc0.clone(), g0.ptrs[i].clone(), g0.callbacks[i].clone())
+    let trigs = acc.triggered.clone()
+    trigs[trigs.len() - 1u64] = trig_flag.clone()
+    LstnGroupI { ptrs: acc.ptrs.clone(), triggered: trigs, callbacks: acc.callbacks.clone() } }
+priv fn lstn_find(g: LstnGroupI, raw: i64) -> i64 { lstn_find_from(g.clone(), raw.clone(), 0u64) }
+priv fn lstn_find_from(g: LstnGroupI, raw: i64, i: u64) -> i64 { if i >= g.ptrs.len() { return -1i64 }
+    if g.ptrs[i].clone() == raw.clone() { return i.to_i64() }
+    lstn_find_from(g.clone(), raw.clone(), i.clone() + 1u64) }
+priv fn lstn_remove_at_i64(xs0: Vec<i64>, idx: u64) -> Vec<i64> { let out = Vec.new<i64>()
+    lstn_remove_at_i64_from(xs0.clone(), idx.clone(), out.clone(), 0u64) }
+priv fn lstn_remove_at_i64_from(xs: Vec<i64>, idx: u64, out0: Vec<i64>, i: u64) -> Vec<i64> { if i >= xs.len() { return out0.clone() }
+    let out = out0.clone()
+    if i.clone() != idx.clone() { out.push(xs[i].clone()) }
+    lstn_remove_at_i64_from(xs.clone(), idx.clone(), out.clone(), i.clone() + 1u64) }
+priv fn lstn_remove_at_bool(xs0: Vec<bool>, idx: u64) -> Vec<bool> { let out = Vec.new<bool>()
+    lstn_remove_at_bool_from(xs0.clone(), idx.clone(), out.clone(), 0u64) }
+priv fn lstn_remove_at_bool_from(xs: Vec<bool>, idx: u64, out0: Vec<bool>, i: u64) -> Vec<bool> { if i >= xs.len() { return out0.clone() }
+    let out = out0.clone()
+    if i.clone() != idx.clone() { out.push(xs[i].clone()) }
+    lstn_remove_at_bool_from(xs.clone(), idx.clone(), out.clone(), i.clone() + 1u64) }
+priv fn lstn_set_at_i64(xs0: Vec<i64>, idx: u64, v: i64) -> Vec<i64> { let xs = xs0.clone()
+    if idx.clone() < xs.len() { xs[idx.clone()] = v.clone() }
+    xs.clone() }
+priv fn lstn_group_remove(g0: LstnGroupI, raw: i64) -> LstnGroupI { let idx = lstn_find(g0.clone(), raw.clone())
+    if idx.clone() < 0i64 { return g0.clone() }
+    let i = idx.clone().to_u64()
+    LstnGroupI { ptrs: lstn_remove_at_i64(g0.ptrs.clone(), i.clone()), triggered: lstn_remove_at_bool(g0.triggered.clone(), i.clone()), callbacks: lstn_remove_at_i64(g0.callbacks.clone(), i.clone()) } }
+priv fn lstn_alive(s: RefStore, raw: i64) -> bool { if raw.clone() < 0i64 { return false }
+    if raw.clone() >= s.alive.len().to_i64() { return false }
+    s.alive[raw.clone().to_u64()].clone() }
+priv fn lstn_expired(s: RefStore, raw: i64) -> bool { let a = lstn_alive(s.clone(), raw.clone())
+    a.clone() == false }
+priv fn lstn_clear_all(g0: LstnGroupI) -> LstnGroupI { lstn_new_group() }
+priv fn lstn_clear_expired(s: RefStore, g0: LstnGroupI) -> LstnGroupI { lstn_filter_expired(s.clone(), g0.clone(), lstn_new_group(), 0u64) }
+priv fn lstn_filter_expired(s: RefStore, g0: LstnGroupI, acc0: LstnGroupI, i: u64) -> LstnGroupI { if i >= g0.ptrs.len() { return acc0.clone() }
+    let raw = g0.ptrs[i].clone()
+    let acc = acc0.clone()
+    let next = if lstn_expired(s.clone(), raw.clone()) { acc.clone() } else { lstn_keep_at(g0.clone(), acc.clone(), i.clone(), g0.triggered[i].clone()) }
+    lstn_filter_expired(s.clone(), g0.clone(), next.clone(), i.clone() + 1u64) }
+priv fn lstn_trigger_flag(g: LstnGroupI, idx: u64) -> bool { if idx.clone() < g.triggered.len() { return g.triggered[idx.clone()].clone() }
+    false }
+priv fn lstn_trigger(s: RefStore, g0: LstnGroupI, fire_cbs: Vec<bool>) -> (LstnGroupI, i64) { lstn_trigger_from(s.clone(), g0.clone(), fire_cbs.clone(), lstn_new_group(), 0u64, 0i64) }
+priv fn lstn_trigger_from(s: RefStore, g0: LstnGroupI, fire_cbs0: Vec<bool>, acc0: LstnGroupI, i: u64, fired0: i64) -> (LstnGroupI, i64) { if i >= g0.ptrs.len() { return (acc0.clone(), fired0.clone()) }
+    let raw = g0.ptrs[i].clone()
+    let fire_cbs = fire_cbs0.clone()
+    let r = lstn_trigger_step(s.clone(), g0.clone(), acc0.clone(), i.clone(), raw.clone(), fire_cbs.clone())
+    lstn_trigger_from(s.clone(), g0.clone(), fire_cbs.clone(), r.0.clone(), i.clone() + 1u64, fired0.clone() + r.1.clone()) }
+priv fn lstn_trigger_step(s: RefStore, g0: LstnGroupI, acc0: LstnGroupI, i: u64, raw: i64, fire_cbs: Vec<bool>) -> (LstnGroupI, i64) { if lstn_expired(s.clone(), raw.clone()) { return (acc0.clone(), 0i64) }
+    let kind = rp_kind(s.clone(), raw.clone())
+    let flag = lstn_trigger_flag(g0.clone(), i.clone())
+    let fire = lstn_fire_flag(fire_cbs.clone(), i.clone())
+    lstn_trigger_apply(g0.clone(), acc0.clone(), i.clone(), kind.clone(), flag.clone(), fire.clone()) }
+priv fn lstn_fire_flag(fire_cbs: Vec<bool>, i: u64) -> bool { if i.clone() < fire_cbs.len() { return fire_cbs[i].clone() }
+    false }
+priv fn lstn_trigger_apply(g0: LstnGroupI, acc0: LstnGroupI, i: u64, kind: i64, flag: bool, fire: bool) -> (LstnGroupI, i64) { if kind.clone() == 1i64 { let acc = lstn_keep_at(g0.clone(), acc0.clone(), i.clone(), true)
+        return (acc.clone(), 0i64) }
+    let acc = lstn_keep_at(g0.clone(), acc0.clone(), i.clone(), flag.clone())
+    if fire.clone() { return (acc.clone(), 1i64) }
+    (acc.clone(), 0i64) }
+priv fn lstn_pull_triggered(g0: LstnGroupI, raw: i64) -> (LstnGroupI, bool) { let idx = lstn_find(g0.clone(), raw.clone())
+    if idx.clone() < 0i64 { return (g0.clone(), false) }
+    let i = idx.clone().to_u64()
+    let was = lstn_trigger_flag(g0.clone(), i.clone())
+    let trigs = lstn_set_at_bool(g0.triggered.clone(), i.clone(), false)
+    (LstnGroupI { ptrs: g0.ptrs.clone(), triggered: trigs, callbacks: g0.callbacks.clone() }, was.clone()) }
+priv fn lstn_set_at_bool(xs0: Vec<bool>, idx: u64, v: bool) -> Vec<bool> { let xs = xs0.clone()
+    if idx.clone() < xs.len() { xs[idx.clone()] = v.clone() }
+    xs.clone() }
+priv fn lstn_tracker_set(g0: LstnGroupI, raw: i64) -> LstnGroupI { let idx = lstn_find(g0.clone(), raw.clone())
+    if idx.clone() < 0i64 { return g0.clone() }
+    let i = idx.clone().to_u64()
+    let trigs = lstn_set_at_bool(g0.triggered.clone(), i.clone(), true)
+    LstnGroupI { ptrs: g0.ptrs.clone(), triggered: trigs, callbacks: g0.callbacks.clone() } }
+priv fn lstn_group_size(g: LstnGroupI) -> u64 { g.ptrs.len().clone() }
+priv fn lstn_group_contains(g: LstnGroupI, raw: i64) -> bool { let f = lstn_find(g.clone(), raw.clone())
+    f.clone() >= 0i64 }
+test "E147 listener group model" {
+    let s0 = rp_store_new()
+    let cb1 = lstn_make_callback(s0.clone(), 5i64)
+    let s1 = cb1.0.clone()
+    let tr1 = lstn_make_tracker(s1.clone())
+    let s2 = tr1.0.clone()
+    let g0 = lstn_new_group()
+    assert lstn_group_size(g0.clone()) == 0u64
+    let g1 = lstn_group_add(g0.clone(), cb1.1.clone(), 5i64)
+    let g2 = lstn_group_add(g1.clone(), tr1.1.clone(), -1i64)
+    let g2d = lstn_group_add(g2.clone(), cb1.1.clone(), 5i64)
+    assert lstn_group_size(g2d.clone()) == 2u64 && lstn_group_contains(g2d.clone(), cb1.1.clone())
+    let fires = Vec.new<bool>()
+    fires.push(true)
+    fires.push(false)
+    let t1 = lstn_trigger(s2.clone(), g2d.clone(), fires.clone())
+    assert t1.1 == 1i64 && lstn_group_size(t1.0.clone()) == 2u64
+    let p1 = lstn_pull_triggered(t1.0.clone(), tr1.1.clone())
+    assert p1.1 && lstn_pull_triggered(p1.0.clone(), tr1.1.clone()).1 == false
+    let pcb = lstn_pull_triggered(t1.0.clone(), cb1.1.clone())
+    assert pcb.1 == false
+    let dead = rp_dec_ref(s2.clone(), cb1.1.clone())
+    let s3 = dead.0.clone()
+    assert dead.1
+    let ce = lstn_clear_expired(s3.clone(), g2d.clone())
+    assert lstn_group_contains(ce.clone(), cb1.1.clone()) == false && lstn_group_contains(ce.clone(), tr1.1.clone())
+    let dead2 = rp_drop(s3.clone(), RefPtrI { ptr: cb1.1.clone() })
+    let s4 = dead2.0.clone()
+    let t2 = lstn_trigger(s4.clone(), g2d.clone(), fires.clone())
+    assert lstn_group_size(t2.0.clone()) < 2u64 && lstn_group_contains(t2.0.clone(), cb1.1.clone()) == false
+    assert t2.1 == 0i64
+    let rm = lstn_group_remove(g2d.clone(), tr1.1.clone())
+    assert lstn_group_size(rm.clone()) == 1u64 && lstn_group_contains(rm.clone(), tr1.1.clone()) == false
+    let cl = lstn_clear_all(rm.clone())
+    assert lstn_group_size(cl.clone()) == 0u64
+    let ts = lstn_tracker_set(g2d.clone(), tr1.1.clone())
+    let px = lstn_pull_triggered(ts.clone(), tr1.1.clone())
+    assert px.1 && lstn_trigger_flag(ts.clone(), 1u64) == true
+    let sv = Vec.new<i64>()
+    sv.push(1i64)
+    assert lstn_set_at_i64(sv.clone(), 0u64, 9i64)[0].clone() == 9i64 && lstn_set_at_i64(sv.clone(), 5u64, 9i64).len() == 1u64
+}
