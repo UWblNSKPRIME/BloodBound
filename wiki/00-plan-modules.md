@@ -268,3 +268,4 @@
 - E115 M02e: Vector 3D angle helpers (wiki/m02e-vector-3d-angle-helpers.md) - theta/psi/eulers/fromAngles/angle/nedToEnu over normalized() (StarVector.hpp:725-818); undefined norm() documented, product-of-magnitudes angle() preserved.
 - E116 M24e: Logger tail (wiki/m24e-logger-tail.md) - removeSink, level shorthands debug/info/warn/error, SpatialLogger caps (StarLogging.hpp:59-171, StarLogging.cpp:45-93); stale fly-branch note corrected (E34).
 - E117 M19g: LuaThread/LuaUserData model (wiki/m19g-luathread-userdata-model.md) - threadStatus derivation, resumeThread outcome shapes, pushFunction guard, userdata type-tag is/get (StarLua.hpp:235-264, 1774-1797, 2019-2189; StarLua.cpp:517-540); LuaContext path ops already in M19e.
+- E118 M19h: LuaMethods registry model (wiki/m19h-luamethods-registry-model.md) - insert-or-throw registerMethod, metatable field order, ud-type registry no-op (StarLua.hpp:289-301, 1813-1829, 2052-2095).
