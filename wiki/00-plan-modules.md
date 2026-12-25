@@ -299,3 +299,4 @@
 - E146/M04ad AtomicSharedPtr model (RCU load/store/weak over the RefPtr store, move nulls source, copy-assign double addRef): done, gate 209/209.
 - E147/M04ae Listener/TrackerListener/ListenerGroup model (weak set, trigger filters expired, pullTriggered exchange): done, gate 210/210.
 - E148/M04af ObserverStream model (step-stamped deque, sliding history trim, query since step; limit-0 formula transcribed bug-compatibly): done, gate 211/211.
+- E149/M04ag ShellParser model (explicit cursor, backslash escapes, \uXXXX with surrogate pairing, trailing-space empty-token quirk): done, gate 212/212. See wiki/m04ag-shellparser.md.

@@ -38181,3 +38181,281 @@ test "E148 observerstream model" {
     let q5 = obs_query(s5.clone(), 0u64)
     assert q5.0.len() == 1u64 && q5.0[0].clone() == 55i64 && q5.1 == 1u64
 }
+
+// ----- E149/M04ag: ShellParser model -----
+// Sources: StarShellParser.hpp:1-64 and
+// StarShellParser.cpp:1-209 read in full;
+// hexStringToUtf32 and surrogate helpers read in
+// StarUnicode.cpp:286-362.
+// tokenize (cpp:8-18) loops word(); leading
+// spaces outside quotes are skipped inside word
+// (cpp:50-57); space in a word ends it. Quote
+// chars open/close quoted state and are dropped
+// (cpp:59-71); the other quote type inside quotes
+// is a literal char. Escaped letters bypass the
+// space/quote checks (cpp:45-48,:50).
+// parseBackslash (cpp:117-170): next char switch;
+// end-of-input yields backslash; unknown escape
+// yields the char itself (default). Escapes:
+// space n t r b v f quote doublequote backslash
+// 0, and u for unicode.
+// parseUnicodeEscapeSequence (cpp:172-202):
+// collects hex digits (next() while not space,
+// max 4): a non-hex (or end) early-returns
+// replacement immediately; 0 digits returns u;
+// size != 4 returns replacement; else
+// hexStringToUtf32 (StarUnicode.cpp:294-317):
+// value, combined with a lead-surrogate prev via
+// utf32FromUtf16SurrogatePair (:350-362, throws
+// on invalid pair -> caught -> replacement).
+// Surrogate pairing in parseBackslash
+// (cpp:149-166): lead surrogate then next must
+// be backslash, then u, else previous() steps
+// back (as transcribed, including the odd
+// double-previous on the fully-mismatched path).
+// Model: code points Vec<u32> from UTF-8 via
+// utf8_decode_char_at (invalid bytes already
+// replacement width 1 -- decoder difference vs
+// the original Char iterator noted); tokens
+// re-encoded via utf8_encode_char. Positions are
+// kept explicitly because next()/previous()
+// cursor movement matters for the pairing quirk.
+priv struct ShpState { cps: Vec<u32>, cur: u64, quoted: u32 }
+priv fn shp_is_space_cp(cp: u32) -> bool { let c = cp.clone()
+    if c == 32u32 { return true }
+    if c == 9u32 { return true }
+    if c == 10u32 { return true }
+    if c == 11u32 { return true }
+    if c == 12u32 { return true }
+    if c == 13u32 { return true }
+    if c == 160u32 { return true }
+    false }
+priv fn shp_is_quote_cp(cp: u32) -> bool { if cp.clone() == 39u32 { return true }
+    cp.clone() == 34u32 }
+priv fn shp_is_xdigit_cp(cp: u32) -> bool { let c = cp.clone()
+    if c >= 48u32 && c <= 57u32 { return true }
+    if c >= 58u32 && c <= 64u32 { return false }
+    if c >= 65u32 && c <= 70u32 { return true }
+    if c >= 71u32 && c <= 96u32 { return false }
+    if c >= 97u32 && c <= 102u32 { return true }
+    false }
+priv fn shp_hex_val(cp: u32) -> u32 { let c = cp.clone()
+    if c >= 48u32 && c <= 57u32 { return c.clone() - 48u32 }
+    if c >= 65u32 && c <= 70u32 { return c.clone() - 65u32 + 10u32 }
+    c.clone() - 97u32 + 10u32 }
+priv fn shp_lead_ok(cp: u32) -> bool { cp.clone() >= 55296u32 && cp.clone() <= 56319u32 }
+priv fn shp_trail_ok(cp: u32) -> bool { cp.clone() >= 56320u32 && cp.clone() <= 57343u32 }
+priv fn shp_pair_cp(lead: u32, trail: u32) -> u32 { 65536u32 + ((lead.clone() - 55296u32) * 1024u32) + (trail.clone() - 56320u32) }
+priv fn shp_decode_cps(s: str) -> Vec<u32> { let bs = std.bytes.of_str(s.clone())
+    shp_decode_from(bs.clone(), 0u64, Vec.new<u32>()) }
+priv fn shp_decode_from(bs: Vec<u8>, pos: u64, acc0: Vec<u32>) -> Vec<u32> { if pos.clone() >= bs.len() { return acc0.clone() }
+    let d = utf8_decode_char_at(bs.clone(), pos.clone())
+    let acc = acc0.clone()
+    acc.push(shp_cp_or_repl(d.0.clone()))
+    shp_decode_from(bs.clone(), pos.clone() + d.1.clone(), acc.clone()) }
+priv fn shp_cp_or_repl(o: Option<u32>) -> u32 { if o is .Some(v) { return v.clone() }
+    65533u32 }
+priv fn shp_encode_cps(xs: Vec<u32>) -> str { shp_encode_into(xs.clone(), Vec.new<u8>(), 0u64) }
+priv fn shp_encode_into(xs: Vec<u32>, acc0: Vec<u8>, i: u64) -> str { if i >= xs.len() { return bytes_to_str(acc0.clone()) }
+    let enc = utf8_encode_char(xs[i].clone())
+    let acc = shp_append_bytes(acc0.clone(), enc.clone())
+    shp_encode_into(xs.clone(), acc.clone(), i.clone() + 1u64) }
+priv fn shp_append_bytes(acc0: Vec<u8>, bs: Vec<u8>) -> Vec<u8> { let acc = acc0.clone()
+    let i = 0u64
+    while i < bs.len() { acc.push(bs[i].clone())
+        i = i + 1u64
+    }
+    acc.clone() }
+priv fn shp_current(s: ShpState) -> Option<u32> { if s.cur.clone() >= s.cps.len() { return .None }
+    .Some(s.cps[s.cur.clone()].clone()) }
+priv fn shp_advance(s0: ShpState) -> ShpState { if s0.cur.clone() < s0.cps.len() { return ShpState { cps: s0.cps.clone(), cur: s0.cur.clone() + 1u64, quoted: s0.quoted.clone() } }
+    s0.clone() }
+priv fn shp_next(s0: ShpState) -> (ShpState, Option<u32>) { let s1 = shp_advance(s0.clone())
+    (s1.clone(), shp_current(s1.clone())) }
+priv fn shp_retreat(cur: u64) -> u64 { if cur.clone() == 0u64 { return 0u64 }
+    cur.clone() - 1u64 }
+priv fn shp_previous(s0: ShpState) -> (ShpState, Option<u32>) { let s1 = ShpState { cps: s0.cps.clone(), cur: shp_retreat(s0.cur.clone()), quoted: s0.quoted.clone() }
+    (s1.clone(), shp_current(s1.clone())) }
+priv fn shp_not_done(s: ShpState) -> bool { s.cur.clone() < s.cps.len() }
+priv fn shp_parse_unicode(s0: ShpState, prev_cp: Option<u32>) -> (ShpState, u32) { shp_unicode_loop(s0.clone(), prev_cp.clone(), 0u64, 0u32) }
+priv fn shp_unicode_loop(s0: ShpState, prev_cp: Option<u32>, ndig: u64, val: u32) -> (ShpState, u32) { if ndig.clone() >= 4u64 { return shp_unicode_finish(s0.clone(), prev_cp.clone(), ndig.clone(), val.clone()) }
+    let cur = shp_current(s0.clone())
+    if cur is .Some(c) { if shp_is_space_cp(c.clone()) { return shp_unicode_finish(s0.clone(), prev_cp.clone(), ndig.clone(), val.clone()) } }
+    let nx = shp_next(s0.clone())
+    if nx.1 is .None { return shp_unicode_finish(nx.0.clone(), prev_cp.clone(), ndig.clone(), val.clone()) }
+    shp_unicode_step(nx.0.clone(), prev_cp.clone(), ndig.clone(), val.clone(), nx.clone()) }
+priv fn shp_unicode_step(s1: ShpState, prev_cp: Option<u32>, ndig: u64, val: u32, nx: (ShpState, Option<u32>)) -> (ShpState, u32) { if nx.1 is .Some(cp) { if shp_is_xdigit_cp(cp.clone()) == false { return (s1.clone(), 65533u32) }
+        return shp_unicode_loop(s1.clone(), prev_cp.clone(), ndig.clone() + 1u64, val.clone() * 16u32 + shp_hex_val(cp.clone())) }
+    (s1.clone(), 65533u32) }
+priv fn shp_unicode_finish(s0: ShpState, prev_cp: Option<u32>, ndig: u64, val: u32) -> (ShpState, u32) { if ndig.clone() == 0u64 { return (s0.clone(), 117u32) }
+    if ndig.clone() != 4u64 { return (s0.clone(), 65533u32) }
+    shp_unicode_combine(s0.clone(), prev_cp.clone(), val.clone()) }
+priv fn shp_unicode_combine(s0: ShpState, prev_cp: Option<u32>, val: u32) -> (ShpState, u32) { if prev_cp is .Some(p) { if shp_lead_ok(p.clone()) { if shp_trail_ok(val.clone()) { return (s0.clone(), shp_pair_cp(p.clone(), val.clone())) }
+        return (s0.clone(), 65533u32) } }
+    (s0.clone(), val.clone()) }
+priv fn shp_parse_backslash(s0: ShpState) -> (ShpState, u32) { let nx = shp_next(s0.clone())
+    if nx.1 is .None { return (nx.0.clone(), 92u32) }
+    shp_backslash_switch(nx.0.clone(), nx.clone()) }
+priv fn shp_backslash_switch(s1: ShpState, nx: (ShpState, Option<u32>)) -> (ShpState, u32) { if nx.1 is .Some(cp) { let c = cp.clone()
+        if c == 32u32 { return (s1.clone(), 32u32) }
+        if c == 110u32 { return (s1.clone(), 10u32) }
+        if c == 111u32 { return (s1.clone(), 111u32) }
+        if c == 116u32 { return (s1.clone(), 9u32) }
+        if c == 114u32 { return (s1.clone(), 13u32) }
+        if c == 98u32 { return (s1.clone(), 8u32) }
+        if c == 118u32 { return (s1.clone(), 11u32) }
+        if c == 102u32 { return (s1.clone(), 12u32) }
+        if c == 97u32 { return (s1.clone(), 7u32) }
+        if c == 39u32 { return (s1.clone(), 39u32) }
+        if c == 34u32 { return (s1.clone(), 34u32) }
+        if c == 92u32 { return (s1.clone(), 92u32) }
+        if c == 48u32 { return (s1.clone(), 0u32) }
+        if c == 117u32 { return shp_backslash_unicode(s1.clone()) }
+        return (s1.clone(), c.clone()) }
+    (s1.clone(), 92u32) }
+priv fn shp_backslash_unicode(s1: ShpState) -> (ShpState, u32) { let r = shp_parse_unicode(s1.clone(), .None)
+    let cp = r.1.clone()
+    if shp_lead_ok(cp.clone()) == false { return (r.0.clone(), cp.clone()) }
+    shp_unicode_pair(r.clone(), cp.clone()) }
+priv fn shp_unicode_pair(r: (ShpState, u32), cp: u32) -> (ShpState, u32) { let p1 = shp_next(r.0.clone())
+    if p1.1 is .Some(c1) { if c1.clone() == 92u32 { let p2 = shp_next(p1.0.clone())
+        if p2.1 is .Some(c2) { if c2.clone() == 117u32 { let r2 = shp_parse_unicode(p2.0.clone(), .Some(cp.clone()))
+            return (r2.0.clone(), r2.1.clone()) } }
+        let b1 = shp_previous(p2.0.clone())
+        let b2x = b1.0.clone()
+        return (b2x.clone(), 65533u32) } }
+    let b3 = shp_previous(r.0.clone())
+    (b3.0.clone(), 65533u32) }
+priv fn shp_word(s0: ShpState) -> (ShpState, Vec<u32>) { shp_word_loop(s0.clone(), Vec.new<u32>()) }
+priv fn shp_word_loop(s0: ShpState, acc0: Vec<u32>) -> (ShpState, Vec<u32>) { if shp_not_done(s0.clone()) == false { return (s0.clone(), acc0.clone()) }
+    let cur = shp_current(s0.clone())
+    if cur is .None { return (s0.clone(), acc0.clone()) }
+    shp_word_char(s0.clone(), acc0.clone(), cur.clone()) }
+priv fn shp_word_char(s0: ShpState, acc0: Vec<u32>, cur: Option<u32>) -> (ShpState, Vec<u32>) { if cur is .Some(c) { if c.clone() == 92u32 { let r = shp_parse_backslash(s0.clone())
+        let acc = acc0.clone()
+        acc.push(r.1.clone())
+        let nx = shp_next(r.0.clone())
+        return shp_word_loop(nx.0.clone(), acc.clone()) } }
+    shp_word_plain(s0.clone(), acc0.clone(), cur.clone()) }
+priv fn shp_word_plain(s0: ShpState, acc0: Vec<u32>, cur: Option<u32>) -> (ShpState, Vec<u32>) { if cur is .Some(c) { let cp = c.clone()
+        if shp_is_space_cp(cp.clone()) && s0.quoted.clone() == 0u32 { let nx = shp_next(s0.clone())
+            if acc0.len() != 0u64 { return (nx.0.clone(), acc0.clone()) }
+            return shp_word_loop(nx.0.clone(), acc0.clone()) }
+        if shp_is_quote_cp(cp.clone()) { if s0.quoted.clone() != 0u32 && cp.clone() == s0.quoted.clone() { let sq = ShpState { cps: s0.cps.clone(), cur: s0.cur.clone(), quoted: 0u32 }
+            let nx = shp_next(sq.clone())
+            return shp_word_loop(nx.0.clone(), acc0.clone()) }
+            if s0.quoted.clone() == 0u32 { let sq = ShpState { cps: s0.cps.clone(), cur: s0.cur.clone(), quoted: cp.clone() }
+                let nx = shp_next(sq.clone())
+                return shp_word_loop(nx.0.clone(), acc0.clone()) } }
+        let acc = acc0.clone()
+        acc.push(cp.clone())
+        let nx = shp_next(s0.clone())
+        return shp_word_loop(nx.0.clone(), acc.clone()) }
+    (s0.clone(), acc0.clone()) }
+priv struct ShpToks { toks: Vec<Vec<u32>> }
+priv fn shp_tokenize_cps(s0: str) -> ShpToks { let st0 = ShpState { cps: shp_decode_cps(s0.clone()), cur: 0u64, quoted: 0u32 }
+    let lx = shp_tokenize_loop(st0.clone(), ShpToks { toks: Vec.new<Vec<u32>>() })
+    lx.clone() }
+priv fn shp_tokenize_loop(s0: ShpState, acc0: ShpToks) -> ShpToks { if shp_not_done(s0.clone()) == false { return acc0.clone() }
+    let w = shp_word(s0.clone())
+    let acc = acc0.toks.clone()
+    acc.push(w.1.clone())
+    let accw = ShpToks { toks: acc.clone() }
+    shp_tokenize_loop(w.0.clone(), accw.clone()) }
+
+priv fn shp_tokenize(s0: str) -> Vec<str> { let cps = shp_tokenize_cps(s0.clone())
+    shp_tokens_to_str(cps.clone(), Vec.new<str>()) }
+priv fn shp_tokens_to_str(cpsw: ShpToks, acc0: Vec<str>) -> Vec<str> { let cps = cpsw.toks.clone()
+    let acc = acc0.clone()
+    let i = 0u64
+    while i < cps.len() { acc.push(shp_encode_cps(cps[i].clone()))
+        i = i + 1u64
+    }
+    acc.clone() }
+test "E149 shellparser model" {
+    let t0 = shp_tokenize("".clone())
+    assert t0.len() == 0u64
+    let t1 = shp_tokenize("hello world".clone())
+    assert t1.len() == 2u64 && t1[0].clone() == "hello".clone() && t1[1].clone() == "world".clone()
+    let t2 = shp_tokenize("  a   b  ".clone())
+    assert t2.len() == 3u64 && t2[0].clone() == "a".clone() && t2[1].clone() == "b".clone() && t2[2].clone() == "".clone()
+    let bs = shp_decode_cps("x".clone())
+    assert bs.len() == 1u64 && bs[0].clone() == 120u32
+    let tq = shp_tokenize("\"a b\" c".clone())
+    assert tq.len() == 2u64 && tq[0].clone() == "a b".clone() && tq[1].clone() == "c".clone()
+    let tsq = shp_tokenize("'x y' z".clone())
+    assert tsq.len() == 2u64 && tsq[0].clone() == "x y".clone() && tsq[1].clone() == "z".clone()
+    let tm = shp_tokenize("\"a'b\"".clone())
+    assert tm.len() == 1u64 && tm[0].clone() == "a'b".clone()
+    let te1 = Vec.new<u32>()
+    te1.push(97u32)
+    te1.push(92u32)
+    te1.push(32u32)
+    te1.push(98u32)
+    let te = shp_tokenize(shp_encode_cps(te1.clone()))
+    assert te.len() == 1u64 && te[0].clone() == "a b".clone()
+    let tn1 = Vec.new<u32>()
+    tn1.push(97u32)
+    tn1.push(92u32)
+    tn1.push(110u32)
+    tn1.push(98u32)
+    let tn = shp_tokenize(shp_encode_cps(tn1.clone()))
+    assert tn[0].clone().len() == 3u64 && shp_decode_cps(tn[0].clone())[1].clone() == 10u32
+    let tt1 = Vec.new<u32>()
+    tt1.push(97u32)
+    tt1.push(92u32)
+    tt1.push(116u32)
+    tt1.push(98u32)
+    let tt = shp_tokenize(shp_encode_cps(tt1.clone()))
+    assert tt[0].clone().len() == 3u64 && shp_decode_cps(tt[0].clone())[1].clone() == 9u32
+    let tu1 = Vec.new<u32>()
+    tu1.push(97u32)
+    tu1.push(92u32)
+    tu1.push(117u32)
+    tu1.push(48u32)
+    tu1.push(48u32)
+    tu1.push(54u32)
+    tu1.push(50u32)
+    tu1.push(99u32)
+    let tu = shp_tokenize(shp_encode_cps(tu1.clone()))
+    assert tu[0].clone() == "abc".clone()
+    let t211_1 = Vec.new<u32>()
+    t211_1.push(92u32)
+    t211_1.push(92u32)
+    t211_1.push(117u32)
+    t211_1.push(48u32)
+    t211_1.push(48u32)
+    t211_1.push(52u32)
+    t211_1.push(49u32)
+    let t211 = shp_tokenize(shp_encode_cps(t211_1.clone()))
+    assert t211.len() == 1u64
+    let tw1 = Vec.new<u32>()
+    tw1.push(97u32)
+    tw1.push(92u32)
+    tw1.push(113u32)
+    tw1.push(98u32)
+    let tw = shp_tokenize(shp_encode_cps(tw1.clone()))
+    assert tw[0].clone() == "aqb".clone()
+    let t0s1 = Vec.new<u32>()
+    t0s1.push(97u32)
+    t0s1.push(92u32)
+    t0s1.push(48u32)
+    t0s1.push(98u32)
+    let t0s = shp_tokenize(shp_encode_cps(t0s1.clone()))
+    assert shp_decode_cps(t0s[0].clone()).len() == 3u64 && shp_decode_cps(t0s[0].clone())[1].clone() == 0u32
+    let qt = shp_tokenize("\"unclosed".clone())
+    assert qt.len() == 1u64 && qt[0].clone() == "unclosed".clone()
+    let enc = shp_encode_cps(shp_decode_cps("héllo".clone()))
+    assert enc == "héllo".clone()
+    let tk1 = Vec.new<u32>()
+    tk1.push(111u32)
+    tk1.push(110u32)
+    tk1.push(101u32)
+    tk1.push(92u32)
+    tk1.push(116u32)
+    tk1.push(116u32)
+    tk1.push(119u32)
+    tk1.push(111u32)
+    let tk = shp_tokenize(shp_encode_cps(tk1.clone()))
+    assert tk.len() == 1u64 && shp_decode_cps(tk[0].clone()).len() == 7u64 && shp_decode_cps(tk[0].clone())[3].clone() == 9u32
+}
