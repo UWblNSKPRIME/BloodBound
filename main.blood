@@ -9311,3 +9311,103 @@ test "M24b logger sinks" {
     let r5 = log_dispatch(one.clone(), 1i64, "hi".clone(), "t".clone())
     assert r5.0[0].lines.len() == 1u64 && r5.0[0].lines[0] == "[t] [Info] hi\n"
 }
+
+// --- M21b: FlowLayout wrap flag (int form) + VerticalLayout anchors/fill ---
+// Sources: windowing/StarFlowLayout.cpp, StarVerticalLayout.cpp (widget-
+// relative coordinates, y up, integer pixels in cpp; f64 here).
+// FlowLayout in M21 always wrapped (m_wrap=true default, cpp ctor). The
+// i64 form adds the setWrapping(false) path: with wrap off children keep
+// extending past the container width on one row.
+// VerticalLayout: anchors 0 Left/Top, 1 Right/Bottom, 2 HMid/VMid;
+// contentBoundRect origin shifts by anchor; fillDown walks children in
+// reverse from yMax, fill-up from yMin. HMid target x = -child.w/2
+// (cpp integer division truncates toward zero; f64 /2 exact for even,
+// documented divergence for odd widths).
+priv fn layout_flow_i(sizes: Vec<V2>, cont: V2, spacing: V2, wrap: bool) -> Vec<V2> {
+    let out = Vec.new<V2>()
+    let consumed_w = 0.0
+    let row_top = cont.y
+    let row_h = 0.0
+    let i = 0u64
+    while i < sizes.len() {
+        let sz = sizes[i].clone()
+        if wrap && consumed_w + sz.x > cont.x && consumed_w != 0.0 {
+            row_top = row_top - row_h - spacing.y
+            consumed_w = 0.0
+            row_h = 0.0
+        }
+        out.push(V2 { x: consumed_w, y: row_top - sz.y })
+        consumed_w = consumed_w + sz.x + spacing.x
+        if sz.y > row_h { row_h = sz.y }
+        i = i + 1u64
+    }
+    out
+}
+priv fn vlayout_content_min(size: V2, h_anchor: i64, v_anchor: i64) -> V2 {
+    // contentBoundRect: min starts (0,0); Right/HMid shift x by -size.x
+    // (resp -size.x/2), Top/VMid shift y by -size.y (resp -size.y/2).
+    let mx = if h_anchor == 1i64 { -size.x } else if h_anchor == 2i64 { -size.x / 2.0 } else { 0.0 }
+    let my = if v_anchor == 0i64 { -size.y } else if v_anchor == 2i64 { -size.y / 2.0 } else { 0.0 }
+    V2 { x: mx, y: my }
+}
+priv fn vlayout_positions(sizes: Vec<V2>, spacing_y: f64, h_anchor: i64, v_anchor: i64, fill_down: bool) -> Vec<V2> {
+    let total = vertical_size(sizes.clone(), spacing_y)
+    let cmin = vlayout_content_min(total.clone(), h_anchor, v_anchor)
+    let bounds_min = cmin.clone()
+    let bounds_max = V2 { x: cmin.x + total.x, y: cmin.y + total.y }
+    let out = Vec.new<V2>()
+    let i = 0u64
+    while i < sizes.len() { out.push(V2 { x: 0.0, y: 0.0 }); i = i + 1u64 }
+    let fill_y0 = if fill_down { bounds_max.y } else { bounds_min.y }
+    let mut_y = fill_y0
+    let step = 0u64
+    while step < sizes.len() {
+        let ci = sizes.len() - 1u64 - step
+        let sz = sizes[ci].clone()
+        let tx = if h_anchor == 0i64 { bounds_min.x } else if h_anchor == 1i64 { bounds_max.x - sz.x } else { -sz.x / 2.0 }
+        if fill_down {
+            let ty = mut_y - sz.y
+            out[ci] = V2 { x: tx, y: ty }
+            mut_y = mut_y - sz.y - spacing_y
+        } else {
+            out[ci] = V2 { x: tx, y: mut_y }
+            mut_y = mut_y - sz.y - spacing_y
+        }
+        step = step + 1u64
+    }
+    out
+}
+test "M21b layout anchors wrap" {
+    let sizes = vec_v2_3(V2 { x: 30.0, y: 10.0 }, V2 { x: 30.0, y: 12.0 }, V2 { x: 50.0, y: 8.0 })
+    let cont = V2 { x: 100.0, y: 50.0 }
+    let sp = V2 { x: 5.0, y: 3.0 }
+    let wrapped = layout_flow_i(sizes.clone(), cont.clone(), sp.clone(), true)
+    assert wrapped[2].x == 0.0 && wrapped[2].y == 27.0
+    let flat = layout_flow_i(sizes.clone(), cont.clone(), sp.clone(), false)
+    assert flat[2].x == 70.0 && flat[2].y == 42.0
+    // vertical anchors: sizes 10x10, 20x20, spacing 5 -> total (20,35)
+    let vs = vec_v2_2(V2 { x: 10.0, y: 10.0 }, V2 { x: 20.0, y: 20.0 })
+    let total = vertical_size(vs.clone(), 5.0)
+    assert total.x == 20.0 && total.y == 35.0
+    let cmin = vlayout_content_min(total.clone(), 0i64, 0i64)
+    assert cmin.x == 0.0 && cmin.y == -35.0
+    let cmin_rb = vlayout_content_min(total.clone(), 1i64, 1i64)
+    assert cmin_rb.x == -20.0 && cmin_rb.y == 0.0
+    let cmin_mid = vlayout_content_min(total.clone(), 2i64, 2i64)
+    assert cmin_mid.x == -10.0 && cmin_mid.y == -17.5
+    // fillDown, Left/Top: cpp reverse walk from yMax=0: child1 (h20) at y=-20,
+    // child0 (h10) at y=-20-5-10=-35
+    let pd = vlayout_positions(vs.clone(), 5.0, 0i64, 0i64, true)
+    assert pd[0].x == 0.0 && pd[0].y == -35.0
+    assert pd[1].x == 0.0 && pd[1].y == -20.0
+    // fill-up, Left/Bottom(v_anchor=1 => bounds yMin=0): reverse walk from 0:
+    // child1 at 0, child0 at -(20+5) = -25
+    let pu = vlayout_positions(vs.clone(), 5.0, 0i64, 1i64, false)
+    assert pu[1].y == 0.0 && pu[0].y == -25.0
+    // Right anchor x: boundsMax.x = 0 (min -20 + size 20); child w10 -> -10, w20 -> -20
+    let pr = vlayout_positions(vs.clone(), 5.0, 1i64, 0i64, true)
+    assert pr[0].x == -10.0 && pr[1].x == -20.0
+    // HMid: x = -w/2
+    let pm = vlayout_positions(vs.clone(), 5.0, 2i64, 0i64, true)
+    assert pm[0].x == -5.0 && pm[1].x == -10.0
+}
