@@ -14858,3 +14858,279 @@ test "M06k versioned json core" {
     assert vj_map_eq(subs1.clone(), fback.subs.clone())
     assert vj_is_empty(VJson { id: "x".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() })
 }
+
+// ----- E25/M06l: VersioningDatabase core -----
+// Original game/StarVersioningDatabase.hpp:50-89, .cpp:127-292.
+// Lua update(content) scripts are INJECTED as an outcomes table
+// Vec<(scriptName, Option<content>)>: invoke looks the name up; missing
+// entry or None outcome = script returned null (un-upgradeable).
+// Celestial/root/sb callbacks inside scripts are not modelled (Lua layer).
+priv struct VScript { id: str, script: str, fromv: u64, tov: u64 }
+priv struct VSubScript { id: str, at: u64, sub: str, script: str, fromv: u64, tov: u64 }
+priv struct VDb { current: Vec<(str, u64)>, scripts: Vec<VScript>, curr_subs: Vec<(str, Vec<(str, u64)>)>, sub_scripts: Vec<VSubScript> }
+priv struct VScriptFile { kind: i64, id: str, at: u64, sub: str, fromv: u64, tov: u64, script: str }
+priv fn vdb_parse_u64(s: str) -> Option<u64> {
+    let bs = bytes_of_str(s.clone())
+    if bs.len() == 0u64 { return .None }
+    let out = 0u64
+    let i = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if out > 1844674407370955161u64 { return .None }
+        out = out * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(out)
+}
+priv fn vdb_split_any(s: str) -> Vec<str> {
+    let bs = bytes_of_str(s.clone())
+    let out = Vec.new<str>()
+    let seg = Vec.new<u8>()
+    let i = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c == 95u8 || c == 46u8 { out.push(jp_seg_str(seg.clone()) ?? "".clone()); seg = Vec.new<u8>() } else { seg.push(c) }
+        i = i + 1u64
+    }
+    out.push(jp_seg_str(seg.clone()) ?? "".clone())
+    out
+}
+priv fn vdb_parse_script_file(name: str) -> Option<VScriptFile> {
+    let parts = vdb_split_any(name.clone())
+    // baseName in the original strips directories; inputs here are basenames.
+    if parts.len() == 4u64 {
+        let fv = vdb_parse_u64(parts[1].clone())
+        let tv = vdb_parse_u64(parts[2].clone())
+        if fv is .None || tv is .None { return .None }
+        return .Some(VScriptFile { kind: 0i64, id: vj_lower_ascii(parts[0].clone()), at: 0u64, sub: "".clone(), fromv: fv ?? 0u64, tov: tv ?? 0u64, script: name.clone() })
+    }
+    if parts.len() == 6u64 {
+        let av = vdb_parse_u64(parts[1].clone())
+        let fv = vdb_parse_u64(parts[3].clone())
+        let tv = vdb_parse_u64(parts[4].clone())
+        if av is .None || fv is .None || tv is .None { return .None }
+        return .Some(VScriptFile { kind: 1i64, id: vj_lower_ascii(parts[0].clone()), at: av ?? 0u64, sub: vj_lower_ascii(parts[2].clone()), fromv: fv ?? 0u64, tov: tv ?? 0u64, script: name.clone() })
+    }
+    .None
+}
+priv fn vdb_sort_scripts(scripts: Vec<VScript>) -> Vec<VScript> {
+    let out = scripts.clone()
+    let n = out.len()
+    if n < 2u64 { return out }
+    let i = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        let moved = false
+        while j > 0u64 {
+            let prev = out[j - 1u64].clone()
+            let before = prev.fromv < key.fromv || (prev.fromv == key.fromv && prev.tov <= key.tov)
+            if before { break }
+            out[j] = prev.clone()
+            moved = true
+            j = j - 1u64
+        }
+        if moved { out[j] = key.clone() }
+        i = i + 1u64
+    }
+    out
+}
+priv fn vdb_sort_sub_scripts(scripts: Vec<VSubScript>) -> Vec<VSubScript> {
+    let out = scripts.clone()
+    let n = out.len()
+    if n < 2u64 { return out }
+    let i = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        let moved = false
+        while j > 0u64 {
+            let prev = out[j - 1u64].clone()
+            let before = prev.fromv < key.fromv || (prev.fromv == key.fromv && prev.tov <= key.tov)
+            if before { break }
+            out[j] = prev.clone()
+            moved = true
+            j = j - 1u64
+        }
+        if moved { out[j] = key.clone() }
+        i = i + 1u64
+    }
+    out
+}
+priv fn vdb_new(current_json: std.json.Value, sub_json: std.json.Value) -> VDb {
+    let current = vj_subs_from_json(current_json.clone())
+    let curr_subs = Vec.new<(str, Vec<(str, u64)>)>()
+    let outer = star_json_opt_object(sub_json.clone())
+    if outer is .Some(ov) {
+        let entries = vj_obj_entries(ov)
+        let i = 0u64
+        while i < entries.len() {
+            let e = entries[i].clone()
+            curr_subs.push((e.0.clone(), vj_subs_from_json(e.1.clone())))
+            i = i + 1u64
+        }
+    }
+    VDb { current: current, scripts: Vec.new<VScript>(), curr_subs: curr_subs, sub_scripts: Vec.new<VSubScript>() }
+}
+priv fn vdb_add_script(db: VDb, filename: str) -> Option<VDb> {
+    let parsed = vdb_parse_script_file(filename.clone())
+    if parsed is .None { return .None }
+    let p = parsed ?? VScriptFile { kind: 0i64, id: "".clone(), at: 0u64, sub: "".clone(), fromv: 0u64, tov: 0u64, script: "".clone() }
+    let scripts = db.scripts.clone()
+    let sub_scripts = db.sub_scripts.clone()
+    if p.kind == 0i64 {
+        scripts.push(VScript { id: p.id.clone(), script: p.script.clone(), fromv: p.fromv, tov: p.tov })
+    } else {
+        sub_scripts.push(VSubScript { id: p.id.clone(), at: p.at, sub: p.sub.clone(), script: p.script.clone(), fromv: p.fromv, tov: p.tov })
+    }
+    .Some(VDb { current: db.current.clone(), scripts: vdb_sort_scripts(scripts.clone()), curr_subs: db.curr_subs.clone(), sub_scripts: vdb_sort_sub_scripts(sub_scripts.clone()) })
+}
+priv fn vdb_curr_subs_for(db: VDb, id: str) -> Vec<(str, u64)> {
+    let i = 0u64
+    while i < db.curr_subs.len() {
+        let e = db.curr_subs[i].clone()
+        if e.0 == id { return e.1.clone() }
+        i = i + 1u64
+    }
+    Vec.new<(str, u64)>()
+}
+
+priv fn vdb_make_current(db: VDb, id: str, content: std.json.Value) -> VJson {
+    let ver = vj_map_get(db.current.clone(), id.clone()) ?? 0u64
+    VJson { id: id.clone(), version: ver, content: content.clone(), subs: vdb_curr_subs_for(db.clone(), id.clone()) }
+}
+priv fn vdb_is_current(db: VDb, vj: VJson) -> bool {
+    let cur = vj_map_get(db.current.clone(), vj.id.clone())
+    if cur is .None { return false }
+    if vj.version != (cur ?? 0u64) { return false }
+    vj_map_eq(vj.subs.clone(), vdb_curr_subs_for(db.clone(), vj.id.clone()))
+}
+priv fn vdb_invoke(outcomes: Vec<(str, Option<std.json.Value>)>, script: str) -> Option<std.json.Value> {
+    let i = 0u64
+    while i < outcomes.len() {
+        let e = outcomes[i].clone()
+        if e.0 == script { return e.1 }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn vdb_update(db: VDb, vj: VJson, outcomes: Vec<(str, Option<std.json.Value>)>) -> Option<VJson> {
+    let target_o = vj_map_get(db.current.clone(), vj.id.clone())
+    if target_o is .None { return .None }
+    let target = target_o ?? 0u64
+    let result = vj.clone()
+    let low_id = vj_lower_ascii(vj.id.clone())
+    let fails = false
+    let i = 0u64
+    while i < db.scripts.len() {
+        if fails { break }
+        let ms = db.scripts[i].clone()
+        if ms.id == low_id {
+            // sub-scripts for at == result.version, groups in registration order
+            let seen_subs = Vec.new<str>()
+            let si = 0u64
+            while si < db.sub_scripts.len() {
+                let ss = db.sub_scripts[si].clone()
+                if ss.id == low_id && ss.at == result.version {
+                    let dup = seen_subs.clone()
+                    let is_dup = false
+                    let di = 0u64
+                    while di < dup.len() { if dup[di] == ss.sub { is_dup = true }; di = di + 1u64 }
+                    if is_dup == false {
+                        seen_subs.push(ss.sub.clone())
+                        let cur_subs = vdb_curr_subs_for(db.clone(), result.id.clone())
+                        let target_sub = vj_map_get(cur_subs.clone(), ss.sub.clone()) ?? 0u64
+                        let done_sub = false
+                        let sj = 0u64
+                        while sj < db.sub_scripts.len() {
+                            let s2 = db.sub_scripts[sj].clone()
+                            if s2.id == low_id && s2.at == result.version && s2.sub == ss.sub {
+                                let cur_ver = vj_map_get(result.subs.clone(), ss.sub.clone()) ?? 0u64
+                                if cur_ver >= target_sub { done_sub = true }
+                                if done_sub == false && s2.fromv == cur_ver {
+                                    let out = vdb_invoke(outcomes.clone(), s2.script.clone())
+                                    if out is .None { fails = true } else {
+                                        result.content = out ?? std.json.Value.Null
+                                        result.subs = vj_map_set(result.subs.clone(), ss.sub.clone(), s2.tov)
+                                    }
+                                }
+                            }
+                            sj = sj + 1u64
+                        }
+                    }
+                }
+                si = si + 1u64
+            }
+            if result.version >= target { break }
+            if fails == false && ms.fromv == result.version {
+                let out2 = vdb_invoke(outcomes.clone(), ms.script.clone())
+                if out2 is .None { fails = true } else {
+                    result.content = out2 ?? std.json.Value.Null
+                    result.version = ms.tov
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if fails { return .None }
+    if result.version > target { return .None }
+    if result.version != target { return .None }
+    .Some(result)
+}
+priv fn vdb_load(db: VDb, vj: VJson, expected: str, outcomes: Vec<(str, Option<std.json.Value>)>) -> Option<std.json.Value> {
+    if vj.id != expected { return .None }
+    if vdb_is_current(db.clone(), vj.clone()) { return .Some(vj.content.clone()) }
+    let up = vdb_update(db.clone(), vj.clone(), outcomes.clone())
+    if up is .None { return .None }
+    .Some((up ?? vj.clone()).content)
+}
+test "M06l versioning database" {
+    let db0 = vdb_new(star_json_parse_value("{\"player\": 3}") ?? std.json.Value.Null, star_json_parse_value("{\"player\": {\"inv\": 2}}") ?? std.json.Value.Null)
+    let db1_o = vdb_add_script(db0.clone(), "player_1_2.lua")
+    assert db1_o is .Some(_)
+    let db1 = db1_o ?? db0.clone()
+    let db2_o = vdb_add_script(db1.clone(), "player_2_3.lua")
+    assert db2_o is .Some(_)
+    let db2 = db2_o ?? db1.clone()
+    let db3_o = vdb_add_script(db2.clone(), "player_1_inv_0_2.lua")
+    assert db3_o is .Some(_)
+    let db = db3_o ?? db2.clone()
+    // 4-part and 6-part parsing: main_1_2 is kind0 (2 parts nums at 0,1)? files:
+    // player_1_2.lua -> parts [player,1,2,lua] len4: from=1 to=2 good.
+    // player_1_inv_0_2.lua -> parts [player,1,inv,0,2,lua] len6: at=1 sub=inv 0->2 good.
+    let cur = vdb_make_current(db.clone(), "player".clone(), star_json_parse_value("{\"v\": 3}") ?? std.json.Value.Null)
+    assert cur.version == 3u64
+    assert (vj_map_get(cur.subs.clone(), "inv".clone()) ?? 0u64) == 2u64
+    assert vdb_is_current(db.clone(), cur.clone())
+    let old = VJson { id: "player".clone(), version: 1u64, content: star_json_parse_value("{\"v\": 1}") ?? std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    assert vdb_is_current(db.clone(), old.clone()) == false
+    let outcomes = Vec.new<(str, Option<std.json.Value>)>()
+    outcomes.push(("player_1_inv_0_2.lua".clone(), .Some(star_json_parse_value("{\"v\": 12}") ?? std.json.Value.Null)))
+    outcomes.push(("player_1_2.lua".clone(), .Some(star_json_parse_value("{\"v\": 2}") ?? std.json.Value.Null)))
+    outcomes.push(("player_2_3.lua".clone(), .Some(star_json_parse_value("{\"v\": 3}") ?? std.json.Value.Null)))
+    let up_o = vdb_update(db.clone(), old.clone(), outcomes.clone())
+    assert up_o is .Some(_)
+    let up = up_o ?? old.clone()
+    assert up.version == 3u64
+    assert star_json_opt_key_int(up.content.clone(), "v".clone()) == .Some(3i64)
+    assert (vj_map_get(up.subs.clone(), "inv".clone()) ?? 0u64) == 2u64
+    // null outcome -> failure
+    let bad_out = Vec.new<(str, Option<std.json.Value>)>()
+    bad_out.push(("player_1_inv_0_2.lua".clone(), .None))
+    assert vdb_update(db.clone(), old.clone(), bad_out.clone()) is .None
+    // missing outcome -> failure
+    assert vdb_update(db.clone(), old.clone(), Vec.new<(str, Option<std.json.Value>)>()) is .None
+    // unknown identifier
+    let alien = VJson { id: "quest".clone(), version: 1u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    assert vdb_update(db.clone(), alien.clone(), outcomes.clone()) is .None
+    let loaded = vdb_load(db.clone(), old.clone(), "player".clone(), outcomes.clone())
+    assert loaded is .Some(_)
+    assert vdb_load(db.clone(), old.clone(), "wrong".clone(), outcomes.clone()) is .None
+    // bad filenames rejected
+    assert vdb_add_script(db.clone(), "player_1.lua") is .None
+    assert vdb_add_script(db.clone(), "player_x_y.lua") is .None
+    assert vdb_parse_u64("007".clone()) == .Some(7u64)
+    assert vdb_parse_u64("12a".clone()) is .None
+}

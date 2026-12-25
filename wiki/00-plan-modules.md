@@ -148,3 +148,5 @@
 - E23 `M07g`: Color fused byte HSV variants (bytesToHsv/hsvToBytes/hueShiftVec4B/shiftSaturationVec4B/scaleValueVec4B) — `wiki/m07g-color-fused.md`.
 
 - E24 `M06k`: VersionedJson core (бинарный/JSON/файловый форматы SBVJ01 + subVersioning) — `wiki/m06k-versioned-json.md`.
+
+- E25 `M06l`: VersioningDatabase core (реестр версий, парсинг имён скриптов, update-цикл с инжектируемыми исходами) — `wiki/m06l-versioning-db.md`.
