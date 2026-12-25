@@ -166,3 +166,5 @@
 - E33 M07i image processing (ImgOp tagged ops: hue/sat/brightness via M07g, fade/scanlines linear tables, setcolor, replace, alpha mask, blend mult/screen, multiply, border/outline, scale/crop/flip, string parse/print incl. fast replace, refs, palette-swap directives, optimized list fast paths) — done (wiki/m07i-image-processing.md).
 
 - E34 M14f: Actor fly/ambulation/facing/anchor branch (StarActorMovementController.cpp:698-993) — wiki/m14f-actor-fly-ambulate.md
+
+- E35 M17d: itemConfig builder step (injected Lua outcome) + recipe default duration — wiki/m17d-builder-duration.md

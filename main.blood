@@ -18107,3 +18107,79 @@ test "M14f actor fly ambulate anchor" {
     let _hm = actor_ctrl_has_manual(c.clone())
     assert _hm
 }
+
+
+// ----- // E35/M17d: itemConfig builder step + recipe default duration -----
+// Original: game/StarItemDatabase.cpp:196-216 (itemConfig), :372 (duration
+// default from /items/defaultParameters.config:defaultCraftDuration).
+// The Lua builder invocation (createContext + root/sb callbacks +
+// invokePath<LuaTupleReturn<Json,Json>>("build", directory, config,
+// parameters, level, seed)) is modelled as an injected outcome: the
+// caller supplies (builderName, Option<(config, params)>) pairs; a None
+// outcome mirrors a Lua error/empty return and leaves config/params
+// unchanged (original would throw; documented divergence). When no
+// builder key exists, or no outcome is supplied, config is untouched.
+priv struct BuilderOutcome { builder: str, result: Option<(std.json.Value, std.json.Value)> }
+priv fn builder_outcome_none(name: str) -> BuilderOutcome { BuilderOutcome { builder: name.clone(), result: .None } }
+priv fn builder_outcome_some(name: str, cfg: std.json.Value, pars: std.json.Value) -> BuilderOutcome { BuilderOutcome { builder: name.clone(), result: .Some((cfg.clone(), pars.clone())) } }
+priv fn item_config_apply_builder(res: ItemCfgRes, outcomes: Vec<BuilderOutcome>) -> ItemCfgRes {
+    let b = item_config_builder(res.clone())
+    if b is .None { return res.clone() }
+    let bname = b ?? "".clone()
+    let i = 0u64
+    while i < outcomes.len() {
+        let o = outcomes[i].clone()
+        if o.builder == bname {
+            if o.result is .Some(pair) {
+                return ItemCfgRes { directory: res.directory.clone(), config: pair.0.clone(), params: pair.1.clone() }
+            }
+            return res.clone()
+        }
+        i = i + 1u64
+    }
+    res.clone()
+}
+priv fn idb_default_craft_duration(defaults: std.json.Value) -> f64 {
+    // /items/defaultParameters.config:defaultCraftDuration (.cpp:372);
+    // asset read may fail in original (toFloat on missing) -> 0.0 here.
+    star_json_opt_key_double(defaults.clone(), "defaultCraftDuration".clone()) ?? 0.0
+}
+priv fn idb_recipe_duration(cfg: std.json.Value, defaults: std.json.Value) -> f64 {
+    let d = star_json_opt_key_double(cfg.clone(), "duration".clone())
+    if d is .Some(x) { return x }
+    idb_default_craft_duration(defaults.clone())
+}
+test "M17d itemconfig builder and recipe duration" {
+    let base = star_json_parse_value("{\"builder\": \"itembuilder.lua\", \"rarity\": \"common\"}") ?? std.json.Value.Null
+    let custom = star_json_parse_value("{\"rarity\": \"rare\"}") ?? std.json.Value.Null
+    let pars0 = star_json_parse_value("{\"tier\": 1}") ?? std.json.Value.Null
+    let res = item_config_build(.Some(base.clone()), custom.clone(), "/items/".clone(), pars0.clone())
+    assert item_config_builder(res.clone()) == .Some("itembuilder.lua".clone())
+    let newcfg = star_json_parse_value("{\"builder\": \"itembuilder.lua\", \"rarity\": \"epic\"}") ?? std.json.Value.Null
+    let newpars = star_json_parse_value("{\"tier\": 3}") ?? std.json.Value.Null
+    let outs = Vec.new<BuilderOutcome>()
+    outs.push(builder_outcome_some("itembuilder.lua".clone(), newcfg.clone(), newpars.clone()))
+    let applied = item_config_apply_builder(res.clone(), outs.clone())
+    assert star_json_opt_key_string(applied.config.clone(), "rarity".clone()) == .Some("epic".clone())
+    assert star_json_opt_key_double(applied.params.clone(), "tier".clone()) == .Some(3.0)
+    // missing outcome -> unchanged
+    let none_applied = item_config_apply_builder(res.clone(), Vec.new<BuilderOutcome>())
+    assert star_json_opt_key_string(none_applied.config.clone(), "rarity".clone()) == .Some("rare".clone())
+    // explicit None outcome -> unchanged
+    let outs2 = Vec.new<BuilderOutcome>()
+    outs2.push(builder_outcome_none("itembuilder.lua".clone()))
+    let failed = item_config_apply_builder(res.clone(), outs2.clone())
+    assert star_json_opt_key_double(failed.params.clone(), "tier".clone()) == .Some(1.0)
+    // no builder key -> unchanged even with outcomes
+    let res2 = item_config_build(.None, custom.clone(), "/items/".clone(), pars0.clone())
+    assert item_config_builder(res2.clone()) is .None
+    let untouched = item_config_apply_builder(res2.clone(), outs.clone())
+    assert star_json_opt_key_string(untouched.config.clone(), "rarity".clone()) == .Some("rare".clone())
+    // recipe duration defaults (.cpp:372)
+    let defaults = star_json_parse_value("{\"defaultCraftDuration\": 2.5}") ?? std.json.Value.Null
+    let cfg_d = star_json_parse_value("{\"duration\": 7}") ?? std.json.Value.Null
+    let cfg_nod = star_json_parse_value("{}") ?? std.json.Value.Null
+    assert idb_recipe_duration(cfg_d.clone(), defaults.clone()) == 7.0
+    assert idb_recipe_duration(cfg_nod.clone(), defaults.clone()) == 2.5
+    assert idb_recipe_duration(cfg_nod.clone(), std.json.Value.Null) == 0.0
+}
