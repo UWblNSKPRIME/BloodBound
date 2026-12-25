@@ -220,3 +220,4 @@
 - E67 M22n: NetElementFloating f64 (fixed-point VLQ, delayed interp points, step/linear interpolate) - wiki/m22n-netfloating.md
 - E68 M22o: NetElementMapWrapper tail (initNetVersion/insert/take/reset/pullUpdated, compat gates) - wiki/m22o-netmap-tail.md
 - E69 M22p: NetCompatibilityRules (protocol 21, admin flag, version-only equality, allows gate) - wiki/m22p-netcompat.md
+- E70 M19d: LuaCallbacks registry model (copy/remove/merge semantics, setCallbacks guard) - wiki/m19d-lua-callbacks.md

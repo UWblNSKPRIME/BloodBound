@@ -3693,6 +3693,11 @@ priv fn lkv_raw_set(kv: LuaKV, key: LuaVal, val: LuaVal) -> LuaKV {
     if idx >= 0i64 { outv[idx.to_u64()] = val.clone() } else { outk.push(key.clone()); outv.push(val.clone()) }
     LuaKV { keys: outk, vals: outv, nil_keys: kv.nil_keys.clone(), typehint: kv.typehint, has_mt: kv.has_mt }
 }
+priv fn lkv_raw_get(kv: LuaKV, key: LuaVal) -> Option<LuaVal> {
+    let idx = lkv_find(kv.keys.clone(), key.clone())
+    if idx < 0i64 { return .None }
+    .Some(kv.vals[idx.to_u64()].clone())
+}
 priv fn lkv_insert_json_mt(kv: LuaKV, typehint: i64) -> LuaKV {
     LuaKV { keys: kv.keys.clone(), vals: kv.vals.clone(), nil_keys: kv.nil_keys.clone(), typehint: typehint, has_mt: true }
 }
@@ -22617,4 +22622,114 @@ test "M22p netcompat" {
     assert netcompat_allows(20u32, d.clone()) == false
     assert netcompat_allows(20u32, netcompat_with_version(4294967295u32))
     assert netcompat_allows(0u32, netcompat_with_version(0u32))
+}
+// ----- E70/M19d: LuaCallbacks registry model (StarLua.hpp:268-286, .cpp:63-85) -----
+// Original: StringMap<LuaWrappedFunction> with copyCallback (set dst from
+// src; get throws if src missing), removeCallback -> bool removed, merge
+// (add all; duplicate key -> LuaException, cpp:72-81). Wrapped functions
+// need a lua_State, so this port stores callback NAMES with an opaque
+// signature tag (modelled outcome, documented); invocation itself stays
+// with the (deferred) LuaEngine. setCallbacks (cpp:107-116) modelled as
+// lcbs_set_into_table: installs names into a LuaKV table under table_name
+// only when the table has no such key yet (contains check).
+priv struct LuaCbSet { names: Vec<str>, sigs: Vec<i64> }
+priv fn lcbs_new() -> LuaCbSet { LuaCbSet { names: Vec.new<str>(), sigs: Vec.new<i64>() } }
+priv fn lcbs_find_idx(c: LuaCbSet, name: str) -> i64 {
+    let i = 0u64
+    while i < c.names.len() {
+        if c.names[i] == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn lcbs_register(c: LuaCbSet, name: str, sig: i64) -> LuaCbSet {
+    let idx = lcbs_find_idx(c.clone(), name.clone())
+    if idx >= 0i64 {
+        let ns = c.names.clone()
+        let ss = c.sigs.clone()
+        ss[idx.to_u64()] = sig
+        return LuaCbSet { names: ns, sigs: ss }
+    }
+    let ns2 = c.names.clone()
+    let ss2 = c.sigs.clone()
+    ns2.push(name.clone())
+    ss2.push(sig)
+    LuaCbSet { names: ns2, sigs: ss2 }
+}
+priv fn lcbs_copy(src: LuaCbSet, src_name: str, dst_name: str) -> Option<LuaCbSet> {
+    let idx = lcbs_find_idx(src.clone(), src_name.clone())
+    if idx < 0i64 { return .None }
+    .Some(lcbs_register(src.clone(), dst_name.clone(), src.sigs[idx.to_u64()]))
+}
+priv fn lcbs_remove(c: LuaCbSet, name: str) -> (LuaCbSet, bool) {
+    let idx = lcbs_find_idx(c.clone(), name.clone())
+    if idx < 0i64 { return (c.clone(), false) }
+    let ns = Vec.new<str>()
+    let ss = Vec.new<i64>()
+    let i = 0u64
+    while i < c.names.len() {
+        if i != idx.to_u64() { ns.push(c.names[i].clone()); ss.push(c.sigs[i]) }
+        i = i + 1u64
+    }
+    (LuaCbSet { names: ns, sigs: ss }, true)
+}
+priv fn lcbs_merge(a: LuaCbSet, b: LuaCbSet) -> Option<LuaCbSet> {
+    let out = a.clone()
+    let out2 = out.clone()
+    let i = 0u64
+    while i < b.names.len() {
+        if lcbs_find_idx(out2.clone(), b.names[i].clone()) >= 0i64 { return .None }
+        out2 = lcbs_register(out2.clone(), b.names[i].clone(), b.sigs[i])
+        i = i + 1u64
+    }
+    .Some(out2)
+}
+priv fn lcbs_has(c: LuaCbSet, name: str) -> bool { lcbs_find_idx(c.clone(), name.clone()) >= 0i64 }
+priv fn lcbs_sig(c: LuaCbSet, name: str) -> Option<i64> {
+    let idx = lcbs_find_idx(c.clone(), name.clone())
+    if idx < 0i64 { return .None }
+    .Some(c.sigs[idx.to_u64()])
+}
+priv fn lcbs_set_into_table(kv: LuaKV, table_name: str, c: LuaCbSet) -> LuaKV {
+    // cpp:109-110: skip when table already contains table_name
+    let existing = lkv_raw_get(kv.clone(), lua_str(table_name.clone()))
+    if existing is .Some(v0) { if v0.tag != 0i64 { return kv.clone() } }
+    let tbl = lkv_new()
+    let tbl2 = tbl.clone()
+    let i = 0u64
+    while i < c.names.len() {
+        tbl2 = lkv_raw_set(tbl2.clone(), lua_str(c.names[i].clone()), lua_str(c.names[i].clone()))
+        i = i + 1u64
+    }
+    lkv_raw_set(kv.clone(), lua_str(table_name.clone()), lua_table(lua_kv_array_values(tbl2.clone())))
+}
+priv fn lua_kv_array_values(kv: LuaKV) -> Vec<LuaVal> { kv.vals.clone() }
+
+test "M19d lua callbacks" {
+    let c0 = lcbs_register(lcbs_register(lcbs_new(), "update", 1i64), "init", 2i64)
+    assert lcbs_has(c0.clone(), "update") && lcbs_has(c0.clone(), "init") && !lcbs_has(c0.clone(), "die")
+    assert (lcbs_sig(c0.clone(), "update") ?? -1i64) == 1i64
+    // re-register overwrites signature, keeps single entry
+    let c1 = lcbs_register(c0.clone(), "update", 7i64)
+    assert (lcbs_sig(c1.clone(), "update") ?? -1i64) == 7i64 && c1.names.len() == 2u64
+    // copyCallback: present src -> dst registered with same sig; absent -> None
+    let c2 = lcbs_copy(c1.clone(), "init", "onInit") ?? c1.clone()
+    assert lcbs_has(c2.clone(), "onInit") && (lcbs_sig(c2.clone(), "onInit") ?? -1i64) == 2i64
+    assert lcbs_copy(c1.clone(), "missing", "x") is .None
+    // removeCallback returns whether it removed
+    let (c3, r1) = lcbs_remove(c2.clone(), "update")
+    let (c4, r2) = lcbs_remove(c3.clone(), "update")
+    assert r1 && r2 == false && !lcbs_has(c4.clone(), "update")
+    // merge: disjoint ok; overlapping key -> None (LuaException in original)
+    let m1 = lcbs_merge(c4.clone(), lcbs_register(lcbs_new(), "render", 3i64)) ?? c4.clone()
+    assert lcbs_has(m1.clone(), "render") && lcbs_has(m1.clone(), "init")
+    assert lcbs_merge(c4.clone(), lcbs_register(lcbs_new(), "init", 9i64)) is .None
+    // setCallbacks analogue: installs table of names once; second call no-op
+    let root0 = lkv_new()
+    let root1 = lcbs_set_into_table(root0.clone(), "callbacks", c4.clone())
+    let t1 = lkv_raw_get(root1.clone(), lua_str("callbacks"))
+    assert t1 is .Some
+    let root2 = lcbs_set_into_table(root1.clone(), "callbacks", lcbs_register(lcbs_new(), "other", 5i64))
+    let t2 = lkv_raw_get(root2.clone(), lua_str("callbacks"))
+    assert (t2 ?? lua_nil()).tag == (t1 ?? lua_nil()).tag
 }
