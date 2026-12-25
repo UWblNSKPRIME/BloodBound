@@ -265,3 +265,4 @@
 - E112 M19f: LuaEngine limit/config model (wiki/m19f-lua-engine-limits.md) - instruction/recursion/profiling policy layer (StarLua.hpp:472-527); Lua execution itself stays injected-outcome.
 - E113 M21e: WidgetParser handler config model (wiki/m21e-widgetparser-handlers.md) - button/image/label/textbox/slider/progress/layout/canvas configs + common rect/size/pos + anchor maps + callback suffix rules (StarWidgetParsing.cpp:123-837).
 - E114 M21f: WidgetParser remaining handlers (wiki/m21f-widgetparser-remaining-handlers.md) - radioGroup/portrait/list/tabSet/stack/scrollArea configs + PortraitModeNames (StarWidgetParsing.cpp:292-791).
+- E115 M02e: Vector 3D angle helpers (wiki/m02e-vector-3d-angle-helpers.md) - theta/psi/eulers/fromAngles/angle/nedToEnu over normalized() (StarVector.hpp:725-818); undefined norm() documented, product-of-magnitudes angle() preserved.
