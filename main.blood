@@ -29813,3 +29813,427 @@ test "E102 system packets" {
     let wpu = pkt_world_permissions_update_read(dsr_new(pkt_world_permissions_update_write(Vec.new<u8>(), 2u8, true)))
     assert wpu.1 == .Some((2u8, true))
 }
+
+// ----- E103/M22y: celestial + connect packets -----
+// CelestialRequest = Either<Vec2I, Vec3I> (StarCelestialTypes.hpp:59); CelestialParameters wire = ByteArray netStore (StarCelestialTypes.cpp:8,19).
+priv struct CelReq { kind: i64, v2: Vec2IPair, v3x: i64, v3y: i64, v3z: i64 }
+priv fn celreq_write(data: Vec<u8>, r: CelReq) -> Vec<u8> {
+    if r.kind == 1i64 { ds_w_vec3i(ds_w_u8(data.clone(), 1u8), r.v3x.clone(), r.v3y.clone(), r.v3z.clone()) } else { ds_w_vec2i(ds_w_u8(data.clone(), 0u8), r.v2.clone()) }
+}
+priv fn celreq_read(mr: DsR) -> (DsR, Option<CelReq>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(k) {
+        if k == 1u8 {
+            let s2 = dsr_vec3i(s1.0.clone())
+            if s2.1 is .Some(v) { return (s2.0.clone(), .Some(CelReq { kind: 1i64, v2: Vec2IPair { x: 0i64, y: 0i64 }, v3x: v.0.clone(), v3y: v.1.clone(), v3z: v.2.clone() })) }
+        } else {
+            let s2 = dsr_vec2i(s1.0.clone())
+            if s2.1 is .Some(v) { return (s2.0.clone(), .Some(CelReq { kind: 0i64, v2: v.clone(), v3x: 0i64, v3y: 0i64, v3z: 0i64 })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_celestial_request_write(data: Vec<u8>, reqs: Vec<CelReq>) -> Vec<u8> {
+    let mut_o = ds_w_vlq_u(data.clone(), reqs.len())
+    let i2 = 0u64
+    while i2 < reqs.len() { mut_o = celreq_write(mut_o.clone(), reqs[i2].clone()); i2 = i2 + 1u64 }
+    mut_o.clone()
+}
+priv fn pkt_celestial_request_read(mr: DsR) -> (DsR, Option<Vec<CelReq>>) {
+    let s1 = dsr_vlq_u(mr.clone())
+    if s1.1 is .Some(n) {
+        let out = Vec.new<CelReq>()
+        let r_cur = s1.0.clone()
+        let i2 = 0u64
+        let ok = true
+        while i2 < n {
+            let e = celreq_read(r_cur.clone())
+            if e.1 is .Some(v) { out.push(v.clone()); r_cur = e.0.clone() } else { ok = false; i2 = n }
+            i2 = i2 + 1u64
+        }
+        if ok { return (r_cur.clone(), .Some(out.clone())) }
+    }
+    (mr.clone(), .None)
+}
+// CelestialPlanet: ByteArray planetParameters + map int->ByteArray satellites (StarCelestialTypes.cpp:7-27). Orbit int = i32be.
+priv struct IntBytesWire { orbit: i64, bytes: Vec<u8> }
+priv struct CelPlanet { params: Vec<u8>, sats: Vec<IntBytesWire> }
+priv fn celplanet_write(data: Vec<u8>, p: CelPlanet) -> Vec<u8> {
+    let o1 = ds_w_bytes_vlq(data.clone(), p.params.clone())
+    let mut_o = ds_w_vlq_u(o1.clone(), p.sats.len())
+    let i2 = 0u64
+    while i2 < p.sats.len() { mut_o = ds_w_bytes_vlq(ds_w_i32be(mut_o.clone(), p.sats[i2].orbit.clone()), p.sats[i2].bytes.clone()); i2 = i2 + 1u64 }
+    mut_o.clone()
+}
+priv fn celplanet_read(mr: DsR) -> (DsR, Option<CelPlanet>) {
+    let s1 = dsr_bytes_vlq(mr.clone())
+    if s1.1 is .Some(pb) {
+        let s2 = dsr_vlq_u(s1.0.clone())
+        if s2.1 is .Some(n) {
+            let out = Vec.new<IntBytesWire>()
+            let r_cur = s2.0.clone()
+            let i2 = 0u64
+            let ok = true
+            while i2 < n {
+                let e1 = dsr_i32be(r_cur.clone())
+                if e1.1 is .Some(orb) {
+                    let e2 = dsr_bytes_vlq(e1.0.clone())
+                    if e2.1 is .Some(b) { out.push(IntBytesWire { orbit: orb.clone(), bytes: b.clone() }); r_cur = e2.0.clone() } else { ok = false; i2 = n }
+                } else { ok = false; i2 = n }
+                i2 = i2 + 1u64
+            }
+            if ok { return (r_cur.clone(), .Some(CelPlanet { params: pb.clone(), sats: out.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+// CelestialSystemObjects: Vec3I (3 x i32be) + map int->CelestialPlanet (StarCelestialTypes.cpp:29-41).
+priv struct IntPlanetWire { orbit: i64, planet: CelPlanet }
+priv struct CelSysObj { x: i64, y: i64, z: i64, planets: Vec<IntPlanetWire> }
+priv fn celsysobj_write(data: Vec<u8>, s: CelSysObj) -> Vec<u8> {
+    let o1 = ds_w_vec3i(data.clone(), s.x.clone(), s.y.clone(), s.z.clone())
+    let mut_o = ds_w_vlq_u(o1.clone(), s.planets.len())
+    let i2 = 0u64
+    while i2 < s.planets.len() { mut_o = celplanet_write(ds_w_i32be(mut_o.clone(), s.planets[i2].orbit.clone()), s.planets[i2].planet.clone()); i2 = i2 + 1u64 }
+    mut_o.clone()
+}
+priv fn celsysobj_read(mr: DsR) -> (DsR, Option<CelSysObj>) {
+    let s1 = dsr_vec3i(mr.clone())
+    if s1.1 is .Some(v) {
+        let s2 = dsr_vlq_u(s1.0.clone())
+        if s2.1 is .Some(n) {
+            let out = Vec.new<IntPlanetWire>()
+            let r_cur = s2.0.clone()
+            let i2 = 0u64
+            let ok = true
+            while i2 < n {
+                let e1 = dsr_i32be(r_cur.clone())
+                if e1.1 is .Some(orb) {
+                    let e2 = celplanet_read(e1.0.clone())
+                    if e2.1 is .Some(pl) { out.push(IntPlanetWire { orbit: orb.clone(), planet: pl.clone() }); r_cur = e2.0.clone() } else { ok = false; i2 = n }
+                } else { ok = false; i2 = n }
+                i2 = i2 + 1u64
+            }
+            if ok { return (r_cur.clone(), .Some(CelSysObj { x: v.0.clone(), y: v.1.clone(), z: v.2.clone(), planets: out.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+// CelestialChunk: Vec2I chunkIndex, List<List<pair<Vec2I,Vec2I>>> constellations,
+// map Vec3I->ByteArray systemParameters, map Vec3I->map int->CelestialPlanet systemObjects (StarCelestialTypes.cpp:108-132).
+priv struct Vec3BytesWire { x: i64, y: i64, z: i64, bytes: Vec<u8> }
+priv struct Vec3PlanetsWire { x: i64, y: i64, z: i64, planets: Vec<IntPlanetWire> }
+priv struct Vec2PairWire { a: Vec2IPair, b: Vec2IPair }
+priv struct CelChunk { index: Vec2IPair, constellations: Vec<Vec<Vec2PairWire>>, params: Vec<Vec3BytesWire>, objects: Vec<Vec3PlanetsWire> }
+priv fn celchunk_write(data: Vec<u8>, ch: CelChunk) -> Vec<u8> {
+    let o1 = ds_w_vec2i(data.clone(), ch.index.clone())
+    let mut_o = ds_w_vlq_u(o1.clone(), ch.constellations.len())
+    let i2 = 0u64
+    while i2 < ch.constellations.len() {
+        let line = ch.constellations[i2].clone()
+        let mut_o2 = ds_w_vlq_u(mut_o.clone(), line.len())
+        let j2 = 0u64
+        while j2 < line.len() { mut_o2 = ds_w_vec2i(ds_w_vec2i(mut_o2.clone(), line[j2].a.clone()), line[j2].b.clone()); j2 = j2 + 1u64 }
+        mut_o = mut_o2.clone(); i2 = i2 + 1u64
+    }
+    let mut_o3 = ds_w_vlq_u(mut_o.clone(), ch.params.len())
+    let i3 = 0u64
+    while i3 < ch.params.len() { mut_o3 = ds_w_bytes_vlq(ds_w_vec3i(mut_o3.clone(), ch.params[i3].x.clone(), ch.params[i3].y.clone(), ch.params[i3].z.clone()), ch.params[i3].bytes.clone()); i3 = i3 + 1u64 }
+    let mut_o4 = ds_w_vlq_u(mut_o3.clone(), ch.objects.len())
+    let i4 = 0u64
+    while i4 < ch.objects.len() {
+        let cur = ds_w_vec3i(mut_o4.clone(), ch.objects[i4].x.clone(), ch.objects[i4].y.clone(), ch.objects[i4].z.clone())
+        let mut_o5 = ds_w_vlq_u(cur.clone(), ch.objects[i4].planets.len())
+        let j4 = 0u64
+        while j4 < ch.objects[i4].planets.len() { mut_o5 = celplanet_write(ds_w_i32be(mut_o5.clone(), ch.objects[i4].planets[j4].orbit.clone()), ch.objects[i4].planets[j4].planet.clone()); j4 = j4 + 1u64 }
+        mut_o4 = mut_o5.clone(); i4 = i4 + 1u64
+    }
+    mut_o4.clone()
+}
+priv fn celchunk_read(mr: DsR) -> (DsR, Option<CelChunk>) {
+    let s1 = dsr_vec2i(mr.clone())
+    if s1.1 is .Some(idx) {
+        let s2 = dsr_vlq_u(s1.0.clone())
+        if s2.1 is .Some(nc) {
+            let const_out = Vec.new<Vec<Vec2PairWire>>()
+            let r_cur = s2.0.clone()
+            let i2 = 0u64
+            let ok = true
+            while i2 < nc && ok {
+                let e1 = dsr_vlq_u(r_cur.clone())
+                if e1.1 is .Some(nl) {
+                    let line = Vec.new<Vec2PairWire>()
+                    let r_line = e1.0.clone()
+                    let j2 = 0u64
+                    let ok_line = true
+                    while j2 < nl && ok_line {
+                        let p1 = dsr_vec2i(r_line.clone())
+                        if p1.1 is .Some(a) {
+                            let p2 = dsr_vec2i(p1.0.clone())
+                            if p2.1 is .Some(b) { line.push(Vec2PairWire { a: a.clone(), b: b.clone() }); r_line = p2.0.clone() } else { ok_line = false }
+                        } else { ok_line = false }
+                        j2 = j2 + 1u64
+                    }
+                    if ok_line { const_out.push(line.clone()); r_cur = r_line.clone() } else { ok = false }
+                } else { ok = false }
+                i2 = i2 + 1u64
+            }
+            if ok {
+                let s3 = dsr_vlq_u(r_cur.clone())
+                if s3.1 is .Some(np) {
+                    let params_out = Vec.new<Vec3BytesWire>()
+                    let r_p = s3.0.clone()
+                    let i3 = 0u64
+                    let ok_p = true
+                    while i3 < np && ok_p {
+                        let e1 = dsr_vec3i(r_p.clone())
+                        if e1.1 is .Some(v) {
+                            let e2 = dsr_bytes_vlq(e1.0.clone())
+                            if e2.1 is .Some(b) { params_out.push(Vec3BytesWire { x: v.0.clone(), y: v.1.clone(), z: v.2.clone(), bytes: b.clone() }); r_p = e2.0.clone() } else { ok_p = false }
+                        } else { ok_p = false }
+                        i3 = i3 + 1u64
+                    }
+                    if ok_p {
+                        let s4 = dsr_vlq_u(r_p.clone())
+                        if s4.1 is .Some(no) {
+                            let objs_out = Vec.new<Vec3PlanetsWire>()
+                            let r_o = s4.0.clone()
+                            let i4 = 0u64
+                            let ok_o = true
+                            while i4 < no && ok_o {
+                                let e1 = dsr_vec3i(r_o.clone())
+                                if e1.1 is .Some(v) {
+                                    let e2 = dsr_vlq_u(e1.0.clone())
+                                    if e2.1 is .Some(nn) {
+                                        let pls = Vec.new<IntPlanetWire>()
+                                        let r_pl = e2.0.clone()
+                                        let j4 = 0u64
+                                        let ok_pl = true
+                                        while j4 < nn && ok_pl {
+                                            let o1 = dsr_i32be(r_pl.clone())
+                                            if o1.1 is .Some(orb) {
+                                                let o2 = celplanet_read(o1.0.clone())
+                                                if o2.1 is .Some(pl) { pls.push(IntPlanetWire { orbit: orb.clone(), planet: pl.clone() }); r_pl = o2.0.clone() } else { ok_pl = false }
+                                            } else { ok_pl = false }
+                                            j4 = j4 + 1u64
+                                        }
+                                        if ok_pl { objs_out.push(Vec3PlanetsWire { x: v.0.clone(), y: v.1.clone(), z: v.2.clone(), planets: pls.clone() }); r_o = r_pl.clone() } else { ok_o = false }
+                                    } else { ok_o = false }
+                                } else { ok_o = false }
+                                i4 = i4 + 1u64
+                            }
+                            if ok_o { return (r_o.clone(), .Some(CelChunk { index: idx.clone(), constellations: const_out.clone(), params: params_out.clone(), objects: objs_out.clone() })) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+// CelestialResponse = Either<Chunk, SystemObjects> (kind 0/1); packet = List<Either> container (StarNetPackets.cpp:327-333).
+priv struct CelResp { kind: i64, chunk: CelChunk, sysobj: CelSysObj }
+priv fn celresp_write(data: Vec<u8>, r: CelResp) -> Vec<u8> {
+    if r.kind == 1i64 { celsysobj_write(ds_w_u8(data.clone(), 1u8), r.sysobj.clone()) } else { celchunk_write(ds_w_u8(data.clone(), 0u8), r.chunk.clone()) }
+}
+priv fn celresp_read(mr: DsR) -> (DsR, Option<CelResp>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(k) {
+        if k == 1u8 {
+            let s2 = celsysobj_read(s1.0.clone())
+            if s2.1 is .Some(so) { return (s2.0.clone(), .Some(CelResp { kind: 1i64, chunk: CelChunk { index: Vec2IPair { x: 0i64, y: 0i64 }, constellations: Vec.new<Vec<Vec2PairWire>>(), params: Vec.new<Vec3BytesWire>(), objects: Vec.new<Vec3PlanetsWire>() }, sysobj: so.clone() })) }
+        } else {
+            let s2 = celchunk_read(s1.0.clone())
+            if s2.1 is .Some(ch) { return (s2.0.clone(), .Some(CelResp { kind: 0i64, chunk: ch.clone(), sysobj: CelSysObj { x: 0i64, y: 0i64, z: 0i64, planets: Vec.new<IntPlanetWire>() } })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_celestial_response_write(data: Vec<u8>, resps: Vec<CelResp>) -> Vec<u8> {
+    let mut_o = ds_w_vlq_u(data.clone(), resps.len())
+    let i2 = 0u64
+    while i2 < resps.len() { mut_o = celresp_write(mut_o.clone(), resps[i2].clone()); i2 = i2 + 1u64 }
+    mut_o.clone()
+}
+priv fn pkt_celestial_response_read(mr: DsR) -> (DsR, Option<Vec<CelResp>>) {
+    let s1 = dsr_vlq_u(mr.clone())
+    if s1.1 is .Some(n) {
+        let out = Vec.new<CelResp>()
+        let r_cur = s1.0.clone()
+        let i2 = 0u64
+        let ok = true
+        while i2 < n {
+            let e = celresp_read(r_cur.clone())
+            if e.1 is .Some(v) { out.push(v.clone()); r_cur = e.0.clone() } else { ok = false; i2 = n }
+            i2 = i2 + 1u64
+        }
+        if ok { return (r_cur.clone(), .Some(out.clone())) }
+    }
+    (mr.clone(), .None)
+}
+// WorldChunks = HashMap<ByteArray, Maybe<ByteArray>> (StarWorldStorage.hpp:19): map container of (ByteArray, bool+ByteArray?).
+priv struct BytesMaybeWire { key: Vec<u8>, has: bool, val: Vec<u8> }
+priv fn worldchunks_write(data: Vec<u8>, entries: Vec<BytesMaybeWire>) -> Vec<u8> {
+    let mut_o = ds_w_vlq_u(data.clone(), entries.len())
+    let i2 = 0u64
+    while i2 < entries.len() {
+        let o1 = ds_w_bool(ds_w_bytes_vlq(mut_o.clone(), entries[i2].key.clone()), entries[i2].has.clone())
+        let o2 = if entries[i2].has { ds_w_bytes_vlq(o1.clone(), entries[i2].val.clone()) } else { o1.clone() }
+        mut_o = o2.clone(); i2 = i2 + 1u64
+    }
+    mut_o.clone()
+}
+priv fn worldchunks_read(mr: DsR) -> (DsR, Option<Vec<BytesMaybeWire>>) {
+    let s1 = dsr_vlq_u(mr.clone())
+    if s1.1 is .Some(n) {
+        let out = Vec.new<BytesMaybeWire>()
+        let r_cur = s1.0.clone()
+        let i2 = 0u64
+        let ok = true
+        while i2 < n {
+            let e1 = dsr_bytes_vlq(r_cur.clone())
+            if e1.1 is .Some(k) {
+                let e2 = dsr_bool(e1.0.clone())
+                if e2.1 is .Some(hp) {
+                    if hp {
+                        let e3 = dsr_bytes_vlq(e2.0.clone())
+                        if e3.1 is .Some(v) { out.push(BytesMaybeWire { key: k.clone(), has: true, val: v.clone() }); r_cur = e3.0.clone() } else { ok = false; i2 = n }
+                    } else { out.push(BytesMaybeWire { key: k.clone(), has: false, val: Vec.new<u8>() }); r_cur = e2.0.clone() }
+                } else { ok = false; i2 = n }
+            } else { ok = false; i2 = n }
+            i2 = i2 + 1u64
+        }
+        if ok { return (r_cur.clone(), .Some(out.clone())) }
+    }
+    (mr.clone(), .None)
+}
+// ShipUpgrades: 3 x u32be, 2 x f32be, StringSet container (StarClientContext.cpp:7-25; unsigned = uint32_t BE).
+priv struct ShipUpg { level: u32, max_fuel: u32, crew: u32, fuel_eff: f32, ship_speed: f32, caps: Vec<str> }
+priv fn shipupg_write(data: Vec<u8>, u: ShipUpg) -> Vec<u8> {
+    let o1 = ds_w_u32be(data.clone(), u.level.clone())
+    let o2 = ds_w_u32be(o1.clone(), u.max_fuel.clone())
+    let o3 = ds_w_u32be(o2.clone(), u.crew.clone())
+    let o4 = ds_w_f32be(ds_w_f32be(o3.clone(), u.fuel_eff.clone()), u.ship_speed.clone())
+    let mut_o = ds_w_vlq_u(o4.clone(), u.caps.len())
+    let i2 = 0u64
+    while i2 < u.caps.len() { mut_o = ds_w_str_vlq(mut_o.clone(), u.caps[i2].clone()); i2 = i2 + 1u64 }
+    mut_o.clone()
+}
+priv fn shipupg_read(mr: DsR) -> (DsR, Option<ShipUpg>) {
+    let s1 = dsr_u32be(mr.clone())
+    if s1.1 is .Some(lv) {
+        let s2 = dsr_u32be(s1.0.clone())
+        if s2.1 is .Some(mf) {
+            let s3 = dsr_u32be(s2.0.clone())
+            if s3.1 is .Some(cr) {
+                let s4 = dsr_f32be(s3.0.clone())
+                if s4.1 is .Some(fe) {
+                    let s5 = dsr_f32be(s4.0.clone())
+                    if s5.1 is .Some(ss) {
+                        let s6 = dsr_vlq_u(s5.0.clone())
+                        if s6.1 is .Some(n) {
+                            let out = Vec.new<str>()
+                            let r_cur = s6.0.clone()
+                            let i2 = 0u64
+                            let ok = true
+                            while i2 < n {
+                                let e = dsr_str_vlq(r_cur.clone())
+                                if e.1 is .Some(v) { out.push(v.clone()); r_cur = e.0.clone() } else { ok = false; i2 = n }
+                                i2 = i2 + 1u64
+                            }
+                            if ok { return (r_cur.clone(), .Some(ShipUpg { level: lv.clone(), max_fuel: mf.clone(), crew: cr.clone(), fuel_eff: fe.clone(), ship_speed: ss.clone(), caps: out.clone() })) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+// ClientConnect: digest, bool, uuid, name, species, chunks, upgrades, bool, account, Json if !legacy (StarNetPackets.cpp:435-461).
+priv struct ClientConnectWire { digest: Vec<u8>, allow_mismatch: bool, uuid: Vec<u8>, name: str, species: str, chunks: Vec<BytesMaybeWire>, upgrades: ShipUpg, intro: bool, account: str, info: std.json.Value }
+priv fn pkt_client_connect_write(data: Vec<u8>, c: ClientConnectWire, legacy: bool) -> Vec<u8> {
+    let o1 = ds_w_bytes_vlq(data.clone(), c.digest.clone())
+    let o2 = ds_w_bool(o1.clone(), c.allow_mismatch.clone())
+    let o3 = ds_w_uuid(o2.clone(), c.uuid.clone())
+    let o4 = ds_w_str_vlq(o3.clone(), c.name.clone())
+    let o5 = ds_w_str_vlq(o4.clone(), c.species.clone())
+    let o6 = worldchunks_write(o5.clone(), c.chunks.clone())
+    let o7 = shipupg_write(o6.clone(), c.upgrades.clone())
+    let o8 = ds_w_bool(o7.clone(), c.intro.clone())
+    let o9 = ds_w_str_vlq(o8.clone(), c.account.clone())
+    if legacy { o9.clone() } else { ds_w_json(o9.clone(), c.info.clone()) }
+}
+priv fn pkt_client_connect_read(mr: DsR, legacy: bool) -> (DsR, Option<ClientConnectWire>) {
+    let s1 = dsr_bytes_vlq(mr.clone())
+    if s1.1 is .Some(dg) {
+        let s2 = dsr_bool(s1.0.clone())
+        if s2.1 is .Some(am) {
+            let s3 = dsr_uuid(s2.0.clone())
+            if s3.1 is .Some(u) {
+                let s4 = dsr_str_vlq(s3.0.clone())
+                if s4.1 is .Some(nm) {
+                    let s5 = dsr_str_vlq(s4.0.clone())
+                    if s5.1 is .Some(sp) {
+                        let s6 = worldchunks_read(s5.0.clone())
+                        if s6.1 is .Some(ch) {
+                            let s7 = shipupg_read(s6.0.clone())
+                            if s7.1 is .Some(up) {
+                                let s8 = dsr_bool(s7.0.clone())
+                                if s8.1 is .Some(ic) {
+                                    let s9 = dsr_str_vlq(s8.0.clone())
+                                    if s9.1 is .Some(ac) {
+                                        if legacy { return (s9.0.clone(), .Some(ClientConnectWire { digest: dg.clone(), allow_mismatch: am.clone(), uuid: u.clone(), name: nm.clone(), species: sp.clone(), chunks: ch.clone(), upgrades: up.clone(), intro: ic.clone(), account: ac.clone(), info: std.json.Value.Null })) }
+                                        let s10 = dsr_json_value(s9.0.clone())
+                                        if s10.1 is .Some(jv) { return (s10.0.clone(), .Some(ClientConnectWire { digest: dg.clone(), allow_mismatch: am.clone(), uuid: u.clone(), name: nm.clone(), species: sp.clone(), chunks: ch.clone(), upgrades: up.clone(), intro: ic.clone(), account: ac.clone(), info: jv.clone() })) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+// ClientCustomWorldResponse: name + WorldChunks.
+priv fn pkt_client_custom_world_response_write(data: Vec<u8>, name: str, chunks: Vec<BytesMaybeWire>) -> Vec<u8> { worldchunks_write(ds_w_str_vlq(data.clone(), name.clone()), chunks.clone()) }
+priv fn pkt_client_custom_world_response_read(mr: DsR) -> (DsR, Option<(str, Vec<BytesMaybeWire>)>) {
+    let s1 = dsr_str_vlq(mr.clone())
+    if s1.1 is .Some(nm) {
+        let s2 = worldchunks_read(s1.0.clone())
+        if s2.1 is .Some(ch) { return (s2.0.clone(), .Some((nm.clone(), ch.clone()))) }
+    }
+    (mr.clone(), .None)
+}
+
+// E103 celestial + connect packets
+test "E103 celestial + connect packets" {
+    let reqs = Vec.new<CelReq>()
+    reqs.push(CelReq { kind: 0i64, v2: Vec2IPair { x: 1i64, y: 2i64 }, v3x: 0i64, v3y: 0i64, v3z: 0i64 })
+    reqs.push(CelReq { kind: 1i64, v2: Vec2IPair { x: 0i64, y: 0i64 }, v3x: 3i64, v3y: 4i64, v3z: 5i64 })
+    let crq = pkt_celestial_request_read(dsr_new(pkt_celestial_request_write(Vec.new<u8>(), reqs.clone())))
+    assert crq.1 is .Some(_)
+    let empty_chunk = CelChunk { index: Vec2IPair { x: 0i64, y: 0i64 }, constellations: Vec.new<Vec<Vec2PairWire>>(), params: Vec.new<Vec3BytesWire>(), objects: Vec.new<Vec3PlanetsWire>() }
+    let empty_sys = CelSysObj { x: 0i64, y: 0i64, z: 0i64, planets: Vec.new<IntPlanetWire>() }
+    let resps = Vec.new<CelResp>()
+    resps.push(CelResp { kind: 0i64, chunk: empty_chunk.clone(), sysobj: empty_sys.clone() })
+    resps.push(CelResp { kind: 1i64, chunk: empty_chunk.clone(), sysobj: empty_sys.clone() })
+    let cres = pkt_celestial_response_read(dsr_new(pkt_celestial_response_write(Vec.new<u8>(), resps.clone())))
+    assert cres.1 is .Some(_)
+    let r16 = Vec.new<u8>()
+    let i2 = 0u64
+    while i2 < 16u64 { r16.push(i2.to_u8()); i2 = i2 + 1u64 }
+    let chs = Vec.new<BytesMaybeWire>()
+    chs.push(BytesMaybeWire { key: [1u8].to_vec(), has: true, val: [2u8].to_vec() })
+    chs.push(BytesMaybeWire { key: [3u8].to_vec(), has: false, val: Vec.new<u8>() })
+    let upg = ShipUpg { level: 1u32, max_fuel: 100u32, crew: 2u32, fuel_eff: 0.5f32, ship_speed: 1.5f32, caps: Vec.new<str>() }
+    let cc = ClientConnectWire { digest: [9u8].to_vec(), allow_mismatch: false, uuid: r16.clone(), name: "player", species: "human", chunks: chs.clone(), upgrades: upg.clone(), intro: true, account: "acc", info: std.json.Value.Null }
+    let cco = pkt_client_connect_read(dsr_new(pkt_client_connect_write(Vec.new<u8>(), cc.clone(), false)), false)
+    assert cco.1 is .Some(_)
+    let ccl = pkt_client_connect_read(dsr_new(pkt_client_connect_write(Vec.new<u8>(), cc.clone(), true)), true)
+    assert ccl.1 is .Some(_)
+    let ccwr = pkt_client_custom_world_response_read(dsr_new(pkt_client_custom_world_response_write(Vec.new<u8>(), "cw", chs.clone())))
+    assert ccwr.1 is .Some(_)
+}
