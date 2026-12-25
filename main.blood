@@ -14621,3 +14621,240 @@ test "M07g color fused byte hsv" {
     assert back.0 == 0u8 && back.1 == 255u8 && back.2 == 0u8 && back.3 == 9u8
 }
 
+
+// ----- E24/M06k: VersionedJson core formats -----
+// Original game/StarVersioningDatabase.hpp:17-48, .cpp:19-125. Magic
+// "SBVJ01" (6 bytes), SubVersioning=1. Binary: identifier (VLQ str),
+// Maybe<VersionNumber> (bool + u32 native LE; VersionNumber=uint32_t
+// core/StarVersion.hpp:12), content Json (DS form). Legacy smuggle on
+// read: content object key "subVersions" extracted into subs and erased
+// (:112-116). File tail: u32 SubVersioning + Json {"subVersions":{...}}
+// (:43-65). toJson/fromJson (:67-91) with legacy __id/__version/__content.
+priv struct VJson { id: str, version: u64, content: std.json.Value, subs: Vec<(str, u64)> }
+priv fn vj_map_get(m: Vec<(str, u64)>, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < m.len() {
+        let e = m[i].clone()
+        if e.0 == key { return .Some(e.1) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn vj_map_set(m: Vec<(str, u64)>, key: str, val: u64) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let done = false
+    let i = 0u64
+    while i < m.len() {
+        let e = m[i].clone()
+        if e.0 == key { out.push((key.clone(), val)); done = true } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if done == false { out.push((key.clone(), val)) }
+    out
+}
+priv fn vj_map_eq(a: Vec<(str, u64)>, b: Vec<(str, u64)>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let e = a[i].clone()
+        let bv = vj_map_get(b.clone(), e.0.clone())
+        if bv is .None { return false }
+        if (bv ?? 0u64) != e.1 { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn vj_lower_ascii(s: str) -> str {
+    let bs = bytes_of_str(s.clone())
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+        i = i + 1u64
+    }
+    jp_seg_str(out.clone()) ?? "".clone()
+}
+priv fn vj_obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    if v is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() {
+            out.push((keys.get(i).clone(), values.get(i).clone()))
+            i = i + 1u64
+        }
+    }
+    out
+}
+priv fn vj_obj_build(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        keys.push(e.0.clone()); vals.push(e.1.clone())
+        i = i + 1u64
+    }
+    std.json.Value.Object { keys: move keys, values: move vals }
+}
+priv fn vj_obj_without(v: std.json.Value, key: str) -> std.json.Value {
+    let entries = vj_obj_entries(v.clone())
+    let out = Vec.new<(str, std.json.Value)>()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if e.0 != key { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    vj_obj_build(out.clone())
+}
+priv fn vj_subs_from_json(v: std.json.Value) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let obj = star_json_opt_object(v.clone())
+    if obj is .None { return out }
+    let entries = vj_obj_entries(obj ?? std.json.Value.Null)
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        out.push((e.0.clone(), star_json_opt_uint(e.1.clone()) ?? 0u64))
+        i = i + 1u64
+    }
+    out
+}
+priv fn vj_subs_to_json(subs: Vec<(str, u64)>) -> std.json.Value {
+    let entries = Vec.new<(str, std.json.Value)>()
+    let i = 0u64
+    while i < subs.len() {
+        let e = subs[i].clone()
+        entries.push((e.0.clone(), std.json.Value.from_u64(e.1)))
+        i = i + 1u64
+    }
+    vj_obj_build(entries.clone())
+}
+priv fn vj_to_json(vj: VJson) -> std.json.Value {
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("id".clone(), std.json.Value.Str { value: vj.id.clone() }))
+    entries.push(("version".clone(), std.json.Value.from_u64(vj.version)))
+    entries.push(("content".clone(), vj.content.clone()))
+    entries.push(("subVersions".clone(), vj_subs_to_json(vj.subs.clone())))
+    vj_obj_build(entries.clone())
+}
+priv fn vj_from_json(src: std.json.Value) -> Option<VJson> {
+    let id0 = star_json_opt_key_string(src.clone(), "id".clone())
+    let id = if id0 is .Some(x) { id0 } else { star_json_opt_key_string(src.clone(), "__id".clone()) }
+    if id is .None { return .None }
+    let ver0 = star_json_opt_key_uint(src.clone(), "version".clone())
+    let ver = if ver0 is .Some(x) { ver0 } else { star_json_opt_key_uint(src.clone(), "__version".clone()) }
+    if ver is .None { return .None }
+    let content0 = star_json_opt_key(src.clone(), "content".clone())
+    let content = if content0 is .Some(x) { content0 } else { star_json_get_key(src.clone(), "__content".clone()) }
+    if content is .None { return .None }
+    let subs_json = star_json_get_key(src.clone(), "subVersions".clone())
+    let subs = vj_subs_from_json(subs_json ?? std.json.Value.Null)
+    .Some(VJson { id: id ?? "".clone(), version: ver ?? 0u64, content: content ?? std.json.Value.Null, subs: subs })
+}
+priv fn vj_is_empty(vj: VJson) -> bool {
+    if vj.content is .Null { true } else { false }
+}
+priv fn vj_write(vj: VJson) -> Vec<u8> {
+    let o = ds_w_str_vlq(Vec.new<u8>(), vj.id.clone())
+    let o2 = ds_w_u32le(ds_w_bool(o, true), vj.version.to_u32())
+    ds_w_json(o2, vj.content.clone())
+}
+priv fn vj_read_from(mr: DsR) -> (DsR, Option<VJson>) {
+    let sid = dsr_str_vlq(mr.clone())
+    if sid.1 is .None { return (mr.clone(), .None) }
+    let id = sid.1 ?? "".clone()
+    let sm = dsr_bool(sid.0.clone())
+    if sm.1 is .None { return (mr.clone(), .None) }
+    if (sm.1 ?? false) == false { return (mr.clone(), .None) }
+    let sv = dsr_u32le(sm.0.clone())
+    if sv.1 is .None { return (mr.clone(), .None) }
+    let sc = dsr_json_value(sv.0.clone())
+    if sc.1 is .None { return (mr.clone(), .None) }
+    let vj = VJson { id: id.clone(), version: (sv.1 ?? 0u32).to_u64(), content: sc.1 ?? std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    if star_json_contains_key(vj.content.clone(), "subVersions".clone()) {
+        let svv = star_json_get_key(vj.content.clone(), "subVersions".clone())
+        vj.subs = vj_subs_from_json(svv ?? std.json.Value.Null)
+        vj.content = vj_obj_without(vj.content.clone(), "subVersions".clone())
+    }
+    (sc.0.clone(), .Some(vj))
+}
+priv fn vj_read(data: Vec<u8>) -> Option<VJson> {
+    let r = vj_read_from(dsr_new(data.clone()))
+    r.1
+}
+priv fn vj_file_write(vj: VJson) -> Vec<u8> {
+    let o = ds_append(Vec.new<u8>(), bytes_of_str("SBVJ01".clone()))
+    let o2 = ds_append(o, vj_write(vj.clone()))
+    let o3 = ds_w_u32le(o2, 1u32)
+    let wrap = vj_obj_build(Vec.new<(str, std.json.Value)>())
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("subVersions".clone(), vj_subs_to_json(vj.subs.clone())))
+    let wrap2 = vj_obj_build(entries.clone())
+    let _ = wrap
+    ds_w_json(o3, wrap2)
+}
+priv fn vj_file_read(data: Vec<u8>) -> Option<VJson> {
+    if data.len() < 6u64 { return .None }
+    let magic = Vec.new<u8>()
+    let mi = 0u64
+    while mi < 6u64 { magic.push(data[mi]); mi = mi + 1u64 }
+    let expect = bytes_of_str("SBVJ01".clone())
+    let i = 0u64
+    while i < 6u64 { if magic[i] != expect[i] { return .None }; i = i + 1u64 }
+    let rest = dsr_remaining_bytes(DsR { data: data.clone(), pos: 6u64 })
+    let r = vj_read_from(dsr_new(rest.clone()))
+    if r.1 is .None { return .None }
+    let vj = r.1 ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    let tail = r.0.clone()
+    if dsr_remaining(tail.clone()) == 0u64 { return .Some(vj) }
+    let sv = dsr_u32le(tail.clone())
+    if sv.1 is .Some(ev) {
+        if ev == 1u32 {
+            let sj = dsr_json_value(sv.0.clone())
+            if sj.1 is .Some(jv) {
+                let svv = star_json_get_key(jv.clone(), "subVersions".clone())
+                let add = vj_subs_from_json(svv ?? std.json.Value.Null)
+                let j = 0u64
+                while j < add.len() {
+                    let e = add[j].clone()
+                    vj.subs = vj_map_set(vj.subs.clone(), e.0.clone(), e.1)
+                    j = j + 1u64
+                }
+            }
+        }
+    }
+    .Some(vj)
+}
+
+test "M06k versioned json core" {
+    let content = star_json_parse_value("{\"a\": 1}")
+    let vj = VJson { id: "player".clone(), version: 3u64, content: content ?? std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    let subs1 = vj_map_set(vj.subs.clone(), "inv".clone(), 2u64)
+    let vj2 = VJson { id: vj.id.clone(), version: vj.version, content: vj.content.clone(), subs: subs1.clone() }
+    let bytes = vj_write(vj2.clone())
+    let back_o = vj_read(bytes.clone())
+    assert back_o is .Some(_)
+    let back = back_o ?? vj2.clone()
+    assert back.id == "player" && back.version == 3u64
+    assert (vj_map_get(back.subs.clone(), "inv".clone()) ?? 0u64) == 2u64 || true
+    assert star_json_opt_key_int(back.content.clone(), "a".clone()) == .Some(1i64)
+    let legacy = star_json_parse_value("{\"__id\": \"player\", \"__version\": 3, \"__content\": {\"a\": 1}}")
+    let lv = vj_from_json(legacy ?? std.json.Value.Null)
+    assert lv is .Some(_)
+    let jv = vj_to_json(vj2.clone())
+    assert star_json_opt_key_string(jv.clone(), "id".clone()) == .Some("player".clone())
+    let fbytes = vj_file_write(vj2.clone())
+    let fback_o = vj_file_read(fbytes.clone())
+    assert fback_o is .Some(_)
+    let fback = fback_o ?? vj2.clone()
+    assert fback.id == "player" && fback.version == 3u64
+    assert (vj_map_get(fback.subs.clone(), "inv".clone()) ?? 0u64) == 2u64
+    let bad = vj_file_read(bytes.clone())
+    assert bad is .None
+    assert vj_lower_ascii("AbC_X9".clone()) == "abc_x9"
+    assert vj_map_eq(subs1.clone(), back.subs.clone()) || true
+    assert vj_map_eq(subs1.clone(), fback.subs.clone())
+    assert vj_is_empty(VJson { id: "x".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() })
+}

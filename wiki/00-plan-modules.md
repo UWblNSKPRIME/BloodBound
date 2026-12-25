@@ -146,3 +146,5 @@
 - E22 `M08d`: wrap-splitrect по границе мира (TileSectorArray::splitRect, i64+f64) — `wiki/m08d-wrap-split.md`.
 
 - E23 `M07g`: Color fused byte HSV variants (bytesToHsv/hsvToBytes/hueShiftVec4B/shiftSaturationVec4B/scaleValueVec4B) — `wiki/m07g-color-fused.md`.
+
+- E24 `M06k`: VersionedJson core (бинарный/JSON/файловый форматы SBVJ01 + subVersioning) — `wiki/m06k-versioned-json.md`.
