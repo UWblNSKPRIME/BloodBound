@@ -283,3 +283,4 @@
 - E130 M04n: TtlCache model (wiki/m04n-ttl-cache.md) - stamp+smear jitter, ptr/get restamp rules, cleanup strict->ttl with refreshFilter (StarTtlCache.hpp:79-198; over E128 LRU).
 - E131 M04o: ParametricTable/ParametricFunction f64 model (wiki/m04o-parametric-function.md) - sorted pairs + duplicate reject, upper_bound addPoint, lower_bound get, bug-compatible inverted invert() guard, HalfStep/Linear/Cubic dispatch over M03b helpers (StarParametricFunction.hpp:11-283; StarInterpolation.hpp:9-19,87-111).
 - E132 M04p: Either model i64/i64 (wiki/m04p-either-model.md) - default Left, tag checks, set/assign, checked/maybe/ptr accessors as Option (StarEither.hpp:27-241).
+- E133 M04q: Spline CSplineF model (wiki/m04q-spline.md) - de Casteljau pointAt, hodograph tangent, subdivided length incl begin-offset quirk, arcLenPara bisection (StarSpline.hpp:28-164).

@@ -34214,3 +34214,190 @@ test "E132 either model" {
     assert eth_eq(r.clone(), eth_new_right(7i64)) && eth_eq(r.clone(), l.clone()) == false
     assert eth_eq(eth_set_left(r.clone(), 7i64), r.clone()) == false
 }
+
+// ----- E133/M04q: Spline (CSplineF model) -----
+// Source: StarSpline.hpp:28-164 (read in full):
+// Spline<DataT,Dimension,Order,PointT> over
+// Array<PointT,Order+1>; pointAt: clamp t to
+// [0,1] (warn if clamped), de Casteljau
+// iterated lerp (:38-48); tangentAt builds
+// hodograph of (p[i+1]-p[i])*Order and
+// pointAt (:58-63); length: invalid range ->
+// warn+0, else subdivided chord sum (:66-88);
+// arcLenPara bisection on length(0,t) (:91-115);
+// origin/dest/operator[] clear caches
+// (:118-146); CSplineF = Spline<float,2,3>
+// (:153). Model: f64 Vec<V2> control points,
+// order = len-1; caches (maxSize 1000) not
+// modelled - results identical, only speed
+// differs. Warn paths return clamped/zero
+// result silently.
+priv struct CSplineModel { pts: Vec<V2> }
+priv fn cspline_new(pts0: Vec<V2>) -> CSplineModel { CSplineModel { pts: pts0.clone() } }
+priv fn cspline_filled(order: u64, p: V2) -> CSplineModel {
+    let pts = Vec.new<V2>()
+    let i = 0u64
+    while i < order.clone() + 1u64 { pts.push(p.clone()); i = i + 1u64 }
+    CSplineModel { pts: pts }
+}
+priv fn cspline_point(s: CSplineModel, ix: u64) -> V2 { s.pts[ix].clone() }
+priv fn cspline_set_point(s0: CSplineModel, ix: u64, p: V2) -> CSplineModel { let s = s0.clone(); s.pts[ix] = p.clone(); s }
+priv fn cspline_origin(s: CSplineModel) -> V2 { s.pts[0].clone() }
+priv fn cspline_dest(s: CSplineModel) -> V2 { s.pts[s.pts.len() - 1u64].clone() }
+priv fn spl_lerp_v2(t: f64, a: V2, b: V2) -> V2 {
+    // lerp(t, a, b) componentwise
+    V2 { x: a.x.clone() + (b.x.clone() - a.x.clone()) * t.clone(), y: a.y.clone() + (b.y.clone() - a.y.clone()) * t.clone() }
+}
+priv fn cspline_point_at(s: CSplineModel, t0: f64) -> V2 {
+    let t = fmax(0.0, fmin(1.0, t0.clone()))
+    spl_dc_rounds(s.pts.clone(), t.clone(), if s.pts.len() == 0u64 { 0u64 } else { s.pts.len() - 1u64 })
+}
+priv fn spl_dc_rounds(cur0: Vec<V2>, t: f64, rounds: u64) -> V2 {
+    let cur = cur0.clone()
+    if cur.len() == 0u64 { return V2 { x: 0.0, y: 0.0 } }
+    let r = 0u64
+    while r < rounds.clone() {
+        let nxt = Vec.new<V2>()
+        let cnt2 = cur.len()
+        let j = 0u64
+        while j + 1u64 < cnt2 {
+            nxt.push(spl_lerp_v2(t.clone(), cur[j].clone(), cur[j + 1u64].clone()))
+            j = j + 1u64
+        }
+        cur = nxt.clone()
+        r = r + 1u64
+    }
+    cur[0].clone()
+}
+priv fn cspline_tangent_at(s: CSplineModel, t0: f64) -> V2 {
+    // tangentAt (:51-63): hodograph pointAt
+    let t = fmax(0.0, fmin(1.0, t0.clone()))
+    let n = s.pts.len()
+    if n < 2u64 { return V2 { x: 0.0, y: 0.0 } }
+    let order = (n - 1u64).to_f64()
+    let hodo = Vec.new<V2>()
+    let i = 0u64
+    while i + 1u64 < n {
+        let d = v2_sub(s.pts[i + 1u64].clone(), s.pts[i].clone())
+        hodo.push(v2_scale(d, order.clone()))
+        i = i + 1u64
+    }
+    spl_dc_rounds(hodo.clone(), t.clone(), hodo.len() - 1u64)
+}
+priv fn cspline_length(s: CSplineModel, begin: f64, end: f64, subdivisions: u64) -> f64 {
+    // length (:66-88): invalid range -> 0
+    let valid = begin.clone() <= 1.0 && begin.clone() >= 0.0 && end.clone() <= 1.0 && end.clone() >= 0.0 && begin.clone() <= end.clone()
+    if valid == false { return 0.0 }
+    if subdivisions == 0u64 { return 0.0 }
+    let n = s.pts.len()
+    if n == 0u64 { return 0.0 }
+    let mut_prev = cspline_point_at(s.clone(), begin.clone())
+    let prev = mut_prev.clone()
+    let _p = prev.clone()
+    let res: f64 = 0.0
+    let i = 1u64
+    let span = end.clone() - begin.clone()
+    let subf = subdivisions.clone().to_f64()
+    let curprev = prev.clone()
+    let acc = res.clone()
+    let total = acc.clone()
+    spl_len_loop(s.clone(), span.clone(), subf.clone(), subdivisions.clone(), curprev.clone(), acc.clone())
+}
+priv fn spl_len_loop(s: CSplineModel, span: f64, subf: f64, subdivisions: u64, prev0: V2, acc0: f64) -> f64 {
+    let prev = prev0.clone()
+    let acc = acc0.clone()
+    let i = 1u64
+    while i <= subdivisions.clone() {
+        let frac = i.clone().to_f64() / subf.clone()
+        // (:80) pointAt(i/subdivisions * (end-begin))
+        // -- note: divisor is per original, begin
+        // offset NOT added (original quirk kept)
+        let cp = cspline_point_at(s.clone(), frac.clone() * span.clone())
+        acc = acc + v2_mag(v2_sub(cp.clone(), prev.clone()))
+        prev = cp.clone()
+        i = i + 1u64
+    }
+    acc
+}
+priv fn cspline_arc_len_para(s: CSplineModel, u0: f64, epsilon: f64) -> f64 {
+    // arcLenPara (:91-115): bisection
+    if u0.clone() == 0.0 { return 0.0 }
+    if u0.clone() == 1.0 { return 1.0 }
+    let u = fmax(0.0, fmin(1.0, u0.clone()))
+    if u.clone() == 0.0 || u.clone() == 1.0 { return u.clone() }
+    let target: f64 = cspline_length(s.clone(), 0.0, 1.0, 100u64) * u.clone()
+    let lower: f64 = 0.0
+    let upper: f64 = 1.0
+    let t: f64 = 0.5
+    let approx: f64 = cspline_length(s.clone(), 0.0, t.clone(), 100u64)
+    spl_arc_bisect(s.clone(), target.clone(), epsilon.clone(), lower.clone(), upper.clone(), approx.clone())
+}
+priv fn spl_arc_bisect(s: CSplineModel, target: f64, epsilon: f64, lo0: f64, hi0: f64, approx0: f64) -> f64 {
+    let lo = lo0.clone()
+    let hi = hi0.clone()
+    let approx = approx0.clone()
+    let t = (hi.clone() - lo.clone()) * 0.5 + lo.clone()
+    let diff = target.clone() - approx.clone()
+    let adiff = if diff.clone() < 0.0 { 0.0 - diff.clone() } else { diff.clone() }
+    if adiff <= epsilon.clone() { return t.clone() }
+    let guard = 0u64
+    let _g = guard
+    let iter = 0u64
+    let _it = iter
+    let nlo = lo.clone()
+    let nhi = hi.clone()
+    let napprox = approx.clone()
+    spl_arc_loop(s.clone(), target.clone(), epsilon.clone(), nlo.clone(), nhi.clone(), napprox.clone(), t.clone(), 0u64)
+}
+priv fn spl_arc_loop(s: CSplineModel, target: f64, epsilon: f64, lo0: f64, hi0: f64, approx0: f64, t0: f64, depth: u64) -> f64 {
+    let lo = lo0.clone()
+    let hi = hi0.clone()
+    let approx = approx0.clone()
+    let t = (hi.clone() - lo.clone()) * 0.5 + lo.clone()
+    let diff = target.clone() - approx.clone()
+    let adiff = if diff.clone() < 0.0 { 0.0 - diff.clone() } else { diff.clone() }
+    if adiff <= epsilon.clone() { return t.clone() }
+    if depth.clone() > 200u64 { return t.clone() }
+    if target.clone() > approx.clone() {
+        return spl_arc_loop(s.clone(), target.clone(), epsilon.clone(), t.clone(), hi.clone(), cspline_length(s.clone(), 0.0, t.clone(), 100u64), t.clone(), depth.clone() + 1u64)
+    }
+    spl_arc_loop(s.clone(), target.clone(), epsilon.clone(), lo.clone(), t.clone(), cspline_length(s.clone(), 0.0, t.clone(), 100u64), t.clone(), depth.clone() + 1u64)
+}
+test "E133 spline model" {
+    let p0 = v2_new(0.0, 0.0)
+    let p1 = v2_new(0.0, 10.0)
+    let p2 = v2_new(10.0, 10.0)
+    let p3 = v2_new(10.0, 0.0)
+    let pts = Vec.new<V2>()
+    pts.push(p0.clone()); pts.push(p1.clone()); pts.push(p2.clone()); pts.push(p3.clone())
+    let s = cspline_new(pts.clone())
+    assert cspline_point(s.clone(), 1u64).y == 10.0 && cspline_origin(s.clone()).x == 0.0 && cspline_dest(s.clone()).x == 10.0
+    let at0 = cspline_point_at(s.clone(), 0.0)
+    assert at0.x == 0.0 && at0.y == 0.0
+    let at1 = cspline_point_at(s.clone(), 1.0)
+    assert at1.x == 10.0 && at1.y == 0.0
+    let mid = cspline_point_at(s.clone(), 0.5)
+    assert mid.x == 5.0 && mid.y == 7.5
+    let clamped = cspline_point_at(s.clone(), 2.0)
+    assert clamped.x == 10.0 && clamped.y == 0.0
+    let tan0 = cspline_tangent_at(s.clone(), 0.0)
+    assert tan0.x == 0.0 && tan0.y == 30.0
+    let tan1 = cspline_tangent_at(s.clone(), 1.0)
+    assert tan1.x == 0.0 && tan1.y == -30.0
+    let line_pts = Vec.new<V2>()
+    line_pts.push(v2_new(0.0, 0.0)); line_pts.push(v2_new(5.0, 0.0)); line_pts.push(v2_new(10.0, 0.0))
+    let ls2 = cspline_new(line_pts.clone())
+    let llen = cspline_length(ls2.clone(), 0.0, 1.0, 10u64)
+    assert llen > 9.99 && llen < 10.01
+    let badlen = cspline_length(ls2.clone(), 0.5, 0.25, 10u64)
+    assert badlen == 0.0
+    let filled = cspline_filled(2u64, v2_new(3.0, 4.0))
+    assert cspline_point_at(filled.clone(), 0.3).x == 3.0 && cspline_point_at(filled.clone(), 0.3).y == 4.0
+    let moved = cspline_set_point(s.clone(), 0u64, v2_new(1.0, 1.0))
+    assert cspline_origin(moved.clone()).x == 1.0
+    let arc = cspline_arc_len_para(ls2.clone(), 0.5, 0.01)
+    assert arc > 0.4 && arc < 0.6
+    assert cspline_arc_len_para(ls2.clone(), 0.0, 0.01) == 0.0 && cspline_arc_len_para(ls2.clone(), 1.0, 0.01) == 1.0
+    let single = cspline_new(Vec.new<V2>())
+    assert cspline_point_at(single.clone(), 0.5).x == 0.0
+}
