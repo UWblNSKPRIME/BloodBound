@@ -309,3 +309,4 @@
 - E156/M04an Font + DynamicLib + IODeviceCallbacks + Udp + HttpClient (FreeType facade state, dlopen outcome model, ogg callback arithmetic, UDP outcome classes, HTTP dispatch/error mapping): done, gate 219/219. See wiki/m04an-font-dynlib-iocallbacks-udp-http.md.
 - E157/M04ao IODevice + InputEvent (base IO device defaults, key/mouse/controller enum names, KeyMod bits, flat event structs): done, gate 220/220. See wiki/m04ao-iodevice-inputevent.md.
 - E158/M04ap DataStreamDevices + WorkerPool (function/IODevice/buffer/external streams, pool queue/handle/promise outcome model): done, gate 221/221. See wiki/m04ap-datastreamdevices-workerpool.md.
+- E159/M04aq NetImpl + UtilityLuaBindings (socket error/address glue model, formatLua, static-random hashing, callback registry names, embed entry points): done, gate 222/222. See wiki/m04aq-netimpl-utilityluabindings.md.
