@@ -34882,3 +34882,541 @@ test "E136 time clock timer model" {
     let t6 = tm_timer_stop(tm_timer_start(t1.clone(), 1000i64))
     assert tm_timer_running(t6.clone()) == false
 }
+
+// ----- E137/M04u: StringView model -----
+// Source: StarStringView.hpp:12-123 +
+// StarStringView.cpp:18-460 (read in full):
+// copy of String over std::string_view.
+// utf8()/utf8Bytes()/utf8Size() raw bytes
+// (:32-50); size()/length() count code
+// points via utf8Length (:60-66);
+// isValid (:68-70); empty() raw (:72-74);
+// operator[] walks code points (:76-81);
+// at() throws OutOfRangeException past end
+// (:83-92); endsWith/beginsWith empty or
+// too-long guards then range compare
+// (:94-134); forEachSplitAnyView splits on
+// any byte of pattern (:136-150);
+// forEachSplitView splits on substring
+// occurrence (:152-166); hasChar exact
+// (:168-173); hasCharOrWhitespace: empty
+// string tests isSpace (:175-177);
+// find/findLast char+string (:179-272),
+// empty needle find returns 0 (:198-199,
+// :245-246); findFirstOf/NotOf use
+// hasCharOrWhitespace of pattern (:274-302);
+// findNextBoundary word-boundary scan
+// (:304-335); contains (:337-339);
+// compare: case-sensitive delegates to
+// string_view::compare, insensitive uses
+// ranged compare with toLower (:341-346,
+// :378-419); equals/equalsIgnoreCase
+// (:348-354); substr throws when position
+// past end, truncates length (:356-376);
+// ==/!=/< byte-wise (:426-448).
+// Model: StrView { bytes, start, len }
+// over owned Vec<u8>; code points via
+// utf8_decode_char_at; invalid bytes are
+// yielded as U+FFFD with width 1 (the
+// iterator is not ported); throws ->
+// Option/empty results. CaseSensitivity:
+// cs=0 sensitive, cs=1 insensitive; lower
+// folding is ASCII (String::toLower on
+// code points is Unicode in original, but
+// the port has no Unicode case tables).
+priv struct StrView { bytes: Vec<u8>, start: u64, len: u64 }
+priv fn sv_from_str(s: str) -> StrView {
+    let bs = bytes_of_str(s.clone())
+    StrView { bytes: bs.clone(), start: 0u64, len: bs.len() }
+}
+priv fn sv_from_bytes(bs: Vec<u8>) -> StrView { StrView { bytes: bs.clone(), start: 0u64, len: bs.len() } }
+priv fn sv_utf8_size(v: StrView) -> u64 { v.len.clone() }
+priv fn sv_utf8_bytes(v: StrView) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < v.len.clone() { out.push(v.bytes[v.start.clone() + i].clone()); i = i + 1u64 }
+    out
+}
+priv fn sv_take_utf8(v0: StrView) -> (StrView, Vec<u8>) { (v0.clone(), sv_utf8_bytes(v0.clone())) }
+priv fn sv_empty(v: StrView) -> bool { v.len.clone() == 0u64 }
+priv fn sv_is_valid(v: StrView) -> bool { utf8_is_valid_bytes(sv_utf8_bytes(v.clone())) }
+priv fn sv_next_cp(v: StrView, pos: u64) -> (u32, u64) {
+    // decode one code point at byte pos
+    // (relative), yielding FFFD width 1
+    // on invalid input
+    if pos.clone() >= v.len.clone() { return (0u32, 0u64) }
+    let bs = sv_utf8_bytes(v.clone())
+    let dec = utf8_decode_char_at(bs.clone(), pos.clone())
+    let cp = dec.0.clone()
+    let w = dec.1.clone()
+    if cp is .Some(c) {
+        if w.clone() == 0u64 { return (c.clone(), 1u64) }
+        return (c.clone(), w.clone())
+    }
+    (65533u32, 1u64)
+}
+priv fn sv_size(v: StrView) -> u64 {
+    // code point count
+    let n = 0u64
+    let pos = 0u64
+    while pos.clone() < v.len.clone() {
+        let nx = sv_next_cp(v.clone(), pos.clone())
+        pos = pos.clone() + nx.1.clone()
+        n = n.clone() + 1u64
+    }
+    n
+}
+priv fn sv_length(v: StrView) -> u64 { sv_size(v.clone()) }
+priv fn sv_char_at(v: StrView, index: u64) -> u32 {
+    // operator[] (:76-81): walks index times
+    let pos = 0u64
+    let i = 0u64
+    while i.clone() < index.clone() {
+        let nx = sv_next_cp(v.clone(), pos.clone())
+        pos = pos.clone() + nx.1.clone()
+        i = i.clone() + 1u64
+    }
+    sv_next_cp(v.clone(), pos.clone()).0.clone()
+}
+priv fn sv_at(v: StrView, index: u64) -> Option<u32> {
+    // at() (:83-92): throws past end -> None
+    let pos = 0u64
+    let i = 0u64
+    while i.clone() < index.clone() {
+        if pos.clone() >= v.len.clone() { return .None }
+        let nx = sv_next_cp(v.clone(), pos.clone())
+        pos = pos.clone() + nx.1.clone()
+        i = i.clone() + 1u64
+    }
+    if pos.clone() >= v.len.clone() { return .None }
+    .Some(sv_next_cp(v.clone(), pos.clone()).0.clone())
+}
+priv fn sv_is_space_byte(b: u8) -> bool {
+    // String::isSpace on the ASCII set
+    b.clone() == 32u8 || b.clone() == 9u8 || b.clone() == 10u8 || b.clone() == 11u8 || b.clone() == 12u8 || b.clone() == 13u8
+}
+priv fn sv_lower_cp(cp: u32) -> u32 {
+    // ASCII toLower fold
+    if cp.clone() >= 65u32 && cp.clone() <= 90u32 { cp.clone() + 32u32 } else { cp.clone() }
+}
+priv fn sv_char_equal(a: u32, b: u32, cs: i64) -> bool {
+    if cs.clone() == 1i64 { sv_lower_cp(a.clone()) == sv_lower_cp(b.clone()) } else { a.clone() == b.clone() }
+}
+priv fn sv_begins_with(v: StrView, beg: StrView, cs: i64) -> bool {
+    // beginsWith (:112-127)
+    if beg.len.clone() == 0u64 { return true }
+    let bsz = sv_size(beg.clone())
+    let msz = sv_size(v.clone())
+    if bsz.clone() > msz.clone() { return false }
+    sv_compare_range(v.clone(), 0u64, bsz.clone(), beg.clone(), 0u64, sv_size(beg.clone()), cs.clone()) == 0i64
+}
+priv fn sv_ends_with(v: StrView, endv: StrView, cs: i64) -> bool {
+    // endsWith (:94-104)
+    let esz = sv_size(endv.clone())
+    if esz.clone() == 0u64 { return true }
+    let msz = sv_size(v.clone())
+    if esz.clone() > msz.clone() { return false }
+    sv_compare_range(v.clone(), msz.clone() - esz.clone(), 18446744073709551615u64, endv.clone(), 0u64, 18446744073709551615u64, cs.clone()) == 0i64
+}
+priv fn sv_begins_char(v: StrView, c: u32, cs: i64) -> bool {
+    if v.len.clone() == 0u64 { return false }
+    sv_char_equal(c.clone(), sv_char_at(v.clone(), 0u64), cs.clone())
+}
+priv fn sv_ends_char(v: StrView, c: u32, cs: i64) -> bool {
+    if v.len.clone() == 0u64 { return false }
+    sv_char_equal(c.clone(), sv_char_at(v.clone(), sv_size(v.clone()) - 1u64), cs.clone())
+}
+priv fn sv_has_char(v: StrView, c: u32) -> bool {
+    let pos = 0u64
+    while pos.clone() < v.len.clone() {
+        let nx = sv_next_cp(v.clone(), pos.clone())
+        if nx.0.clone() == c.clone() { return true }
+        pos = pos.clone() + nx.1.clone()
+    }
+    false
+}
+priv fn sv_has_char_or_ws(v: StrView, c: u32) -> bool {
+    // hasCharOrWhitespace (:175-177)
+    if v.len.clone() == 0u64 {
+        if c.clone() <= 127u32 { return sv_is_space_byte(c.clone().to_u8()) }
+        return false
+    }
+    sv_has_char(v.clone(), c.clone())
+}
+priv fn sv_find_char(v: StrView, c: u32, beg: u64, cs: i64) -> i64 {
+    // find(Char) (:179-195): returns NPos
+    // as -1 modelled
+    let pos = beg.clone()
+    let bpos = 0u64
+    let i = 0u64
+    while i.clone() < beg.clone() {
+        if bpos.clone() >= v.len.clone() { break }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        i = i.clone() + 1u64
+    }
+    while bpos.clone() < v.len.clone() {
+        let cp = sv_next_cp(v.clone(), bpos.clone()).0.clone()
+        if sv_char_equal(c.clone(), cp.clone(), cs.clone()) { return pos.clone().to_i64() }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        pos = pos.clone() + 1u64
+    }
+    -1i64
+}
+priv fn sv_matches_at(v: StrView, at_pos: u64, needle: StrView, cs: i64) -> bool {
+    // inner do-while of find (:210-224)
+    let bpos = at_pos.clone()
+    let npos = 0u64
+    while npos.clone() < needle.len.clone() {
+        if bpos.clone() >= v.len.clone() { return false }
+        let vc = sv_next_cp(v.clone(), bpos.clone()).0.clone()
+        let nc = sv_next_cp(needle.clone(), npos.clone()).0.clone()
+        if sv_char_equal(nc.clone(), vc.clone(), cs.clone()) == false { return false }
+        let vn = sv_next_cp(v.clone(), bpos.clone())
+        let nn = sv_next_cp(needle.clone(), npos.clone())
+        bpos = bpos.clone() + vn.1.clone()
+        npos = npos.clone() + nn.1.clone()
+    }
+    true
+}
+priv fn sv_find_str(v: StrView, needle: StrView, beg: u64, cs: i64) -> i64 {
+    // find(StringView) (:197-227): empty
+    // needle returns 0 regardless of beg
+    if needle.len.clone() == 0u64 { return 0i64 }
+    let cpos = beg.clone()
+    let bpos = 0u64
+    let i = 0u64
+    while i.clone() < beg.clone() {
+        if bpos.clone() >= v.len.clone() { break }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        i = i.clone() + 1u64
+    }
+    while bpos.clone() < v.len.clone() {
+        if sv_matches_at(v.clone(), bpos.clone(), needle.clone(), cs.clone()) { return cpos.clone().to_i64() }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        cpos = cpos.clone() + 1u64
+    }
+    -1i64
+}
+priv fn sv_find_last_char(v: StrView, c: u32, cs: i64) -> i64 {
+    let found = -1i64
+    let pos = 0u64
+    let bpos = 0u64
+    while bpos.clone() < v.len.clone() {
+        let cp = sv_next_cp(v.clone(), bpos.clone()).0.clone()
+        if sv_char_equal(c.clone(), cp.clone(), cs.clone()) { found = pos.clone().to_i64() }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        pos = pos.clone() + 1u64
+    }
+    found
+}
+priv fn sv_find_last_str(v: StrView, needle: StrView, cs: i64) -> i64 {
+    // findLast(StringView) (:244-272)
+    if needle.len.clone() == 0u64 { return 0i64 }
+    let result = -1i64
+    let cpos = 0u64
+    let bpos = 0u64
+    while bpos.clone() < v.len.clone() {
+        if sv_matches_at(v.clone(), bpos.clone(), needle.clone(), cs.clone()) { result = cpos.clone().to_i64() }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        cpos = cpos.clone() + 1u64
+    }
+    result
+}
+priv fn sv_contains(v: StrView, s: StrView, cs: i64) -> bool { sv_find_str(v.clone(), s.clone(), 0u64, cs.clone()) >= 0i64 }
+priv fn sv_find_first_of(v: StrView, pattern: StrView, beg: u64) -> i64 {
+    // findFirstOf (:274-287)
+    let idx = beg.clone()
+    let bpos = 0u64
+    let i = 0u64
+    while i.clone() < beg.clone() {
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        i = i.clone() + 1u64
+    }
+    while bpos.clone() < v.len.clone() {
+        let cp = sv_next_cp(v.clone(), bpos.clone()).0.clone()
+        if sv_has_char_or_ws(pattern.clone(), cp.clone()) { return idx.clone().to_i64() }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        idx = idx.clone() + 1u64
+    }
+    -1i64
+}
+priv fn sv_find_first_not_of(v: StrView, pattern: StrView, beg: u64) -> i64 {
+    let idx = beg.clone()
+    let bpos = 0u64
+    let i = 0u64
+    while i.clone() < beg.clone() {
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        i = i.clone() + 1u64
+    }
+    while bpos.clone() < v.len.clone() {
+        let cp = sv_next_cp(v.clone(), bpos.clone()).0.clone()
+        if sv_has_char_or_ws(pattern.clone(), cp.clone()) == false { return idx.clone().to_i64() }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        idx = idx.clone() + 1u64
+    }
+    -1i64
+}
+priv fn sv_is_space_cp(v: StrView, cp_pos: u64) -> bool {
+    // isSpace at code point index
+    let c = sv_char_at(v.clone(), cp_pos.clone())
+    if c.clone() > 127u32 { return false }
+    sv_is_space_byte(c.clone().to_u8())
+}
+priv fn sv_find_next_boundary(v: StrView, index0: u64, backwards: bool) -> u64 {
+    // findNextBoundary (cpp:304-335)
+    let mysize = sv_size(v.clone())
+    let index = index0.clone()
+    if backwards.clone() == false && index.clone() == mysize.clone() { return index.clone() }
+    if backwards.clone() {
+        if index.clone() == 0u64 { return 0u64 }
+        index = index.clone() - 1u64
+    }
+    let e1 = svb_run_end(v.clone(), index.clone(), backwards.clone(), mysize.clone(), false)
+    if e1.1.clone() { return e1.0.clone() }
+    index = e1.0.clone()
+    let e2 = svb_run_end(v.clone(), index.clone(), backwards.clone(), mysize.clone(), true)
+    if e2.1.clone() {
+        if backwards.clone() && e2.0.clone() != mysize.clone() { return e2.0.clone() + 1u64 }
+        return e2.0.clone()
+    }
+    index = e2.0.clone()
+    if backwards.clone() && index.clone() != mysize.clone() { return index.clone() + 1u64 }
+    index.clone()
+}
+priv fn svb_run_end(v: StrView, index0: u64, backwards: bool, mysize: u64, want_space: bool) -> (u64, bool) {
+    // returns (landed index, hit boundary)
+    let index = index0.clone()
+    let guard = 0u64
+    let _g = guard
+    let limit = mysize.clone() + 2u64
+    while index.clone() < limit {
+        let is_sp = sv_is_space_cp(v.clone(), index.clone())
+        if is_sp.clone() != want_space.clone() { return (index.clone(), false) }
+        if backwards.clone() && index.clone() == 0u64 { return (0u64, true) }
+        if backwards.clone() { index = index.clone() - 1u64 } else { index = index.clone() + 1u64 }
+        if index.clone() == mysize.clone() { return (mysize.clone(), true) }
+    }
+    (index.clone(), true)
+}
+priv fn sv_compare_range(a: StrView, aoff: u64, alen: u64, b: StrView, boff: u64, blen: u64, cs: i64) -> i64 {
+    // ranged compare (:378-419)
+    let ai = aoff.clone()
+    let bi = boff.clone()
+    let aleft = alen.clone()
+    let bleft = blen.clone()
+    let apos = 0u64
+    let bpos = 0u64
+    let k = 0u64
+    while k.clone() < aoff.clone() {
+        if apos.clone() >= a.len.clone() { break }
+        let nx = sv_next_cp(a.clone(), apos.clone())
+        apos = apos.clone() + nx.1.clone()
+        k = k.clone() + 1u64
+    }
+    let k2 = 0u64
+    while k2.clone() < boff.clone() {
+        if bpos.clone() >= b.len.clone() { break }
+        let nx = sv_next_cp(b.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        k2 = k2.clone() + 1u64
+    }
+    let _ai = ai.clone()
+    let _bi = bi.clone()
+    while true {
+        let a_end = apos.clone() >= a.len.clone() || aleft.clone() == 0u64
+        let b_end = bpos.clone() >= b.len.clone() || bleft.clone() == 0u64
+        if a_end.clone() && b_end.clone() { return 0i64 }
+        if a_end.clone() { return 0i64 - 1i64 }
+        if b_end.clone() { return 1i64 }
+        let mut_c1 = sv_next_cp(a.clone(), apos.clone()).0.clone()
+        let mut_c2 = sv_next_cp(b.clone(), bpos.clone()).0.clone()
+        let c1 = mut_c1.clone()
+        let c2 = mut_c2.clone()
+        let f1 = if cs.clone() == 1i64 { sv_lower_cp(c1.clone()) } else { c1.clone() }
+        let f2 = if cs.clone() == 1i64 { sv_lower_cp(c2.clone()) } else { c2.clone() }
+        if f1.clone() < f2.clone() { return 0i64 - 1i64 }
+        if f2.clone() < f1.clone() { return 1i64 }
+        let na = sv_next_cp(a.clone(), apos.clone())
+        let nb = sv_next_cp(b.clone(), bpos.clone())
+        apos = apos.clone() + na.1.clone()
+        bpos = bpos.clone() + nb.1.clone()
+        aleft = aleft.clone() - 1u64
+        bleft = bleft.clone() - 1u64
+    }
+    0i64
+}
+priv fn sv_compare(v: StrView, o: StrView, cs: i64) -> i64 {
+    // compare (:341-346): sensitive is
+    // byte-wise string_view compare
+    if cs.clone() == 0i64 {
+        let ab = sv_utf8_bytes(v.clone())
+        let ob = sv_utf8_bytes(o.clone())
+        let n = if ab.len() < ob.len() { ab.len() } else { ob.len() }
+        let i = 0u64
+        while i.clone() < n.clone() {
+            if ab[i].clone() < ob[i].clone() { return 0i64 - 1i64 }
+            if ob[i].clone() < ab[i].clone() { return 1i64 }
+            i = i.clone() + 1u64
+        }
+        if ab.len() < ob.len() { return 0i64 - 1i64 }
+        if ob.len() < ab.len() { return 1i64 }
+        return 0i64
+    }
+    sv_compare_range(v.clone(), 0u64, 18446744073709551615u64, o.clone(), 0u64, 18446744073709551615u64, cs.clone())
+}
+priv fn sv_equals(v: StrView, o: StrView, cs: i64) -> bool { sv_compare(v.clone(), o.clone(), cs.clone()) == 0i64 }
+priv fn sv_equals_ignore_case(v: StrView, o: StrView) -> bool { sv_compare(v.clone(), o.clone(), 1i64) == 0i64 }
+priv fn sv_eq(a: StrView, b: StrView) -> bool { sv_compare(a.clone(), b.clone(), 0i64) == 0i64 }
+priv fn sv_ne(a: StrView, b: StrView) -> bool { sv_eq(a.clone(), b.clone()) == false }
+priv fn sv_lt(a: StrView, b: StrView) -> bool { sv_compare(a.clone(), b.clone(), 0i64) < 0i64 }
+priv fn sv_substr(v: StrView, position: u64, n: u64) -> Option<StrView> {
+    // substr (:356-376): throws when
+    // position past end -> None; length
+    // truncated at end
+    let bpos = 0u64
+    let i = 0u64
+    while i.clone() < position.clone() {
+        if bpos.clone() >= v.len.clone() { return .None }
+        let nx = sv_next_cp(v.clone(), bpos.clone())
+        bpos = bpos.clone() + nx.1.clone()
+        i = i.clone() + 1u64
+    }
+    let epos = bpos.clone()
+    let k = 0u64
+    while k.clone() < n.clone() {
+        if epos.clone() >= v.len.clone() { break }
+        let nx = sv_next_cp(v.clone(), epos.clone())
+        epos = epos.clone() + nx.1.clone()
+        k = k.clone() + 1u64
+    }
+    .Some(StrView { bytes: v.bytes.clone(), start: v.start.clone() + bpos.clone(), len: epos.clone() - bpos.clone() })
+}
+priv fn sv_split_any(v: StrView, pattern: StrView) -> Vec<StrView> {
+    // forEachSplitAnyView (:136-150)
+    let out = Vec.new<StrView>()
+    if pattern.len.clone() == 0u64 { return out }
+    let pbytes = sv_utf8_bytes(pattern.clone())
+    let vbytes = sv_utf8_bytes(v.clone())
+    let beg = 0u64
+    let cur = 0u64
+    let piece_start = 0u64
+    let _ps = piece_start.clone()
+    while cur.clone() <= vbytes.len() {
+        let is_break = if cur.clone() >= vbytes.len() { true } else { sv_byte_in(cur.clone(), vbytes.clone(), pbytes.clone()) };
+        let _ib = is_break.clone()
+        if is_break.clone() {
+            let piece = sv_slice_bytes(v.clone(), piece_start.clone(), cur.clone());
+            out.push(piece)
+            piece_start = cur.clone() + 1u64
+            cur = piece_start.clone()
+            if cur.clone() > vbytes.len() { break }
+        } else {
+            cur = cur.clone() + 1u64
+        }
+    }
+    out
+}
+priv fn sv_byte_in(pos: u64, hay: Vec<u8>, needle: Vec<u8>) -> bool {
+    let i = 0u64
+    while i.clone() < needle.len() {
+        if hay[pos.clone()].clone() == needle[i].clone() { return true }
+        i = i.clone() + 1u64
+    }
+    false
+}
+priv fn sv_slice_bytes(v: StrView, from_byte: u64, to_byte: u64) -> StrView {
+    StrView { bytes: v.bytes.clone(), start: v.start.clone() + from_byte.clone(), len: to_byte.clone() - from_byte.clone() }
+}
+priv fn sv_split(v: StrView, pattern: StrView) -> Vec<StrView> {
+    // forEachSplitView (:152-166)
+    let out = Vec.new<StrView>()
+    if pattern.len.clone() == 0u64 { return out }
+    let beg = 0u64
+    let cur = beg.clone()
+    let _c = cur.clone()
+    sv_split_loop(v.clone(), pattern.clone(), out.clone(), 0u64)
+}
+priv fn sv_split_loop(v: StrView, pattern: StrView, acc0: Vec<StrView>, beg: u64) -> Vec<StrView> {
+    let acc = acc0.clone()
+    let vb = sv_utf8_bytes(v.clone())
+    let pb = sv_utf8_bytes(pattern.clone())
+    let found = sv_find_bytes(vb.clone(), pb.clone(), beg.clone())
+    if found < 0i64 {
+        acc.push(sv_slice_bytes(v.clone(), beg.clone(), vb.len()));
+        return acc
+    }
+    let f = found.to_u64()
+    acc.push(sv_slice_bytes(v.clone(), beg.clone(), f.clone()));
+    let nbeg = f.clone() + pb.len()
+    if nbeg.clone() >= vb.len() {
+        acc.push(sv_slice_bytes(v.clone(), vb.len(), vb.len()));
+        return acc
+    }
+    sv_split_loop(v.clone(), pattern.clone(), acc.clone(), nbeg.clone())
+}
+priv fn sv_find_bytes(hay: Vec<u8>, needle: Vec<u8>, beg: u64) -> i64 {
+    let i = beg.clone()
+    while i.clone() + needle.len() <= hay.len() {
+        let ok = true
+        let k = 0u64
+        while k.clone() < needle.len() {
+            if hay[i.clone() + k.clone()].clone() != needle[k].clone() { ok = false }
+            k = k.clone() + 1u64
+        }
+        if ok.clone() { return i.clone().to_i64() }
+        i = i.clone() + 1u64
+    }
+    -1i64
+}
+test "E137 stringview model" {
+    let e = sv_from_str("".clone())
+    assert sv_empty(e.clone()) && sv_size(e.clone()) == 0u64 && sv_is_valid(e.clone())
+    let h = sv_from_str("hello".clone())
+    assert sv_size(h.clone()) == 5u64 && sv_length(h.clone()) == 5u64 && sv_utf8_size(h.clone()) == 5u64 && sv_empty(h.clone()) == false
+    assert sv_char_at(h.clone(), 1u64) == 101u32 && (sv_at(h.clone(), 4u64) ?? 0u32) == 111u32 && sv_at(h.clone(), 5u64) is .None
+    let w = sv_from_str("héllo".clone())
+    assert sv_size(w.clone()) == 5u64 && sv_utf8_size(w.clone()) == 6u64 && sv_is_valid(w.clone())
+    assert sv_begins_with(h.clone(), sv_from_str("he".clone()), 0i64) && sv_begins_with(h.clone(), e.clone(), 0i64)
+    assert sv_ends_with(h.clone(), sv_from_str("lo".clone()), 0i64) && sv_begins_with(h.clone(), sv_from_str("x".clone()), 0i64) == false
+    assert sv_begins_char(h.clone(), 104u32, 0i64) && sv_ends_char(h.clone(), 111u32, 0i64) && sv_ends_char(h.clone(), 104u32, 0i64) == false
+    assert sv_begins_with(h.clone(), sv_from_str("HE".clone()), 1i64) && sv_ends_with(h.clone(), sv_from_str("LO".clone()), 1i64)
+    assert sv_has_char(h.clone(), 108u32) && sv_has_char(h.clone(), 122u32) == false
+    assert sv_has_char_or_ws(e.clone(), 32u32) && sv_has_char_or_ws(e.clone(), 97u32) == false
+    assert sv_find_char(h.clone(), 108u32, 0u64, 0i64) == 2i64 && sv_find_char(h.clone(), 108u32, 3u64, 0i64) == 3i64 && sv_find_char(h.clone(), 122u32, 0u64, 0i64) == 0i64 - 1i64
+    assert sv_find_str(h.clone(), sv_from_str("ll".clone()), 0u64, 0i64) == 2i64 && sv_find_str(h.clone(), e.clone(), 3u64, 0i64) == 0i64
+    assert sv_find_str(h.clone(), sv_from_str("LL".clone()), 0u64, 1i64) == 2i64
+    assert sv_find_last_char(h.clone(), 108u32, 0i64) == 3i64 && sv_find_last_str(h.clone(), sv_from_str("l".clone()), 0i64) == 3i64 && sv_find_last_str(h.clone(), e.clone(), 0i64) == 0i64
+    assert sv_contains(h.clone(), sv_from_str("ell".clone()), 0i64) && sv_contains(h.clone(), sv_from_str("z".clone()), 0i64) == false
+    assert sv_find_first_of(h.clone(), sv_from_str("oe".clone()), 0u64) == 1i64 && sv_find_first_not_of(h.clone(), sv_from_str("he".clone()), 0u64) == 2i64
+    assert sv_equals(h.clone(), sv_from_str("hello".clone()), 0i64) && sv_equals_ignore_case(h.clone(), sv_from_str("HELLO".clone()))
+    assert sv_compare(h.clone(), sv_from_str("hello".clone()), 0i64) == 0i64 && sv_compare(sv_from_str("abc".clone()), sv_from_str("abd".clone()), 0i64) == 0i64 - 1i64 && sv_compare(sv_from_str("abd".clone()), sv_from_str("abc".clone()), 0i64) == 1i64
+    assert sv_eq(h.clone(), sv_from_str("hello".clone())) && sv_ne(h.clone(), e.clone()) && sv_lt(sv_from_str("abc".clone()), sv_from_str("abd".clone()))
+    let sub = sv_substr(h.clone(), 1u64, 3u64)
+    assert sub is .Some(_) && sv_utf8_size(sub ?? e.clone()) == 3u64 && sv_equals(sub ?? e.clone(), sv_from_str("ell".clone()), 0i64)
+    assert sv_substr(h.clone(), 9u64, 2u64) is .None
+    let sub2 = sv_substr(h.clone(), 3u64, 100u64)
+    assert sub2 is .Some(_) && sv_utf8_size(sub2 ?? e.clone()) == 2u64
+    let sp1 = sv_split_any(h.clone(), sv_from_str("l".clone()))
+    assert sp1.len() == 3u64 && sv_utf8_size(sp1[0].clone()) == 2u64 && sv_utf8_size(sp1[2].clone()) == 1u64
+    let sp2 = sv_split(h.clone(), sv_from_str("ll".clone()))
+    assert sp2.len() == 2u64 && sv_utf8_size(sp2[0].clone()) == 2u64 && sv_utf8_size(sp2[1].clone()) == 1u64
+    let tk = sv_take_utf8(h.clone())
+    assert tk.1.len() == 5u64
+    let fb = sv_from_bytes(Vec.new<u8>())
+    assert sv_empty(fb.clone()) && sv_utf8_bytes(fb.clone()).len() == 0u64
+    let bnd = sv_from_str("foo bar baz".clone())
+    assert sv_find_next_boundary(bnd.clone(), 0u64, false) == 4u64
+    assert sv_find_next_boundary(bnd.clone(), 3u64, false) == 4u64
+    assert sv_find_next_boundary(bnd.clone(), 11u64, false) == 11u64
+    assert sv_find_next_boundary(bnd.clone(), 11u64, true) == 7u64
+}
