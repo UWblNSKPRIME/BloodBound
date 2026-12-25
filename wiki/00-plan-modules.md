@@ -290,3 +290,4 @@
 - E137/M04u StringView model (StrView over owned bytes; ASCII case fold; findNextBoundary two-phase transcription): done, gate 200/200.
 - E138/M04v RefPtr/RefCounter model (handle + counter store; reset/addRef semantics; is/as over a linear kind chain): done, gate 201/201.
 - E139/M04w SpatialHash2D model (str keys, i64 values, RectD rects, explicit sector map with dedup query): done, gate 202/202.
+- E140/M04x Variant/MVariant model (i64/str/f64 payloads, invalid=255, empty MVariant, operator<(T) quirk preserved): done, gate 203/203.
