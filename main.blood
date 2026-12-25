@@ -22110,3 +22110,83 @@ test "M22k netelement group" {
     let cl = negroup_clear(g3.clone())
     assert cl.els.len() == 0u64 && cl.enabled == false
 }
+
+// ----- E65/M22l: NetElementTop wrapper over NetSync (StarNetElementTop.hpp) -----
+// Header-only template mixin (76 lines): owns NetElementVersion counter
+// starting at 0; writeNetState(from=0) writes bool true + full store and
+// returns increment() (1); delta writes bool false + element delta, empty
+// ByteArray + current() when no delta written, else increment().
+// readNetState: empty data -> blankNetDelta; leading bool true -> netLoad
+// (interpolationTime ignored); false -> readNetDelta(interpolationTime).
+// Base here is NetSync (E64) over NetGroup; rule_items per element as in
+// M22k. Blank on empty data routes to nsync_blank (SyncGroup semantics).
+priv struct NetTop { sync: NetSync, version: u64 }
+priv fn nettop_new(sync: NetSync) -> NetTop { NetTop { sync: sync.clone(), version: 0u64 } }
+priv fn nettop_set_version(t: NetTop, v: u64) -> NetTop { NetTop { sync: t.sync.clone(), version: v } }
+priv fn nettop_write_state(t: NetTop, from_version: u64, rule_items: Vec<bool>) -> (NetTop, Vec<u8>, u64, bool) {
+    // returns: top, bytes, version_to_pass_next, wrote_anything
+    if from_version == 0u64 {
+        let st = nsync_store(t.sync.clone(), rule_items.clone())
+        let body = ds_w_bool(Vec.new<u8>(), true)
+        let out = ds_append(body.clone(), st.1.clone())
+        return (NetTop { sync: st.0.clone(), version: t.version + 1u64 }, out, t.version + 1u64, true)
+    }
+    let wd = nsync_write_delta(t.sync.clone(), from_version.to_i64(), rule_items.clone())
+    if wd.1 is .None {
+        return (NetTop { sync: wd.0.clone(), version: t.version }, Vec.new<u8>(), t.version, false)
+    }
+    let payload = wd.1 ?? Vec.new<u8>()
+    let body = ds_w_bool(Vec.new<u8>(), false)
+    let out = ds_append(body.clone(), payload.clone())
+    (NetTop { sync: wd.0.clone(), version: t.version + 1u64 }, out, t.version + 1u64, true)
+}
+priv fn nettop_read_state(t: NetTop, data: Vec<u8>, interp_time: f64, rule_items: Vec<bool>) -> Option<NetTop> {
+    if data.len() == 0u64 { return .Some(NetTop { sync: nsync_blank(t.sync.clone(), interp_time), version: t.version }) }
+    let s1 = dsr_u8(dsr_new(data.clone()))
+    if s1.1 is .None { return .None }
+    let rest = dsr_remaining_bytes(s1.0.clone())
+    if (s1.1 ?? 0u8) != 0u8 {
+        let ls = nsync_load(t.sync.clone(), rest.clone(), rule_items.clone())
+        if ls is .None { return .None }
+        return .Some(NetTop { sync: ls ?? t.sync.clone(), version: t.version })
+    }
+    let rs = nsync_read_delta(t.sync.clone(), rest.clone(), interp_time, rule_items.clone())
+    if rs is .None { return .None }
+    .Some(NetTop { sync: rs ?? t.sync.clone(), version: t.version })
+}
+
+test "M22l netelement top" {
+    let all = Vec.new<bool>()
+    all.push(true); all.push(true); all.push(true)
+    let nz = negroup_add(negroup_add(negroup_add(negroup_new(), NetElD { version: 1i64, value: 111.0, base: 0.0 }, true), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true), NetElD { version: 1i64, value: 333.0, base: 0.0 }, true)
+    let top0 = nettop_new(negroup_sync_new(nz.clone()))
+    assert top0.version == 0u64
+    assert nettop_set_version(top0.clone(), 41u64).version == 41u64
+    // full write from 0: bool true + store; version returned 1
+    let w0 = nettop_write_state(top0.clone(), 0u64, all.clone())
+    assert w0.2 == 1u64 && w0.3 && w0.1.len() > 1u64 && w0.1[0] == 1u8
+    assert w0.0.version == 1u64 && w0.0.sync.stores == 1u64
+    // no changes since version 5: empty bytes, current version returned
+    let w1 = nettop_write_state(w0.0.clone(), 5u64, all.clone())
+    assert w1.1.len() == 0u64 && w1.2 == 1u64 && w1.3 == false && w1.0.sync.stores == 2u64
+    // delta write from 1: bool false + coded delta; version 2
+    let w2 = nettop_write_state(w0.0.clone(), 1u64, all.clone())
+    assert w2.2 == 2u64 && w2.3 && w2.1[0] == 0u8
+    // slave read full state
+    let slave0 = nettop_new(negroup_sync_new(negroup_add(negroup_add(negroup_add(negroup_new(), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true)))
+    let rfull = nettop_read_state(slave0.clone(), w0.1.clone(), 0.0, all.clone()) ?? slave0.clone()
+    assert negroup_presented(rfull.sync.g.clone(), 0u64) == 111.0 && negroup_presented(rfull.sync.g.clone(), 2u64) == 333.0
+    assert rfull.sync.loads.len() == 1u64 && rfull.sync.loads[0] == true
+    // slave read delta: values applied, needLoad(false) recorded
+    let slave2 = nettop_new(negroup_sync_new(negroup_add(negroup_add(negroup_add(negroup_new(), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true)))
+    let rdelta = nettop_read_state(slave2.clone(), w2.1.clone(), 0.25, all.clone()) ?? slave2.clone()
+    assert negroup_presented(rdelta.sync.g.clone(), 0u64) == 111.0 && negroup_presented(rdelta.sync.g.clone(), 2u64) == 333.0
+    assert rdelta.sync.has_recent && rdelta.sync.recent_time == 0.25 && rdelta.sync.loads.len() == 1u64 && rdelta.sync.loads[0] == false
+    // empty read = blank: recent from prior delta, time updates once
+    let rblank = nettop_read_state(rdelta.clone(), Vec.new<u8>(), 0.6, all.clone()) ?? rdelta.clone()
+    assert rblank.sync.recent_blank && rblank.sync.recent_time == 0.6
+    let rblank2 = nettop_read_state(rblank.clone(), Vec.new<u8>(), 0.1, all.clone()) ?? rblank.clone()
+    assert rblank2.sync.recent_time == 0.6
+    // malformed: leading bool consumed but truncated delta -> None
+    assert nettop_read_state(slave2.clone(), ds_w_bool(Vec.new<u8>(), false), 0.0, all.clone()) is .None
+}
