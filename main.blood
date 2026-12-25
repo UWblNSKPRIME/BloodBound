@@ -38790,3 +38790,174 @@ test "E152 randomsource tail model" {
     let i32v = rs_randi32(r0.clone())
     assert i32v.1.data.len() == 256u64
 }
+
+// ----- E153/M04ak: RandomPoint + OutputProxy + LockFile -----
+// Sources: StarRandomPoint.hpp:1-81 (read in full);
+// StarOutputProxy.hpp:1-66 (full); StarLockFile.hpp:1-40 +
+// StarLockFile_unix.cpp:1-95 + StarLockFile_windows.cpp:1-81.
+// Random2dPointGenerator::generate (hpp:44-78): bound box
+// sectors x in [floor(min/cell), ceil(max/cell)] (inclusive
+// both ends), sector skipped when the polygon does not
+// intersect it; per sector: RandSrc seeded by
+// staticRandomU64(seed,x,y) -- modelled as
+// xxh64(LE64(x) concat LE64(y), seed) (staticRandomU64 is
+// documented in E129 as xxHash64 over the pushed words, so
+// the same one-shot form is used); count = randInt
+// (densityRange) inclusive (cpp randUInt(max-min)+min);
+// per point: ((x + randd01, y + randd01) * cellSize).
+// PointData callback injected as a flat value list consumed
+// in order (missing -> 0). Sector cache modelled as an
+// explicit list keyed by (sx,sy); TTL eviction is
+// HashTtlCache policy and does not change results.
+// OutputProxy (hpp:47-59): print function injected as a
+// pre-rendered string value; outputAny fallback text
+// "<type X at address: N>" (hpp:12-14) with injected type
+// name and address. Wrapper holds the rendered text.
+// LockFile: OS handle injected as availability flags plus an
+// injected monotonic-ms clock: lock(0) = single try;
+// lock(<0) unix = blocking (modelled as one try);
+// lock(>0) retries sleeping min(timeout/4, 25) between
+// tries until elapsed > timeout (strict >, unix:73/win:60);
+// unlock clears; move assigns leave source empty
+// (unix:31-36). Open failures -> code -1 (original throws
+// StarException "Could not open lock file ...").
+priv struct RpgGen { seed: u64, cell_size: f64, dens_lo: i64, dens_hi: i64 }
+priv struct RpgSector { sx: i64, sy: i64, pts: Vec<V2>, vals: Vec<i64> }
+priv fn rpg_new(seed: u64, cell_size: f64, dens_lo: i64, dens_hi: i64) -> RpgGen { RpgGen { seed: seed.clone(), cell_size: cell_size.clone(), dens_lo: dens_lo.clone(), dens_hi: dens_hi.clone() } }
+priv fn rpg_sector_seed(seed: u64, x: i64, y: i64) -> u64 { let b = Vec.new<u8>()
+    let i = 0u64
+    while i < 8u64 { b.push(((x.to_u64().clone() >> (i.clone() * 8u64)) & 255u64).to_u8()); i = i + 1u64 }
+    let j = 0u64
+    while j < 8u64 { b.push(((y.to_u64().clone() >> (j.clone() * 8u64)) & 255u64).to_u8()); j = j + 1u64 }
+    xxh64(b.clone(), seed.clone()) }
+priv fn rpg_sector_rect(g: RpgGen, x: i64, y: i64) -> RectD { let x0 = x.to_f64() * g.cell_size.clone()
+    let y0 = y.to_f64() * g.cell_size.clone()
+    RectD { mn: V2 { x: x0.clone(), y: y0.clone() }, mx: V2 { x: x0.clone() + g.cell_size.clone(), y: y0.clone() + g.cell_size.clone() } } }
+priv fn rpg_generate_sector(g: RpgGen, x: i64, y: i64, vals: Vec<i64>) -> RpgSector { let src = rs_new(rpg_sector_seed(g.seed.clone(), x.clone(), y.clone()))
+    let cnt = rs_randuint_range_checked(src.clone(), g.dens_lo.clone().to_u64(), g.dens_hi.clone().to_u64())
+    rpg_sector_points(g.clone(), x.clone(), y.clone(), vals.clone(), cnt.1.clone(), cnt.0.clone(), 0u64, Vec.new<V2>(), Vec.new<i64>()) }
+priv fn rpg_sector_points(g: RpgGen, x: i64, y: i64, vals: Vec<i64>, src: RandSrc, n: u64, i: u64, pts0: Vec<V2>, vs0: Vec<i64>) -> RpgSector { if i.clone() >= n.clone() { return RpgSector { sx: x.clone(), sy: y.clone(), pts: pts0.clone(), vals: vs0.clone() } }
+    let a = rs_randd01(src.clone())
+    let b = rs_randd01(a.1.clone())
+    let pts = pts0.clone()
+    pts.push(V2 { x: (x.to_f64().clone() + a.0.clone()) * g.cell_size.clone(), y: (y.to_f64().clone() + b.0.clone()) * g.cell_size.clone() })
+    let vs = vs0.clone()
+    let v = if i.clone() < vals.len() { vals[i.clone()].clone() } else { 0i64 }
+    vs.push(v.clone())
+    rpg_sector_points(g.clone(), x.clone(), y.clone(), vals.clone(), b.1.clone(), n.clone(), i.clone() + 1u64, pts.clone(), vs.clone()) }
+priv fn rpg_find_sector(sectors: Vec<RpgSector>, x: i64, y: i64) -> Option<RpgSector> { let i = 0u64
+    while i < sectors.len() { let s = sectors[i].clone()
+        if s.sx.clone() == x.clone() && s.sy.clone() == y.clone() { return .Some(s.clone()) }
+        i = i + 1u64 }
+    .None }
+priv fn rpg_generate(g: RpgGen, area: PolyD, cache: Vec<RpgSector>, vals: Vec<i64>) -> (Vec<RpgSector>, Vec<RpgSector>) { let bound = poly_bound_box(area.clone())
+    let sx0 = (bound.mn.x.clone() / g.cell_size.clone()).floor().to_i64()
+    let sy0 = (bound.mn.y.clone() / g.cell_size.clone()).floor().to_i64()
+    let sx1 = (bound.mx.x.clone() / g.cell_size.clone()).ceil().to_i64()
+    let sy1 = (bound.mx.y.clone() / g.cell_size.clone()).ceil().to_i64()
+    rpg_gen_y(g.clone(), area.clone(), cache.clone(), vals.clone(), sx0.clone(), sy0.clone(), sx1.clone(), sy1.clone(), sy0.clone(), Vec.new<RpgSector>(), Vec.new<RpgSector>()) }
+priv fn rpg_gen_y(g: RpgGen, area: PolyD, cache: Vec<RpgSector>, vals: Vec<i64>, x: i64, y: i64, x1: i64, y1: i64, y0: i64, acc0: Vec<RpgSector>, cache0: Vec<RpgSector>) -> (Vec<RpgSector>, Vec<RpgSector>) { if y.clone() > y1.clone() { if x.clone() >= x1.clone() { return (acc0.clone(), cache0.clone()) }
+        return rpg_gen_y(g.clone(), area.clone(), cache.clone(), vals.clone(), x.clone() + 1i64, y0.clone(), x1.clone(), y1.clone(), y0.clone(), acc0.clone(), cache0.clone()) }
+    rpg_gen_sector(g.clone(), area.clone(), cache.clone(), vals.clone(), x.clone(), y.clone(), x1.clone(), y1.clone(), y0.clone(), acc0.clone(), cache0.clone()) }
+priv fn rpg_gen_sector(g: RpgGen, area: PolyD, cache: Vec<RpgSector>, vals: Vec<i64>, x: i64, y: i64, x1: i64, y1: i64, y0: i64, acc0: Vec<RpgSector>, cache0: Vec<RpgSector>) -> (Vec<RpgSector>, Vec<RpgSector>) { let rect = rpg_sector_rect(g.clone(), x.clone(), y.clone())
+    let sec_poly = PolyD { verts: Vec.new<V2>() }
+    let sp = sec_poly.clone()
+    sp.verts.push(rect.mn.clone())
+    sp.verts.push(V2 { x: rect.mx.x.clone(), y: rect.mn.y.clone() })
+    sp.verts.push(rect.mx.clone())
+    sp.verts.push(V2 { x: rect.mn.x.clone(), y: rect.mx.y.clone() })
+    if poly_sat_intersects(area.clone(), sp.clone()) == false { return rpg_gen_y(g.clone(), area.clone(), cache.clone(), vals.clone(), x.clone(), y.clone() + 1i64, x1.clone(), y1.clone(), y0.clone(), acc0.clone(), cache0.clone()) }
+    rpg_gen_cached(g.clone(), area.clone(), cache.clone(), vals.clone(), x.clone(), y.clone(), x1.clone(), y1.clone(), y0.clone(), acc0.clone(), cache0.clone(), sp.clone()) }
+priv fn poly_sat_intersects(a: PolyD, b: PolyD) -> bool { let hit = poly_sat_intersection(a.clone(), b.clone())
+    hit.intersects.clone() }
+priv fn rpg_gen_cached(g: RpgGen, area: PolyD, cache: Vec<RpgSector>, vals: Vec<i64>, x: i64, y: i64, x1: i64, y1: i64, y0: i64, acc0: Vec<RpgSector>, cache0: Vec<RpgSector>, sp: PolyD) -> (Vec<RpgSector>, Vec<RpgSector>) { let found = rpg_find_sector(cache.clone(), x.clone(), y.clone())
+    if found is .Some(sec) { let acc = acc0.clone()
+        acc.push(sec.clone())
+        return rpg_gen_y(g.clone(), area.clone(), cache.clone(), vals.clone(), x.clone(), y.clone() + 1i64, x1.clone(), y1.clone(), y0.clone(), acc.clone(), cache0.clone()) }
+    let sec2 = rpg_generate_sector(g.clone(), x.clone(), y.clone(), vals.clone())
+    let acc2 = acc0.clone()
+    acc2.push(sec2.clone())
+    let nc = cache0.clone()
+    nc.push(sec2.clone())
+    rpg_gen_y(g.clone(), area.clone(), cache.clone(), vals.clone(), x.clone(), y.clone() + 1i64, x1.clone(), y1.clone(), y0.clone(), acc2.clone(), nc.clone()) }
+priv fn op_any_text(type_name: str, addr: i64) -> str { let o = "<type ".clone()
+    o.push(type_name.clone())
+    o.push(" at address: ".clone())
+    o.push(num_i64_str(addr.clone()))
+    o.push(">".clone())
+    o.clone() }
+priv struct OutputProxyM { text: str }
+priv fn op_proxy(text: str) -> OutputProxyM { OutputProxyM { text: text.clone() } }
+priv fn op_render(p: OutputProxyM) -> str { p.text.clone() }
+priv struct LockFileM { filename: str, locked: bool }
+priv fn lockfile_new(filename: str) -> LockFileM { LockFileM { filename: filename.clone(), locked: false } }
+priv fn lockfile_is_locked(lf: LockFileM) -> bool { lf.locked.clone() }
+priv fn lockfile_unlock(lf: LockFileM) -> LockFileM { LockFileM { filename: lf.filename.clone(), locked: false } }
+priv fn lockfile_move(lf: LockFileM) -> (LockFileM, LockFileM) { (lf.clone(), LockFileM { filename: "".clone(), locked: false }) }
+priv fn lockfile_try_once(available: bool, can_open: bool) -> (i64, bool) { if can_open.clone() == false { return (-1i64, false) }
+    if available.clone() { return (1i64, true) }
+    (0i64, false) }
+priv fn lockfile_lock(lf: LockFileM, timeout: i64, available: bool, can_open: bool, now_ms0: i64, clock_step: i64) -> (i64, LockFileM, i64, i64) { if timeout.clone() < 0i64 { let t = lockfile_try_once(available.clone(), can_open.clone())
+        if t.0.clone() < 0i64 { return (-1i64, lf.clone(), 1i64, 0i64) }
+        if t.1.clone() { return (1i64, LockFileM { filename: lf.filename.clone(), locked: true }, 1i64, 0i64) }
+        return (0i64, lf.clone(), 1i64, 0i64) }
+    if timeout.clone() == 0i64 { let t0 = lockfile_try_once(available.clone(), can_open.clone())
+        if t0.0.clone() < 0i64 { return (-1i64, lf.clone(), 1i64, 0i64) }
+        if t0.1.clone() { return (1i64, LockFileM { filename: lf.filename.clone(), locked: true }, 1i64, 0i64) }
+        return (0i64, lf.clone(), 1i64, 0i64) }
+    lockfile_lock_retry(lf.clone(), timeout.clone(), available.clone(), can_open.clone(), now_ms0.clone(), now_ms0.clone(), clock_step.clone(), 0i64) }
+priv fn lockfile_lock_retry(lf: LockFileM, timeout: i64, available: bool, can_open: bool, start_ms: i64, now_ms: i64, step: i64, sleeps: i64) -> (i64, LockFileM, i64, i64) { let t = lockfile_try_once(available.clone(), can_open.clone())
+    if t.0.clone() < 0i64 { return (-1i64, lf.clone(), sleeps.clone() + 1i64, sleeps.clone()) }
+    if t.1.clone() { return (1i64, LockFileM { filename: lf.filename.clone(), locked: true }, sleeps.clone() + 1i64, sleeps.clone()) }
+    if now_ms.clone() - start_ms.clone() > timeout.clone() { return (0i64, lf.clone(), sleeps.clone() + 1i64, sleeps.clone()) }
+    let sl = lockfile_sleep_ms(timeout.clone())
+    lockfile_lock_retry(lf.clone(), timeout.clone(), available.clone(), can_open.clone(), start_ms.clone(), now_ms.clone() + sl.clone() + step.clone(), step.clone(), sleeps.clone() + 1i64) }
+priv fn lockfile_sleep_ms(timeout: i64) -> i64 { let q = timeout.clone() / 4i64
+    if q.clone() > 25i64 { return 25i64 }
+    q.clone() }
+priv fn lockfile_open_err_msg(filename: str) -> str { let o = "Could not open lock file ".clone()
+    o.push(filename.clone())
+    o.clone() }
+test "E153 randompoint outputproxy lockfile model" {
+    let g = rpg_new(9u64, 10.0, 1i64, 1i64)
+    let rect = rpg_sector_rect(g.clone(), 2i64, 3i64)
+    assert rect.mn.x == 20.0 && rect.mn.y == 30.0 && rect.mx.x == 30.0 && rect.mx.y == 40.0
+    let sec = rpg_generate_sector(g.clone(), 2i64, 3i64, Vec.new<i64>())
+    assert sec.pts.len() == 1u64 && sec.sx == 2i64 && sec.sy == 3i64
+    let px = sec.pts[0].clone()
+    assert px.x.clone() >= 20.0 && px.x.clone() < 30.0 && px.y.clone() >= 30.0 && px.y.clone() < 40.0
+    assert sec.vals[0].clone() == 0i64
+    let sec2 = rpg_generate_sector(g.clone(), 2i64, 3i64, Vec.new<i64>())
+    assert sec2.pts[0].clone().x == px.x.clone() && sec2.pts[0].clone().y == px.y.clone()
+    let g0 = rpg_new(9u64, 10.0, 0i64, 0i64)
+    let sec0 = rpg_generate_sector(g0.clone(), 2i64, 3i64, Vec.new<i64>())
+    assert sec0.pts.len() == 0u64
+    let area = PolyD { verts: Vec.new<V2>() }
+    area.verts.push(V2 { x: 0.0, y: 0.0 })
+    area.verts.push(V2 { x: 100.0, y: 0.0 })
+    area.verts.push(V2 { x: 100.0, y: 100.0 })
+    area.verts.push(V2 { x: 0.0, y: 100.0 })
+    let gen = rpg_generate(g0.clone(), area.clone(), Vec.new<RpgSector>(), Vec.new<i64>())
+    assert gen.0.len() == 100u64
+
+    let op = op_proxy(op_any_text("Widget".clone(), 4242i64))
+    assert op_render(op.clone()) == "<type Widget at address: 4242>".clone()
+    assert op_any_text("Int".clone(), 0i64) == "<type Int at address: 0>".clone()
+    let lf = lockfile_new("world.lock".clone())
+    assert lockfile_is_locked(lf.clone()) == false
+    let lk0 = lockfile_lock(lf.clone(), 0i64, true, true, 1000i64, 0i64)
+    assert lk0.0 == 1i64 && lockfile_is_locked(lk0.1.clone()) && lk0.2 == 1i64 && lk0.3 == 0i64
+    let lk1 = lockfile_lock(lf.clone(), 0i64, false, true, 1000i64, 0i64)
+    assert lk1.0 == 0i64 && lockfile_is_locked(lk1.1.clone()) == false
+    let lk2 = lockfile_lock(lf.clone(), 0i64, true, false, 1000i64, 0i64)
+    assert lk2.0 == -1i64 && lockfile_open_err_msg("world.lock".clone()) == "Could not open lock file world.lock".clone()
+    let lkn = lockfile_lock(lf.clone(), -1i64, true, true, 1000i64, 0i64)
+    assert lkn.0 == 1i64
+    let lkr = lockfile_lock(lf.clone(), 100i64, false, true, 1000i64, 0i64)
+    assert lkr.0 == 0i64 && lkr.2 == 6i64 && lkr.3 == 5i64
+    assert lockfile_sleep_ms(100i64) == 25i64 && lockfile_sleep_ms(40i64) == 10i64 && lockfile_sleep_ms(7i64) == 1i64
+    let un = lockfile_unlock(lk0.1.clone())
+    assert lockfile_is_locked(un.clone()) == false && un.filename.clone() == "world.lock".clone()
+    let mv = lockfile_move(lk0.1.clone())
+    assert lockfile_is_locked(mv.0.clone()) && lockfile_is_locked(mv.1.clone()) == false
+}
