@@ -28820,3 +28820,355 @@ test "E99 tile modification packets" {
     let dwg = dw.1 ?? (Vec2IPair { x: 0i64, y: 0i64 }, WireNodeT { direction: 0u8, node_index: 0u64 })
     assert dwg.0.x == -2i64 && dwg.1.node_index == 3u64
 }
+
+// ----- E100/M22v: interact/damage packets -----
+// Helper: read N raw bytes from DsR (Uuid wire = UuidSize raw bytes).
+priv fn dsr_take(mr: DsR, n: u64) -> (DsR, Option<Vec<u8>>) {
+    if mr.pos + n > mr.data.len() { return (mr.clone(), .None) }
+    let out = Vec.new<u8>()
+    let i2 = 0u64
+    while i2 < n { out.push(mr.data[mr.pos + i2]); i2 = i2 + 1u64 }
+    (DsR { data: mr.data.clone(), pos: mr.pos + n }, .Some(out.clone()))
+}
+// Uuid wire: raw 16 bytes (StarUuid.cpp:67-69).
+priv fn ds_w_uuid(data: Vec<u8>, bs: Vec<u8>) -> Vec<u8> { ds_append(data.clone(), bs.clone()) }
+priv fn dsr_uuid(mr: DsR) -> (DsR, Option<Vec<u8>>) { dsr_take(mr.clone(), 16u64) }
+// InteractRequest (StarInteractionTypes.cpp:6-20): sourceId VlqI, sourcePosition 2xf32be, targetId VlqI, interactPosition 2xf32be.
+priv struct InteractReq { source_id: i64, sx: f32, sy: f32, target_id: i64, ix: f32, iy: f32 }
+priv fn interact_req_write(data: Vec<u8>, r: InteractReq) -> Vec<u8> {
+    let o1 = ds_w_vlq_i(data.clone(), r.source_id.clone())
+    let o2 = ds_w_f32be(o1.clone(), r.sx.clone())
+    let o3 = ds_w_f32be(o2.clone(), r.sy.clone())
+    let o4 = ds_w_vlq_i(o3.clone(), r.target_id.clone())
+    ds_w_f32be(o4.clone(), r.ix.clone())
+}
+priv fn interact_req_write2(data: Vec<u8>, r: InteractReq) -> Vec<u8> {
+    ds_w_f32be(interact_req_write(data.clone(), r.clone()), r.iy.clone())
+}
+priv fn interact_req_read(mr: DsR) -> (DsR, Option<InteractReq>) {
+    let s1 = dsr_vlq_i(mr.clone())
+    if s1.1 is .Some(sid) {
+        let s2 = dsr_f32be(s1.0.clone())
+        if s2.1 is .Some(sx) {
+            let s3 = dsr_f32be(s2.0.clone())
+            if s3.1 is .Some(sy) {
+                let s4 = dsr_vlq_i(s3.0.clone())
+                if s4.1 is .Some(tid) {
+                    let s5 = dsr_f32be(s4.0.clone())
+                    if s5.1 is .Some(ix) {
+                        let s6 = dsr_f32be(s5.0.clone())
+                        if s6.1 is .Some(iy) { return (s6.0.clone(), .Some(InteractReq { source_id: sid.clone(), sx: sx.clone(), sy: sy.clone(), target_id: tid.clone(), ix: ix.clone(), iy: iy.clone() })) }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+// InteractAction (cpp:50-62): type u8, entityId VlqI, data Json(present via Maybe in port json Value).
+priv struct InteractAct { typ: u8, entity_id: i64, data_json: Option<std.json.Value> }
+priv fn interact_act_write(data: Vec<u8>, a: InteractAct) -> Vec<u8> {
+    let o = ds_w_vlq_i(ds_w_u8(data.clone(), a.typ.clone()), a.entity_id.clone())
+    if a.data_json is .Some(jv) { ds_w_json(o.clone(), jv.clone()) } else { o.clone() }
+}
+priv fn interact_act_read(mr: DsR) -> (DsR, Option<InteractAct>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(ty) {
+        let s2 = dsr_vlq_i(s1.0.clone())
+        if s2.1 is .Some(eid) {
+            let s3 = dsr_json_value(s2.0.clone())
+            if s3.1 is .Some(jv) { return (s3.0.clone(), .Some(InteractAct { typ: ty.clone(), entity_id: eid.clone(), data_json: .Some(jv.clone()) })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn interact_act_present(a: InteractAct) -> bool { a.typ != 0u8 }
+priv fn pkt_entity_interact_write(data: Vec<u8>, r: InteractReq, req_id: Vec<u8>) -> Vec<u8> { ds_w_uuid(interact_req_write2(data.clone(), r.clone()), req_id.clone()) }
+priv fn pkt_entity_interact_read(mr: DsR) -> (DsR, Option<(InteractReq, Vec<u8>)>) {
+    let s1 = interact_req_read(mr.clone())
+    if s1.1 is .Some(r) {
+        let s2 = dsr_uuid(s1.0.clone())
+        if s2.1 is .Some(u) { return (s2.0.clone(), .Some((r.clone(), u.clone()))) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_entity_interact_result_write(data: Vec<u8>, a: InteractAct, req_id: Vec<u8>, src_id: i64) -> Vec<u8> { ds_w_vlq_i(ds_w_uuid(interact_act_write(data.clone(), a.clone()), req_id.clone()), src_id.clone()) }
+priv fn pkt_entity_interact_result_read(mr: DsR) -> (DsR, Option<(InteractAct, Vec<u8>, i64)>) {
+    let s1 = interact_act_read(mr.clone())
+    if s1.1 is .Some(a) {
+        let s2 = dsr_uuid(s1.0.clone())
+        if s2.1 is .Some(u) {
+            let s3 = dsr_vlq_i(s2.0.clone())
+            if s3.1 is .Some(sid) { return (s3.0.clone(), .Some((a.clone(), u.clone(), sid.clone()))) }
+        }
+    }
+    (mr.clone(), .None)
+}
+// EphemeralStatusEffect: uniqueEffect VlqU? String=VLQ string is ds_w_str_vlq; duration Maybe<float> f?? bool+  (StarStatusTypes.hpp:74-76).
+priv struct EphEffect { effect: str, duration: Option<f32> }
+priv fn eph_effect_write(data: Vec<u8>, e: EphEffect) -> Vec<u8> {
+    let o = ds_w_str_vlq(data.clone(), e.effect.clone())
+    if e.duration is .Some(d) { ds_w_f32be(ds_w_bool(o.clone(), true), d.clone()) } else { ds_w_bool(o.clone(), false) }
+}
+priv fn eph_effect_read(mr: DsR) -> (DsR, Option<EphEffect>) {
+    let s1 = dsr_str_vlq(mr.clone())
+    if s1.1 is .Some(name) {
+        let s2 = dsr_bool(s1.0.clone())
+        if s2.1 is .Some(pr) {
+            if pr {
+                let s3 = dsr_f32be(s2.0.clone())
+                if s3.1 is .Some(d) { return (s3.0.clone(), .Some(EphEffect { effect: name.clone(), duration: .Some(d.clone()) })) }
+            } else { return (s2.0.clone(), .Some(EphEffect { effect: name.clone(), duration: .None })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+// DamageRequest (StarDamage.cpp:220-240): hitType u8, damageType u8, damage f32be, knockback 2xf32be, sourceEntityId VlqI, kind string, effects container.
+priv struct DmgReq { hit_type: u8, dmg_type: u8, damage: f32, kx: f32, ky: f32, src_id: i64, kind: str, effects: Vec<EphEffect> }
+priv fn dmg_req_write(data: Vec<u8>, r: DmgReq) -> Vec<u8> {
+    let o = ds_w_str_vlq(ds_w_vlq_i(ds_w_f32be(ds_w_f32be(ds_w_f32be(ds_w_u8(ds_w_u8(data.clone(), r.hit_type.clone()), r.dmg_type.clone()), r.damage.clone()), r.kx.clone()), r.ky.clone()), r.src_id.clone()), r.kind.clone())
+    let mut_o = ds_w_vlq_u(o.clone(), r.effects.len())
+    let i2 = 0u64
+    while i2 < r.effects.len() { mut_o = eph_effect_write(mut_o.clone(), r.effects[i2].clone()); i2 = i2 + 1u64 }
+    mut_o.clone()
+}
+priv fn dmg_req_read(mr: DsR) -> (DsR, Option<DmgReq>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(ht) {
+        let s2 = dsr_u8(s1.0.clone())
+        if s2.1 is .Some(dt) {
+            let s3 = dsr_f32be(s2.0.clone())
+            if s3.1 is .Some(dm) {
+                let s4 = dsr_f32be(s3.0.clone())
+                if s4.1 is .Some(kx) {
+                    let s5 = dsr_f32be(s4.0.clone())
+                    if s5.1 is .Some(ky) {
+                        let s6 = dsr_vlq_i(s5.0.clone())
+                        if s6.1 is .Some(sid) {
+                            let s7 = dsr_str_vlq(s6.0.clone())
+                            if s7.1 is .Some(kind) {
+                                let s8 = dsr_vlq_u(s7.0.clone())
+                                if s8.1 is .Some(n) {
+                                    let outs = Vec.new<EphEffect>()
+                                    let r_cur = s8.0.clone()
+                                    let i2 = 0u64
+                                    let ok = true
+                                    while i2 < n {
+                                        let e = eph_effect_read(r_cur.clone())
+                                        if e.1 is .Some(ef) { outs.push(ef.clone()); r_cur = e.0.clone() } else { ok = false; i2 = n }
+                                        i2 = i2 + 1u64
+                                    }
+                                    if ok { return (r_cur.clone(), .Some(DmgReq { hit_type: ht.clone(), dmg_type: dt.clone(), damage: dm.clone(), kx: kx.clone(), ky: ky.clone(), src_id: sid.clone(), kind: kind.clone(), effects: outs.clone() })) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+// DamageNotification (cpp:283-309): src VlqI, tgt VlqI, pos vf(0.01) pair, dealt f32be, lost f32be, hitType u8, kind string, material string.
+priv struct DmgNotif { src_id: i64, tgt_id: i64, px: f64, py: f64, dealt: f32, lost: f32, hit_type: u8, kind: str, material: str }
+priv fn dmg_notif_write(data: Vec<u8>, n: DmgNotif) -> Vec<u8> {
+    let o = ds_w_vf(ds_w_vf(ds_w_vlq_i(ds_w_vlq_i(data.clone(), n.src_id.clone()), n.tgt_id.clone()), n.px.clone(), 0.01f64), n.py.clone(), 0.01f64)
+    ds_w_str_vlq(ds_w_str_vlq(ds_w_u8(ds_w_f32be(ds_w_f32be(o.clone(), n.dealt.clone()), n.lost.clone()), n.hit_type.clone()), n.kind.clone()), n.material.clone())
+}
+priv fn dmg_notif_read(mr: DsR) -> (DsR, Option<DmgNotif>) {
+    let s1 = dsr_vlq_i(mr.clone())
+    if s1.1 is .Some(sid) {
+        let s2 = dsr_vlq_i(s1.0.clone())
+        if s2.1 is .Some(tid) {
+            let s3 = dsr_vf(s2.0.clone(), 0.01f64)
+            if s3.1 is .Some(px) {
+                let s4 = dsr_vf(s3.0.clone(), 0.01f64)
+                if s4.1 is .Some(py) {
+                    let s5 = dsr_f32be(s4.0.clone())
+                    if s5.1 is .Some(dl) {
+                        let s6 = dsr_f32be(s5.0.clone())
+                        if s6.1 is .Some(ls) {
+                            let s7 = dsr_u8(s6.0.clone())
+                            if s7.1 is .Some(ht) {
+                                let s8 = dsr_str_vlq(s7.0.clone())
+                                if s8.1 is .Some(kd) {
+                                    let s9 = dsr_str_vlq(s8.0.clone())
+                                    if s9.1 is .Some(mt) { return (s9.0.clone(), .Some(DmgNotif { src_id: sid.clone(), tgt_id: tid.clone(), px: px.clone(), py: py.clone(), dealt: dl.clone(), lost: ls.clone(), hit_type: ht.clone(), kind: kd.clone(), material: mt.clone() })) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+// Remote* wrappers (StarDamageManager.cpp:15-57).
+priv struct RemoteDmgReq { causing_id: i64, target_id: i64, req: DmgReq }
+priv struct RemoteDmgNotif { src_id: i64, notif: DmgNotif }
+priv fn remote_dmg_req_write(data: Vec<u8>, r: RemoteDmgReq) -> Vec<u8> { dmg_req_write(ds_w_vlq_i(ds_w_vlq_i(data.clone(), r.causing_id.clone()), r.target_id.clone()), r.req.clone()) }
+priv fn remote_dmg_req_read(mr: DsR) -> (DsR, Option<RemoteDmgReq>) {
+    let s1 = dsr_vlq_i(mr.clone())
+    if s1.1 is .Some(cid) {
+        let s2 = dsr_vlq_i(s1.0.clone())
+        if s2.1 is .Some(tid) {
+            let s3 = dmg_req_read(s2.0.clone())
+            if s3.1 is .Some(rq) { return (s3.0.clone(), .Some(RemoteDmgReq { causing_id: cid.clone(), target_id: tid.clone(), req: rq.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn remote_dmg_notif_write(data: Vec<u8>, r: RemoteDmgNotif) -> Vec<u8> { dmg_notif_write(ds_w_vlq_i(data.clone(), r.src_id.clone()), r.notif.clone()) }
+priv fn remote_dmg_notif_read(mr: DsR) -> (DsR, Option<RemoteDmgNotif>) {
+    let s1 = dsr_vlq_i(mr.clone())
+    if s1.1 is .Some(sid) {
+        let s2 = dmg_notif_read(s1.0.clone())
+        if s2.1 is .Some(n) { return (s2.0.clone(), .Some(RemoteDmgNotif { src_id: sid.clone(), notif: n.clone() })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_hit_request_write(data: Vec<u8>, r: RemoteDmgReq) -> Vec<u8> { remote_dmg_req_write(data.clone(), r.clone()) }
+priv fn pkt_hit_request_read(mr: DsR) -> (DsR, Option<RemoteDmgReq>) { remote_dmg_req_read(mr.clone()) }
+priv fn pkt_damage_request_write(data: Vec<u8>, r: RemoteDmgReq) -> Vec<u8> { remote_dmg_req_write(data.clone(), r.clone()) }
+priv fn pkt_damage_request_read(mr: DsR) -> (DsR, Option<RemoteDmgReq>) { remote_dmg_req_read(mr.clone()) }
+priv fn pkt_damage_notification_write(data: Vec<u8>, r: RemoteDmgNotif) -> Vec<u8> { remote_dmg_notif_write(data.clone(), r.clone()) }
+priv fn pkt_damage_notification_read(mr: DsR) -> (DsR, Option<RemoteDmgNotif>) { remote_dmg_notif_read(mr.clone()) }
+// ItemDescriptor wire (StarItemDescriptor.cpp:133-149): name string, VlqU count, parameters Json.
+priv struct ItemDescWire { name: str, count: u64, params: std.json.Value }
+priv fn item_desc_write(data: Vec<u8>, d: ItemDescWire) -> Vec<u8> { ds_w_json(ds_w_vlq_u(ds_w_str_vlq(data.clone(), d.name.clone()), d.count.clone()), d.params.clone()) }
+priv fn item_desc_read(mr: DsR) -> (DsR, Option<ItemDescWire>) {
+    let s1 = dsr_str_vlq(mr.clone())
+    if s1.1 is .Some(nm) {
+        let s2 = dsr_vlq_u(s1.0.clone())
+        if s2.1 is .Some(ct) {
+            let s3 = dsr_json_value(s2.0.clone())
+            if s3.1 is .Some(pm) { return (s3.0.clone(), .Some(ItemDescWire { name: nm.clone(), count: ct.clone(), params: pm.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_give_item_write(data: Vec<u8>, d: ItemDescWire) -> Vec<u8> { item_desc_write(data.clone(), d.clone()) }
+priv fn pkt_give_item_read(mr: DsR) -> (DsR, Option<ItemDescWire>) { item_desc_read(mr.clone()) }
+// EntityMessage (cpp:1122-1136): Variant<EntityId,String> idx u8 + payload, message string, args Json, uuid raw, fromConnection u16be.
+priv struct EntMsg { ent_is_id: bool, ent_id: i64, ent_name: str, message: str, args_json: std.json.Value, uuid: Vec<u8>, from_conn: u16 }
+priv fn ent_msg_write(data: Vec<u8>, m: EntMsg) -> Vec<u8> {
+    let o0 = if m.ent_is_id { ds_w_vlq_i(ds_w_u8(data.clone(), 0u8), m.ent_id.clone()) } else { ds_w_str_vlq(ds_w_u8(data.clone(), 1u8), m.ent_name.clone()) }
+    let o = ds_w_json(ds_w_str_vlq(o0.clone(), m.message.clone()), m.args_json.clone())
+    ds_w_u16be(ds_w_uuid(o.clone(), m.uuid.clone()), m.from_conn.clone())
+}
+priv fn ent_msg_read(mr: DsR) -> (DsR, Option<EntMsg>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(idx) {
+        if idx == 0u8 {
+            let s2 = dsr_vlq_i(s1.0.clone())
+            if s2.1 is .Some(eid) {
+                let s3 = dsr_str_vlq(s2.0.clone())
+                if s3.1 is .Some(msg) {
+                    let s4 = dsr_json_value(s3.0.clone())
+                    if s4.1 is .Some(args) {
+                        let s5 = dsr_uuid(s4.0.clone())
+                        if s5.1 is .Some(u) {
+                            let s6 = dsr_u16be(s5.0.clone())
+                            if s6.1 is .Some(fc) { return (s6.0.clone(), .Some(EntMsg { ent_is_id: true, ent_id: eid.clone(), ent_name: "", message: msg.clone(), args_json: args.clone(), uuid: u.clone(), from_conn: fc.clone() })) }
+                        }
+                    }
+                }
+            }
+        }
+        if idx == 1u8 {
+            let s2 = dsr_str_vlq(s1.0.clone())
+            if s2.1 is .Some(nm) {
+                let s3 = dsr_str_vlq(s2.0.clone())
+                if s3.1 is .Some(msg) {
+                    let s4 = dsr_json_value(s3.0.clone())
+                    if s4.1 is .Some(args) {
+                        let s5 = dsr_uuid(s4.0.clone())
+                        if s5.1 is .Some(u) {
+                            let s6 = dsr_u16be(s5.0.clone())
+                            if s6.1 is .Some(fc) { return (s6.0.clone(), .Some(EntMsg { ent_is_id: false, ent_id: 0i64, ent_name: nm.clone(), message: msg.clone(), args_json: args.clone(), uuid: u.clone(), from_conn: fc.clone() })) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_entity_message_write(data: Vec<u8>, m: EntMsg) -> Vec<u8> { ent_msg_write(data.clone(), m.clone()) }
+priv fn pkt_entity_message_read(mr: DsR) -> (DsR, Option<EntMsg>) { ent_msg_read(mr.clone()) }
+// EntityMessageResponse (cpp:1165-1173): Either<String,Json> idx 1/2/0 + payload, uuid raw.
+priv struct EntMsgResp { side: i64, text: str, json_val: Option<std.json.Value>, uuid: Vec<u8> }
+priv fn ent_msg_resp_write(data: Vec<u8>, r: EntMsgResp) -> Vec<u8> {
+    let o0 = if r.side == 1i64 { ds_w_str_vlq(ds_w_u8(data.clone(), 1u8), r.text.clone()) } else if r.side == 2i64 { ds_w_json(ds_w_u8(data.clone(), 2u8), r.json_val ?? std.json.Value.Null) } else { ds_w_u8(data.clone(), 0u8) }
+    ds_w_uuid(o0.clone(), r.uuid.clone())
+}
+priv fn ent_msg_resp_read(mr: DsR) -> (DsR, Option<EntMsgResp>) {
+    let s1 = dsr_u8(mr.clone())
+    if s1.1 is .Some(mk) {
+        if mk == 1u8 {
+            let s2 = dsr_str_vlq(s1.0.clone())
+            if s2.1 is .Some(t) {
+                let s3 = dsr_uuid(s2.0.clone())
+                if s3.1 is .Some(u) { return (s3.0.clone(), .Some(EntMsgResp { side: 1i64, text: t.clone(), json_val: .None, uuid: u.clone() })) }
+            }
+        }
+        if mk == 2u8 {
+            let s2 = dsr_json_value(s1.0.clone())
+            if s2.1 is .Some(jv) {
+                let s3 = dsr_uuid(s2.0.clone())
+                if s3.1 is .Some(u) { return (s3.0.clone(), .Some(EntMsgResp { side: 2i64, text: "", json_val: .Some(jv.clone()), uuid: u.clone() })) }
+            }
+        }
+        if mk == 0u8 {
+            let s2 = dsr_uuid(s1.0.clone())
+            if s2.1 is .Some(u) { return (s2.0.clone(), .Some(EntMsgResp { side: 0i64, text: "", json_val: .None, uuid: u.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_entity_message_response_write(data: Vec<u8>, r: EntMsgResp) -> Vec<u8> { ent_msg_resp_write(data.clone(), r.clone()) }
+priv fn pkt_entity_message_response_read(mr: DsR) -> (DsR, Option<EntMsgResp>) { ent_msg_resp_read(mr.clone()) }
+
+// E100 interact/damage packets
+test "E100 interact/damage packets" {
+    let r16 = Vec.new<u8>()
+    let i2 = 0u64
+    while i2 < 16u64 { r16.push(i2.to_u8()); i2 = i2 + 1u64 }
+    let ir = InteractReq { source_id: 7i64, sx: 1.5f32, sy: 2.5f32, target_id: -3i64, ix: 0.5f32, iy: 0.25f32 }
+    let ei = pkt_entity_interact_read(dsr_new(pkt_entity_interact_write(Vec.new<u8>(), ir.clone(), r16.clone())))
+    assert ei.1 is .Some(_)
+    let eig = ei.1 ?? (ir.clone(), Vec.new<u8>())
+    assert eig.0.source_id == 7i64 && eig.1.len() == 16u64
+    let ia = InteractAct { typ: 11u8, entity_id: 42i64, data_json: .Some(std.json.Value.Null) }
+    let eir = pkt_entity_interact_result_read(dsr_new(pkt_entity_interact_result_write(Vec.new<u8>(), ia.clone(), r16.clone(), 9i64)))
+    assert eir.1 is .Some(_)
+    assert interact_act_present(ia.clone()) == true && interact_act_present(InteractAct { typ: 0u8, entity_id: 0i64, data_json: .None }) == false
+    let dreq = DmgReq { hit_type: 0u8, dmg_type: 1u8, damage: 12.5f32, kx: 1.0f32, ky: -2.0f32, src_id: 3i64, kind: "melee", effects: Vec.new<EphEffect>() }
+    let rd = RemoteDmgReq { causing_id: 5i64, target_id: 6i64, req: dreq.clone() }
+    let drq = pkt_damage_request_read(dsr_new(pkt_damage_request_write(Vec.new<u8>(), rd.clone())))
+    assert drq.1 is .Some(_)
+    let hr = pkt_hit_request_read(dsr_new(pkt_hit_request_write(Vec.new<u8>(), rd.clone())))
+    assert hr.1 is .Some(_)
+    let hrg = hr.1 ?? rd.clone()
+    assert hrg.causing_id == 5i64 && hrg.req.kind == "melee"
+    let dn = DmgNotif { src_id: 1i64, tgt_id: 2i64, px: 1.23f64, py: -4.56f64, dealt: 5.0f32, lost: 3.0f32, hit_type: 1u8, kind: "bullet", material: "dirt" }
+    let rdn = RemoteDmgNotif { src_id: 8i64, notif: dn.clone() }
+    let dnr = pkt_damage_notification_read(dsr_new(pkt_damage_notification_write(Vec.new<u8>(), rdn.clone())))
+    assert dnr.1 is .Some(_)
+    let desc = ItemDescWire { name: "stone", count: 5u64, params: std.json.Value.Null }
+    let gi = pkt_give_item_read(dsr_new(pkt_give_item_write(Vec.new<u8>(), desc.clone())))
+    assert gi.1 is .Some(_)
+    let em = EntMsg { ent_is_id: true, ent_id: 33i64, ent_name: "", message: "ping", args_json: std.json.Value.Null, uuid: r16.clone(), from_conn: 7u16 }
+    let emr = pkt_entity_message_read(dsr_new(pkt_entity_message_write(Vec.new<u8>(), em.clone())))
+    assert emr.1 is .Some(_)
+    let ems = EntMsg { ent_is_id: false, ent_id: 0i64, ent_name: "npc1", message: "hi", args_json: std.json.Value.Null, uuid: r16.clone(), from_conn: 0u16 }
+    let ems2 = pkt_entity_message_read(dsr_new(pkt_entity_message_write(Vec.new<u8>(), ems.clone())))
+    assert ems2.1 is .Some(_)
+    let resp = EntMsgResp { side: 1i64, text: "ok", json_val: .None, uuid: r16.clone() }
+    let rr = pkt_entity_message_response_read(dsr_new(pkt_entity_message_response_write(Vec.new<u8>(), resp.clone())))
+    assert rr.1 is .Some(_)
+    let resp0 = EntMsgResp { side: 0i64, text: "", json_val: .None, uuid: r16.clone() }
+    let rr0 = pkt_entity_message_response_read(dsr_new(pkt_entity_message_response_write(Vec.new<u8>(), resp0.clone())))
+    assert rr0.1 is .Some(_)
+}
