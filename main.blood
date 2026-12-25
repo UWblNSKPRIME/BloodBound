@@ -31072,3 +31072,107 @@ test "E110 gui reader registry and pane handlers" {
     assert bgr.header == "h.png".clone() && bgr.body == "b.png".clone() && bgr.footer == "f.png".clone()
     assert gp_background_apply(bg.clone(), false) is .None
 }
+
+// ----- E111/M18d: StatusController script lifecycle model -----
+// Source: StarStatusController.cpp:419-441 (init/uninit), :524-530
+// (script update before duration decay in tickMaster), :616-621
+// (receiveMessage chain: primary then uniques), :780 (onExpire),
+// :792-834 (init/uninit script callback sets). Lua execution itself
+// is injected outcomes (no live lua_State) - this port covers the
+// deterministic C++ sequencing: which callback namespaces are
+// registered, whether the script exists (master-only init), and
+// the tick/message ordering. Script body effects are outcomes.
+priv struct StcScript { name: str, active: bool, updates: Vec<f64> }
+priv fn stc_script_callback_set_primary(has_animator: bool) -> Vec<str> {
+    // initPrimaryScript cpp:792-800: status [+ animator] + actor movement
+    let out = Vec.new<str>()
+    out.push("status".clone())
+    if has_animator { out.push("animator".clone()) }
+    out.push("movement".clone())
+    out.clone()
+}
+priv fn stc_script_callback_set_effect(has_animator: bool) -> Vec<str> {
+    // initUniqueEffectScript cpp:809-821: effect,status,config
+    // [+ animator] + actor movement
+    let out = Vec.new<str>()
+    out.push("effect".clone()); out.push("status".clone()); out.push("config".clone())
+    if has_animator { out.push("animator".clone()) }
+    out.push("movement".clone())
+    out.clone()
+}
+priv fn stc_script_callback_set_uninit_primary() -> Vec<str> {
+    // uninitPrimaryScript cpp:802-807 removal order
+    let out = Vec.new<str>()
+    out.push("status".clone()); out.push("animator".clone()); out.push("movement".clone())
+    out.clone()
+}
+priv fn stc_script_callback_set_uninit_effect() -> Vec<str> {
+    // uninitUniqueEffectScript cpp:823-829 removal order
+    let out = Vec.new<str>()
+    out.push("effect".clone()); out.push("status".clone()); out.push("config".clone()); out.push("animator".clone()); out.push("movement".clone())
+    out.clone()
+}
+priv fn stc_script_tick_order(dt: f64, applied: Vec<f64>) -> Vec<f64> {
+    // tickMaster cpp:524-530: primary script update, then each unique
+    // script update, THEN durations decay. The returned log records
+    // the dt each script received in order (updateDt(dt) == dt here).
+    let out = Vec.new<f64>()
+    let i = 0u64
+    while i < applied.len() { out.push(applied[i]); i = i + 1u64 }
+    out.push(dt)
+    out.clone()
+}
+priv fn stc_script_receive_message(primary_resp: Option<str>, effect_resps: Vec<Option<str>>) -> Option<str> {
+    // receiveMessage cpp:616-621: primary first, orMaybe chain over
+    // unique effects in order; first present response wins
+    if primary_resp is .Some(r0) { return .Some(r0.clone()) }
+    let i = 0u64
+    while i < effect_resps.len() {
+        if effect_resps[i] is .Some(r1) { return .Some(r1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn stc_script_on_expire(name: str) -> str {
+    // removeUniqueEffect cpp:780 invokes script "onExpire" before
+    // uninit and removal; modelled as returning the invoked hook name
+    name.clone()
+}
+priv fn stc_make_unique_effect_callbacks(has_animator: bool) -> Vec<str> {
+    // makeUniqueEffectCallbacks cpp:836+ is the "effect" namespace
+    // contents; descriptor-level port lists its registered names
+    let out = Vec.new<str>()
+    out.push("name".clone()); out.push("duration".clone()); out.push("sourceEntityId".clone())
+    if has_animator { out.push("animator".clone()) }
+    out.clone()
+}
+test "E111 status controller script lifecycle model" {
+    let pset = stc_script_callback_set_primary(true)
+    assert pset.len() == 3u64 && pset[0] == "status".clone() && pset[1] == "animator".clone() && pset[2] == "movement".clone()
+    let pset0 = stc_script_callback_set_primary(false)
+    assert pset0.len() == 2u64 && pset0[0] == "status".clone()
+    let eset = stc_script_callback_set_effect(true)
+    assert eset.len() == 5u64 && eset[0] == "effect".clone() && eset[1] == "status".clone() && eset[2] == "config".clone() && eset[4] == "movement".clone()
+    let eset0 = stc_script_callback_set_effect(false)
+    assert eset0.len() == 4u64
+    let up = stc_script_callback_set_uninit_primary()
+    assert up.len() == 3u64 && up[0] == "status".clone()
+    let ue = stc_script_callback_set_uninit_effect()
+    assert ue.len() == 5u64 && ue[0] == "effect".clone() && ue[4] == "movement".clone()
+    let order = stc_script_tick_order(0.5, Vec.new<f64>())
+    assert order.len() == 1u64 && order[0] == 0.5
+    let applied = Vec.new<f64>()
+    applied.push(0.25)
+    let order2 = stc_script_tick_order(0.5, applied.clone())
+    assert order2.len() == 2u64 && order2[1] == 0.5
+    assert stc_script_receive_message(.Some("primary".clone()), Vec.new<Option<str>>()) == .Some("primary".clone())
+    let effs = Vec.new<Option<str>>()
+    effs.push(.None); effs.push(.Some("second".clone()))
+    assert stc_script_receive_message(.None, effs.clone()) == .Some("second".clone())
+    assert stc_script_receive_message(.None, Vec.new<Option<str>>()) is .None
+    assert stc_script_on_expire("onExpire".clone()) == "onExpire".clone()
+    let cb = stc_make_unique_effect_callbacks(true)
+    assert cb.len() == 4u64 && cb[0] == "name".clone()
+    let cb0 = stc_make_unique_effect_callbacks(false)
+    assert cb0.len() == 3u64
+}
