@@ -4917,7 +4917,7 @@ test "M24 logging spatial" {
 // via ItemTypeNames map. Recipes: currencyInputs folded from currency-type
 // inputs (needs the db), duration defaults (cpp reads
 // /items/defaultParameters.config:defaultCraftDuration; ported in
-// E35/M17d as idb_default_craft_duration/idb_recipe_duration), rarity/filter skipped (no
+// E35/M17d as idb_default_craft_duration/idb_recipe_duration), rarity/filter ported E91/M17j
 // instantiated items). Bag counts: normalized map over SDesc keys
 // (name+params, count=1 entries like cpp ItemDescriptor(name,1)).
 priv fn item_type_tag(name: str) -> i64 {
@@ -4976,9 +4976,9 @@ priv fn item_type_name(tag: i64) -> str {
     if tag == 24i64 { return "augmentitem" }
     ""
 }
-priv struct ItemDataE { typ: i64, name: str, friendly: str, tags: Vec<str>, file: str, curr_type: str, curr_value: u64 }
+priv struct ItemDataE { typ: i64, name: str, friendly: str, tags: Vec<str>, file: str, curr_type: str, curr_value: u64, rarity: i64, description: str }
 priv struct ItemDb { items: Vec<ItemDataE>, recipes: Vec<Recipe> }
-priv struct Recipe { inputs: Vec<SDesc>, output: SDesc, curr_ins: Vec<ScDef>, groups: Vec<str>, duration: f64, match_params: bool }
+priv struct Recipe { inputs: Vec<SDesc>, output: SDesc, curr_ins: Vec<ScDef>, groups: Vec<str>, duration: f64, match_params: bool, output_rarity: i64, gui_filter: str }
 
 priv fn vec_str_one(s: str) -> Vec<str> { let o = Vec.new<str>(); o.push(s.clone()); o }
 priv fn idb_find(db: ItemDb, name: str) -> i64 {
@@ -5052,7 +5052,9 @@ priv fn idb_entry_from_config(db: ItemDb, typ: i64, cfg: std.json.Value, file: s
     let tags = if tags_v is .Some(tv) { idb_str_list(tv) } else { Vec.new<str>() }
     let ct = star_json_key_str_or(cfg.clone(), "currencyType".clone(), "".clone()) ?? "".clone()
     let cv = star_json_opt_key_uint(cfg.clone(), "currencyValue".clone()) ?? 0u64
-    idb_add(db.clone(), ItemDataE { typ: typ, name: name, friendly: fr, tags: tags, file: file.clone(), curr_type: ct, curr_value: cv })
+    let rar = rarity_from_name(star_json_opt_key_string(cfg.clone(), "rarity".clone()) ?? "common".clone())
+    let dsc = star_json_opt_key_string(cfg.clone(), "description".clone()) ?? "".clone()
+    idb_add(db.clone(), ItemDataE { typ: typ, name: name, friendly: fr, tags: tags, file: file.clone(), curr_type: ct, curr_value: cv, rarity: rar, description: dsc })
 }
 priv fn desc_key(d: SDesc) -> str { let s = d.name.clone(); s.push("|"); s.push(d.params.clone()); s }
 priv fn desc_singular(d: SDesc) -> SDesc { SDesc { name: d.name.clone(), params: d.params.clone(), count: 1u64 } }
@@ -5124,7 +5126,8 @@ priv fn idb_parse_recipe(db: ItemDb, cfg: std.json.Value) -> Option<Recipe> {
     let groups = if groups_v is .Some(gv) { idb_str_list(gv) } else { Vec.new<str>() }
     let dur = star_json_opt_key_double(cfg.clone(), "duration".clone()) ?? 0.0
     let mp = star_json_opt_key_bool(cfg.clone(), "matchInputParameters".clone()) ?? false
-    .Some(Recipe { inputs: fin_inputs, output: output.clone(), curr_ins: cur, groups: groups, duration: dur, match_params: mp })
+    let ofields = idb_recipe_output_fields(db.clone(), output.clone())
+    .Some(Recipe { inputs: fin_inputs, output: output.clone(), curr_ins: cur, groups: groups, duration: dur, match_params: mp, output_rarity: ofields.0, gui_filter: ofields.1 })
 }
 priv fn idb_desc_from_json(db: ItemDb, v: std.json.Value) -> SDesc {
     let sv = star_json_opt_string(v.clone())
@@ -5359,7 +5362,7 @@ priv fn idb_strip_filter(s: str) -> str {
 }
 priv fn idb_precise_recipe(group: str, bag_items: Vec<SItem>, bag: Vec<ScDef>, currs: Vec<ScDef>, recipes: Vec<Recipe>) -> Option<Recipe> {
     let opts = idb_recipes_from_subset(recipes.clone(), bag.clone(), currs.clone(), Vec.new<str>())
-    let result = Recipe { inputs: Vec.new<SDesc>(), output: SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, curr_ins: Vec.new<ScDef>(), groups: Vec.new<str>(), duration: 0.0, match_params: false }
+    let result = Recipe { inputs: Vec.new<SDesc>(), output: SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, curr_ins: Vec.new<ScDef>(), groups: Vec.new<str>(), duration: 0.0, match_params: false, output_rarity: 0i64, gui_filter: "".clone() }
     let best = result.clone()
     let n = 0i64
     let i = 0u64
@@ -5584,7 +5587,7 @@ priv fn idb_add_object_drop_item(db0: ItemDb, path: str, cfg: std.json.Value, mi
         custom2 = jp_obj_set(custom2.clone(), "printable".clone(), std.json.Value.Bool { value: has_price })
     }
     custom2 = jp_obj_erase(custom2.clone(), "scripts".clone())
-    let db = idb_add(db0.clone(), ItemDataE { typ: 3i64, name: name.clone(), friendly: fr.clone(), tags: tags.clone(), file: path.clone(), curr_type: "".clone(), curr_value: 0u64 })
+    let db = idb_add(db0.clone(), ItemDataE { typ: 3i64, name: name.clone(), friendly: fr.clone(), tags: tags.clone(), file: path.clone(), curr_type: "".clone(), curr_value: 0u64, rarity: rarity_from_name(star_json_opt_key_string(cfg.clone(), "rarity".clone()) ?? "common".clone()), description: star_json_opt_key_string(cfg.clone(), "description".clone()) ?? "".clone() })
     if db is .None { return .None }
     let outdb = db ?? db0.clone()
     let _ = custom2
@@ -5632,7 +5635,7 @@ priv fn idb_add_blueprints(db0: ItemDb, bp_templates: std.json.Value, rarity_nam
                 conf = jp_obj_set(conf.clone(), "rarity".clone(), std.json.Value.Str { value: rarity_name.clone() })
                 conf = jp_obj_set(conf.clone(), "price".clone(), std.json.Value.from_u64(price))
                 let _ = conf
-                let db2 = idb_add(db.clone(), ItemDataE { typ: 17i64, name: bp_name.clone(), friendly: str_replace_all(short_t.clone(), "<item>".clone(), fr.clone()), tags: Vec.new<str>(), file: idb_file(db.clone(), base_desc.name.clone()) ?? "".clone(), curr_type: "".clone(), curr_value: 0u64 })
+                let db2 = idb_add(db.clone(), ItemDataE { typ: 17i64, name: bp_name.clone(), friendly: str_replace_all(short_t.clone(), "<item>".clone(), fr.clone()), tags: Vec.new<str>(), file: idb_file(db.clone(), base_desc.name.clone()) ?? "".clone(), curr_type: "".clone(), curr_value: 0u64, rarity: rarity_from_name(rarity_name.clone()), description: str_replace_all(desc_t.clone(), "<item>".clone(), fr.clone()) })
                 if db2 is .Some(ndb) { db = ndb.clone() }
             }
         }
@@ -5650,7 +5653,7 @@ priv fn idb_add_codexes(db0: ItemDb, codex_default_cfg: std.json.Value, codexes:
         if idb_has(db.clone(), nm.clone()) == false {
             let merged = star_json_merge(star_json_opt_key(codex_default_cfg.clone(), "defaultItemConfig".clone()) ?? std.json.Value.Null, cx.6.clone())
             let _ = merged
-            let db2 = idb_add(db.clone(), ItemDataE { typ: 18i64, name: nm.clone(), friendly: cx.1.clone(), tags: Vec.new<str>(), file: cx.4.clone(), curr_type: "".clone(), curr_value: 0u64 })
+            let db2 = idb_add(db.clone(), ItemDataE { typ: 18i64, name: nm.clone(), friendly: cx.1.clone(), tags: Vec.new<str>(), file: cx.4.clone(), curr_type: "".clone(), curr_value: 0u64, rarity: rarity_from_name(star_json_opt_key_string(merged.clone(), "rarity".clone()) ?? "common".clone()), description: star_json_opt_key_string(merged.clone(), "description".clone()) ?? "".clone() })
             if db2 is .Some(ndb) { db = ndb.clone() }
         }
         i = i + 1u64
@@ -5734,7 +5737,7 @@ test "M17b item database" {
     let r_cfg = star_json_parse_value("{\"input\":[{\"item\":\"stone\",\"count\":2},\"pixel 3\"],\"output\":{\"item\":\"rockwall\",\"count\":1},\"currencyInputs\":{\"pixels\":10},\"groups\":[\"plumbing\"],\"duration\":1.5}").clone()
     let r_o = idb_parse_recipe(db2u.clone(), r_cfg ?? std.json.Value.Null)
     assert r_o is .Some(_)
-    let r = r_o ?? Recipe { inputs: Vec.new<SDesc>(), output: SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, curr_ins: Vec.new<ScDef>(), groups: Vec.new<str>(), duration: 0.0, match_params: false }
+    let r = r_o ?? Recipe { inputs: Vec.new<SDesc>(), output: SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, curr_ins: Vec.new<ScDef>(), groups: Vec.new<str>(), duration: 0.0, match_params: false, output_rarity: 0i64, gui_filter: "".clone() }
     // folded: 3 pixels x value 5 + 10 explicit = 25 pixels; stone input kept
     assert r.curr_ins.len() == 1u64 && r.curr_ins[0].val == 25.0 && r.inputs.len() == 1u64 && r.inputs[0].name == "stone"
     assert r.output.name == "rockwall" && r.duration == 1.5 && r.groups.len() == 1u64
@@ -27684,4 +27687,62 @@ test "E90 maybe compare hash stream" {
     assert maybe_stream_str(maybe_some_str("hi".clone())) == "Just (hi)"
     assert maybe_stream_v2(.Some(V2 { x: 1.0, y: 2.0 })) == "Just ((1, 2))"
     assert maybe_stream_v2(.None) == "Nothing"
+}
+
+// ----- E91 M17j: outputRarity + guiFilterString (StarItemDatabase.cpp:374-377, 563-574, 117-119) -----
+// Rarity enum (StarGameTypes.hpp:87-93) + names (StarGameTypes.cpp:52-58).
+// Item ctor reads rarity from instanceValue("rarity") (StarItem.cpp:22);
+// here the pre-builder rarity rides on the ItemDataE entry. Unknown
+// rarity name -> Common default (EnumMap::getLeft throws in original).
+priv fn rarity_from_name(name: str) -> i64 {
+    if name == "uncommon".clone() { return 1i64 }
+    if name == "rare".clone() { return 2i64 }
+    if name == "legendary".clone() { return 3i64 }
+    if name == "essential".clone() { return 4i64 }
+    0i64
+}
+priv fn rarity_name(code: i64) -> str {
+    if code == 1i64 { return "uncommon".clone() }
+    if code == 2i64 { return "rare".clone() }
+    if code == 3i64 { return "legendary".clone() }
+    if code == 4i64 { return "essential".clone() }
+    "common".clone()
+}
+// guiFilterString (cpp:117-119): (name+friendly+description).toLower()
+// splitAny(" ,.?*\+/|\t") joined with "" - separator chars dropped.
+priv fn idb_recipe_output_fields(db: ItemDb, output: SDesc) -> (i64, str) {
+    let idx = idb_find(db.clone(), output.name.clone())
+    if idx < 0i64 { return (0i64, "".clone()) }
+    let e = db.items[idx.to_u64()].clone()
+    (e.rarity, idb_gui_filter(output.name.clone(), e.friendly.clone(), e.description.clone()))
+}
+priv fn idb_make_recipe(inputs: Vec<SDesc>, output: SDesc, duration: f64, groups: Vec<str>, db: ItemDb) -> Recipe {
+    let f = idb_recipe_output_fields(db.clone(), output.clone())
+    Recipe { inputs: inputs.clone(), output: output.clone(), curr_ins: Vec.new<ScDef>(), groups: groups.clone(), duration: duration, match_params: false, output_rarity: f.0, gui_filter: f.1.clone() }
+}
+
+// E91 outputRarity and guiFilter
+test "E91 outputRarity and guiFilter" {
+    assert rarity_from_name("common".clone()) == 0i64 && rarity_name(0i64) == "common"
+    assert rarity_from_name("uncommon".clone()) == 1i64 && rarity_name(1i64) == "uncommon"
+    assert rarity_from_name("rare".clone()) == 2i64 && rarity_name(2i64) == "rare"
+    assert rarity_from_name("legendary".clone()) == 3i64 && rarity_name(3i64) == "legendary"
+    assert rarity_from_name("essential".clone()) == 4i64 && rarity_name(4i64) == "essential"
+    assert rarity_from_name("mythic".clone()) == 0i64 && rarity_name(99i64) == "common"
+    assert idb_gui_filter("Iron Sword".clone(), "A Sharp Blade!".clone(), "Desc, with punct.".clone()) == "ironswordasharpblade!descwithpunct"
+    let db0 = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
+    let db1 = idb_entry_from_config(db0.clone(), 0i64, star_json_parse_value("{\"itemName\":\"ironsword\",\"shortdescription\":\"Iron Sword\",\"description\":\"A fine blade.\",\"rarity\":\"rare\"}") ?? std.json.Value.Null, "/items/sword/".clone()) ?? db0.clone()
+    assert idb_find(db1.clone(), "ironsword".clone()) >= 0i64
+    let outd = desc_new("ironsword".clone(), 1u64, empty_json_obj()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let mr = idb_make_recipe(Vec.new<SDesc>(), outd.clone(), 1.5, Vec.new<str>(), db1.clone())
+    assert mr.output_rarity == 2i64
+    assert mr.gui_filter == "ironswordironswordafineblade"
+    let ghost = desc_new("ghostitem".clone(), 1u64, empty_json_obj()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let mg = idb_make_recipe(Vec.new<SDesc>(), ghost.clone(), 1.5, Vec.new<str>(), db1.clone())
+    assert mg.output_rarity == 0i64 && mg.gui_filter == ""
+    let cfg = star_json_parse_value("{\"input\":[{\"item\":\"ironsword\",\"count\":2}],\"output\":\"ironsword 1\",\"duration\":2.5}") ?? std.json.Value.Null
+    let pr = idb_parse_recipe(db1.clone(), cfg.clone())
+    assert pr is .Some(_)
+    let prv = pr ?? Recipe { inputs: Vec.new<SDesc>(), output: SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, curr_ins: Vec.new<ScDef>(), groups: Vec.new<str>(), duration: 0.0, match_params: false, output_rarity: 0i64, gui_filter: "".clone() }
+    assert prv.output_rarity == 2i64 && prv.gui_filter == "ironswordironswordafineblade"
 }
