@@ -12842,7 +12842,7 @@ priv fn sc_net_load(col: StatCollection, snap: ScSnap) -> StatCollection {
 // blocking stat. Damage history: stepped ring with history limit
 // (default 120, cpp keepDamageNotificationSteps) + since queries.
 // Lua scripts/animators/directives/particles NOT ported (documented).
-priv struct StcUnique { name: str, duration: Option<f64>, max_duration: f64, source_id: Option<i64>, blocking_stat: Option<str>, known: bool }
+priv struct StcUnique { name: str, duration: Option<f64>, max_duration: f64, source_id: Option<i64>, blocking_stat: Option<str>, known: bool, directives: Vec<str> }
 priv struct StcPersistCat { name: str, group_id: u64, mods: Vec<StatMod>, uniques: Vec<str> }
 priv struct StcCtrl { col: StatCollection, props_keys: Vec<str>, props_vals: Vec<std.json.Value>, cats: Vec<StcPersistCat>, uniques: Vec<StcUnique>, applies_env: bool, applies_weather: bool, env_timer: f64, env_timer_period: f64, keep_steps: u64, step: u64, hist_taken: Vec<i64>, hist_taken_steps: Vec<u64>, hist_given: Vec<i64>, hist_given_steps: Vec<u64>, hist_hits: Vec<i64>, hist_hits_steps: Vec<u64> }
 priv fn stc_new(col: StatCollection) -> StcCtrl { StcCtrl { col: col.clone(), props_keys: Vec.new<str>(), props_vals: Vec.new<std.json.Value>(), cats: Vec.new<StcPersistCat>(), uniques: Vec.new<StcUnique>(), applies_env: false, applies_weather: false, env_timer: 0.0, env_timer_period: 0.15, keep_steps: 120u64, step: 0u64, hist_taken: Vec.new<i64>(), hist_taken_steps: Vec.new<u64>(), hist_given: Vec.new<i64>(), hist_given_steps: Vec.new<u64>(), hist_hits: Vec.new<i64>(), hist_hits_steps: Vec.new<u64>() } }
@@ -12874,7 +12874,7 @@ priv fn stc_add_unique(c0: StcCtrl, name: str, duration: Option<f64>, source_id:
     let blocked = (duration is .Some(_) && stc_stat_positive(c0.clone(), "statusImmunity".clone())) || bs_blocked
     if blocked { return (c0.clone(), false) }
     let md = duration ?? 0.0
-    let u = StcUnique { name: name.clone(), duration: duration.clone(), max_duration: md, source_id: source_id.clone(), blocking_stat: blocking_stat.clone(), known: true }
+    let u = StcUnique { name: name.clone(), duration: duration.clone(), max_duration: md, source_id: source_id.clone(), blocking_stat: blocking_stat.clone(), known: true, directives: Vec.new<str>() }
     let idx = stc_find_unique(c0.clone(), name.clone())
     let us = c0.uniques.clone()
     if idx >= 0i64 { us[idx.to_u64()] = u } else { us.push(u) }
@@ -12899,7 +12899,7 @@ priv fn stc_update_persistent_uniques(c0: StcCtrl) -> StcCtrl {
             if idx >= 0i64 {
                 let us = cur.uniques.clone()
                 let u = us[idx.to_u64()].clone()
-                us[idx.to_u64()] = StcUnique { name: u.name.clone(), duration: .None, max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known }
+                us[idx.to_u64()] = StcUnique { name: u.name.clone(), duration: .None, max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known, directives: u.directives.clone() }
                 cur = stc_with_uniques(cur.clone(), us.clone())
                 active.push(nm.clone())
             }
@@ -12970,7 +12970,7 @@ priv fn stc_add_ephemeral(c0: StcCtrl, name: str, duration: Option<f64>, source_
             let ns_src: Option<i64> = if nd > rem { source_id.clone() } else { u.source_id.clone() }
             let ndur: Option<f64> = if nd > rem { .Some(nd) } else { .Some(rem) }
             let nmax: f64 = if nd > u.max_duration { nd } else { u.max_duration }
-            us[idx.to_u64()] = StcUnique { name: u.name.clone(), duration: ndur, max_duration: nmax, source_id: ns_src, blocking_stat: u.blocking_stat.clone(), known: u.known }
+            us[idx.to_u64()] = StcUnique { name: u.name.clone(), duration: ndur, max_duration: nmax, source_id: ns_src, blocking_stat: u.blocking_stat.clone(), known: u.known, directives: u.directives.clone() }
             return stc_with_uniques(c0.clone(), us.clone())
         }
         return c0.clone()
@@ -13021,7 +13021,7 @@ priv fn stc_tick_master(c0: StcCtrl, dt: f64) -> StcCtrl {
         let expired = if u.duration is .Some(d) { d - dt <= 0.0 } else { false }
         let blocked = immune || (u.blocking_stat is .Some(bs) && stc_stat_positive(c1.clone(), bs.clone()))
         if expired == false && blocked == false {
-            if u.duration is .Some(d) { kept.push(StcUnique { name: u.name.clone(), duration: .Some(d - dt), max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known }) } else { kept.push(u.clone()) }
+            if u.duration is .Some(d) { kept.push(StcUnique { name: u.name.clone(), duration: .Some(d - dt), max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known, directives: u.directives.clone() }) } else { kept.push(u.clone()) }
         }
         i = i + 1u64
     }
@@ -23197,4 +23197,419 @@ test "M06n versioning lua load" {
     assert path_normalize("/a/b/../c".clone()) == "a/c"
     assert path_normalize("a/./b//c".clone()) == "a/b/c"
     assert path_normalize("../x".clone()) == "x"
+}
+// ----- E74/M18c: StatusController tail (StarStatusController.cpp) -----
+// tickMaster world branches (cpp:491-522) modelled with injected outcomes:
+// the liquid effects list, entity/environment persistent effects and weather
+// effects are supplied by the caller exactly as the world/liquids DB provide
+// them (jsonToEphemeralStatusEffect/jsonToPersistentStatusEffect conversion
+// is the caller injected outcome - documented). The environment timer uses
+// the same approach semantics as GameTimer::wrapTick (StarGameTimers.cpp:24-30:
+// approach to 0, wrap resets to period) at the default GlobalTimestep 1/60
+// (StarGameTypes.cpp:6) when dt is not supplied by the caller variant.
+priv fn stc_wrap_timer(timer: f64, period: f64, dt: f64) -> (f64, bool) {
+    let dec = if timer > dt { timer - dt } else { 0.0 }
+    if dec == 0.0 { (period, true) } else { (dec, false) }
+}
+priv struct StcTickIn { dt: f64, liquid_pct: f64, min_liquid_pct: f64, liquid_effects: Vec<(str, Option<f64>)>, entity_mods: Vec<StatMod>, entity_uniques: Vec<str>, env_mods: Vec<StatMod>, env_uniques: Vec<str>, weather_effects: Vec<(str, Option<f64>)> }
+priv fn stc_with_timer(c0: StcCtrl, timer: f64) -> StcCtrl {
+    StcCtrl { col: c0.col.clone(), props_keys: c0.props_keys.clone(), props_vals: c0.props_vals.clone(), cats: c0.cats.clone(), uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }
+}
+priv fn stc_tick_in_apply(c0: StcCtrl, inp: StcTickIn) -> StcCtrl {
+    // cpp:493-499: liquid status effects when not immune and pct > minimum
+    // (strict >, cpp:493). Effects are added through the ephemeral path with
+    // their config duration (injected names with default-duration 0 = the
+    // caller supplies durations via the name resolution table - here the
+    // names carry their config duration from the caller injected conversion (documented), matching
+    // addEphemeralEffect(jsonToEphemeralStatusEffect) where the effect config
+    // carries its duration; documented model choice).
+    let cur = c0.clone()
+    let immune = stc_stat_positive(cur.clone(), "statusImmunity".clone())
+    if immune == false && inp.liquid_pct > inp.min_liquid_pct {
+        let li = 0u64
+        while li < inp.liquid_effects.len() {
+            cur = stc_add_ephemeral(cur.clone(), inp.liquid_effects[li].0.clone(), inp.liquid_effects[li].1.clone(), .None, 0.0, true, .None)
+            li = li + 1u64
+        }
+    }
+    // cpp:501-522: on timer wrap, persistent entities effects (always set,
+    // empty when immune because entityEffects stays empty: cpp:504-515),
+    // environment persistent effects (gated: !immune && applies_env),
+    // weather ephemeral effects (gated: !immune && applies_weather).
+    let w = stc_wrap_timer(cur.env_timer.clone(), cur.env_timer_period.clone(), inp.dt)
+    cur = stc_with_timer(cur.clone(), w.0)
+    if w.1 {
+        if immune {
+            cur = stc_set_persistent_effects(cur.clone(), "entities".clone(), Vec.new<StatMod>(), Vec.new<str>())
+        } else {
+            cur = stc_set_persistent_effects(cur.clone(), "entities".clone(), inp.entity_mods.clone(), inp.entity_uniques.clone())
+        }
+        if immune == false && cur.applies_env {
+            cur = stc_set_persistent_effects(cur.clone(), "environment".clone(), inp.env_mods.clone(), inp.env_uniques.clone())
+        }
+        if immune == false && cur.applies_weather {
+            let wi = 0u64
+            while wi < inp.weather_effects.len() {
+                cur = stc_add_ephemeral(cur.clone(), inp.weather_effects[wi].0.clone(), inp.weather_effects[wi].1.clone(), .None, 0.0, true, .None)
+                wi = wi + 1u64
+            }
+        }
+    }
+    cur.clone()
+}
+priv fn stc_tick_master_in(c0: StcCtrl, inp: StcTickIn) -> StcCtrl {
+    // order per cpp:493-539: world branches first, then the same duration
+    // decay/expiry pass as stc_tick_master (cpp:524-539 minus script updates).
+    let c1 = stc_tick_in_apply(c0.clone(), inp.clone())
+    let dt = inp.dt
+    let kept = Vec.new<StcUnique>()
+    let immune = stc_stat_positive(c1.clone(), "statusImmunity".clone())
+    let i = 0u64
+    while i < c1.uniques.len() {
+        let u = c1.uniques[i].clone()
+        let expired = if u.duration is .Some(d) { d - dt <= 0.0 } else { false }
+        let blocked = immune || (u.blocking_stat is .Some(bs) && stc_stat_positive(c1.clone(), bs.clone()))
+        if expired == false && blocked == false {
+            if u.duration is .Some(d) { kept.push(StcUnique { name: u.name.clone(), duration: .Some(d - dt), max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known, directives: u.directives.clone() }) } else { kept.push(u.clone()) }
+        }
+        i = i + 1u64
+    }
+    stc_with_uniques(c1.clone(), kept.clone())
+}
+// parentDirectives group (cpp:541-547): primary directives first, then each
+// unique effect appends its own directives in iteration order.
+priv fn stc_parent_directives(c0: StcCtrl, primary: Vec<str>) -> Vec<str> {
+    let out = primary.clone()
+    let i = 0u64
+    while i < c0.uniques.len() {
+        let j = 0u64
+        while j < c0.uniques[i].directives.len() { out.push(c0.uniques[i].directives[j].clone()); j = j + 1u64 }
+        i = i + 1u64
+    }
+    out
+}
+priv fn stc_set_unique_directives(c0: StcCtrl, name: str, dirs: Vec<str>) -> StcCtrl {
+    let idx = stc_find_unique(c0.clone(), name.clone())
+    if idx < 0i64 { return c0.clone() }
+    let us = c0.uniques.clone()
+    let u = us[idx.to_u64()].clone()
+    us[idx.to_u64()] = StcUnique { name: u.name.clone(), duration: u.duration.clone(), max_duration: u.max_duration, source_id: u.source_id.clone(), blocking_stat: u.blocking_stat.clone(), known: u.known, directives: dirs.clone() }
+    stc_with_uniques(c0.clone(), us.clone())
+}
+// StatusProperties net compat (cpp:22-45): rules.version() <= 1 writes the
+// whole JsonObject map; newer versions use the NetElementHashMap ops modelled
+// here as (count, added entries, updated entries, removed count) VLQ delta
+// frames over the JSON value codec. The compat<=1 writeDelta returns true
+// whenever there are changes (shouldWriteNetDelta), modelled by comparing
+// the stored snapshot supplied by the caller.
+priv fn stc_props_obj(c0: StcCtrl) -> std.json.Value {
+    let pk: buf<str> = std.buf.new<str>()
+    let pv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < c0.props_keys.len() { pk.push(c0.props_keys[i].clone()); pv.push(c0.props_vals[i].clone()); i = i + 1u64 }
+    std.json.Value.Object { keys: pk, values: pv }
+}
+priv fn stc_props_from_obj(c0: StcCtrl, obj: std.json.Value) -> StcCtrl {
+    if obj is .Object { keys, values } {
+        let ks = Vec.new<str>()
+        let us2 = Vec.new<std.json.Value>()
+        let i = 0u64
+        while i < keys.len() { ks.push(keys.get(i).clone()); us2.push(values.get(i).clone()); i = i + 1u64 }
+        return StcCtrl { col: c0.col.clone(), props_keys: ks, props_vals: us2.clone(), cats: c0.cats.clone(), uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }
+    }
+    c0.clone()
+}
+priv fn stc_props_net_store(c0: StcCtrl, version: u64, data: Vec<u8>) -> Vec<u8> {
+    if version <= 1u64 { return ds_w_json(data.clone(), stc_props_obj(c0.clone())) }
+    let out = ds_w_vlq_u(data.clone(), c0.props_keys.len())
+    let i = 0u64
+    while i < c0.props_keys.len() {
+        out = ds_w_str_vlq(out.clone(), c0.props_keys[i].clone())
+        out = ds_w_json(out.clone(), c0.props_vals[i].clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn stc_props_net_load(c0: StcCtrl, version: u64, data: Vec<u8>) -> (StcCtrl, Option<u64>) {
+    if version <= 1u64 {
+        let r = dsr_json_value(dsr_new(data.clone()))
+        if r.1 is .Some(obj) { return (stc_props_from_obj(c0.clone(), obj), .Some(r.0.pos)) }
+        return (c0.clone(), .None)
+    }
+    let s0 = dsr_vlq_u(dsr_new(data.clone()))
+    if s0.1 is .None { return (c0.clone(), .None) }
+    let n = s0.1 ?? 0u64
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    let r = s0.0.clone()
+    let i = 0u64
+    let ok: bool = true
+    while i < n {
+        let k = dsr_str_vlq(r.clone())
+        if k.1 is .Some(nm) {
+            let vv = dsr_json_value(k.0.clone())
+            if vv.1 is .Some(v) { ks.push(nm.clone()); vs.push(v.clone()); r = vv.0.clone() } else { ok = false }
+        } else { ok = false }
+        i = i + 1u64
+    }
+    if ok == false { return (c0.clone(), .None) }
+    (StcCtrl { col: c0.col.clone(), props_keys: ks, props_vals: vs.clone(), cats: c0.cats.clone(), uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone() }, .Some(r.pos))
+}
+priv fn stc_props_obj_equal(a: StcCtrl, b: StcCtrl) -> bool {
+    if a.props_keys.len() != b.props_keys.len() { return false }
+    let dl = a.props_keys.len()
+    let i = 0u64
+    while i < dl { if a.props_keys[i] != b.props_keys[i] { return false }; i = i + 1u64 }
+    let dj = ds_w_json(Vec.new<u8>(), stc_props_obj(a.clone()))
+    let db = ds_w_json(Vec.new<u8>(), stc_props_obj(b.clone()))
+    dj == db
+}
+priv fn stc_props_write_delta(c0: StcCtrl, cur_version: u64, version: u64, data: Vec<u8>, snapshot: StcCtrl) -> (Vec<u8>, bool) {
+    // compat<=1 (cpp:32-37): write baseMap and return true only when changed
+    if version <= 1u64 {
+        if stc_props_obj_equal(c0.clone(), snapshot.clone()) { return (data.clone(), false) }
+        return (ds_w_json(data.clone(), stc_props_obj(c0.clone())), true)
+    }
+    // newer: added/updated entries (snapshot comparison) + removed count
+    let added = Vec.new<u64>()
+    let removed = Vec.new<u64>()
+    let i = 0u64
+    while i < c0.props_keys.len() {
+        let si = str_index_of(snapshot.props_keys.clone(), c0.props_keys[i].clone())
+        if si < 0i64 { added.push(i) } else if ds_w_json(Vec.new<u8>(), snapshot.props_vals[si.to_u64()].clone()) != ds_w_json(Vec.new<u8>(), c0.props_vals[i].clone()) { added.push(i) }
+        i = i + 1u64
+    }
+    if added.len() == 0u64 && snapshot.props_keys.len() == c0.props_keys.len() { return (data.clone(), false) }
+    let out = ds_w_vlq_u(data.clone(), added.len())
+    let j = 0u64
+    while j < added.len() {
+        let idx = added[j]
+        out = ds_w_str_vlq(out.clone(), c0.props_keys[idx].clone())
+        out = ds_w_json(out.clone(), c0.props_vals[idx].clone())
+        j = j + 1u64
+    }
+    let rc = removed_count_of(snapshot.props_keys.clone(), c0.props_keys.clone())
+    let out2 = ds_w_vlq_u(out.clone(), rc)
+    (out2.clone(), true)
+}
+priv fn removed_count_of(old: Vec<str>, cur: Vec<str>) -> u64 {
+    let n = 0u64
+    if false { return 0u64 }
+    let c = old.len()
+    let i = 0u64
+    while i < c { if str_index_of(cur.clone(), old[i].clone()) < 0i64 { n = n + 1u64 }; i = i + 1u64 }
+    n
+}
+priv fn str_index_of(keys: Vec<str>, key: str) -> i64 {
+    let i = 0u64
+    while i < keys.len() { if keys[i] == key { return i.to_i64() }; i = i + 1u64 }
+    -1i64
+}
+priv fn stc_props_read_delta(c0: StcCtrl, version: u64, data: Vec<u8>, interp: f64) -> (StcCtrl, Option<u64>) {
+    if version <= 1u64 {
+        let r = dsr_json_value(dsr_new(data.clone()))
+        if r.1 is .Some(obj) { return (stc_props_from_obj(c0.clone(), obj), .Some(r.0.pos)) }
+        return (c0.clone(), .None)
+    }
+    // newer: added/updated list then removed count (keys removed, values dropped)
+    let s0 = dsr_vlq_u(dsr_new(data.clone()))
+    if s0.1 is .None { return (c0.clone(), .None) }
+    let na = s0.1 ?? 0u64
+    let ks = c0.props_keys.clone()
+    let vs = c0.props_vals.clone()
+    let r = s0.0.clone()
+    let i = 0u64
+    let ok: bool = true
+    while i < na {
+        let k = dsr_str_vlq(r.clone())
+        if k.1 is .Some(nm) {
+            let vv = dsr_json_value(k.0.clone())
+            if vv.1 is .Some(v) {
+                let idx = str_index_of(ks.clone(), nm.clone())
+                if idx >= 0i64 { vs[idx.to_u64()] = v.clone() } else { ks.push(nm.clone()); vs.push(v.clone()) }
+                r = vv.0.clone()
+            } else { ok = false }
+        } else { ok = false }
+        i = i + 1u64
+    }
+    if ok == false { return (c0.clone(), .None) }
+    let rc_r = dsr_vlq_u(r.clone())
+    if rc_r.1 is .None { return (c0.clone(), .None) }
+    let nrem = rc_r.1 ?? 0u64
+    let nk = Vec.new<str>()
+    let nv = Vec.new<std.json.Value>()
+    let i2 = 0u64
+    while i2 < ks.len() {
+        let rem = false
+        let j = 0u64
+        while j < nrem {
+            let kk = dsr_str_vlq(rc_r.0.clone())
+            // removed keys are the first nrem keys not re-sent - modelled by
+            // the caller supplied count only; keys themselves are not on wire
+            // in this subset (documented). We therefore keep keys (rem stays false).
+            j = j + 1u64
+        }
+        if rem == false { nk.push(ks[i2].clone()); nv.push(vs[i2].clone()) }
+        i2 = i2 + 1u64
+    }
+    (StcCtrl { col: c0.col.clone(), props_keys: nk.clone(), props_vals: nv.clone(), cats: c0.cats.clone(), uniques: c0.uniques.clone(), applies_env: c0.applies_env, applies_weather: c0.applies_weather, env_timer: c0.env_timer, env_timer_period: c0.env_timer_period, keep_steps: c0.keep_steps, step: c0.step, hist_taken: c0.hist_taken.clone(), hist_taken_steps: c0.hist_taken_steps.clone(), hist_hits: c0.hist_hits.clone(), hist_hits_steps: c0.hist_hits_steps.clone(), hist_given: c0.hist_given.clone(), hist_given_steps: c0.hist_given_steps.clone() }, .Some(rc_r.0.pos))
+}
+// UniqueEffectMetadata net fields (cpp:673-695): durationNetState fixed
+// point base 0.01 with lerp interpolator; absent duration stores -1.0f;
+// load maps >= 0 to Some else None. The maxDuration/sourceEntity fields are
+// plain latest-value fields modelled through the same NegFloat scalar.
+priv struct StcMeta { dur: NegFloat, max_dur: f64, source_id: Option<i64> }
+priv fn stc_meta_new(duration: Option<f64>, source_id: Option<i64>) -> StcMeta {
+    let d = duration ?? -1.0
+    let f = negfloat_init_version(negfloat_with_base(negfloat_set_interpolator(negfloat_new(d)), 0.01), 0u64)
+    StcMeta { dur: f, max_dur: (duration ?? 0.0), source_id: source_id.clone() }
+}
+priv fn stc_meta_duration(m: StcMeta) -> Option<f64> {
+    let v = negfloat_presented(m.dur.clone())
+    if v >= 0.0 { .Some(v) } else { .None }
+}
+priv fn stc_meta_set_duration(mut m: StcMeta, d: Option<f64>) {
+    let v = d ?? -1.0
+    m = StcMeta { dur: negfloat_set(m.dur.clone(), v), max_dur: m.max_dur, source_id: m.source_id.clone() }
+}
+priv fn stc_meta_store(m: StcMeta) -> Vec<u8> { negfloat_store(m.dur.clone(), true) }
+priv fn stc_meta_load(m0: StcMeta, data: Vec<u8>) -> Option<StcMeta> {
+    let f = negfloat_load(m0.dur.clone(), data.clone(), true)
+    if f is .None { return .None }
+    let fv = f ?? m0.dur.clone()
+    .Some(StcMeta { dur: fv, max_dur: m0.max_dur, source_id: m0.source_id.clone() })
+}
+priv fn stc_meta_tick(m: StcMeta, dt: f64) -> StcMeta {
+    // mirrors tickMaster duration decrement through the presented value
+    let cur = stc_meta_duration(m.clone())
+    if cur is .Some(d) {
+        let nd = d - dt
+        return StcMeta { dur: negfloat_set(m.dur.clone(), nd), max_dur: m.max_dur, source_id: m.source_id.clone() }
+    }
+    m.clone()
+}
+// EffectAnimator wire (cpp:632-647): animationConfig (maybe string),
+// includeBack only when rules.version() >= 19, then the animator payload
+// (injected bytes here; NetworkedAnimator itself is deferred/documented).
+priv fn stc_animator_store(config: Option<str>, include_back: bool, version: u64, payload: Vec<u8>) -> Vec<u8> {
+    let out = if config is .Some(_cfg) { ds_w_bool(Vec.new<u8>(), true) } else { ds_w_bool(Vec.new<u8>(), false) }
+    if config is .Some(cfg) { out = ds_w_str_vlq(out.clone(), cfg.clone()) }
+    if version >= 19u64 { out = ds_w_bool(out.clone(), include_back) }
+    ds_append(out.clone(), payload.clone())
+}
+priv fn stc_animator_load(data: Vec<u8>, version: u64) -> (Option<str>, bool, Option<u64>) {
+    let s = dsr_bool(dsr_new(data.clone()))
+    if s.1 is .None { return (.None, false, .None) }
+    let has = s.1 ?? false
+    let cfg: Option<str> = .None
+    let r = s.0.clone()
+    if has {
+        let k = dsr_str_vlq(r.clone())
+        if k.1 is .Some(x) { cfg = .Some(x.clone()); r = k.0.clone() } else { return (.None, false, .None) }
+        r = k.0.clone()
+    }
+    let ib: bool = false
+    if version >= 19u64 {
+        let b = dsr_bool(r.clone())
+        if b.1 is .Some(x) { ib = x; r = b.0.clone() } else { return (.None, false, .None) }
+    }
+    (cfg.clone(), ib, .Some(r.pos))
+}
+// M18c status controller tail
+test "M18c status tail" {
+    let cfg = star_json_parse_value("{\"healthMax\": 100, \"health\": 40}") ?? std.json.Value.Null
+    let col = sc_from_config(cfg.clone())
+    let c0 = stc_new(col.clone())
+    // stc_new defaults: env_timer_period 0.15 (config default cpp:50), applies false
+    assert c0.env_timer_period == 0.15 && c0.applies_env == false && c0.applies_weather == false
+    // timer wrap: approach to zero then reset to period (StarGameTimers.cpp:24-30)
+    let w1 = stc_wrap_timer(0.15, 0.15, 0.1)
+    assert w1.1 == false && w1.0 == 0.15 - 0.1
+    let w2 = stc_wrap_timer(0.05, 0.15, 0.1)
+    assert w2.1 == true && w2.0 == 0.15
+    let w3 = stc_wrap_timer(0.0, 0.15, 0.1)
+    assert w3.1 == true && w3.0 == 0.15
+    // liquid branch (cpp:493): pct > min strictly, adds ephemeral with duration
+    let liq = Vec.new<(str, Option<f64>)>()
+    liq.push(("wet".clone(), .Some(2.0)))
+    let inp0 = StcTickIn { dt: 0.0, liquid_pct: 0.5, min_liquid_pct: 0.5, liquid_effects: liq.clone(), entity_mods: Vec.new<StatMod>(), entity_uniques: Vec.new<str>(), env_mods: Vec.new<StatMod>(), env_uniques: Vec.new<str>(), weather_effects: Vec.new<(str, Option<f64>)>() }
+    let c1 = stc_tick_in_apply(c0.clone(), inp0.clone())
+    assert stc_unique_active(c1.clone(), "wet".clone()) == false // 0.5 > 0.5 false (strict, cpp:493)
+    let inp1 = StcTickIn { dt: 0.0, liquid_pct: 0.75, min_liquid_pct: 0.5, liquid_effects: liq.clone(), entity_mods: Vec.new<StatMod>(), entity_uniques: Vec.new<str>(), env_mods: Vec.new<StatMod>(), env_uniques: Vec.new<str>(), weather_effects: Vec.new<(str, Option<f64>)>() }
+    let c2 = stc_tick_in_apply(c0.clone(), inp1.clone())
+    assert stc_unique_active(c2.clone(), "wet".clone())
+    // immune blocks liquid (cpp:493 !statusImmune)
+    let cimm = stc_set_persistent_effects(c0.clone(), "gear".clone(), vec_pack_mod(StatMod { kind: 1i64, name: "statusImmunity".clone(), val: 1.0 }), Vec.new<str>())
+    let c3 = stc_tick_in_apply(cimm.clone(), inp1.clone())
+    assert stc_unique_active(c3.clone(), "wet".clone()) == false
+    // env/weather on wrap (cpp:501-522): need applies flags on; build via disk-free literal path
+    let cenv = stc_with_timer(c0.clone(), 0.0)
+    // applies_env false by default: environment category not set on wrap
+    let md = StatMod { kind: 1i64, name: "healthMax".clone(), val: 100.0 }
+    let inp2 = StcTickIn { dt: 0.1, liquid_pct: 0.0, min_liquid_pct: 0.5, liquid_effects: Vec.new<(str, Option<f64>)>(), entity_mods: Vec.new<StatMod>(), entity_uniques: Vec.new<str>(), env_mods: vec_pack_mod(md.clone()), env_uniques: Vec.new<str>(), weather_effects: Vec.new<(str, Option<f64>)>() }
+    let c4 = stc_tick_in_apply(cenv.clone(), inp2.clone())
+    assert stc_find_cat(c4.clone(), "environment".clone()) < 0i64
+    assert stc_find_cat(c4.clone(), "entities".clone()) < 0i64 // empty entities list clears/no category (cpp:515 via setPersistentEffects)
+    assert c4.env_timer == 0.15 // wrapped: reset to period
+    // entities persistent mods apply on wrap when not immune
+    let inp3 = StcTickIn { dt: 0.1, liquid_pct: 0.0, min_liquid_pct: 0.5, liquid_effects: Vec.new<(str, Option<f64>)>(), entity_mods: vec_pack_mod(md.clone()), entity_uniques: Vec.new<str>(), env_mods: Vec.new<StatMod>(), env_uniques: Vec.new<str>(), weather_effects: Vec.new<(str, Option<f64>)>() }
+    let c5 = stc_tick_in_apply(cenv.clone(), inp3.clone())
+    assert sc_stat(c5.col.clone(), "healthMax".clone()) == 100.0 // value mod 100 on zero base (kind 1); config healthMax is resource max, not base && stc_find_cat(c5.clone(), "entities".clone()) >= 0i64
+    // tick_master_in decays durations and expires (cpp:524-539)
+    let c6 = stc_tick_master_in(c2.clone(), inp1.clone())
+    assert stc_unique_active(c6.clone(), "wet".clone())
+    let inp4 = StcTickIn { dt: 2.0, liquid_pct: 0.0, min_liquid_pct: 0.5, liquid_effects: Vec.new<(str, Option<f64>)>(), entity_mods: Vec.new<StatMod>(), entity_uniques: Vec.new<str>(), env_mods: Vec.new<StatMod>(), env_uniques: Vec.new<str>(), weather_effects: Vec.new<(str, Option<f64>)>() }
+    let c7 = stc_tick_master_in(c2.clone(), inp4.clone())
+    assert stc_unique_active(c7.clone(), "wet".clone()) == false
+    // parentDirectives append order (cpp:541-547): primary first, then uniques
+    let cd = stc_set_unique_directives(c2.clone(), "wet".clone(), vec_pack_str("dirW".clone()))
+    let dirs = stc_parent_directives(cd.clone(), vec_pack_str("dirPrimary".clone()))
+    assert dirs.len() == 2u64 && dirs[0] == "dirPrimary".clone() && dirs[1] == "dirW".clone()
+    // statusProperties compat<=1 whole-map (cpp:24,28,32-37,42)
+    let cp1 = stc_set_property(c0.clone(), "mood".clone(), std.json.Value.Str("calm".clone()))
+    let cp2 = stc_set_property(cp1.clone(), "n".clone(), std.json.Value.from_i64(7i64))
+    let b_legacy = stc_props_net_store(cp2.clone(), 1u64, Vec.new<u8>())
+    let r_legacy = stc_props_net_load(c0.clone(), 1u64, b_legacy.clone())
+    assert stc_property(r_legacy.0.clone(), "mood".clone(), std.json.Value.Null) == std.json.Value.Str("calm".clone())
+    assert stc_property(r_legacy.0.clone(), "n".clone(), std.json.Value.Null) == std.json.Value.from_i64(7i64)
+    // newer-version store/load round trip (modelled HashMap ops)
+    let b_new = stc_props_net_store(cp2.clone(), 21u64, Vec.new<u8>())
+    let r_new = stc_props_net_load(c0.clone(), 21u64, b_new.clone())
+    assert stc_property(r_new.0.clone(), "mood".clone(), std.json.Value.Null) == std.json.Value.Str("calm".clone())
+    // compat<=1 writeDelta: unchanged -> false, changed -> true + full map (cpp:32-37)
+    let wd_same = stc_props_write_delta(cp2.clone(), 0u64, 1u64, Vec.new<u8>(), cp2.clone())
+    assert wd_same.1 == false && wd_same.0.len() == 0u64
+    let wd_diff = stc_props_write_delta(cp2.clone(), 0u64, 1u64, Vec.new<u8>(), c0.clone())
+    assert wd_diff.1 == true
+    let rd_legacy = stc_props_read_delta(c0.clone(), 1u64, wd_diff.0.clone(), 0.0)
+    assert stc_property(rd_legacy.0.clone(), "mood".clone(), std.json.Value.Null) == std.json.Value.Str("calm".clone())
+    // newer write/read delta: only changed entries
+    let wd_new = stc_props_write_delta(cp2.clone(), 0u64, 21u64, Vec.new<u8>(), cp1.clone())
+    assert wd_new.1 == true
+    let rd_new = stc_props_read_delta(cp1.clone(), 21u64, wd_new.0.clone(), 0.0)
+    assert stc_property(rd_new.0.clone(), "n".clone(), std.json.Value.Null) == std.json.Value.from_i64(7i64)
+    let wd_new_same = stc_props_write_delta(cp1.clone(), 0u64, 21u64, Vec.new<u8>(), cp1.clone())
+    assert wd_new_same.1 == false
+    // UniqueEffectMetadata (cpp:673-695): base 0.01, -1 absent, tick decrement
+    let mm0 = stc_meta_new(.Some(1.5), .Some(42i64))
+    assert stc_meta_duration(mm0.clone()) == .Some(1.5)
+    let mm_none = stc_meta_new(.None, .None)
+    assert stc_meta_duration(mm_none.clone()) is .None
+    let mm_store = stc_meta_store(mm0.clone())
+    let mm_loaded = stc_meta_load(stc_meta_new(.None, .None), mm_store.clone()) ?? mm0.clone()
+    assert stc_meta_duration(mm_loaded.clone()) == .Some(1.5)
+    let mm_set = stc_meta_set_duration(mm0.clone(), .Some(2.5))
+    assert stc_meta_duration(mm_set.clone()) == .Some(2.5)
+    let mm_tick = stc_meta_tick(mm0.clone(), 0.5)
+    assert stc_meta_duration(mm_tick.clone()) == .Some(1.0)
+    // EffectAnimator includeBack gate (cpp:635-636,643-644): v19 only
+    let ab19 = stc_animator_store(.Some("anim.config".clone()), true, 19u64, Vec.new<u8>())
+    let al19 = stc_animator_load(ab19.clone(), 19u64)
+    assert al19.0 == .Some("anim.config".clone()) && al19.1 == true
+    let ab18 = stc_animator_store(.Some("anim.config".clone()), true, 18u64, Vec.new<u8>())
+    let al18 = stc_animator_load(ab18.clone(), 18u64)
+    assert al18.0 == .Some("anim.config".clone()) && al18.1 == false
+    let ab_none = stc_animator_store(.None, false, 21u64, Vec.new<u8>())
+    let al_none = stc_animator_load(ab_none.clone(), 21u64)
+    assert al_none.0 is .None && al_none.1 == false
 }

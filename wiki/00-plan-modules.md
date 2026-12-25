@@ -224,3 +224,4 @@
 - E71 M24d: RpcPromise model (pending/fulfilled/failed/chained states, keeper once-only ops, wrap, autofail destroy) - wiki/m24d-rpcpromise.md
 - E72 M24e: JsonRpc model (request/response/fail containers, pending keepers, fail fulfills with {}) - wiki/m24e-jsonrpc.md
 - E73 M06n: versioning Lua callback loadVersionedJson (storage-prefix guard, injected read, update chain) - wiki/m06n-versioning-lua-load.md
+- E74 M18c: StatusController tail (tickMaster liquid/env/weather injected branches, parentDirectives append, statusProperties compat<=1, UniqueEffectMetadata base 0.01, EffectAnimator v19 gate) - wiki/m18c-status-tail.md
