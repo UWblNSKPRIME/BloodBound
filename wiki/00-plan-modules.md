@@ -259,3 +259,4 @@
 - E106 M07p: PNG write float-format conversion (wiki/m07p-png-float-write-format.md) - png_write pf_out per StarImage.cpp:610-622 (BGRA32/RGBA_F->RGBA32 else RGB24); pf4/pf5 note closed (no dedicated scaling buffer in original).
 - E107 M20e: NetworkedAnimator setupNetStates registration model (wiki/m20e-networked-animator-net-descriptors.md) - ordered NaDesc list per StarNetworkedAnimator.cpp:1411-1505 (interp/fixed-base/compat-v10/burst ignore flags) over E76 facade.
 - E108 M04h: StarAlgorithm metaprogramming runtime equivalents (wiki/m04h-algorithm-metaprogramming.md) - GenIndexSequence/subTuple/trimTuple/unpackVariadic/tupleCall-Apply over Vec (hpp:483-656); FunctionTraits documented deferred.
+- E109 M04i: Maybe move/take/converting tail (wiki/m04i-maybe-move-take-convert.md) - move ctor resets src, take, converting ctor i64<->f64 (StarMaybe.hpp:133-151,305-338); operator</hash already E90.
