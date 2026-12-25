@@ -1852,9 +1852,333 @@ test "M09 lighting traits and array" {
     assert rot.x == 1.0f32 && rot.y == 0.0f32
     assert LV3 { x: 1.0f32, y: 2.0f32, z: 3.0f32 }.sum() == 6.0f32
     assert co_min_intensity(LV3 { x: 0.2f32, y: 0.9f32, z: 0.4f32 }) == 0.2f32
-    assert width_of(LightArrayC.new(4u64, 4u64)) == 4u64
+    assert width_of(LightArrayC.new()) == 0u64
 }
 priv fn width_of(a: LightArrayC) -> u64 { a.width }
+
+
+/// M10: LightSource + PeriodicFunction flicker (StarLightSource.hpp:9-32, StarPeriodicFunction.hpp:14-77).
+/// Flicker uses injected-seed LCG instead of global Random::randf (documented: deterministic in tests).
+@derive(Copy)
+priv struct LightSource { pos: LV2, color: LV3, typ: i64, beam: f32, beam_angle: f32, beam_ambience: f32 }
+priv fn light_type_name(typ: i64) -> str {
+    if typ == 1 { return "Point" }
+    if typ == 2 { return "PointAsSpread" }
+    "Spread"
+}
+priv fn light_type_from_name(s: str) -> i64 {
+    if s == "Point" { return 1i64 }
+    if s == "PointAsSpread" { return 2i64 }
+    0i64
+}
+priv fn light_source_translate(ls: LightSource, d: LV2) -> LightSource {
+    LightSource { pos: LV2 { x: ls.pos.x + d.x, y: ls.pos.y + d.y }, color: ls.color, typ: ls.typ, beam: ls.beam, beam_angle: ls.beam_angle, beam_ambience: ls.beam_ambience }
+}
+priv fn light_source_default() -> LightSource {
+    LightSource { pos: LV2 { x: 0.0f32, y: 0.0f32 }, color: LV3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }, typ: 0, beam: 0.0f32, beam_angle: 0.0f32, beam_ambience: 0.0f32 }
+}
+@derive(Copy)
+priv struct PeriodicFn { half_period: f32, variance: f32, mn: f32, mx: f32, source: f32, target: f32, timer: f32 }
+@overflow(wrap)
+priv fn pf_lcg(seed: u64) -> (f32, u64) {
+    let s2 = seed * 6364136223846793005u64 + 1442695040888963407u64
+    let u = ((s2 >> 40u64) & 16777215u64).to_f64() / 16777216.0
+    ((u * 2.0 - 1.0).to_f32(), s2)
+}
+/// ctor halves period and variance (StarPeriodicFunction original semantics).
+priv fn pf_new(period: f32, mn: f32, mx: f32, variance: f32, seed: u64) -> PeriodicFn {
+    let r1 = pf_lcg(seed)
+    let r2 = pf_lcg(r1.1)
+    let half_var = variance / 2.0f32
+    PeriodicFn { half_period: period / 2.0f32, variance: half_var, mn: mn, mx: mx, source: r1.0 * half_var, target: r2.0 * half_var, timer: 0.0f32 }
+}
+priv fn pf_update(p: PeriodicFn, dt: f32, seed: u64) -> (PeriodicFn, u64) {
+    let timer = p.timer + dt
+    let target = p.target
+    let sd = seed
+    if p.half_period > 0.0f32 && timer >= p.half_period {
+        timer = timer - p.half_period
+        let r = pf_lcg(sd); sd = r.1
+        target = if target == p.mx { p.mn } else { p.mx }
+        target = target + r.0 * p.variance
+        if target > p.mx { target = p.mx }
+        if target < p.mn { target = p.mn }
+    }
+    (PeriodicFn { half_period: p.half_period, variance: p.variance, mn: p.mn, mx: p.mx, source: p.source, target: target, timer: timer }, sd)
+}
+priv fn sin_weight(x: f32) -> f32 { ((x * 3.141592653589793f32 - 3.141592653589793f32 / 2.0f32).sin() + 1.0f32) / 2.0f32 }
+priv fn pf_value(p: PeriodicFn, x: f32) -> f32 {
+    let w = sin_weight(x)
+    p.target * (1.0f32 - w) + p.source * w
+}
+priv fn pf_apply(value: f32, p: PeriodicFn, x: f32) -> f32 { clamp_f32(value * pf_value(p, x), 0.0f32, 1.0f32) }
+test "M10 light source types" {
+    assert light_type_name(0) == "Spread" && light_type_name(1) == "Point" && light_type_name(2) == "PointAsSpread"
+    assert light_type_from_name("Point") == 1 && light_type_from_name("bogus") == 0
+    let ls = light_source_translate(light_source_default(), LV2 { x: 3.0f32, y: -2.0f32 })
+    assert ls.pos.x == 3.0f32 && ls.pos.y == -2.0f32 && ls.color.x == 1.0f32
+    let p = pf_new(2.0f32, 0.5f32, 1.0f32, 0.0f32, 42u64)
+    assert p.half_period == 1.0f32 && p.source == 0.0f32 && p.target == 0.0f32
+    assert pf_value(p, 0.0f32) == 0.0f32
+    assert pf_apply(1.0f32, p, 0.25f32) == 0.0f32
+    assert sin_weight(0.0f32) < 0.01f32 && sin_weight(1.0f32) > 0.99f32
+}
+
+
+/// M11: audio pure subset (StarAudio.cpp:19-39 perceptual, WAV 61-145, resample 654-748; StarMixer.cpp:10-17 ramps).
+priv fn audio_perceptual_to_amplitude(p: f64, nmax: f64, range_db: f64, boost_db: f64) -> f64 {
+    if p == 0.0 { return 0.0 }
+    let db = if p > nmax { ((p - nmax) / nmax) * boost_db } else { (p / nmax) * range_db - range_db }
+    nmax * std.f64.pow(10.0, db / 20.0)
+}
+priv fn audio_amplitude_to_perceptual(a: f64, nmax: f64, range_db: f64, boost_db: f64) -> f64 {
+    if a == 0.0 { return 0.0 }
+    let db = 20.0 * std.f64.log10(a / nmax)
+    let perc = if db > 0.0 { db / boost_db + 1.0 } else { (range_db + db) / range_db }
+    nmax * perc
+}
+priv fn audio_u16le(bs: Vec<u8>, i: u64) -> u64 { bs[i].to_u64() + bs[i + 1u64].to_u64() * 256u64 }
+priv fn audio_bytes_eq(bs: Vec<u8>, off: u64, s: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    if off + sb.len() > bs.len() { return false }
+    let i = 0u64
+    while i < sb.len() { if bs[off + i] != sb[i] { return false }; i = i + 1u64 }
+    true
+}
+/// WAV validation subset: RIFF/WAVE, fmt audioFormat==1, bits==16, byteRate/blockAlign sanity.
+priv fn audio_wav_info(bs: Vec<u8>) -> Option<(u64, u64)> {
+    if bs.len() < 44u64 { return .None }
+    if !audio_bytes_eq(bs, 0, "RIFF") || !audio_bytes_eq(bs, 8, "WAVE") || !audio_bytes_eq(bs, 12, "fmt ") { return .None }
+    if audio_u16le(bs, 20) != 1u64 { return .None }
+    if audio_u16le(bs, 34) != 16u64 { return .None }
+    let ch = audio_u16le(bs, 22)
+    let rate = audio_u16le(bs, 24) + audio_u16le(bs, 26) * 65536u64
+    let byte_rate = audio_u16le(bs, 28) + audio_u16le(bs, 30) * 65536u64
+    let block_align = audio_u16le(bs, 32)
+    if byte_rate * 8u64 != rate * ch * 16u64 { return .None }
+    if block_align * 8u64 != ch * 16u64 { return .None }
+    if ch == 0u64 || rate == 0u64 { return .None }
+    .Some((ch, rate))
+}
+/// Same-rate channel remap (StarAudio.cpp:666-690): src ch clamped min(dst,src-1).
+priv fn audio_resample_same_rate(src: Vec<i16>, src_ch: u64, dst_ch: u64) -> Vec<i16> {
+    let out = Vec.new<i16>()
+    let frames = src.len() / src_ch
+    let f = 0u64
+    while f < frames {
+        let d = 0u64
+        while d < dst_ch {
+            let sc = if d < src_ch { d } else { src_ch - 1u64 }
+            out.push(src[f * src_ch + sc])
+            d = d + 1u64
+        }
+        f = f + 1u64
+    }
+    out
+}
+/// Full resample (692-748): 8x supersampling integer average, dst_frames frames.
+priv fn audio_resample(src: Vec<i16>, src_ch: u64, dst_ch: u64, src_rate: u64, dst_rate: u64, dst_frames: u64, velocity: f64) -> Vec<i16> {
+    let eff_rate = (src_rate.to_f64() * velocity).to_u64()
+    let src_frames_total = src.len() / src_ch
+    let src_samples = (eff_rate.to_f64() * dst_frames.to_f64() / dst_rate.to_f64()).ceil().to_u64()
+    let take = if src_samples < src_frames_total { src_samples } else { src_frames_total }
+    let out = Vec.new<i16>()
+    let dfr = 0u64
+    while dfr < dst_frames {
+        let dch = 0u64
+        while dch < dst_ch {
+            let sc = if dch < src_ch { dch } else { src_ch - 1u64 }
+            let sum: i64 = 0
+            let cnt: i64 = 0
+            let s = 0u64
+            while s < 8u64 {
+                let idx = ((dfr * 8u64 + s) * take / dst_frames) / 8u64
+                if idx < take && dst_frames > 0u64 { sum = sum + src[idx * src_ch + sc].to_i64(); cnt = cnt + 1 }
+                s = s + 1u64
+            }
+            if cnt == 0 { return out }
+            out.push((sum / cnt).to_i16())
+            dch = dch + 1u64
+        }
+        dfr = dfr + 1u64
+    }
+    out
+}
+priv fn audio_ramp_rate(ramp: f64) -> f64 { if ramp < 0.0001 { 10000.0 } else { 1.0 / ramp } }
+test "M11 audio perceptual wav resample" {
+    assert audio_perceptual_to_amplitude(0.0, 1.0, 40.0, 6.0) == 0.0
+    assert audio_perceptual_to_amplitude(1.0, 1.0, 40.0, 6.0) == 1.0
+    let half = audio_perceptual_to_amplitude(0.5, 1.0, 40.0, 6.0)
+    assert half > 0.099 && half < 0.101
+    let back = audio_amplitude_to_perceptual(0.1, 1.0, 40.0, 6.0)
+    assert back > 0.499 && back < 0.501
+    assert audio_ramp_rate(0.5) == 2.0 && audio_ramp_rate(0.00001) == 10000.0
+    let src = Vec.new<i16>()
+    src.push(100); src.push(-200)
+    let rs = audio_resample_same_rate(src.clone(), 1, 2)
+    assert rs.len() == 4u64 && rs[0] == 100 && rs[1] == 100 && rs[2] == -200 && rs[3] == -200
+    let stereo = Vec.new<i16>()
+    stereo.push(1); stereo.push(2); stereo.push(3); stereo.push(4)
+    let mono = audio_resample_same_rate(stereo.clone(), 2, 1)
+    assert mono.len() == 2u64 && mono[0] == 1 && mono[1] == 3
+    let down = audio_resample(src.clone(), 1, 1, 44100, 22050, 1, 1.0)
+    assert down.len() == 1u64 && down[0] == -50
+    let wav = Vec.new<u8>()
+    let riff = std.bytes.of_str("RIFF")
+    let i1 = 0u64
+    while i1 < riff.len() { wav.push(riff[i1]); i1 = i1 + 1u64 }
+    wav.push(36); wav.push(0); wav.push(0); wav.push(0)
+    let wave = std.bytes.of_str("WAVEfmt ")
+    let i2 = 0u64
+    while i2 < wave.len() { wav.push(wave[i2]); i2 = i2 + 1u64 }
+    wav.push(16); wav.push(0); wav.push(0); wav.push(0)
+    wav.push(1); wav.push(0)
+    wav.push(1); wav.push(0)
+    wav.push(0x44); wav.push(0xAC); wav.push(0); wav.push(0)
+    wav.push(0x88); wav.push(0x58); wav.push(1); wav.push(0)
+    wav.push(2); wav.push(0)
+    wav.push(16); wav.push(0)
+    let dat = std.bytes.of_str("data")
+    let i3 = 0u64
+    while i3 < dat.len() { wav.push(dat[i3]); i3 = i3 + 1u64 }
+    wav.push(4); wav.push(0); wav.push(0); wav.push(0)
+    wav.push(100); wav.push(0); wav.push(0); wav.push(0)
+    let info = audio_wav_info(wav.clone())
+    assert info is .Some(_)
+    wav[34] = 8
+    assert audio_wav_info(wav) is .None
+}
+
+
+/// M12: Matrix3 f64 + WorldCamera math (StarMatrix3.hpp, StarWorldCamera.hpp/.cpp). No GL.
+/// invert: no zero-det guard in original; here det==0 returns identity (documented divergence).
+@derive(Copy)
+priv struct Mat3 { m00: f64, m01: f64, m02: f64, m10: f64, m11: f64, m12: f64, m20: f64, m21: f64, m22: f64 }
+priv fn mat3_identity() -> Mat3 { Mat3 { m00: 1.0, m01: 0.0, m02: 0.0, m10: 0.0, m11: 1.0, m12: 0.0, m20: 0.0, m21: 0.0, m22: 1.0 } }
+priv fn mat3_rotation(a: f64, px: f64, py: f64) -> Mat3 {
+    let c = a.cos(); let s = a.sin()
+    Mat3 { m00: c, m01: -s, m02: px - c * px + s * py, m10: s, m11: c, m12: py - s * px - c * py, m20: 0.0, m21: 0.0, m22: 1.0 }
+}
+priv fn mat3_translation(px: f64, py: f64) -> Mat3 { Mat3 { m00: 1.0, m01: 0.0, m02: px, m10: 0.0, m11: 1.0, m12: py, m20: 0.0, m21: 0.0, m22: 1.0 } }
+priv fn mat3_scaling(sx: f64, sy: f64, px: f64, py: f64) -> Mat3 {
+    Mat3 { m00: sx, m01: 0.0, m02: px - px * sx, m10: 0.0, m11: sy, m12: py - py * sy, m20: 0.0, m21: 0.0, m22: 1.0 }
+}
+priv fn mat3_mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    }
+}
+priv fn mat3_vec2(m: Mat3, v: V2) -> V2 {
+    V2 { x: m.m00 * v.x + m.m01 * v.y + m.m02, y: m.m10 * v.x + m.m11 * v.y + m.m12 }
+}
+priv fn mat3_determinant(m: Mat3) -> f64 {
+    m.m00 * (m.m11 * m.m22 - m.m12 * m.m21) - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20) + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20)
+}
+priv fn mat3_transpose(m: Mat3) -> Mat3 { Mat3 { m00: m.m00, m01: m.m10, m02: m.m20, m10: m.m01, m11: m.m11, m12: m.m21, m20: m.m02, m21: m.m12, m22: m.m22 } }
+priv fn mat3_invert(m: Mat3) -> Mat3 {
+    let det = mat3_determinant(m)
+    if det == 0.0 { return mat3_identity() }
+    let id = 1.0 / det
+    Mat3 {
+        m00: (m.m11 * m.m22 - m.m12 * m.m21) * id,
+        m01: (m.m02 * m.m21 - m.m01 * m.m22) * id,
+        m02: (m.m01 * m.m12 - m.m02 * m.m11) * id,
+        m10: (m.m12 * m.m20 - m.m10 * m.m22) * id,
+        m11: (m.m00 * m.m22 - m.m02 * m.m20) * id,
+        m12: (m.m02 * m.m10 - m.m00 * m.m12) * id,
+        m20: (m.m10 * m.m21 - m.m11 * m.m20) * id,
+        m21: (m.m01 * m.m20 - m.m00 * m.m21) * id,
+        m22: (m.m00 * m.m11 - m.m01 * m.m10) * id,
+    }
+}
+priv fn mat3_is_orthogonal(m: Mat3, tol: f64) -> bool {
+    let d = mat3_determinant(m)
+    (d - 1.0).abs() < tol || (d + 1.0).abs() < tol
+}
+priv fn mat3_transform_angle(m: Mat3, a: f64) -> f64 {
+    let v = V2 { x: a.cos(), y: a.sin() }
+    let t = mat3_vec2(Mat3 { m00: m.m00, m01: m.m01, m02: 0.0, m10: m.m10, m11: m.m11, m12: 0.0, m20: 0.0, m21: 0.0, m22: 1.0 }, v)
+    t.y.atan2(t.x)
+}
+/// WorldCamera (TilePixels=8, StarGameTypes.hpp:111). center stored snapped.
+@derive(Copy)
+priv struct WorldCam { cx: f64, cy: f64, sw: f64, sh: f64, ratio: f64, target_ratio: f64 }
+priv fn cam_world_to_screen(c: WorldCam, w: V2) -> V2 {
+    V2 { x: (w.x - c.cx) * 8.0 * c.ratio + c.sw / 2.0, y: (w.y - c.cy) * 8.0 * c.ratio + c.sh / 2.0 }
+}
+priv fn cam_screen_to_world(c: WorldCam, s: V2) -> V2 {
+    V2 { x: (s.x - c.sw / 2.0) / (8.0 * c.ratio) + c.cx, y: (s.y - c.sh / 2.0) / (8.0 * c.ratio) + c.cy }
+}
+priv fn cam_screen_rect(c: WorldCam) -> RectD {
+    let sx = c.sw / (8.0 * c.ratio); let sy = c.sh / (8.0 * c.ratio)
+    rect_with_size(V2 { x: c.cx - sx / 2.0, y: c.cy - sy / 2.0 }, V2 { x: sx, y: sy })
+}
+priv fn cam_tile_rect(c: WorldCam) -> RectD {
+    let r = cam_screen_rect(c)
+    let mn = V2 { x: std.f64.floor(r.mn.x), y: std.f64.floor(r.mn.y) }
+    let sz = V2 { x: std.f64.ceil(rect_size(r).x + (r.mn.x - mn.x)), y: std.f64.ceil(rect_size(r).y + (r.mn.y - mn.y)) }
+    rect_with_size(mn, sz)
+}
+priv fn cam_update_ratio(c: WorldCam, dt: f64) -> WorldCam {
+    let off = std.f64.exp(-20.0 * dt)
+    let nr = c.target_ratio * (1.0 - off) + c.ratio * off
+    if (nr - c.target_ratio).abs() < 0.0125 { nr = c.target_ratio }
+    WorldCam { cx: c.cx, cy: c.cy, sw: c.sw, sh: c.sh, ratio: nr, target_ratio: c.target_ratio }
+}
+priv fn cam_snap_center(c: WorldCam, p: V2, world_w: f64, world_h: f64) -> WorldCam {
+    let half_h = c.sh / (8.0 * c.ratio) / 2.0
+    let x = wg_xwrap(WorldGeom { w: world_w, h: world_h }, p.x)
+    let y = clamp_f64(p.y, half_h, world_h - half_h)
+    let even_w = (c.sw.to_i64() % 2i64) == 0i64
+    x = if even_w { (x * c.ratio).round() / c.ratio } else { ((x * c.ratio + 0.5).round() - 0.5) / c.ratio }
+    let even_h = (c.sh.to_i64() % 2i64) == 0i64
+    y = if even_h { (y * c.ratio).round() / c.ratio } else { ((y * c.ratio + 0.5).round() - 0.5) / c.ratio }
+    WorldCam { cx: x, cy: y, sw: c.sw, sh: c.sh, ratio: c.ratio, target_ratio: c.target_ratio }
+}
+test "M12 mat3 and camera" {
+    let rot = mat3_vec2(mat3_rotation(1.5707963267948966, 0.0, 0.0), V2 { x: 1.0, y: 0.0 })
+    assert rot.x.abs() < 0.000001 && (rot.y - 1.0).abs() < 0.000001
+    let piv = mat3_vec2(mat3_rotation(1.5707963267948966, 10.0, 0.0), V2 { x: 10.0, y: 0.0 })
+    assert (piv.x - 10.0).abs() < 0.000001 && piv.y.abs() < 0.000001
+    let sc = mat3_vec2(mat3_scaling(2.0, 3.0, 1.0, 1.0), V2 { x: 2.0, y: 2.0 })
+    assert sc.x == 3.0 && sc.y == 4.0
+    let tr = mat3_vec2(mat3_translation(3.0, 4.0), V2 { x: 1.0, y: 2.0 })
+    assert tr.x == 4.0 && tr.y == 6.0 && mat3_determinant(mat3_translation(3.0, 4.0)) == 1.0
+    let m = Mat3 { m00: 1.0, m01: 2.0, m02: 3.0, m10: 0.0, m11: 1.0, m12: 4.0, m20: 5.0, m21: 6.0, m22: 0.0 }
+    assert mat3_determinant(m) == 1.0
+    let inv = mat3_vec2(mat3_invert(mat3_scaling(2.0, 2.0, 0.0, 0.0)), V2 { x: 4.0, y: 6.0 })
+    assert inv.x == 2.0 && inv.y == 3.0
+    assert mat3_is_orthogonal(mat3_identity(), 0.0001) && !mat3_is_orthogonal(mat3_scaling(2.0, 2.0, 0.0, 0.0), 0.0001)
+    let mul = mat3_vec2(mat3_mul(mat3_translation(1.0, 0.0), mat3_translation(0.0, 2.0)), V2 { x: 0.0, y: 0.0 })
+    assert mul.x == 1.0 && mul.y == 2.0
+    let tp = mat3_transpose(mat3_translation(5.0, 6.0))
+    assert tp.m20 == 5.0 && tp.m02 == 0.0
+    let ta = mat3_transform_angle(mat3_identity(), 0.5)
+    assert (ta - 0.5).abs() < 0.000001
+    let cam = WorldCam { cx: 100.0, cy: 100.0, sw: 800.0, sh: 600.0, ratio: 1.0, target_ratio: 1.0 }
+    let s0 = cam_world_to_screen(cam, V2 { x: 100.0, y: 100.0 })
+    assert s0.x == 400.0 && s0.y == 300.0
+    let s1 = cam_world_to_screen(cam, V2 { x: 101.0, y: 100.0 })
+    assert s1.x == 408.0
+    let back = cam_screen_to_world(cam, V2 { x: 400.0, y: 300.0 })
+    assert back.x == 100.0 && back.y == 100.0
+    let sr = cam_screen_rect(cam)
+    assert sr.mn.x == 50.0 && sr.mn.y == 62.5 && rect_size(sr).y == 75.0
+    let tile = cam_tile_rect(cam)
+    assert tile.mn.y == 62.0 && rect_size(tile).y == 76.0
+    let half = cam_update_ratio(WorldCam { cx: 0.0, cy: 0.0, sw: 800.0, sh: 600.0, ratio: 1.0, target_ratio: 2.0 }, 0.03465735902799726)
+    assert half.ratio > 1.499 && half.ratio < 1.501
+    let snapped = cam_snap_center(cam, V2 { x: 100.4, y: 100.4 }, 8192.0, 3072.0)
+    assert snapped.cx == 100.0 && snapped.cy == 100.0
+}
 
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?

@@ -1,0 +1,3 @@
+# M10 — game light sources + flicker
+
+StarLightSource.hpp:9-32: LightType Spread=0/Point=1/PointAsSpread=2, LightSource{position V2F,color V3F,type,pointBeam,beamAngle,beamAmbience}+translate. No flicker/falloff inside (falloff=M09). Flicker=PeriodicFunction StarPeriodicFunction.hpp:14-77: ctor halves period/variance, seeds Random::randf(-1,1)*variance; update flips target min<->max once per half-period; value(SinWeightOperator) StarInterpolation.hpp:113-122; apply clamp(value*flicker,0,1) (animator:1079-1080, object:287-288). Blood: injected-seed LCG replaces global Random (documented divergence, deterministic tests with variance=0). Serialization deferred to DataStream (M22).
