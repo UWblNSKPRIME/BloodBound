@@ -109,3 +109,10 @@
 - E9 `49218d8` M09f+M15c: LightIntensityCalc на скалярном массиве (порог луча 0.0001, pointAdditive=false захардкожен); протокол декоратора behavior-tree init/resume таблицами dec_init/dec_succ/dec_fail — `wiki/m09f-scalar-intensity.md`, `wiki/m15c-decorator-protocol.md`.
 
 Остатки (отложено): zstd-сжатие сетевых пакетов, сокеты; CRC чанков PNG при чтенииport не сверяется (оригинал — через libpng); parallel в BT досрочный выход при пороге не портирован (статусы совпадают).
+
+
+## Этап E10 (коммиты)
+
+- M07f+M15d: проверка CRC критических чанков PNG при чтении (ancillary пропускаются — мягче libpng, задокументировано); досрочный выход parallel behavior-tree при пороге succeed/fail — `wiki/m07f-m15d-crc-parallel.md`.
+
+Остатки: zstd-сжатие пакетов, сокеты.
