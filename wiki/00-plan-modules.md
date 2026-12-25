@@ -82,3 +82,14 @@
 
 Остатки (опционально, по мере надобности): полный DEFLATE PNG, zstd-сжатие пакетов, сокеты, DynamicGroup (M22), протокол декораторов behavior tree (M15b), настоящий all-f32 PerlinF (M13b), JSON query/setPath (M06), item instantiation + builder Lua (M17b).
 - MCP-инструменты (fastsh/obscura) — см. `wiki/tools-mcp.md` (нужен рестарт Freecode).
+
+
+## Этапы E1–E5 (хвосты подмодулей)
+
+- E1 M06h query/setPath/erasePath — `249ab56` (wiki `m06h-json-query.md`)
+- E2 M13c true f32 PerlinF — `16592fe` (wiki `m13c-perlinf.md`)
+- E3 M09d true scalar LightArrayS — `06807ab` (wiki `m09d-scalar-lighting.md`)
+- E4 M17c ItemDescriptor + itemConfig merge — `ddb14cf` (wiki `m17c-descriptor-itemconfig.md`)
+- E5 M22e NetElementDynamicGroup subset — `f708c64` (wiki `m22e-dynamic-group.md`)
+
+Гейт после E5: 69/69 тестов, check ok, build ok, аудит 1142/1142 priv fn с внешними ссылками.
