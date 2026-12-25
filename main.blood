@@ -1922,6 +1922,12 @@ test "M10 light source types" {
     assert pf_value(p, 0.0f32) == 0.0f32
     assert pf_apply(1.0f32, p, 0.25f32) == 0.0f32
     assert sin_weight(0.0f32) < 0.01f32 && sin_weight(1.0f32) > 0.99f32
+    let u1 = pf_update(p.clone(), 0.5f32, 7u64)
+    assert u1.0.timer == 0.5f32 && u1.0.target == 0.0f32
+    let u2 = pf_update(u1.0.clone(), 0.6f32, u1.1.clone())
+    assert u2.0.target == 1.0f32 && u2.0.timer < 0.11f32 && u2.0.timer >= 0.09f32
+    let u3 = pf_update(u2.0.clone(), 1.0f32, u2.1.clone())
+    assert u3.0.target == 0.5f32
 }
 
 
@@ -6039,3 +6045,632 @@ test "mathcommon fractions and angles" {
     assert approach_f64(0.0, 10.0, 3.0) == 7.0
     assert square_f64(3.0) == 9.0 && cube_f64(2.0) == 8.0
 }
+/// M06e: JsonPath (StarJsonPath.hpp/.cpp). Parse errors and traversal errors
+/// (original throws) surface as None; callers keep the original document.
+priv fn jp_seg_str(bs: Vec<u8>) -> Option<str> {
+    let r: std.Result<str, std.Malformed> = try { .Ok(std.text.from_utf8_slice(bs.view_of())?) } catch { e => .Err(e) }
+    if r is .Ok(s) { return .Some(s) }
+    .None
+}
+priv fn jp_parse_usize(seg: str) -> Option<u64> {
+    let b = std.bytes.of_str(seg.clone())
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+/// RFC6901 pointer: leading '/' required, ~0 -> ~, ~1 -> /, other/~-at-end errors.
+priv fn jp_parse_pointer(path: str) -> Option<Vec<str>> {
+    let b = std.bytes.of_str(path.clone())
+    let out = Vec.new<str>()
+    if b.len() == 0u64 { return .Some(out) }
+    if b[0] != 47u8 { return .None }
+    let i = 1u64
+    let seg = Vec.new<u8>()
+    while i <= b.len() {
+        if i == b.len() || b[i] == 47u8 {
+            let s = jp_seg_str(seg.clone())
+            if s is .Some(x) { out.push(x) } else { return .None }
+            seg = Vec.new<u8>()
+            i = i + 1u64
+        } else if b[i] == 126u8 {
+            if i + 1u64 >= b.len() { return .None }
+            let n = b[i + 1u64]
+            if n == 48u8 { seg.push(126u8) } else if n == 49u8 { seg.push(47u8) } else { return .None }
+            i = i + 2u64
+        } else {
+            seg.push(b[i])
+            i = i + 1u64
+        }
+    }
+    .Some(out)
+}
+/// JS-like query path: leading '.' errors, [digits] segments, trailing '.' consumed once.
+priv fn jp_parse_query(path: str) -> Option<Vec<str>> {
+    let b = std.bytes.of_str(path.clone())
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 46u8 { return .None }
+        if c == 91u8 {
+            i = i + 1u64
+            let seg = Vec.new<u8>()
+            while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { seg.push(b[i]); i = i + 1u64 }
+            if i >= b.len() || b[i] != 93u8 { return .None }
+            i = i + 1u64
+            if i < b.len() && b[i] == 46u8 { i = i + 1u64 }
+            let s = jp_seg_str(seg.clone())
+            if s is .Some(x) { out.push(x) } else { return .None }
+        } else {
+            let seg = Vec.new<u8>()
+            while i < b.len() && b[i] != 46u8 && b[i] != 91u8 { seg.push(b[i]); i = i + 1u64 }
+            if i < b.len() && b[i] == 46u8 { i = i + 1u64 }
+            let s = jp_seg_str(seg.clone())
+            if s is .Some(x) { out.push(x) } else { return .None }
+        }
+    }
+    .Some(out)
+}
+priv fn jp_find(doc: std.json.Value, segs: Vec<str>) -> Option<std.json.Value> {
+    let cur = doc.clone()
+    let i = 0u64
+    while i < segs.len() {
+        let seg = segs[i].clone()
+        if cur is .List { .. } {
+            if seg == "-" { return .None }
+            let n = jp_parse_usize(seg.clone())
+            if n is .Some(k) {
+                let nxt = star_json_at(cur.clone(), k)
+                if nxt is .Some(x) { cur = x } else { return .None }
+            } else { return .None }
+        } else if cur is .Object { .. } {
+            let nxt = star_json_get_key(cur.clone(), seg.clone())
+            if nxt is .Some(x) { cur = x } else { return .None }
+        } else { return .None }
+        i = i + 1u64
+    }
+    .Some(cur.clone())
+}
+priv fn jp_obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let ok: buf<str> = std.buf.new<str>()
+        let ov: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let replaced: bool = false
+        let i = 0u64
+        while i < keys.len() {
+            let k = keys.get(i)
+            if k == key { ok.push(k.clone()); ov.push(val.clone()); replaced = true } else { ok.push(k.clone()); ov.push(values.get(i).clone()) }
+            i = i + 1u64
+        }
+        if replaced == false { ok.push(key.clone()); ov.push(val.clone()) }
+        return .Object { keys: move ok, values: move ov }
+    }
+    v.clone()
+}
+priv fn jp_obj_remove(v: std.json.Value, key: str) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let ok: buf<str> = std.buf.new<str>()
+        let ov: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < keys.len() {
+            let k = keys.get(i)
+            if k != key { ok.push(k.clone()); ov.push(values.get(i).clone()) }
+            i = i + 1u64
+        }
+        return .Object { keys: move ok, values: move ov }
+    }
+    v.clone()
+}
+priv fn jp_list_set(v: std.json.Value, idx: u64, val: std.json.Value) -> std.json.Value {
+    if v is .List { items } {
+        let oi: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < items.len() {
+            if i == idx { oi.push(val.clone()) } else { oi.push(items.get(i).clone()) }
+            i = i + 1u64
+        }
+        return .List { items: move oi }
+    }
+    v.clone()
+}
+priv fn jp_list_append(v: std.json.Value, val: std.json.Value) -> std.json.Value {
+    if v is .List { items } {
+        let oi: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < items.len() { oi.push(items.get(i).clone()); i = i + 1u64 }
+        oi.push(val.clone())
+        return .List { items: move oi }
+    }
+    v.clone()
+}
+priv fn jp_list_insert(v: std.json.Value, idx: u64, val: std.json.Value) -> std.json.Value {
+    if v is .List { items } {
+        let oi: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i <= items.len() {
+            if i == idx { oi.push(val.clone()) }
+            if i < items.len() { oi.push(items.get(i).clone()) }
+            i = i + 1u64
+        }
+        return .List { items: move oi }
+    }
+    v.clone()
+}
+priv fn jp_list_erase(v: std.json.Value, idx: u64) -> std.json.Value {
+    if v is .List { items } {
+        let oi: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < items.len() {
+            if i != idx { oi.push(items.get(i).clone()) }
+            i = i + 1u64
+        }
+        return .List { items: move oi }
+    }
+    v.clone()
+}
+priv fn jp_set_rec(cur: std.json.Value, segs: Vec<str>, idx: u64, val: std.json.Value) -> Option<std.json.Value> {
+    if idx >= segs.len() { return .Some(val.clone()) }
+    let seg = segs[idx].clone()
+    let last = idx + 1u64 >= segs.len()
+    if cur is .List { .. } {
+        let sz = star_json_size(cur.clone()) ?? 0u64
+        if last {
+            if seg == "-" { return .Some(jp_list_append(cur.clone(), val.clone())) }
+            let n = jp_parse_usize(seg.clone())
+            if n is .Some(k) {
+                if k > sz { return .None }
+                if k == sz { return .Some(jp_list_append(cur.clone(), val.clone())) }
+                return .Some(jp_list_set(cur.clone(), k, val.clone()))
+            }
+            return .None
+        }
+        let n = jp_parse_usize(seg.clone())
+        if n is .Some(k) {
+            if k >= sz { return .None }
+            let child = star_json_at(cur.clone(), k) ?? std.json.Value.Null
+            let nc = jp_set_rec(child.clone(), segs.clone(), idx + 1u64, val.clone())
+            if nc is .Some(x) { return .Some(jp_list_set(cur.clone(), k, x.clone())) }
+            return .None
+        }
+        return .None
+    }
+    if cur is .Object { .. } {
+        if last { return .Some(jp_obj_set(cur.clone(), seg.clone(), val.clone())) }
+        let child = star_json_get_key(cur.clone(), seg.clone())
+        if child is .Some(c) {
+            let nc = jp_set_rec(c.clone(), segs.clone(), idx + 1u64, val.clone())
+            if nc is .Some(x) { return .Some(jp_obj_set(cur.clone(), seg.clone(), x.clone())) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+priv fn jp_set(doc: std.json.Value, segs: Vec<str>, val: std.json.Value) -> Option<std.json.Value> {
+    jp_set_rec(doc.clone(), segs.clone(), 0u64, val.clone())
+}
+priv fn jp_remove_rec(cur: std.json.Value, segs: Vec<str>, idx: u64) -> Option<std.json.Value> {
+    if idx >= segs.len() { return .Some(std.json.Value.Null) }
+    let seg = segs[idx].clone()
+    let last = idx + 1u64 >= segs.len()
+    if cur is .List { .. } {
+        let sz = star_json_size(cur.clone()) ?? 0u64
+        let n = jp_parse_usize(seg.clone())
+        if n is .Some(k) {
+            if k >= sz { return .None }
+            if last { return .Some(jp_list_erase(cur.clone(), k)) }
+            let child = star_json_at(cur.clone(), k) ?? std.json.Value.Null
+            let nc = jp_remove_rec(child.clone(), segs.clone(), idx + 1u64)
+            if nc is .Some(x) { return .Some(jp_list_set(cur.clone(), k, x.clone())) }
+            return .None
+        }
+        return .None
+    }
+    if cur is .Object { .. } {
+        if last {
+            if star_json_contains_key(cur.clone(), seg.clone()) { return .Some(jp_obj_remove(cur.clone(), seg.clone())) }
+            return .None
+        }
+        let child = star_json_get_key(cur.clone(), seg.clone())
+        if child is .Some(c) {
+            let nc = jp_remove_rec(c.clone(), segs.clone(), idx + 1u64)
+            if nc is .Some(x) { return .Some(jp_obj_set(cur.clone(), seg.clone(), x.clone())) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+priv fn jp_remove(doc: std.json.Value, segs: Vec<str>) -> Option<std.json.Value> {
+    jp_remove_rec(doc.clone(), segs.clone(), 0u64)
+}
+priv fn jp_add_rec(cur: std.json.Value, segs: Vec<str>, idx: u64, val: std.json.Value) -> Option<std.json.Value> {
+    if idx >= segs.len() {
+        if cur is .Null { return .Some(val.clone()) }
+        return .None
+    }
+    let seg = segs[idx].clone()
+    let last = idx + 1u64 >= segs.len()
+    if cur is .List { .. } {
+        let sz = star_json_size(cur.clone()) ?? 0u64
+        if last {
+            if seg == "-" { return .Some(jp_list_append(cur.clone(), val.clone())) }
+            let n = jp_parse_usize(seg.clone())
+            if n is .Some(k) {
+                if k > sz { return .None }
+                if k == sz { return .Some(jp_list_append(cur.clone(), val.clone())) }
+                return .Some(jp_list_insert(cur.clone(), k, val.clone()))
+            }
+            return .None
+        }
+        let n = jp_parse_usize(seg.clone())
+        if n is .Some(k) {
+            if k >= sz { return .None }
+            let child = star_json_at(cur.clone(), k) ?? std.json.Value.Null
+            let nc = jp_add_rec(child.clone(), segs.clone(), idx + 1u64, val.clone())
+            if nc is .Some(x) { return .Some(jp_list_set(cur.clone(), k, x.clone())) }
+            return .None
+        }
+        return .None
+    }
+    if cur is .Object { .. } {
+        if last { return .Some(jp_obj_set(cur.clone(), seg.clone(), val.clone())) }
+        let child = star_json_get_key(cur.clone(), seg.clone())
+        if child is .Some(c) {
+            let nc = jp_add_rec(c.clone(), segs.clone(), idx + 1u64, val.clone())
+            if nc is .Some(x) { return .Some(jp_obj_set(cur.clone(), seg.clone(), x.clone())) }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+priv fn jp_add(doc: std.json.Value, segs: Vec<str>, val: std.json.Value) -> Option<std.json.Value> {
+    jp_add_rec(doc.clone(), segs.clone(), 0u64, val.clone())
+}
+test "M06e jsonpath" {
+    let doc = star_json_parse_value("{\"a\":[1,2,{\"b\":\"x\"}]}") ?? std.json.Value.Null
+    let p1 = jp_parse_pointer("/a/2/b")
+    assert p1 is .Some(_)
+    let s1 = p1 ?? Vec.new<str>()
+    assert s1.len() == 3u64 && s1[0] == "a" && s1[1] == "2" && s1[2] == "b"
+    assert jp_parse_pointer("a/b") is .None
+    assert jp_parse_pointer("/a~2") is .None
+    assert jp_parse_pointer("/a~") is .None
+    let esc = jp_parse_pointer("/a~0b/~1") ?? Vec.new<str>()
+    assert esc.len() == 2u64 && esc[0] == "a~b" && esc[1] == "/"
+    let q1 = jp_parse_query("a[2].b") ?? Vec.new<str>()
+    assert q1.len() == 3u64 && q1[0] == "a" && q1[1] == "2" && q1[2] == "b"
+    assert jp_parse_query(".a") is .None
+    assert jp_parse_query("a[1") is .None
+    let got = jp_find(doc.clone(), s1.clone())
+    assert star_json_opt_string(got.clone() ?? std.json.Value.Null) == .Some("x")
+    assert jp_find(doc.clone(), jp_parse_pointer("/a/-") ?? Vec.new<str>()) is .None
+    assert jp_find(doc.clone(), jp_parse_pointer("/nope") ?? Vec.new<str>()) is .None
+    assert jp_find(doc.clone(), jp_parse_pointer("/a/9") ?? Vec.new<str>()) is .None
+    let setdoc = jp_set(doc.clone(), jp_parse_pointer("/a/1") ?? Vec.new<str>(), std.json.Value.from_i64(99))
+    assert star_json_opt_int(jp_find(setdoc.clone() ?? std.json.Value.Null, jp_parse_pointer("/a/1") ?? Vec.new<str>()) ?? std.json.Value.Null) == .Some(99i64)
+    let appdoc = jp_set(doc.clone(), jp_parse_pointer("/a/-") ?? Vec.new<str>(), std.json.Value.from_i64(5))
+    let adoc = jp_find(appdoc.clone() ?? std.json.Value.Null, jp_parse_pointer("/a") ?? Vec.new<str>()) ?? std.json.Value.Null
+    assert star_json_size(adoc.clone()) == .Some(4u64)
+    assert jp_set(doc.clone(), jp_parse_pointer("/zzz/1") ?? Vec.new<str>(), std.json.Value.from_i64(1)) is .None
+    assert jp_set(doc.clone(), jp_parse_pointer("/a/9") ?? Vec.new<str>(), std.json.Value.from_i64(1)) is .None
+    let newkey = jp_set(doc.clone(), jp_parse_pointer("/new") ?? Vec.new<str>(), std.json.Value.from_i64(7))
+    assert star_json_opt_int(jp_find(newkey.clone() ?? std.json.Value.Null, jp_parse_pointer("/new") ?? Vec.new<str>()) ?? std.json.Value.Null) == .Some(7i64)
+    let remdoc = jp_remove(doc.clone(), jp_parse_pointer("/a/0") ?? Vec.new<str>()) ?? std.json.Value.Null
+    assert star_json_opt_int(jp_find(remdoc.clone(), jp_parse_pointer("/a/0") ?? Vec.new<str>()) ?? std.json.Value.Null) == .Some(2i64)
+    assert jp_remove(doc.clone(), jp_parse_pointer("/missing") ?? Vec.new<str>()) is .None
+    assert jp_remove(doc.clone(), jp_parse_pointer("/a/-") ?? Vec.new<str>()) is .None
+    let emptydoc = jp_remove(doc.clone(), Vec.new<str>()) ?? std.json.Value.Null
+    assert star_json_type_name(emptydoc.clone()) == "null"
+    let insdoc = jp_add(doc.clone(), jp_parse_pointer("/a/1") ?? Vec.new<str>(), std.json.Value.from_i64(9)) ?? std.json.Value.Null
+    assert star_json_opt_int(jp_find(insdoc.clone(), jp_parse_pointer("/a/1") ?? Vec.new<str>()) ?? std.json.Value.Null) == .Some(9i64)
+    assert star_json_opt_int(jp_find(insdoc.clone(), jp_parse_pointer("/a/2") ?? Vec.new<str>()) ?? std.json.Value.Null) == .Some(2i64)
+    let addnull = jp_add(std.json.Value.Null, Vec.new<str>(), std.json.Value.from_i64(3))
+    assert star_json_opt_int(addnull.clone() ?? std.json.Value.Null) == .Some(3i64)
+    assert jp_add(doc.clone(), Vec.new<str>(), std.json.Value.from_i64(3)) is .None
+    let qdoc = jp_set(doc.clone(), q1.clone(), std.json.Value.Str { value: "y" })
+    assert star_json_opt_string(jp_find(qdoc.clone() ?? std.json.Value.Null, q1.clone()) ?? std.json.Value.Null) == .Some("y")
+}
+/// M22c: simple network packets (StarNetPackets.cpp) + Json DataStream encoding
+/// (StarJson.cpp:888-953: tag u8 = type+1 [Null0 Float1 Bool2 Int3 String4
+/// Array5 Object6], Float f64 BE, Int VlqI, String VLQ str, containers VlqU count).
+/// Throws become None. UniverseTimeUpdate carries ONLY vf(time,0.05) (timescale lost).
+priv fn ds_w_vf(data: Vec<u8>, v: f64, base: f64) -> Vec<u8> {
+    ds_w_vlq_i(data.clone(), std.f64.round(v / base).to_i64())
+}
+priv fn dsr_vf(mr: DsR, base: f64) -> (DsR, Option<f64>) {
+    let s = dsr_vlq_i(mr.clone())
+    if s.1 is .Some(n) { return (s.0.clone(), .Some(n.to_f64() * base)) }
+    (mr.clone(), .None)
+}
+priv fn dsr_bool(mr: DsR) -> (DsR, Option<bool>) {
+    let s = dsr_u8(mr.clone())
+    if s.1 is .Some(b) { return (s.0.clone(), .Some(b != 0u8)) }
+    (mr.clone(), .None)
+}
+priv fn dsr_str_vlq(mr: DsR) -> (DsR, Option<str>) {
+    let s = dsr_vlq_u(mr.clone())
+    if s.1 is .Some(n) {
+        if dsr_remaining(s.0.clone()) < n { return (mr.clone(), .None) }
+        let r = s.0.clone()
+        let bs = Vec.new<u8>()
+        let i = 0u64
+        while i < n { bs.push(r.data[r.pos + i]); i = i + 1u64 }
+        let txt = jp_seg_str(bs.clone())
+        if txt is .Some(x) { return (DsR { data: r.data.clone(), pos: r.pos + n }, .Some(x)) }
+        return (mr.clone(), .None)
+    }
+    (mr.clone(), .None)
+}
+priv fn dsr_bytes_vlq(mr: DsR) -> (DsR, Option<Vec<u8>>) {
+    let s = dsr_vlq_u(mr.clone())
+    if s.1 is .Some(n) {
+        if dsr_remaining(s.0.clone()) < n { return (mr.clone(), .None) }
+        let r = s.0.clone()
+        let bs = Vec.new<u8>()
+        let i = 0u64
+        while i < n { bs.push(r.data[r.pos + i]); i = i + 1u64 }
+        return (DsR { data: r.data.clone(), pos: r.pos + n }, .Some(bs))
+    }
+    (mr.clone(), .None)
+}
+priv fn ds_w_json(data: Vec<u8>, v: std.json.Value) -> Vec<u8> {
+    if v is .Null { return ds_w_u8(data.clone(), 1u8) }
+    if v is .Bool { .. } {
+        let b = v.as_bool() ?? false
+        return ds_w_bool(ds_w_u8(data.clone(), 3u8), b)
+    }
+    if v is .Number { .. } {
+        if json_is_int_exact(v.clone()) {
+            let n = v.as_i64() ?? 0i64
+            return ds_w_vlq_i(ds_w_u8(data.clone(), 4u8), n)
+        }
+        let f = v.as_f64() ?? 0.0
+        return ds_w_f64be(ds_w_u8(data.clone(), 2u8), f)
+    }
+    if v is .Str { .. } {
+        let s = v.as_str() ?? ""
+        return ds_w_str_vlq(ds_w_u8(data.clone(), 5u8), s.clone())
+    }
+    if v is .List { items } {
+        let o = ds_w_vlq_u(ds_w_u8(data.clone(), 6u8), items.len())
+        let i = 0u64
+        while i < items.len() { o = ds_w_json(o.clone(), items.get(i).clone()); i = i + 1u64 }
+        return o.clone()
+    }
+    if v is .Object { keys, values } {
+        let o = ds_w_vlq_u(ds_w_u8(data.clone(), 7u8), keys.len())
+        let i = 0u64
+        while i < keys.len() {
+            o = ds_w_str_vlq(o.clone(), keys.get(i).clone())
+            o = ds_w_json(o.clone(), values.get(i).clone())
+            i = i + 1u64
+        }
+        return o.clone()
+    }
+    data.clone()
+}
+priv fn dsr_json_value(mr: DsR) -> (DsR, Option<std.json.Value>) {
+    let s = dsr_u8(mr.clone())
+    if s.1 is .Some(tag) {
+        let r0 = s.0.clone()
+        let decl = if tag > 0u8 { tag - 1u8 } else { 0u8 }
+        if decl == 0u8 { return (r0.clone(), .Some(std.json.Value.Null)) }
+        if decl == 1u8 {
+            let f = dsr_f64be(r0.clone())
+            if f.1 is .Some(x) { return (f.0.clone(), .Some(std.json.Value.from_f64(x))) }
+            return (mr.clone(), .None)
+        }
+        if decl == 2u8 {
+            let b = dsr_bool(r0.clone())
+            if b.1 is .Some(x) { return (b.0.clone(), .Some(std.json.Value.Bool { value: x })) }
+            return (mr.clone(), .None)
+        }
+        if decl == 3u8 {
+            let n = dsr_vlq_i(r0.clone())
+            if n.1 is .Some(x) { return (n.0.clone(), .Some(std.json.Value.from_i64(x))) }
+            return (mr.clone(), .None)
+        }
+        if decl == 4u8 {
+            let t = dsr_str_vlq(r0.clone())
+            if t.1 is .Some(x) { return (t.0.clone(), .Some(std.json.Value.Str { value: x })) }
+            return (mr.clone(), .None)
+        }
+        if decl == 5u8 {
+            let c = dsr_vlq_u(r0.clone())
+            if c.1 is .Some(n) {
+                let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let r = c.0.clone()
+                let i = 0u64
+                while i < n {
+                    let e = dsr_json_value(r.clone())
+                    if e.1 is .Some(x) { out.push(x.clone()); r = e.0.clone() } else { return (mr.clone(), .None) }
+                    i = i + 1u64
+                }
+                return (r.clone(), .Some(std.json.Value.List { items: move out }))
+            }
+            return (mr.clone(), .None)
+        }
+        if decl == 6u8 {
+            let c = dsr_vlq_u(r0.clone())
+            if c.1 is .Some(n) {
+                let ob: std.json.ObjectBuilder = std.json.object()
+                let r = c.0.clone()
+                let i = 0u64
+                while i < n {
+                    let k = dsr_str_vlq(r.clone())
+                    if k.1 is .Some(kk) {
+                        let vv = dsr_json_value(k.0.clone())
+                        if vv.1 is .Some(x) { ob.push(kk.clone(), x.clone()); r = vv.0.clone() } else { return (mr.clone(), .None) }
+                    } else { return (mr.clone(), .None) }
+                    i = i + 1u64
+                }
+                return (r.clone(), .Some(ob.finish()))
+            }
+            return (mr.clone(), .None)
+        }
+        return (r0.clone(), .Some(std.json.Value.Null))
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_protocol_response_write(data: Vec<u8>, allowed: bool, info: std.json.Value, legacy: bool) -> Vec<u8> {
+    let o = ds_w_bool(data.clone(), allowed)
+    if legacy { return o.clone() }
+    ds_w_json(o.clone(), info.clone())
+}
+priv fn pkt_protocol_response_read(mr: DsR) -> (DsR, Option<(bool, std.json.Value)>) {
+    let b = dsr_bool(mr.clone())
+    if b.1 is .Some(x) {
+        let j = dsr_json_value(b.0.clone())
+        if j.1 is .Some(v) { return (j.0.clone(), .Some((x, v.clone()))) }
+        return (mr.clone(), .None)
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_disconnect_write(data: Vec<u8>, reason: str) -> Vec<u8> {
+    ds_w_str_vlq(data.clone(), reason.clone())
+}
+priv fn pkt_disconnect_read(mr: DsR) -> (DsR, Option<str>) {
+    dsr_str_vlq(mr.clone())
+}
+priv fn pkt_handshake_challenge_write(data: Vec<u8>, salt: Vec<u8>) -> Vec<u8> {
+    ds_w_bytes_vlq(data.clone(), salt.clone())
+}
+priv fn pkt_handshake_challenge_read(mr: DsR) -> (DsR, Option<Vec<u8>>) {
+    dsr_bytes_vlq(mr.clone())
+}
+priv fn pkt_handshake_response_write(data: Vec<u8>, hash: Vec<u8>) -> Vec<u8> {
+    ds_w_bytes_vlq(data.clone(), hash.clone())
+}
+priv fn pkt_handshake_response_read(mr: DsR) -> (DsR, Option<Vec<u8>>) {
+    dsr_bytes_vlq(mr.clone())
+}
+priv fn pkt_universe_time_write(data: Vec<u8>, t: f64) -> Vec<u8> {
+    ds_w_vf(data.clone(), t, 0.05)
+}
+priv fn pkt_universe_time_read(mr: DsR) -> (DsR, Option<f64>) {
+    dsr_vf(mr.clone(), 0.05)
+}
+priv fn pkt_pause_write(data: Vec<u8>, paused: bool, timescale: f32, legacy: bool) -> Vec<u8> {
+    let o = ds_w_bool(data.clone(), paused)
+    if legacy { return o.clone() }
+    ds_w_f32be(o.clone(), timescale)
+}
+priv fn pkt_pause_read(mr: DsR, legacy: bool) -> (DsR, Option<(bool, f32)>) {
+    let b = dsr_bool(mr.clone())
+    if b.1 is .Some(x) {
+        if legacy { return (b.0.clone(), .Some((x, 1.0f32))) }
+        let f = dsr_f32be(b.0.clone())
+        if f.1 is .Some(v) { return (f.0.clone(), .Some((x, v))) }
+        return (mr.clone(), .None)
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_server_info_write(data: Vec<u8>, players: u16, max_players: u16) -> Vec<u8> {
+    ds_w_u16be(ds_w_u16be(data.clone(), players), max_players)
+}
+priv fn pkt_server_info_read(mr: DsR) -> (DsR, Option<(u16, u16)>) {
+    let a = dsr_u16be(mr.clone())
+    if a.1 is .Some(p) {
+        let b = dsr_u16be(a.0.clone())
+        if b.1 is .Some(m) { return (b.0.clone(), .Some((p, m))) }
+        return (mr.clone(), .None)
+    }
+    (mr.clone(), .None)
+}
+priv fn pkt_ping_write(data: Vec<u8>, time: i64, legacy: bool) -> Vec<u8> {
+    if legacy { return ds_w_bool(data.clone(), false) }
+    ds_w_vlq_i(data.clone(), time)
+}
+priv fn pkt_ping_read(mr: DsR, legacy: bool) -> (DsR, Option<i64>) {
+    if legacy {
+        let b = dsr_bool(mr.clone())
+        if b.1 is .Some(_) { return (b.0.clone(), .Some(0i64)) }
+        return (mr.clone(), .None)
+    }
+    dsr_vlq_i(mr.clone())
+}
+priv fn pkt_pong_write(data: Vec<u8>, time: i64, legacy: bool) -> Vec<u8> {
+    pkt_ping_write(data.clone(), time, legacy)
+}
+priv fn pkt_pong_read(mr: DsR, legacy: bool) -> (DsR, Option<i64>) {
+    pkt_ping_read(mr.clone(), legacy)
+}
+priv fn pkt_step_update_write(data: Vec<u8>, t: f64, legacy: bool) -> Vec<u8> {
+    if legacy { return ds_w_vlq_u(data.clone(), std.f64.round(t * 60.0).to_u64()) }
+    ds_w_f64be(data.clone(), t)
+}
+priv fn pkt_step_update_read(mr: DsR, legacy: bool) -> (DsR, Option<f64>) {
+    if legacy {
+        let s = dsr_vlq_u(mr.clone())
+        if s.1 is .Some(n) { return (s.0.clone(), .Some(n.to_f64() / 60.0)) }
+        return (mr.clone(), .None)
+    }
+    dsr_f64be(mr.clone())
+}
+test "M22c packets and json stream" {
+    let info = star_json_parse_value("{\"k\":1,\"f\":2.5,\"s\":\"x\",\"b\":true,\"n\":null,\"arr\":[1,2]}") ?? std.json.Value.Null
+    let w1 = pkt_protocol_response_write(Vec.new<u8>(), true, info.clone(), false)
+    let r1 = pkt_protocol_response_read(dsr_new(w1.clone()))
+    assert r1.1 is .Some(_)
+    if r1.1 is .Some(p) { assert p.0 == true && std.json.Value.encode(p.1.clone()) == std.json.Value.encode(info.clone()) }
+    let wleg = pkt_protocol_response_write(Vec.new<u8>(), true, info.clone(), true)
+    assert wleg.len() == 1u64 && wleg[0] == 1u8
+    let wn = ds_w_json(Vec.new<u8>(), std.json.Value.Null)
+    assert wn.len() == 1u64 && wn[0] == 1u8
+    let unk = dsr_json_value(dsr_new(vec_u8_tag(99u8)))
+    assert unk.1 is .Some(_)
+    if unk.1 is .Some(v) { assert star_json_type_name(v.clone()) == "null" }
+    let wd = pkt_disconnect_write(Vec.new<u8>(), "bye now")
+    let rd = pkt_disconnect_read(dsr_new(wd.clone()))
+    if rd.1 is .Some(s) { assert s == "bye now" } else { assert false }
+    let salt = Vec.new<u8>()
+    salt.push(9u8); salt.push(8u8)
+    let wh = pkt_handshake_challenge_write(Vec.new<u8>(), salt.clone())
+    let rh = pkt_handshake_challenge_read(dsr_new(wh.clone()))
+    if rh.1 is .Some(bs) { assert bs.len() == 2u64 && bs[0] == 9u8 && bs[1] == 8u8 } else { assert false }
+    let hh = pkt_handshake_response_write(Vec.new<u8>(), salt.clone())
+    let rh2 = pkt_handshake_response_read(dsr_new(hh.clone()))
+    if rh2.1 is .Some(bs) { assert bs.len() == 2u64 && bs[0] == 9u8 } else { assert false }
+    let wu = pkt_universe_time_write(Vec.new<u8>(), 123.45)
+    let ru = pkt_universe_time_read(dsr_new(wu.clone()))
+    if ru.1 is .Some(t) { assert (t - 123.45).abs() < 0.03 } else { assert false }
+    let wp = pkt_pause_write(Vec.new<u8>(), true, 0.5f32, false)
+    let rp = pkt_pause_read(dsr_new(wp.clone()), false)
+    if rp.1 is .Some(p) { assert p.0 == true && p.1 == 0.5f32 } else { assert false }
+    let wpl = pkt_pause_write(Vec.new<u8>(), false, 2.0f32, true)
+    assert wpl.len() == 1u64 && wpl[0] == 0u8
+    let rpl = pkt_pause_read(dsr_new(wpl.clone()), true)
+    if rpl.1 is .Some(p) { assert p.0 == false && p.1 == 1.0f32 } else { assert false }
+    let wsi = pkt_server_info_write(Vec.new<u8>(), 3u16, 64u16)
+    let rsi = pkt_server_info_read(dsr_new(wsi.clone()))
+    if rsi.1 is .Some(p) { assert p.0 == 3u16 && p.1 == 64u16 } else { assert false }
+    let wpi = pkt_ping_write(Vec.new<u8>(), -5i64, false)
+    let rpi = pkt_ping_read(dsr_new(wpi.clone()), false)
+    if rpi.1 is .Some(n) { assert n == -5i64 } else { assert false }
+    let wpil = pkt_ping_write(Vec.new<u8>(), 777i64, true)
+    assert wpil.len() == 1u64 && wpil[0] == 0u8
+    let rpill = pkt_ping_read(dsr_new(wpil.clone()), true)
+    if rpill.1 is .Some(n) { assert n == 0i64 } else { assert false }
+    let wpo = pkt_pong_write(Vec.new<u8>(), 42i64, false)
+    let rpo = pkt_pong_read(dsr_new(wpo.clone()), false)
+    if rpo.1 is .Some(n) { assert n == 42i64 } else { assert false }
+    let wst = pkt_step_update_write(Vec.new<u8>(), 1.5, true)
+    let rst = pkt_step_update_read(dsr_new(wst.clone()), true)
+    if rst.1 is .Some(x) { assert (x - 1.5).abs() < 0.000000001 } else { assert false }
+    let wstm = pkt_step_update_write(Vec.new<u8>(), 2.25, false)
+    let rstm = pkt_step_update_read(dsr_new(wstm.clone()), false)
+    if rstm.1 is .Some(x) { assert x == 2.25 } else { assert false }
+    assert protocol_version() == 747u32
+}
+priv fn vec_u8_tag(b: u8) -> Vec<u8> { let o = Vec.new<u8>(); o.push(b); o }
