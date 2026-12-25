@@ -21825,3 +21825,288 @@ test "M22j netelement signal" {
     assert nsig_store_bytes(dis.clone()).len() == 0u64
     assert nsig_load_bytes(dis.clone(), Vec.new<u8>()).entries.len() == dis.entries.len()
 }
+
+// ----- E64/M22k: NetElementGroup (static ordered group) + SyncGroup -----
+// Sources: core/StarNetElementGroup.hpp (66 lines) + .cpp (155 lines);
+// core/StarNetElementSyncGroup.hpp/.cpp (52/93) for the SyncGroup wrapper.
+// Elements are NetElD f64 values (M22a subset). Compat versioning
+// (checkWithRules / m_elementCounts per VersionNumber) is modelled by a
+// per-element minimum rule version: group wire (cpp:70-145): count 0 -> no
+// delta / read throws (None here); count 1 -> the single compatible
+// element delta inline (no index codes); count >=2 -> VlqU codes: element
+// index+1 then its delta bytes, terminated by 0. readNetDelta walks
+// elements in order: skipped (incompatible) elements consume no code;
+// an element whose index has not been reached gets blankNetDelta when
+// interp enabled (modelled as negroup_presented unchanged, since NetElD
+// presentation is identity and blank appends the last point - documented).
+// Out-of-order codes -> None (original throws IOException).
+// SyncGroup: callbacks modelled as returned event lists (needLoad bools,
+// needStore=true flags) appended by the caller-visible outcome vectors.
+priv struct NetGroup { els: Vec<NetElD>, propagate: Vec<bool>, enabled: bool, extrap: f64 }
+priv struct NetGroupOut { g: NetGroup, needs_load: Vec<bool>, needs_store: bool }
+priv fn negroup_new() -> NetGroup { NetGroup { els: Vec.new<NetElD>(), propagate: Vec.new<bool>(), enabled: false, extrap: 0.0 } }
+priv fn negroup_add(g: NetGroup, e: NetElD, propagate: bool) -> NetGroup {
+    let els = g.els.clone(); els.push(e.clone())
+    let pr = g.propagate.clone(); pr.push(propagate)
+    NetGroup { els: els, propagate: pr, enabled: g.enabled, extrap: g.extrap }
+}
+priv fn negroup_clear(g: NetGroup) -> NetGroup { NetGroup { els: Vec.new<NetElD>(), propagate: Vec.new<bool>(), enabled: g.enabled, extrap: g.extrap } }
+priv fn negroup_enable(g: NetGroup, extrap: f64) -> NetGroup {
+    // cpp:45-52: only propagate=true elements get enabled (presentation on
+    // NetElD values is identity; flag kept for API parity).
+    NetGroup { els: g.els.clone(), propagate: g.propagate.clone(), enabled: true, extrap: extrap }
+}
+priv fn negroup_disable(g: NetGroup) -> NetGroup { NetGroup { els: g.els.clone(), propagate: g.propagate.clone(), enabled: false, extrap: 0.0 } }
+priv fn negroup_expected(g: NetGroup, rule_items: Vec<bool>) -> u64 {
+    // rule_items[i] = element i compatible with the rules version.
+    let n = 0u64
+    let i = 0u64
+    while i < g.els.len() { if rule_items[i] { n = n + 1u64 }; i = i + 1u64 }
+    n
+}
+priv fn negroup_store_bytes(g: NetGroup, rule_items: Vec<bool>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < g.els.len() {
+        if rule_items[i] { out = ds_append(out.clone(), neg_elem_store(g.els[i].clone())) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn negroup_load_bytes(g: NetGroup, data: Vec<u8>, rule_items: Vec<bool>) -> Option<NetGroup> {
+    // netLoad cpp:38-43: each compatible element loads in order.
+    let mr = dsr_new(data.clone())
+    let out = g.clone()
+    let i = 0u64
+    while i < g.els.len() {
+        if rule_items[i] {
+            let s1 = dsr_vlq_i(mr.clone())
+            if s1.1 is .None { return .None }
+            let q = (s1.1 ?? 0i64).to_f64()
+            mr = s1.0.clone()
+            let old = out.els[i].clone()
+            let value = if old.base == 0.0 { q } else { q * old.base }
+            let els = out.els.clone()
+            els[i] = NetElD { version: old.version, value: value, base: old.base }
+            out = NetGroup { els: els, propagate: out.propagate.clone(), enabled: out.enabled, extrap: out.extrap }
+        }
+        i = i + 1u64
+    }
+    .Some(out.clone())
+}
+priv fn negroup_write_delta(g: NetGroup, from_version: i64, rule_items: Vec<bool>) -> Option<Vec<u8>> {
+    let expected = negroup_expected(g.clone(), rule_items.clone())
+    if expected == 0u64 { return .None }
+    if expected == 1u64 {
+        let i = 0u64
+        while i < g.els.len() {
+            if rule_items[i] {
+                let d = netel_write_delta(g.els[i].clone(), from_version)
+                if d is .Some(p) { return .Some(p.clone()) }
+                return .None
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    let out = Vec.new<u8>()
+    let written: bool = false
+    let idx = 0u64
+    let i = 0u64
+    while i < g.els.len() {
+        if rule_items[i] {
+            let d = netel_write_delta(g.els[i].clone(), from_version)
+            if d is .Some(p) {
+                out = ds_w_vlq_u(out.clone(), idx + 1u64)
+                out = ds_append(out.clone(), p.clone())
+                written = true
+            }
+            idx = idx + 1u64
+        }
+        i = i + 1u64
+    }
+    if written == false { return .None }
+    .Some(ds_w_vlq_u(out.clone(), 0u64))
+}
+priv fn negroup_read_delta(g: NetGroup, data: Vec<u8>, rule_items: Vec<bool>) -> Option<NetGroup> {
+    let expected = negroup_expected(g.clone(), rule_items.clone())
+    if expected == 0u64 { return .None }
+    if expected == 1u64 {
+        let s1 = dsr_vlq_i(dsr_new(data.clone()))
+        if s1.1 is .None { return .None }
+        let q = (s1.1 ?? 0i64).to_f64()
+        let out = g.clone()
+        let i = 0u64
+        while i < g.els.len() {
+            if rule_items[i] {
+                let old = out.els[i].clone()
+                let value = if old.base == 0.0 { q } else { q * old.base }
+                let els = out.els.clone()
+                els[i] = NetElD { version: old.version + 1i64, value: value, base: old.base }
+                return .Some(NetGroup { els: els, propagate: out.propagate.clone(), enabled: out.enabled, extrap: out.extrap })
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    let mr = dsr_new(data.clone())
+    let out = g.clone()
+    let read_index = 0u64
+    let s0 = dsr_vlq_u(mr.clone())
+    if s0.1 is .None { return .None }
+    read_index = s0.1 ?? 0u64
+    mr = s0.0.clone()
+    let idx = 0u64
+    let i = 0u64
+    while i < g.els.len() {
+        if rule_items[i] {
+            if read_index == 0u64 || read_index - 1u64 > idx {
+                // element missed this delta: blankNetDelta (identity here)
+            } else if read_index - 1u64 == idx {
+                let s2 = dsr_vlq_i(mr.clone())
+                if s2.1 is .None { return .None }
+                let q = (s2.1 ?? 0i64).to_f64()
+                mr = s2.0.clone()
+                let old = out.els[i].clone()
+                let value = if old.base == 0.0 { q } else { q * old.base }
+                let els = out.els.clone()
+                els[i] = NetElD { version: old.version + 1i64, value: value, base: old.base }
+                out = NetGroup { els: els, propagate: out.propagate.clone(), enabled: out.enabled, extrap: out.extrap }
+                let s3 = dsr_vlq_u(mr.clone())
+                if s3.1 is .None { return .None }
+                read_index = s3.1 ?? 0u64
+                mr = s3.0.clone()
+            } else { return .None }
+            idx = idx + 1u64
+        }
+        i = i + 1u64
+    }
+    .Some(out.clone())
+}
+priv fn negroup_presented(g: NetGroup, i: u64) -> f64 { g.els[i].value }
+// ----- NetElementSyncGroup wrapper (cpp) -----
+// State: has_recent (a delta was read), recent_time (interpolationTime of
+// the last read/blank), recent_blank. Outcomes accumulate needLoad events
+// (false=delta-driven, true=netLoad) and needStore requests.
+priv struct NetSync { g: NetGroup, has_recent: bool, recent_time: f64, recent_blank: bool, loads: Vec<bool>, stores: u64 }
+priv fn negroup_sync_new(g: NetGroup) -> NetSync { NetSync { g: g.clone(), has_recent: false, recent_time: 0.0, recent_blank: false, loads: Vec.new<bool>(), stores: 0u64 } }
+priv fn nsync_enable(s: NetSync, extrap: f64) -> NetSync {
+    let loads = s.loads.clone()
+    if s.has_recent { loads.push(false) }
+    NetSync { g: negroup_enable(s.g.clone(), extrap), has_recent: s.has_recent, recent_time: s.recent_time, recent_blank: s.recent_blank, loads: loads, stores: s.stores }
+}
+priv fn nsync_disable(s: NetSync) -> NetSync {
+    let loads = s.loads.clone()
+    if s.has_recent { loads.push(false) }
+    NetSync { g: negroup_disable(s.g.clone()), has_recent: s.has_recent, recent_time: s.recent_time, recent_blank: s.recent_blank, loads: loads, stores: s.stores }
+}
+priv fn nsync_tick(s: NetSync, dt: f64) -> NetSync {
+    // cpp:17-27: group tick; if hasRecent: time -= dt; needLoad(false) when
+    // enabled; clear hasRecent when time<0 and last delta was blank.
+    if s.has_recent == false { return s.clone() }
+    let loads = s.loads.clone()
+    let t = s.recent_time - dt
+    if s.g.enabled { loads.push(false) }
+    let has = !(t < 0.0 && s.recent_blank)
+    NetSync { g: s.g.clone(), has_recent: has, recent_time: t, recent_blank: s.recent_blank, loads: loads, stores: s.stores }
+}
+priv fn nsync_store(s: NetSync, rule_items: Vec<bool>) -> (NetSync, Vec<u8>) {
+    // cpp:29-33: needStore, then group store.
+    let ns = NetSync { g: s.g.clone(), has_recent: s.has_recent, recent_time: s.recent_time, recent_blank: s.recent_blank, loads: s.loads.clone(), stores: s.stores + 1u64 }
+    (ns, negroup_store_bytes(s.g.clone(), rule_items.clone()))
+}
+priv fn nsync_load(s: NetSync, data: Vec<u8>, rule_items: Vec<bool>) -> Option<NetSync> {
+    // cpp:35-39: group load, then needLoad(true).
+    let lg = negroup_load_bytes(s.g.clone(), data.clone(), rule_items.clone())
+    if lg is .None { return .None }
+    let loads = s.loads.clone(); loads.push(true)
+    .Some(NetSync { g: lg ?? s.g.clone(), has_recent: s.has_recent, recent_time: s.recent_time, recent_blank: s.recent_blank, loads: loads, stores: s.stores })
+}
+priv fn nsync_write_delta(s: NetSync, from_version: i64, rule_items: Vec<bool>) -> (NetSync, Option<Vec<u8>>) {
+    let ns = NetSync { g: s.g.clone(), has_recent: s.has_recent, recent_time: s.recent_time, recent_blank: s.recent_blank, loads: s.loads.clone(), stores: s.stores + 1u64 }
+    (ns, negroup_write_delta(s.g.clone(), from_version, rule_items.clone()))
+}
+priv fn nsync_read_delta(s: NetSync, data: Vec<u8>, interp_time: f64, rule_items: Vec<bool>) -> Option<NetSync> {
+    // cpp:47-56: group read; hasRecent=true, time=interp_time, blank=false;
+    // needLoad(false) unconditionally.
+    let rg = negroup_read_delta(s.g.clone(), data.clone(), rule_items.clone())
+    if rg is .None { return .None }
+    let loads = s.loads.clone(); loads.push(false)
+    .Some(NetSync { g: rg ?? s.g.clone(), has_recent: true, recent_time: interp_time, recent_blank: false, loads: loads, stores: s.stores })
+}
+priv fn nsync_blank(s: NetSync, interp_time: f64) -> NetSync {
+    // cpp:58-68: if not blank yet: time=interp_time, blank=true;
+    // needLoad(false) when hasRecent && enabled.
+    let loads = s.loads.clone()
+    if s.has_recent && s.g.enabled { loads.push(false) }
+    let t = if s.recent_blank { s.recent_time } else { interp_time }
+    NetSync { g: s.g.clone(), has_recent: s.has_recent, recent_time: t, recent_blank: true, loads: loads, stores: s.stores }
+}
+
+test "M22k netelement group" {
+    let all = Vec.new<bool>()
+    all.push(true); all.push(true); all.push(true)
+    let g0 = negroup_new()
+    let g1 = negroup_add(g0.clone(), NetElD { version: 0i64, value: 100.0, base: 0.0 }, true)
+    let g2 = negroup_add(g1.clone(), NetElD { version: 0i64, value: 200.0, base: 0.0 }, false)
+    let g3 = negroup_add(g2.clone(), NetElD { version: 0i64, value: 300.0, base: 0.0 }, true)
+    assert g3.els.len() == 3u64 && negroup_presented(g3.clone(), 1u64) == 200.0
+    // store/load round trip (all compatible)
+    let bytes = negroup_store_bytes(g3.clone(), all.clone())
+    let loaded = negroup_load_bytes(negroup_new(), bytes.clone(), all.clone()) ?? negroup_new()
+    assert loaded.els.len() == 0u64
+    let three = negroup_add(negroup_add(negroup_add(negroup_new(), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true), NetElD { version: 0i64, value: 0.0, base: 0.0 }, true)
+    let loaded3 = negroup_load_bytes(three.clone(), bytes.clone(), all.clone()) ?? three.clone()
+    assert negroup_presented(loaded3.clone(), 0u64) == 100.0 && negroup_presented(loaded3.clone(), 2u64) == 300.0
+    // incompatible middle element skipped in store
+    let some = Vec.new<bool>()
+    some.push(true); some.push(false); some.push(true)
+    let bytes2 = negroup_store_bytes(g3.clone(), some.clone())
+    assert bytes2.len() < bytes.len()
+    // delta: elem1 version 1, elem2 version 0 -> only elem1 coded (idx 1)
+    let dsrc = negroup_add(negroup_add(negroup_add(negroup_new(), NetElD { version: 1i64, value: 111.0, base: 0.0 }, true), NetElD { version: 0i64, value: 222.0, base: 0.0 }, true), NetElD { version: 1i64, value: 333.0, base: 0.0 }, true)
+    let dw = negroup_write_delta(dsrc.clone(), 1i64, all.clone()) ?? Vec.new<u8>()
+    let rd = negroup_read_delta(three.clone(), dw.clone(), all.clone()) ?? three.clone()
+    assert negroup_presented(rd.clone(), 0u64) == 111.0 && negroup_presented(rd.clone(), 1u64) == 0.0 && negroup_presented(rd.clone(), 2u64) == 333.0
+    // no changes -> None; empty expected -> None
+    assert negroup_write_delta(three.clone(), 1i64, all.clone()) is .None
+    let none_rules = Vec.new<bool>()
+    none_rules.push(false); none_rules.push(false); none_rules.push(false)
+    assert negroup_write_delta(dsrc.clone(), 1i64, none_rules.clone()) is .None
+    assert negroup_read_delta(three.clone(), dw.clone(), none_rules.clone()) is .None
+    // single compatible element: inline delta without index code
+    let one_rules = Vec.new<bool>()
+    one_rules.push(false); one_rules.push(true); one_rules.push(false)
+    let sw = negroup_write_delta(dsrc.clone(), 0i64, one_rules.clone()) ?? Vec.new<u8>()
+    let sr = negroup_read_delta(three.clone(), sw.clone(), one_rules.clone()) ?? three.clone()
+    assert negroup_presented(sr.clone(), 1u64) == 222.0
+    // SyncGroup: read sets recent + needLoad(false); blank keeps first time;
+    // tick counts down; clear when blank and time expired.
+    let sy0 = negroup_sync_new(three.clone())
+    let sy1 = nsync_read_delta(sy0.clone(), dw.clone(), 0.5, all.clone()) ?? sy0.clone()
+    assert sy1.has_recent && sy1.recent_time == 0.5 && sy1.recent_blank == false && sy1.loads.len() == 1u64 && sy1.loads[0] == false
+    let sy2 = nsync_blank(sy1.clone(), 0.9)
+    assert sy2.recent_time == 0.9 && sy2.recent_blank && sy2.loads.len() == 1u64
+    let sy3 = nsync_blank(sy2.clone(), 0.2)
+    assert sy3.recent_time == 0.9
+    let sy4 = nsync_tick(sy3.clone(), 1.0)
+    assert sy4.has_recent == false && sy4.loads.len() == 1u64
+    // load pushes needLoad(true); store/write push needStore
+    let sy5 = nsync_load(sy0.clone(), bytes.clone(), all.clone()) ?? sy0.clone()
+    assert sy5.loads.len() == 1u64 && sy5.loads[0] == true
+    let st = nsync_store(sy0.clone(), all.clone())
+    assert st.0.stores == 1u64 && st.1.len() == negroup_store_bytes(three.clone(), all.clone()).len()
+    let wd2 = nsync_write_delta(sy0.clone(), 1i64, all.clone())
+    assert wd2.0.stores == 1u64
+    // enable with recent changes pushes needLoad(false)
+    let sy6 = nsync_enable(sy1.clone(), 0.25)
+    assert sy6.g.enabled && sy6.g.extrap == 0.25 && sy6.loads.len() == 2u64
+    // tick while enabled pushes needLoad each tick until blank-clear
+    let sy7 = nsync_tick(nsync_enable(sy1.clone(), 0.0), 0.1)
+    assert sy7.loads.len() == 3u64 && sy7.has_recent
+    let sy8 = nsync_disable(sy1.clone())
+    assert sy8.g.enabled == false && sy8.loads.len() == 2u64
+    // clear group
+    let cl = negroup_clear(g3.clone())
+    assert cl.els.len() == 0u64 && cl.enabled == false
+}
