@@ -144,3 +144,5 @@
 - E21 `M06j`: FormattedJson insertBefore/insertAfter (key-anchored styled insert) — `wiki/m06j-formatted-json-insertkey.md`.
 
 - E22 `M08d`: wrap-splitrect по границе мира (TileSectorArray::splitRect, i64+f64) — `wiki/m08d-wrap-split.md`.
+
+- E23 `M07g`: Color fused byte HSV variants (bytesToHsv/hsvToBytes/hueShiftVec4B/shiftSaturationVec4B/scaleValueVec4B) — `wiki/m07g-color-fused.md`.
