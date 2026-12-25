@@ -298,3 +298,4 @@
 - E145/M04ac OrderedSet/OrderedHashSet model (insert/add/back/front moves, replace, take/remove ends as Option/flag, sort, intersection in argument order, bug-compatible addFront append): done, gate 208/208.
 - E146/M04ad AtomicSharedPtr model (RCU load/store/weak over the RefPtr store, move nulls source, copy-assign double addRef): done, gate 209/209.
 - E147/M04ae Listener/TrackerListener/ListenerGroup model (weak set, trigger filters expired, pullTriggered exchange): done, gate 210/210.
+- E148/M04af ObserverStream model (step-stamped deque, sliding history trim, query since step; limit-0 formula transcribed bug-compatibly): done, gate 211/211.
