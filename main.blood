@@ -35420,3 +35420,148 @@ test "E137 stringview model" {
     assert sv_find_next_boundary(bnd.clone(), 11u64, false) == 11u64
     assert sv_find_next_boundary(bnd.clone(), 11u64, true) == 7u64
 }
+
+// ----- E138/M04v: RefPtr/RefCounter model -----
+// Source: StarRefPtr.hpp:1-301 (read in full):
+// RefPtr<T> over T* m_ptr (hpp:12-56): default
+// null ctor; explicit ptr ctor delegates to
+// reset(p, addRef=true) (:124-141); copy ctor
+// delegates with addRef (:144-147); move ctor
+// steals and nulls source (:149-152);
+// converting ctors same shape (:154-163);
+// dtor decRefs when non-null (:165-168);
+// copy-assign = reset(src) (:170-174);
+// move-assign decRefs own, steals, nulls
+// source (:176-182); reset() = reset(null)
+// (:184-187); reset(r, addRef) (:189-201):
+// same ptr -> no-op; decRef old; store new;
+// incRef when non-null and addRef.
+// Deref/arrow/get/bool (:203-221) are raw
+// m_ptr reads (null deref is UB in original);
+// model exposes get/bool plus a non-null
+// guard instead of a deref.
+// Comparisons compare raw pointers
+// (:223-256); is/as are dynamic_cast checks
+// (:258-276); make_ref news a T then wraps
+// with addRef (:278-281); hash forwards the
+// pointer hash (:283-286). RefCounter
+// (hpp:110-122,288-298) starts at 0;
+// incRef ++count; decRef --count and deletes
+// at zero.
+// Model: store of counters/kinds indexed by
+// handle; -1 is null. Kinds form one linear
+// chain (0=base) so is/as succeed when
+// actual kind >= wanted kind; unrelated
+// hierarchies are out of model scope.
+priv struct RefCounterI { refs: i64 }
+priv struct RefPtrI { ptr: i64 }
+priv struct RefStore { counters: Vec<i64>, kinds: Vec<i64>, alive: Vec<bool> }
+priv struct RpAssignMove { store: RefStore, dst: RefPtrI, src: RefPtrI }
+priv fn rp_counter_new() -> RefCounterI { RefCounterI { refs: 0i64 } }
+priv fn rp_counter_inc(c: RefCounterI) -> RefCounterI { RefCounterI { refs: c.refs.clone() + 1i64 } }
+priv fn rp_counter_dec(c: RefCounterI) -> (RefCounterI, bool) { let n = c.refs.clone() - 1i64
+    (RefCounterI { refs: n.clone() }, n.clone() == 0i64) }
+priv fn rp_store_new() -> RefStore { RefStore { counters: Vec.new<i64>(), kinds: Vec.new<i64>(), alive: Vec.new<bool>() } }
+priv fn rp_store_alloc(s0: RefStore, kind: i64) -> (RefStore, i64) { let cn = s0.counters.clone()
+    let kd = s0.kinds.clone()
+    let al = s0.alive.clone()
+    let h = cn.len().to_i64()
+    cn.push(0i64)
+    kd.push(kind.clone())
+    al.push(true)
+    (RefStore { counters: cn, kinds: kd, alive: al }, h.clone()) }
+priv fn rp_null() -> RefPtrI { RefPtrI { ptr: -1i64 } }
+priv fn rp_get(p: RefPtrI) -> i64 { p.ptr.clone() }
+priv fn rp_bool(p: RefPtrI) -> bool { p.ptr.clone() != -1i64 }
+priv fn rp_deref_ok(p: RefPtrI) -> bool { rp_bool(p.clone()) }
+priv fn rp_count(s0: RefStore, ptr: i64) -> i64 { if ptr.clone() < 0i64 { return -1i64 }
+    if ptr.clone() >= s0.counters.len().to_i64() { return -1i64 }
+    s0.counters[ptr.clone().to_u64()].clone() }
+priv fn rp_kind(s0: RefStore, ptr: i64) -> i64 { if ptr.clone() < 0i64 { return -1i64 }
+    if ptr.clone() >= s0.kinds.len().to_i64() { return -1i64 }
+    s0.kinds[ptr.clone().to_u64()].clone() }
+priv fn rp_set_count(s0: RefStore, ptr: i64, v: i64) -> RefStore { let cn = s0.counters.clone()
+    if ptr.clone() >= 0i64 && ptr.clone() < cn.len().to_i64() { cn[ptr.clone().to_u64()] = v.clone() }
+    RefStore { counters: cn, kinds: s0.kinds.clone(), alive: s0.alive.clone() } }
+priv fn rp_inc_ref(s0: RefStore, ptr: i64) -> RefStore { if ptr.clone() < 0i64 { return s0.clone() }
+    rp_set_count(s0.clone(), ptr.clone(), rp_count(s0.clone(), ptr.clone()) + 1i64) }
+priv fn rp_dec_ref(s0: RefStore, ptr: i64) -> (RefStore, bool) { if ptr.clone() < 0i64 { return (s0.clone(), false) }
+    let n = rp_count(s0.clone(), ptr.clone()) - 1i64
+    let s1 = rp_set_count(s0.clone(), ptr.clone(), n.clone())
+    if n.clone() == 0i64 { let al = s1.alive.clone()
+        al[ptr.clone().to_u64()] = false
+        return (RefStore { counters: s1.counters.clone(), kinds: s1.kinds.clone(), alive: al }, true) }
+    (s1, false) }
+priv fn rp_reset_ptr(s0: RefStore, dst: RefPtrI, r: i64, add_ref: bool) -> (RefStore, RefPtrI) { let old = dst.ptr.clone()
+    if old.clone() == r.clone() { return (s0.clone(), dst.clone()) }
+    let d = rp_dec_ref(s0.clone(), old.clone())
+    let s1 = d.0.clone()
+    let out = RefPtrI { ptr: r.clone() }
+    if r.clone() != -1i64 && add_ref.clone() { return (rp_inc_ref(s1, r.clone()), out) }
+    (s1, out) }
+priv fn rp_from_ptr(s0: RefStore, ptr: i64, add_ref: bool) -> (RefStore, RefPtrI) { rp_reset_ptr(s0.clone(), rp_null(), ptr.clone(), add_ref.clone()) }
+priv fn rp_copy(s0: RefStore, src: RefPtrI) -> (RefStore, RefPtrI) { rp_from_ptr(s0.clone(), src.ptr.clone(), true) }
+priv fn rp_move(src: RefPtrI) -> (RefPtrI, RefPtrI) { (RefPtrI { ptr: src.ptr.clone() }, rp_null()) }
+priv fn rp_assign_copy(s0: RefStore, dst: RefPtrI, src: RefPtrI) -> (RefStore, RefPtrI) { rp_reset_ptr(s0.clone(), dst.clone(), src.ptr.clone(), true) }
+priv fn rp_assign_move(s0: RefStore, dst: RefPtrI, src: RefPtrI) -> RpAssignMove { let d = rp_dec_ref(s0.clone(), dst.ptr.clone())
+    RpAssignMove { store: d.0.clone(), dst: RefPtrI { ptr: src.ptr.clone() }, src: rp_null() } }
+priv fn rp_reset(s0: RefStore, dst: RefPtrI) -> (RefStore, RefPtrI) { rp_reset_ptr(s0.clone(), dst.clone(), -1i64, true) }
+priv fn rp_drop(s0: RefStore, p: RefPtrI) -> (RefStore, bool) { rp_dec_ref(s0.clone(), p.ptr.clone()) }
+priv fn rp_make(s0: RefStore, kind: i64) -> (RefStore, RefPtrI) { let a = rp_store_alloc(s0.clone(), kind.clone())
+    rp_from_ptr(a.0.clone(), a.1.clone(), true) }
+priv fn rp_eq(a: RefPtrI, b: RefPtrI) -> bool { a.ptr.clone() == b.ptr.clone() }
+priv fn rp_ne(a: RefPtrI, b: RefPtrI) -> bool { a.ptr.clone() != b.ptr.clone() }
+priv fn rp_lt(a: RefPtrI, b: RefPtrI) -> bool { a.ptr.clone() < b.ptr.clone() }
+priv fn rp_is(s0: RefStore, p: RefPtrI, want: i64) -> bool { if p.ptr.clone() < 0i64 { return false }
+    rp_kind(s0.clone(), p.ptr.clone()) >= want.clone() }
+priv fn rp_is_const(s0: RefStore, p: RefPtrI, want: i64) -> bool { rp_is(s0.clone(), p.clone(), want.clone()) }
+priv fn rp_as(s0: RefStore, p: RefPtrI, want: i64) -> (RefStore, RefPtrI) { if rp_is(s0.clone(), p.clone(), want.clone()) { return rp_from_ptr(s0.clone(), p.ptr.clone(), true) }
+    (s0.clone(), rp_null()) }
+priv fn rp_as_const(s0: RefStore, p: RefPtrI, want: i64) -> (RefStore, RefPtrI) { rp_as(s0.clone(), p.clone(), want.clone()) }
+priv fn rp_hash(p: RefPtrI) -> i64 { p.ptr.clone() }
+test "E138 refptr model" {
+    let c0 = rp_counter_new()
+    assert c0.refs == 0i64
+    let c1 = rp_counter_inc(c0.clone())
+    assert c1.refs == 1i64
+    let dc = rp_counter_dec(c1.clone())
+    assert dc.0.refs == 0i64 && dc.1
+    let s0 = rp_store_new()
+    let mk = rp_make(s0.clone(), 1i64)
+    let s1 = mk.0.clone()
+    let p1 = mk.1.clone()
+    assert rp_bool(p1.clone()) && rp_deref_ok(p1.clone())
+    assert rp_count(s1.clone(), rp_get(p1.clone())) == 1i64
+    assert rp_is(s1.clone(), p1.clone(), 0i64) && rp_is(s1.clone(), p1.clone(), 1i64)
+    assert rp_is(s1.clone(), p1.clone(), 2i64) == false
+    assert rp_is_const(s1.clone(), p1.clone(), 1i64)
+    let cp = rp_copy(s1.clone(), p1.clone())
+    let s2 = cp.0.clone()
+    assert rp_count(s2.clone(), rp_get(p1.clone())) == 2i64
+    let as1 = rp_as(s2.clone(), cp.1.clone(), 0i64)
+    assert rp_bool(as1.1.clone()) && rp_count(as1.0.clone(), rp_get(p1.clone())) == 3i64
+    let asc = rp_as_const(as1.0.clone(), as1.1.clone(), 1i64)
+    assert rp_eq(asc.1.clone(), p1.clone()) && rp_count(asc.0.clone(), rp_get(p1.clone())) == 4i64
+    let bad = rp_as(asc.0.clone(), p1.clone(), 9i64)
+    assert rp_bool(bad.1.clone()) == false
+    let mv = rp_move(p1.clone())
+    assert rp_eq(mv.0.clone(), p1.clone()) && rp_bool(mv.1.clone()) == false
+    let am = rp_assign_move(bad.0.clone(), rp_null(), mv.0.clone())
+    assert rp_eq(am.dst.clone(), p1.clone()) && rp_bool(am.src.clone()) == false
+    let ac = rp_assign_copy(am.store.clone(), rp_null(), p1.clone())
+    assert rp_count(ac.0.clone(), rp_get(p1.clone())) == 5i64
+    assert rp_ne(ac.1.clone(), rp_null()) && rp_lt(rp_null().clone(), p1.clone())
+    assert rp_hash(p1.clone()) == rp_get(p1.clone())
+    let rs = rp_reset(ac.0.clone(), ac.1.clone())
+    assert rp_bool(rs.1.clone()) == false && rp_count(rs.0.clone(), rp_get(p1.clone())) == 4i64
+    let fp = rp_from_ptr(rs.0.clone(), rp_get(p1.clone()), false)
+    assert rp_count(fp.0.clone(), rp_get(p1.clone())) == 4i64
+    let dr = rp_drop(fp.0.clone(), p1.clone())
+    assert dr.1 == false && rp_count(dr.0.clone(), rp_get(p1.clone())) == 3i64
+    let inc = rp_inc_ref(dr.0.clone(), rp_get(p1.clone()))
+    assert rp_count(inc.clone(), rp_get(p1.clone())) == 4i64
+    let same = rp_reset_ptr(inc.clone(), p1.clone(), rp_get(p1.clone()), true)
+    assert rp_count(same.0.clone(), rp_get(p1.clone())) == 4i64
+    let dn = rp_dec_ref(same.0.clone(), -1i64)
+    assert dn.1 == false
+}
