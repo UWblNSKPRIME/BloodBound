@@ -14178,3 +14178,188 @@ test "M08c rect subtract" {
     assert regs3[0].mn.x == 0.0 && regs3[0].mx.x == 8.0 && regs3[0].mx.y == 10.0
     assert regs3[1].mn.x == 8.0 && regs3[1].mx.x == 12.0 && regs3[1].mn.y == 0.0 && regs3[1].mx.y == 8.0
 }
+
+priv struct MoveParamsX {
+    mass: f64, speed_limit: Option<f64>, gravity_mult: f64, liquid_buoy: f64,
+    air_buoy: f64, liquid_fric: f64, air_fric: f64, ground_fric: f64,
+    friction_enabled: bool, gravity_enabled: bool, collision_enabled: bool,
+    sticky_collision: bool, sticky_force: f64, bounce_factor: f64,
+    stop_on_first_bounce: bool, slope_sliding_factor: f64, rest_duration: i64,
+    max_movement_per_step: f64, slope_sliding_enabled: bool
+}
+priv fn move_base(p: MoveParamsX) -> MoveParams {
+    MoveParams { mass: p.mass, speed_limit: p.speed_limit, gravity_mult: p.gravity_mult,
+        liquid_buoy: p.liquid_buoy, air_buoy: p.air_buoy, liquid_fric: p.liquid_fric,
+        air_fric: p.air_fric, ground_fric: p.ground_fric, friction_enabled: p.friction_enabled }
+}
+priv struct MoveState {
+    pos: V2, vel: V2, surf_vel: V2, surf_pos: V2, resting: bool, rest_ticks: i64,
+    colliding: bool, stuck: bool, null_colliding: bool, on_ground: bool,
+    sticking: bool, correction: V2, surface_slope: V2
+}
+priv struct MoveCollRes { movement: V2, correction: V2, kind: i64, on_ground: bool, is_stuck: bool, ground_slope: V2 }
+priv struct MoveTickIn {
+    dt: f64, world_g: f64, liquid_pct: f64, has_poly: bool,
+    surf_collision_pos: Option<V2>, res: Option<MoveCollRes>, res_surf_pos: Option<V2>
+}
+priv fn move_zero_g(p: MoveParamsX, world_g: f64) -> bool {
+    !p.gravity_enabled || p.gravity_mult == 0.0 || world_g == 0.0
+}
+priv fn mv_axis_cancel_axis(rel: f64, corr: f64, dt: f64) -> f64 {
+    if rel < 0.0 && corr > 0.0 { return fmin(0.0, rel + corr / dt) }
+    if rel > 0.0 && corr < 0.0 { return fmax(0.0, rel + corr / dt) }
+    rel
+}
+priv fn mv_collide_step(p: MoveParamsX, rel_vel: V2, res: MoveCollRes, dt: f64, dt_steps: f64) -> (V2, bool) {
+    let corr = res.correction
+    if corr.x == 0.0 && corr.y == 0.0 { return (rel_vel, false) }
+    let cmag = v2_mag(corr)
+    let ncorr = v2_divs(corr.clone(), cmag)
+    if p.sticky_collision && res.kind != 4i64 {
+        let k = p.sticky_force / p.mass * dt_steps
+        return (v2_scale(ncorr.clone(), -k), true)
+    }
+    let rel = rel_vel.clone()
+    if p.bounce_factor != 0.0 {
+        let vmag = v2_mag(rel.clone())
+        let vdir = if vmag == 0.0 { V2 { x: 0.0, y: 0.0 } } else { v2_divs(rel.clone(), vmag) }
+        let cdir = v2_divs(corr.clone(), cmag)
+        let dot = cdir.x * (-vdir.x) + cdir.y * (-vdir.y)
+        let adj = v2_scale(cdir.clone(), vmag * dot)
+        let nv = v2_add(rel.clone(), v2_add(adj.clone(), v2_scale(adj.clone(), p.bounce_factor)))
+        return (nv, p.stop_on_first_bounce)
+    }
+    let nvx = mv_axis_cancel_axis(rel.x, corr.x, dt)
+    let nvy = mv_axis_cancel_axis(rel.y, corr.y, dt)
+    (V2 { x: nvx, y: nvy }, false)
+}
+priv fn move_tick_master(p: MoveParamsX, st_in: MoveState, inp: MoveTickIn) -> MoveState {
+    let dt = inp.dt
+    let zero_g = move_zero_g(p.clone(), inp.world_g)
+    let st = st_in.clone()
+    let have_surf = false
+    if inp.surf_collision_pos is .Some(sp) {
+        have_surf = true
+        let delta = v2_sub(sp.clone(), st.surf_pos.clone())
+        st.pos = v2_add(st.pos.clone(), delta.clone())
+        let new_surf_vel = v2_divs(delta.clone(), dt)
+        let nv = v2_add(v2_sub(st.vel.clone(), st.surf_vel.clone()), new_surf_vel.clone())
+        st.vel = move_set_velocity(move_base(p.clone()), nv.clone())
+        st.surf_vel = new_surf_vel.clone()
+    } else {
+        st.surf_pos = V2 { x: 0.0, y: 0.0 }
+        st.surf_vel = V2 { x: 0.0, y: 0.0 }
+    }
+    if st.resting {
+        st.rest_ticks = st.rest_ticks - 1i64
+        if st.rest_ticks < 0i64 { st.resting = false }
+    }
+    let rel_vel = if st.resting { V2 { x: 0.0, y: 0.0 } } else { st.vel.clone() }
+    let original_movement = v2_scale(rel_vel.clone(), dt)
+    if have_surf { rel_vel = v2_sub(rel_vel.clone(), st.surf_vel.clone()) }
+    st.correction = V2 { x: 0.0, y: 0.0 }
+    st.surface_slope = V2 { x: 1.0, y: 0.0 }
+    let have_res_surf = false
+    let steps = move_substeps(rel_vel.clone(), dt, p.max_movement_per_step)
+    if st.resting { steps = 0u64 }
+    let i = 0u64
+    while i < steps {
+        let dt_steps = dt / steps.to_f64()
+        if !p.collision_enabled || !inp.has_poly {
+            let movement = v2_scale(rel_vel.clone(), dt_steps)
+            st.pos = v2_add(st.pos.clone(), movement.clone())
+            st.surface_slope = V2 { x: 1.0, y: 0.0 }
+            st.surf_vel = V2 { x: 0.0, y: 0.0 }
+            st.colliding = false
+            st.stuck = false
+            st.null_colliding = false
+            st.sticking = false
+            st.on_ground = false
+        } else if inp.res is .Some(res) {
+            st.pos = v2_add(st.pos.clone(), res.movement.clone())
+            if res.kind == 0i64 {
+                st.null_colliding = true
+                break
+            }
+            st.null_colliding = false
+            let correction = res.correction.clone()
+            st.surface_slope = res.ground_slope.clone()
+            st.correction = v2_add(st.correction.clone(), correction.clone())
+            st.colliding = (correction.x != 0.0 || correction.y != 0.0) || res.is_stuck
+            st.on_ground = !zero_g && res.on_ground
+            st.stuck = res.is_stuck
+            let r = mv_collide_step(p.clone(), rel_vel.clone(), res.clone(), dt, dt_steps)
+            let was_sticky = p.sticky_collision && res.kind != 4i64 && (correction.x != 0.0 || correction.y != 0.0)
+            if was_sticky { st.sticking = true }
+            rel_vel = r.0.clone()
+            if r.1 { break }
+        } else {
+            let movement = v2_scale(rel_vel.clone(), dt_steps)
+            st.pos = v2_add(st.pos.clone(), movement.clone())
+        }
+        i = i + 1u64
+    }
+    if !st.colliding { st.sticking = false }
+    let new_velocity = v2_add(rel_vel.clone(), st.surf_vel.clone())
+    if inp.res_surf_pos is .Some(rsp2) {
+        st.surf_pos = rsp2.clone()
+        have_res_surf = true
+    }
+    if !have_res_surf && !have_surf {
+        st.surf_pos = V2 { x: 0.0, y: 0.0 }
+        st.surf_vel = V2 { x: 0.0, y: 0.0 }
+    }
+    if !zero_g && !st.sticking {
+        let g = move_gravity(move_base(p.clone()), inp.world_g, inp.liquid_pct)
+        let env = V2 { x: 0.0, y: 0.0 - g * dt }
+        if st.on_ground && p.slope_sliding_enabled && p.slope_sliding_factor != 0.0 && st.surface_slope.y != 0.0 {
+            let s = st.surface_slope.clone()
+            let k = s.x * s.y * p.slope_sliding_factor
+            env = v2_add(env.clone(), v2_scale(s.clone(), -k))
+        }
+        new_velocity = v2_add(new_velocity.clone(), env.clone())
+    }
+    let grav = move_gravity(move_base(p.clone()), inp.world_g, inp.liquid_pct)
+    if !st.resting && !st.sticking && original_movement.x.abs() < 0.0001 && original_movement.y * grav <= 0.0 && (original_movement.y + st.correction.y).abs() < 0.0001 {
+        st.resting = true
+        st.rest_ticks = p.rest_duration
+    }
+    if p.friction_enabled {
+        let ref_vel = if st.on_ground { st.surf_vel.clone() } else { V2 { x: 0.0, y: 0.0 } }
+        new_velocity = move_apply_friction(move_base(p.clone()), new_velocity.clone(), inp.liquid_pct, st.on_ground, ref_vel.clone(), dt)
+    }
+    st.vel = move_set_velocity(move_base(p.clone()), new_velocity.clone())
+    st
+}
+test "M14b movement tickMaster core" {
+    let p = MoveParamsX { mass: 1.0, speed_limit: .None, gravity_mult: 1.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false, gravity_enabled: true, collision_enabled: true, sticky_collision: false, sticky_force: 0.0, bounce_factor: 0.0, stop_on_first_bounce: false, slope_sliding_factor: 0.0, rest_duration: 3i64, max_movement_per_step: 0.0, slope_sliding_enabled: false }
+    let st0 = MoveState { pos: V2 { x: 0.0, y: 0.0 }, vel: V2 { x: 1.0, y: 0.0 }, surf_vel: V2 { x: 0.0, y: 0.0 }, surf_pos: V2 { x: 0.0, y: 0.0 }, resting: false, rest_ticks: 0i64, colliding: false, stuck: false, null_colliding: false, on_ground: false, sticking: false, correction: V2 { x: 0.0, y: 0.0 }, surface_slope: V2 { x: 1.0, y: 0.0 } }
+    let inp = MoveTickIn { dt: 1.0, world_g: 0.0, liquid_pct: 0.0, has_poly: true, surf_collision_pos: .None, res: .Some(MoveCollRes { movement: V2 { x: 1.0, y: 0.0 }, correction: V2 { x: 0.0, y: 0.0 }, kind: 1i64, on_ground: false, is_stuck: false, ground_slope: V2 { x: 1.0, y: 0.0 } }), res_surf_pos: .None }
+    let st1 = move_tick_master(p.clone(), st0.clone(), inp.clone())
+    assert st1.pos.x == 1.0 && st1.pos.y == 0.0
+    assert st1.vel.x == 1.0
+    let inp2 = MoveTickIn { dt: 1.0, world_g: 0.0, liquid_pct: 0.0, has_poly: false, surf_collision_pos: .None, res: .None, res_surf_pos: .None }
+    let st2 = move_tick_master(p.clone(), st0.clone(), inp2.clone())
+    assert st2.pos.x == 1.0 && st2.colliding == false && st2.on_ground == false
+    let res_hit = MoveCollRes { movement: V2 { x: 0.5, y: 0.0 }, correction: V2 { x: 0.5, y: 0.0 }, kind: 5i64, on_ground: false, is_stuck: false, ground_slope: V2 { x: 1.0, y: 0.0 } }
+    let inp3 = MoveTickIn { dt: 1.0, world_g: 0.0, liquid_pct: 0.0, has_poly: true, surf_collision_pos: .None, res: .Some(res_hit.clone()), res_surf_pos: .None }
+    let st3 = move_tick_master(p.clone(), st0.clone(), inp3.clone())
+    assert st3.colliding == true
+    assert st3.vel.x == 1.0
+    let pz = MoveParamsX { mass: 1.0, speed_limit: .None, gravity_mult: 1.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false, gravity_enabled: true, collision_enabled: true, sticky_collision: false, sticky_force: 0.0, bounce_factor: 0.0, stop_on_first_bounce: false, slope_sliding_factor: 0.0, rest_duration: 3i64, max_movement_per_step: 0.0, slope_sliding_enabled: false }
+    let stz = MoveState { pos: V2 { x: 0.0, y: 0.0 }, vel: V2 { x: 0.0, y: 0.0 }, surf_vel: V2 { x: 0.0, y: 0.0 }, surf_pos: V2 { x: 0.0, y: 0.0 }, resting: false, rest_ticks: 0i64, colliding: false, stuck: false, null_colliding: false, on_ground: false, sticking: false, correction: V2 { x: 0.0, y: 0.0 }, surface_slope: V2 { x: 1.0, y: 0.0 } }
+    let inpz = MoveTickIn { dt: 1.0, world_g: 0.0, liquid_pct: 0.0, has_poly: true, surf_collision_pos: .None, res: .Some(MoveCollRes { movement: V2 { x: 0.0, y: 0.0 }, correction: V2 { x: 0.0, y: 0.0 }, kind: 1i64, on_ground: false, is_stuck: false, ground_slope: V2 { x: 1.0, y: 0.0 } }), res_surf_pos: .None }
+    let stz2 = move_tick_master(pz.clone(), stz.clone(), inpz.clone())
+    assert stz2.resting == true && stz2.rest_ticks == 3i64
+    let nullres = MoveCollRes { movement: V2 { x: 0.0, y: 0.0 }, correction: V2 { x: 0.0, y: 0.0 }, kind: 0i64, on_ground: false, is_stuck: false, ground_slope: V2 { x: 1.0, y: 0.0 } }
+    let inpn = MoveTickIn { dt: 1.0, world_g: 0.0, liquid_pct: 0.0, has_poly: true, surf_collision_pos: .None, res: .Some(nullres.clone()), res_surf_pos: .None }
+    let stn = move_tick_master(p.clone(), st0.clone(), inpn.clone())
+    assert stn.null_colliding == true
+    let pb = MoveParamsX { mass: 1.0, speed_limit: .None, gravity_mult: 1.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false, gravity_enabled: true, collision_enabled: true, sticky_collision: false, sticky_force: 0.0, bounce_factor: 1.0, stop_on_first_bounce: true, slope_sliding_factor: 0.0, rest_duration: 3i64, max_movement_per_step: 0.0, slope_sliding_enabled: false }
+    let stb = mv_collide_step(pb.clone(), V2 { x: 1.0, y: 0.0 }, res_hit.clone(), 1.0, 1.0)
+    assert stb.0.x == -1.0 && stb.1 == true
+    let ps = MoveParamsX { mass: 2.0, speed_limit: .None, gravity_mult: 1.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false, gravity_enabled: true, collision_enabled: true, sticky_collision: true, sticky_force: 10.0, bounce_factor: 0.0, stop_on_first_bounce: false, slope_sliding_factor: 0.0, rest_duration: 3i64, max_movement_per_step: 0.0, slope_sliding_enabled: false }
+    let sts = mv_collide_step(ps.clone(), V2 { x: 1.0, y: 0.0 }, res_hit.clone(), 1.0, 0.5)
+    assert sts.0.x == -2.5 && sts.1 == true
+    assert move_zero_g(p.clone(), 0.0) == true
+}
