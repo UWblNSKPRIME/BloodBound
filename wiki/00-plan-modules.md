@@ -227,3 +227,4 @@
 - E74 M18c: StatusController tail (tickMaster liquid/env/weather injected branches, parentDirectives append, statusProperties compat<=1, UniqueEffectMetadata base 0.01, EffectAnimator v19 gate) - wiki/m18c-status-tail.md
 - E75 M19e: LuaContext path ops (getPath/containsPath/setPath over LuaKV tables, invokePath function guard) - wiki/m19e-lua-context-paths.md
 - E76 M20d: AnimatedPartSet core (ctor/update/finish/freshen/transforms) + NetworkedAnimator state facade (setState/net load-store/mergeIncludes) - wiki/m20d-animated-part-set.md
+- E77 M15d: PathController (findPath/move/validateEdge over the E47 A* search) - wiki/m15d-path-controller.md

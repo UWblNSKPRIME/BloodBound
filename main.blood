@@ -20161,9 +20161,9 @@ priv fn actor_facing(c: ActorCtrl, mods: ActorMods, updated_dir: i64, path_facin
 // ----- E43/M14g: PathController-following branch of tickMaster -----
 // Source: StarActorMovementController.cpp:749-799 (tickMaster path branch),
 // :1248-1356 (PathController::move), PlatformerAStarTypes.hpp Action enum.
-// The A* search itself (findPath/explore, world queries) is NOT ported;
-// its outcome here is the injected (curAction, pathFacing, hasPath) triple
-// plus the already-computed edge velocity request. Action codes:
+// The A* search was ported in E47/M15c; the PathController
+// wrapper was ported in E77/M15d; below, the following branch takes
+// the injected (curAction, pathFacing, hasPath) triple. Action codes:
 // 0 Walk, 1 Jump, 2 Arc, 3 Drop, 4 Swim, 5 Fly, 6 Land; -1 = none.
 priv fn actor_path_velocities(action: i64, delta: V2, src_vel: V2, tgt_vel: V2, jump_supp: bool, run: bool, pars: ActorParams, mods: ActorMods, cur_vel: V2, dt: f64) -> Option<(V2, V2)> {
     let dn = v2_normalized(delta.clone())
@@ -24545,4 +24545,288 @@ test "M20d animated part set" {
     // info lookup helper
     let infos0 = anim_from_aps(aps0.clone()).infos.clone()
     assert anim_info_idx_wrap(infos0.clone(), "movement".clone()) is .Some(1u64)
+}
+// ----- E77/M15d: PathController over the E47 A* search -----
+// Source: StarActorMovementController.cpp:640-663 (pathMove), 749-799
+// (tickMaster path branch), 1089-1246 (PathController::findPath),
+// 1248-1356 (move), 1358-1429 (validateEdge), 1444-1452 (onGround).
+// The original PathFinder explores incrementally (explore(rate) per
+// tick); here the search runs to completion in one call via
+// pf_find_path (E47) - documented divergence: paths are found
+// synchronously, so the still-pathfinding intermediate state only
+// appears when no path has been requested yet. World queries are
+// injected through WorldQ; door opening injected as a flag.
+priv struct PathCtl { start: Option<V2>, target: Option<V2>, face: Option<i64>, path: Option<Vec<StarEdge>>, edge_idx: i64, edge_timer: f64, has_params: bool }
+priv fn pctl_new() -> PathCtl { PathCtl { start: .None, target: .None, face: .None, path: .None, edge_idx: 0i64, edge_timer: 0.0, has_params: false } }
+priv fn pctl_reset(c: PathCtl) -> PathCtl { PathCtl { start: .None, target: .None, face: .None, path: .None, edge_idx: 0i64, edge_timer: 0.0, has_params: c.has_params } }
+priv fn pctl_pathfinding(c: PathCtl) -> bool { c.path is .None }
+priv fn pctl_cur_action(c: PathCtl) -> Option<i64> {
+    if c.path is .Some(pth) {
+        if c.edge_idx >= 0i64 && c.edge_idx < pth.len().to_i64() { return .Some(pth[c.edge_idx.to_u64()].action) }
+    }
+    .None
+}
+priv fn pctl_on_ground(wq: WorldQ, pos: V2, solid_only: bool) -> bool {
+    if solid_only { wq_has(wq.on_solids.clone(), pos.clone()) } else { wq_has(wq.on_grounds.clone(), pos.clone()) }
+}
+priv fn pctl_validate_edge(e: StarEdge, wq: WorldQ, doors_open: bool, min_liquid: f64) -> bool {
+    // validateEdge cpp:1358-1429 (polyCollision part modelled by the
+    // injected valids/liquids sets; door branch uses doors_open)
+    if wq_has(wq.valids.clone(), e.tgt.pos.clone()) == false && wq_has(wq.liquids.clone(), e.tgt.pos.clone()) == false {
+        if doors_open == false { return false }
+    }
+    if e.action == 0i64 { return pctl_on_ground(wq.clone(), e.src.pos.clone(), false) }
+    if e.action == 4i64 { return wq_has(wq.liquids.clone(), e.tgt.pos.clone()) && wq.liquid_level >= min_liquid }
+    if e.action == 6i64 {
+        let in_liq = wq_has(wq.liquids.clone(), e.tgt.pos.clone()) && wq.liquid_level >= min_liquid
+        return pctl_on_ground(wq.clone(), e.tgt.pos.clone(), false) || in_liq
+    }
+    if e.action == 3i64 {
+        return pctl_on_ground(wq.clone(), e.src.pos.clone(), false) && pctl_on_ground(wq.clone(), e.src.pos.clone(), true) == false
+    }
+    true
+}
+priv fn pctl_find_path(c: PathCtl, actor_pos: V2, target: V2, mp: ActorParams, sp: PFParams, wq: WorldQ, grounded: bool, gravity_on: bool, liquid_moving: bool, doors_open: bool) -> (PathCtl, Option<bool>) {
+    // findPath cpp:1129-1246 (synchronous search; splice/bridge kept)
+    let cur = c.clone()
+    if cur.path is .Some(p0) {
+        if cur.edge_idx == p0.len().to_i64() {
+            if cur.target is .Some(t0) {
+                if pf_distance(t0.clone(), target.clone()) > 0.001 {
+                    cur = pctl_reset(cur.clone())
+                    cur.target = .Some(target.clone())
+                }
+            }
+        }
+    }
+    let need_new = false
+    if cur.target is .None { need_new = true }
+    if cur.path is .None { need_new = true }
+    if cur.target is .Some(t1) {
+        if pf_distance(t1.clone(), target.clone()) > 2.0 { need_new = true }
+    }
+    if need_new {
+        if gravity_on && grounded == false && liquid_moving == false { return (cur.clone(), .None) }
+        cur.start = .Some(actor_pos.clone())
+        cur.target = .Some(target.clone())
+    }
+    if cur.path is .Some(p1) {
+        if cur.edge_idx == p1.len().to_i64() { return (cur.clone(), .Some(true)) }
+    }
+    if need_new == false { return (cur.clone(), .None) }
+    let found = pf_find_path(actor_pos.clone(), target.clone(), mp.clone(), sp.clone(), wq.clone())
+    if found is .None { return (pctl_reset(cur.clone()), .Some(false)) }
+    let new_path0 = found ?? Vec.new<StarEdge>()
+    let new_path = new_path0.clone()
+    let edge_timer0 = 0.0
+    let edge_idx0 = 0i64
+    let merged = false
+    let edge_timer = edge_timer0
+    let edge_idx = edge_idx0
+    if cur.path is .Some(oldp) {
+        let old_path = oldp.clone()
+        if new_path.len() > 0u64 && old_path.len() > 0u64 {
+            let cur_idx: i64 = if cur.edge_idx < old_path.len().to_i64() { cur.edge_idx } else { old_path.len().to_i64() - 1i64 }
+            let cur_edge = old_path[cur_idx.to_u64()].clone()
+            let fi = 0u64
+            while fi < new_path.len() {
+                let ne = new_path[fi].clone()
+                if cur_edge.action == ne.action && cur_edge.src.pos.x == ne.src.pos.x && cur_edge.src.pos.y == ne.src.pos.y && cur_edge.tgt.pos.x == ne.tgt.pos.x && cur_edge.tgt.pos.y == ne.tgt.pos.y {
+                    edge_timer = cur.edge_timer
+                    edge_idx = fi.to_i64()
+                    merged = true
+                    break
+                }
+                fi = fi + 1u64
+            }
+            if merged == false {
+                let first_src = new_path[0].src.pos.clone()
+                let sj = cur.edge_idx
+                while sj < old_path.len().to_i64() {
+                    let oe = old_path[(sj).to_u64()].clone()
+                    if oe.tgt.pos.x == first_src.x && oe.tgt.pos.y == first_src.y {
+                        let spliced = Vec.new<StarEdge>()
+                        let keep = 0u64
+                        while keep <= (sj).to_u64() { spliced.push(old_path[keep].clone()); keep = keep + 1u64 }
+                        let ap = 0u64
+                        while ap < new_path.len() { spliced.push(new_path[ap].clone()); ap = ap + 1u64 }
+                        new_path = spliced.clone()
+                        edge_timer = cur.edge_timer
+                        edge_idx = cur.edge_idx
+                        merged = true
+                        break
+                    }
+                    sj = sj + 1i64
+                }
+            }
+        }
+    }
+    if merged == false {
+        let moved = false
+        if cur.start is .Some(sp0) {
+            if actor_pos.x != sp0.x || actor_pos.y != sp0.y { moved = true }
+        }
+        if moved {
+            let startp = cur.start ?? actor_pos.clone()
+            let bridge = pf_find_path(actor_pos.clone(), startp.clone(), mp.clone(), sp.clone(), wq.clone())
+            if bridge is .Some(bp) {
+                let joined = bp.clone()
+                let ap2 = 0u64
+                while ap2 < new_path.len() { joined.push(new_path[ap2].clone()); ap2 = ap2 + 1u64 }
+                new_path = joined.clone()
+            } else {
+                return (pctl_reset(cur.clone()), .None)
+            }
+        }
+    }
+    if new_path.len() > 0u64 {
+        if pctl_validate_edge(new_path[0].clone(), wq.clone(), doors_open, wq.min_liquid_pct) == false {
+            return (pctl_reset(cur.clone()), .Some(false))
+        }
+    }
+    let empty_path = new_path.len() == 0u64
+    cur.path = .Some(new_path.clone())
+    cur.edge_timer = edge_timer
+    cur.edge_idx = edge_idx
+    if empty_path { return (cur.clone(), .Some(true)) }
+    (cur.clone(), .None)
+}
+priv fn pctl_move_step(c: PathCtl, pars: ActorParams, mods: ActorMods, run: bool, dt: f64, cur_vel: V2, jump_supp: bool, wq: WorldQ, doors_open: bool) -> (PathCtl, Option<(V2, V2)>, Option<bool>) {
+    // move cpp:1248-1356: (ctl, Some((velocity, position)), None) while
+    // walking; (ctl, Some((0,lastTarget)), Some(true)) at the end;
+    // (ctl, None, None) with no path / Jump suppressed / invalid edge
+    if c.path is .None { return (c.clone(), .None, .None) }
+    let path = c.path ?? Vec.new<StarEdge>()
+    let edge_idx = c.edge_idx
+    let edge_timer = c.edge_timer
+    let face: Option<i64> = .None
+    let guard = 0u64
+    while guard < 256u64 {
+        if edge_idx >= path.len().to_i64() { break }
+        let edge = path[edge_idx.to_u64()].clone()
+        let delta = v2_sub(edge.tgt.pos.clone(), edge.src.pos.clone())
+        if edge.action == 1i64 && jump_supp {
+            return (pctl_reset(c.clone()), .None, .None)
+        }
+        let vels = actor_path_velocities(edge.action, delta.clone(), edge.src.vel ?? V2 { x: 0.0, y: 0.0 }, edge.tgt.vel ?? V2 { x: 0.0, y: 0.0 }, jump_supp, run, pars.clone(), mods.clone(), cur_vel.clone(), dt)
+        if vels is .None { return (pctl_reset(c.clone()), .None, .None) }
+        let vv = vels ?? (V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 })
+        let src_vel = vv.0.clone()
+        let tgt_vel = vv.1.clone()
+        let avg = v2_scale(v2_add(src_vel.clone(), tgt_vel.clone()), 0.5)
+        let avg_speed = v2_mag(avg.clone())
+        let edge_time: f64 = if avg_speed > 0.0 { v2_mag(delta.clone()) / avg_speed } else { 0.2 }
+        let progress = edge_timer / edge_time
+        if progress > 1.0 {
+            edge_timer = edge_timer - edge_time
+            edge_idx = edge_idx + 1i64
+            if edge_idx < path.len().to_i64() {
+                if pctl_validate_edge(path[edge_idx.to_u64()].clone(), wq.clone(), doors_open, wq.min_liquid_pct) == false {
+                    return (pctl_reset(c.clone()), .None, .None)
+                }
+            }
+            guard = guard + 1u64
+            continue
+        }
+        let cur_v = v2_add(src_vel.clone(), v2_scale(v2_sub(tgt_vel.clone(), src_vel.clone()), progress))
+        let movement = v2_scale(v2_add(cur_v.clone(), src_vel.clone()), 0.5 * edge_timer)
+        let pos = v2_add(edge.src.pos.clone(), movement.clone())
+        if delta.x > 0.0 { face = .Some(1i64) } else if delta.x < 0.0 { face = .Some(-1i64) }
+        let nc = PathCtl { start: c.start.clone(), target: c.target.clone(), face: face.clone(), path: .Some(path.clone()), edge_idx: edge_idx, edge_timer: edge_timer + dt, has_params: c.has_params }
+        return (nc.clone(), .Some((cur_v.clone(), pos.clone())), .None)
+    }
+    if path.len() > 0u64 {
+        let last = path[path.len() - 1u64].clone()
+        let nc2 = PathCtl { start: c.start.clone(), target: c.target.clone(), face: face.clone(), path: .Some(path.clone()), edge_idx: edge_idx, edge_timer: edge_timer, has_params: c.has_params }
+        return (nc2.clone(), .Some((V2 { x: 0.0, y: 0.0 }, last.tgt.pos.clone())), .Some(true))
+    }
+    (c.clone(), .None, .Some(true))
+}
+priv fn pctl_path_move(c: PathCtl, actor_pos: V2, target: V2, run: bool, mp: ActorParams, sp: PFParams, wq: WorldQ, grounded: bool, gravity_on: bool, liquid_moving: bool, doors_open: bool, pars: ActorParams, mods: ActorMods, dt: f64, cur_vel: V2, jump_supp: bool) -> (PathCtl, Option<(V2, V2)>, Option<bool>) {
+    // pathMove cpp:640-663 glue: ensure a path, then one move step
+    let r = pctl_find_path(c.clone(), actor_pos.clone(), target.clone(), mp.clone(), sp.clone(), wq.clone(), grounded, gravity_on, liquid_moving, doors_open)
+    let ctl = r.0.clone()
+    let st = r.1
+    if st is .Some(true) {
+        return (ctl.clone(), .Some((V2 { x: 0.0, y: 0.0 }, actor_pos.clone())), .Some(true))
+    }
+    if st is .Some(false) { return (ctl.clone(), .None, .Some(false)) }
+    pctl_move_step(ctl.clone(), pars.clone(), mods.clone(), run, dt, cur_vel.clone(), jump_supp, wq.clone(), doors_open)
+}
+// M15d path controller
+test "M15d path controller" {
+    let mp = ap_empty()
+    let poly = PolyD { verts: Vec.new<V2>() }
+    poly.verts.push(V2 { x: -0.4, y: 0.0 }); poly.verts.push(V2 { x: 0.4, y: 0.0 }); poly.verts.push(V2 { x: 0.4, y: 1.8 }); poly.verts.push(V2 { x: -0.4, y: 1.8 })
+    mp.standing_poly = .Some(poly.clone())
+    mp.mass = .Some(1.0)
+    mp.walk_speed = .Some(5.0); mp.run_speed = .Some(9.0)
+    mp.air_jump = jp_empty(); mp.air_jump.speed = .Some(10.0)
+    let sp = pf_params_default()
+    let wq = wq_new()
+    wq.gravity = 30.0
+    let xi = -4i64
+    while xi <= 12i64 {
+        let yi = 9i64
+        while yi <= 13i64 {
+            wq.valids.push(V2 { x: xi.to_f64(), y: yi.to_f64() })
+            yi = yi + 1i64
+        }
+        wq.on_grounds.push(V2 { x: xi.to_f64(), y: 10.0 })
+        xi = xi + 1i64
+    }
+    // new controller is pathfinding (path is Nothing, cpp:1110-1112)
+    let c0 = pctl_new()
+    assert pctl_pathfinding(c0.clone())
+    assert pctl_cur_action(c0.clone()) is .None
+    // airborne with gravity blocks a new find (cpp:1146-1148)
+    let air = pctl_find_path(c0.clone(), V2 { x: 0.0, y: 10.0 }, V2 { x: 3.0, y: 10.0 }, mp.clone(), sp.clone(), wq.clone(), false, true, false, false)
+    assert air.1 is .None
+    assert air.0.path is .None
+    // grounded find succeeds and adopts the path (cpp:1157-1243)
+    let f1 = pctl_find_path(c0.clone(), V2 { x: 0.0, y: 10.0 }, V2 { x: 3.0, y: 10.0 }, mp.clone(), sp.clone(), wq.clone(), true, true, false, false)
+    assert f1.0.path is .Some(_)
+    assert pctl_pathfinding(f1.0.clone()) == false
+    assert pctl_cur_action(f1.0.clone()) == .Some(0i64)
+    // same target again: reached-goal check only (cpp:1154-1155)
+    let f1b = pctl_find_path(f1.0.clone(), V2 { x: 0.0, y: 10.0 }, V2 { x: 3.0, y: 10.0 }, mp.clone(), sp.clone(), wq.clone(), true, true, false, false)
+    assert f1b.1 is .None
+    // move steps advance along walk edges (cpp:1260-1343)
+    let mods = am_defaults()
+    let m1 = pctl_move_step(f1.0.clone(), mp.clone(), mods.clone(), false, 0.1, V2 { x: 0.0, y: 0.0 }, false, wq.clone(), false)
+    assert m1.1 is .Some(_)
+    assert m1.2 is .None
+    // walk velocity at speed 5 toward +x (cpp:1293-1299)
+    let vv = m1.1 ?? (V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 })
+    assert vv.0.x == 5.0 && vv.0.y == 0.0
+    // facing follows the delta sign (cpp:1339-1340)
+    assert m1.0.face == .Some(1i64)
+    // stepping until the path ends returns completion (cpp:1346-1355)
+    let ctl = m1.0.clone()
+    let done = false
+    let steps = 0u64
+    while steps < 200u64 {
+        let s = pctl_move_step(ctl.clone(), mp.clone(), mods.clone(), false, 0.1, V2 { x: 0.0, y: 0.0 }, false, wq.clone(), false)
+        ctl = s.0.clone()
+        steps = steps + 1u64
+        if s.2 is .Some(true) { done = true; break }
+    }
+    assert done
+    // at path end, findPath with the same target reports reached goal
+    let f2 = pctl_find_path(ctl.clone(), V2 { x: 3.0, y: 10.0 }, V2 { x: 3.0, y: 10.0 }, mp.clone(), sp.clone(), wq.clone(), true, true, false, false)
+    assert f2.1 == .Some(true)
+    // Jump edge at the start is suppressed when jumping is suppressed
+    let jctl = PathCtl { start: .None, target: .None, face: .None, path: .Some(Vec.new<StarEdge>()), edge_idx: 0i64, edge_timer: 0.0, has_params: false }
+    let jpath = jctl.path ?? Vec.new<StarEdge>()
+    jpath.push(StarEdge { cost: 1.0, action: 1i64, jump_vel: V2 { x: 0.0, y: 0.0 }, src: snode_new(0.0, 10.0), tgt: snode_new(1.0, 10.0) })
+    jctl.path = .Some(jpath.clone())
+    let mj = pctl_move_step(jctl.clone(), mp.clone(), mods.clone(), false, 0.1, V2 { x: 0.0, y: 0.0 }, true, wq.clone(), false)
+    assert mj.1 is .None && mj.2 is .None
+    // validateEdge: Walk requires ground at source (cpp:1418-1419)
+    let we = StarEdge { cost: 1.0, action: 0i64, jump_vel: V2 { x: 0.0, y: 0.0 }, src: snode_new(50.0, 50.0), tgt: snode_new(51.0, 50.0) }
+    assert pctl_validate_edge(we.clone(), wq.clone(), false, 0.5) == false
+    // pathMove glue: find + step in one call (cpp:640-663)
+    let pm = pctl_path_move(pctl_new(), V2 { x: 0.0, y: 10.0 }, V2 { x: 3.0, y: 10.0 }, false, mp.clone(), sp.clone(), wq.clone(), true, true, false, false, mp.clone(), mods.clone(), 0.1, V2 { x: 0.0, y: 0.0 }, false)
+    assert pm.1 is .Some(_)
+    assert pm.2 is .None
 }
