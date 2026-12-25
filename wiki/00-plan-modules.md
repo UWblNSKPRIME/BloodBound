@@ -264,3 +264,4 @@
 - E111 M18d: StatusController script lifecycle model (wiki/m18d-statuscontroller-script-lifecycle.md) - callback sets + tick/message ordering + onExpire (StarStatusController.cpp:413-441,524-530,616-621,780,792-834); Lua body = injected outcomes.
 - E112 M19f: LuaEngine limit/config model (wiki/m19f-lua-engine-limits.md) - instruction/recursion/profiling policy layer (StarLua.hpp:472-527); Lua execution itself stays injected-outcome.
 - E113 M21e: WidgetParser handler config model (wiki/m21e-widgetparser-handlers.md) - button/image/label/textbox/slider/progress/layout/canvas configs + common rect/size/pos + anchor maps + callback suffix rules (StarWidgetParsing.cpp:123-837).
+- E114 M21f: WidgetParser remaining handlers (wiki/m21f-widgetparser-remaining-handlers.md) - radioGroup/portrait/list/tabSet/stack/scrollArea configs + PortraitModeNames (StarWidgetParsing.cpp:292-791).
