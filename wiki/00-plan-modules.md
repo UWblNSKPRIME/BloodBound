@@ -170,3 +170,5 @@
 - E35 M17d: itemConfig builder step (injected Lua outcome) + recipe default duration — wiki/m17d-builder-duration.md
 
 - E36 M07j: colorDirectivesFromConfig JSON-array (strings + palette-swap objects) — wiki/m07j-color-directives-config.md
+
+- E37 M07k: 3bpp entry conversion (RGB24/BGR24 -> RGBA32/BGRA32 at processImageOperation entry) — wiki/m07k-3bpp-entry.md
