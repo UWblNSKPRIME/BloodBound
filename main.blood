@@ -23083,3 +23083,118 @@ test "M24e jsonrpc" {
     let (s11, l11, f11) = jrpc_receive(s2.clone(), Vec.new<u8>(), hr.clone(), hok.clone())
     assert f11 == false && l11 is .None && s11.next_id == s2.next_id
 }
+// ----- E73/M06n: versioning Lua callback loadVersionedJson (cpp:294-315) -----
+// Modelled: storage root is injected as base_path; the requested path is
+// normalized (dot/dotdot segments resolved textually) and must stay under
+// the root (beginsWith full base path, cpp:302-304 - noted original quirk:
+// a sibling like root_evil also passes the prefix test; preserved). File
+// reading is an injected outcome (bytes or failure); IOException maps to
+// Null Json (cpp:307-311). Success path: readFile + updateVersionedJson
+// content, with update outcomes injected as in M06l (documented).
+priv fn bytes_to_str(bs: Vec<u8>) -> str { std.text.from_utf8_lossy(bs.clone()) }
+priv fn path_split_slash(s: str) -> Vec<str> {
+    let b = bytes_of_str(s.clone())
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 47u8 {
+            out.push(bytes_to_str(cur.clone()))
+            cur.clear()
+        } else { cur.push(b[i]) }
+        i = i + 1u64
+    }
+    out.push(bytes_to_str(cur.clone()))
+    out
+}
+priv fn path_normalize(p: str) -> str {
+    let parts = path_split_slash(p.clone())
+    let stack = Vec.new<str>()
+    let i = 0u64
+    while i < parts.len() {
+        let seg = parts[i].clone()
+        if seg == "" || seg == "." {
+            // skip empty and dot segments (leading slash collapses; documented)
+        } else if seg == ".." {
+            if stack.len() > 0u64 { stack = vec_str_drop_last(stack.clone()) }
+        } else { stack.push(seg.clone()) }
+        i = i + 1u64
+    }
+    let out = Vec.new<u8>()
+    let j = 0u64
+    while j < stack.len() {
+        if j > 0u64 { out.push(47u8) }
+        let sb = bytes_of_str(stack[j].clone())
+        let k = 0u64
+        while k < sb.len() { out.push(sb[k]); k = k + 1u64 }
+        j = j + 1u64
+    }
+    bytes_to_str(out.clone())
+}
+priv fn vec_str_drop_last(v: Vec<str>) -> Vec<str> {
+    let o = Vec.new<str>()
+    let i = 0u64
+    while i + 1u64 < v.len() { o.push(v[i].clone()); i = i + 1u64 }
+    o
+}
+priv fn vdb_lua_load_versioned(db: VDb, base_path: str, storage_path: str, file_bytes: Option<Vec<u8>>, outcomes: Vec<(str, Option<std.json.Value>)>) -> std.json.Value {
+    // fullPath(toStoragePath(path)) modelled as normalize(base + "/" + path)
+    let joined = base_path.clone()
+    let jb = bytes_of_str(joined.clone())
+    jb.push(47u8)
+    let pb = bytes_of_str(storage_path.clone())
+    let k = 0u64
+    while k < pb.len() { jb.push(pb[k]); k = k + 1u64 }
+    let full = path_normalize(bytes_to_str(jb.clone()))
+    let base = path_normalize(base_path.clone())
+    // beginsWith check (cpp:302): plain string prefix on the normalized root
+    let fb = bytes_of_str(full.clone())
+    let bb = bytes_of_str(base.clone())
+    let inside = fb.len() >= bb.len()
+    if inside {
+        let i2 = 0u64
+        while i2 < bb.len() { if fb[i2] != bb[i2] { inside = false }; i2 = i2 + 1u64 }
+    }
+    if !inside {
+        // original throws VersioningDatabaseException, caught by script env as
+        // an error return; modelled here as Null (documented divergence: the
+        // throw is not an IOException so the Lua callback would propagate)
+        return std.json.Value.Null
+    }
+    let bytes = file_bytes ?? Vec.new<u8>()
+    if file_bytes is .None { return std.json.Value.Null }
+    let loaded = vj_file_read(bytes.clone())
+    if loaded is .None { return std.json.Value.Null }
+    let lv = loaded ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    let up = vdb_update(db.clone(), lv.clone(), outcomes.clone())
+    if up is .None { return std.json.Value.Null }
+    (up ?? lv.clone()).content.clone()
+}
+// M06n versioning lua load
+test "M06n versioning lua load" {
+    let db0 = vdb_new(star_json_parse_value("{\"player\": 3}") ?? std.json.Value.Null, star_json_parse_value("{\"player\": {\"inv\": 2}}") ?? std.json.Value.Null)
+    let db1 = vdb_add_script(db0.clone(), "player_1_2.lua") ?? db0.clone()
+    let db = vdb_add_script(db1.clone(), "player_2_3.lua") ?? db1.clone()
+    let old = vdb_make_current(db.clone(), "player".clone(), star_json_parse_value("{\"v\": 1}") ?? std.json.Value.Null)
+    let old1 = VJson { id: old.id.clone(), version: 1u64, content: old.content.clone(), subs: old.subs.clone() }
+    let bytes = vj_file_write(old1.clone())
+    let outs = Vec.new<(str, Option<std.json.Value>)>()
+    outs.push(("player_1_2.lua", .Some(star_json_parse_value("{\"v\": 2}") ?? std.json.Value.Null)))
+    outs.push(("player_2_3.lua", .Some(star_json_parse_value("{\"v\": 3}") ?? std.json.Value.Null)))
+    // happy path: inside storage, file read, updated content returned
+    let r1 = vdb_lua_load_versioned(db.clone(), "/storage".clone(), "saves/p1.sbvj".clone(), .Some(bytes.clone()), outs.clone())
+    assert star_json_opt_key_int(r1.clone(), "v".clone()) == .Some(3i64)
+    // escape attempt: ../ outside root -> Null (original throws, documented)
+    let r2 = vdb_lua_load_versioned(db.clone(), "/storage".clone(), "../evil.sbvj".clone(), .Some(bytes.clone()), outs.clone())
+    assert r2 is .Null
+    // nested escape that stays inside after normalization is allowed
+    let r3 = vdb_lua_load_versioned(db.clone(), "/storage".clone(), "a/../b.sbvj".clone(), .Some(bytes.clone()), outs.clone())
+    assert star_json_opt_key_int(r3.clone(), "v".clone()) == .Some(3i64)
+    // missing file (IOException) -> Null (cpp:308-311)
+    let r4 = vdb_lua_load_versioned(db.clone(), "/storage".clone(), "saves/p1.sbvj".clone(), .None, outs.clone())
+    assert r4 is .Null
+    // normalize unit checks
+    assert path_normalize("/a/b/../c".clone()) == "a/c"
+    assert path_normalize("a/./b//c".clone()) == "a/b/c"
+    assert path_normalize("../x".clone()) == "x"
+}
