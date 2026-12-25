@@ -242,3 +242,4 @@
 - E89 M12e: operator<< stream output (wiki/m12e-stream-output.md) — Matrix3 rows + Vector (x, y) forms over ostream_g6 (%g-like, 6 sig digits, exp in [-4,6)); M12c stream-format note closed.
 - E90 M04e: Maybe operator</hash/ostream (wiki/m04e-maybe-compare-hash-stream.md) — Nothing<Just ordering, hash=0/hasher(contents) injected, Just (v)/Nothing stream forms; M04c deferred note closed.
 - E91 M17j: outputRarity + guiFilterString (wiki/m17j-output-rarity.md) — Rarity enum from cpp:374-377/563-574, ItemDataE.rarity/description, Recipe.output_rarity/gui_filter; M17b outputRarity note closed.
+- E92 M07o: Color operator<< (wiki/m07o-color-stream-output.md) — (r, g, b, a) via toRgbaF + ostream_g6; M07a stream note closed (fused byte HSV already E23/M07g).
