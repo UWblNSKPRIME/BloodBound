@@ -93,3 +93,11 @@
 - E5 M22e NetElementDynamicGroup subset — `f708c64` (wiki `m22e-dynamic-group.md`)
 
 Гейт после E5: 69/69 тестов, check ok, build ok, аудит 1142/1142 priv fn с внешними ссылками.
+
+
+## Этапы E6–E7 (коммиты)
+
+- E6 `e4f1717` M09e: LightCalc mono на истинном скалярном массиве (LightArrayS, brightnessLimit из конфига) — `wiki/m09e-mono-calculator.md`.
+- E7 `d1f66cc` M07d: полный DEFLATE-inflate (fixed/dynamic Huffman) + PNG unfilter всех 5 фильтров — `wiki/m07d-png-deflate.md`.
+
+Остатки (отложено): zstd-сжатие пакетов, сокеты, decorator-корутина M15b, DEFLATE-сжатие при записи PNG (stored), проверка adler32, 16-бит PNG, LightIntensityCalc на скалярном массиве.
