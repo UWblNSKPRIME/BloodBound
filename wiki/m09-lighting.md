@@ -1,0 +1,4 @@
+# M09 — cellular lighting array
+
+Source: StarCellularLightArray.hpp/.cpp + StarCellularLighting REA ses_d532017efffejwDDx1S1XIKE6m. Colored core imported verbatim from parity-proven bench-lighting/lightblood/main.blood (SHA-256 full-scene parity 07431B05... vs original C++ -O2 -fno-fast-math, 256x256x3xf32). Universal worklist spread replaces fixed passes: unchanged source => identical candidates (reapply no-op, monotone max), pass with no changes = fixed point, early stop exact; ~3.0ms vs C++ ~11.1ms. f32 types LV2/LV3 separate from M02 f64 (byte parity f32-sensitive). Scalar traits sc_* included (parity-unproven, beam epsilon differs: colored >0.0 vs scalar >0.0001f StarCellularLightArray.cpp:46/119). Deferred: Lightmap/CellularLightingCalculator/IntensityCalculator layer (M09c, needs M06 JSON+M07), cell()/cellAtIndex API.
+Gate: tests/check/lint/build in commit.
