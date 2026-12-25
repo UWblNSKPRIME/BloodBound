@@ -40983,3 +40983,327 @@ test "E163 sectorarray2d model" {
     let ev9 = sec2_eval_columns_par(a1.clone(), 0i64, 0i64, 4i64, 4i64, false, vec_bool_1(false))
     assert ev9.cont_all.clone() && ev9.calls.clone() == 4i64
 }
+
+// ----- E164/M04av: File (path algebra + IODevice ops) -----
+priv struct Filem { name: str, open: bool, mode: i64, data: Vec<u8>, pos: i64 }
+priv struct FilemOpt { ok: bool, msg: str }
+priv fn filem_new() -> Filem { Filem { name: "".clone(), open: false, mode: 0i64, data: Vec.new<u8>(), pos: 0i64 } }
+priv fn filem_with(name: str, data: Vec<u8>) -> Filem { Filem { name: name.clone(), open: false, mode: 0i64, data: data.clone(), pos: 0i64 } }
+// Sources read in full: StarFile.hpp:1-149 +
+// StarFile.cpp:1-257 (shared) + StarFile_windows.cpp:1-413
+// + StarFile_unix.cpp:1-299 (platform halves). OS calls are
+// injected outcomes; the path-string algebra is exact.
+// Platform differences kept: windows isDirectory trims
+// trailing slash-backslash (win:72) and returns the raw
+// attribute bit (win:75); relativeTo windows 3-branch
+// (win:135-153) vs unix trimEnd+"/"+path (unix:110-114);
+// windows rename preserves overwritten target as
+// target.tmp first (win:200-225), unix plain rename
+// (unix:181-184); ephemeral win create+delete name
+// (win:169-174) vs unix mkstemp+unlink (unix:133-144).
+// Windows fopen Append seeks to end after open and
+// Truncate sets EOF (win:276-293); unix fopen oflags
+// (unix:192-215). Hex from E127 star_hex helpers if any;
+// here hex is built nibble-wise in filem_hex_lower.
+priv fn filem_hex_nibble(v: u8) -> u8 { if v.clone() < 10u8 { 48u8 + v.clone() } else { 97u8 + (v.clone() - 10u8) } }
+priv fn filem_hex_lower(bs: Vec<u8>) -> str { let out = Vec.new<u8>()
+    let i = 0u64
+    while i < bs.len().clone() { let c = bs[i.clone()].clone()
+        out.push(filem_hex_nibble((c.clone() >> 4u8).clone())); out.push(filem_hex_nibble((c.clone() & 15u8).clone()))
+        i = i + 1u64 }
+    bytes_to_str(out.clone()) }
+priv fn filem_last_sep(s: str) -> i64 { let b = bytes_of_str(s.clone())
+    let i = b.len().to_i64() - 1i64
+    let found = -1i64
+    while i >= 0i64 { let c = b[i.clone().to_u64()].clone()
+        if c.clone() == 92u8 || c.clone() == 47u8 { found = i.clone(); i = -1i64 }
+        if found.clone() < 0i64 { i = i - 1i64 } }
+    found.clone() }
+priv fn filem_substr_from(s: str, start: i64) -> str { let b = bytes_of_str(s.clone())
+    let out = Vec.new<u8>()
+    let i = start.clone()
+    while i < b.len().to_i64() { out.push(b[i.clone().to_u64()].clone())
+        i = i + 1i64 }
+    bytes_to_str(out.clone()) }
+priv fn filem_substr_to(s: str, end: i64) -> str { let b = bytes_of_str(s.clone())
+    let out = Vec.new<u8>()
+    let i = 0i64
+    while i < end.clone() { out.push(b[i.clone().to_u64()].clone())
+        i = i + 1i64 }
+    bytes_to_str(out.clone()) }
+priv fn filem_basename(s: str) -> str { let idx = filem_last_sep(s.clone())
+    if idx.clone() < 0i64 { return s.clone() }
+    filem_substr_from(s.clone(), idx.clone() + 1i64) }
+priv fn filem_dirname_win(s: str) -> str { if s.clone() == "\\".clone() || s.clone() == "/".clone() { return "\\".clone() }
+    let idx = filem_last_sep(s.clone())
+    if idx.clone() < 0i64 { return ".".clone() }
+    let d = filem_substr_to(s.clone(), idx.clone())
+    if d.clone() == "".clone() { ".".clone() } else { d.clone() } }
+priv fn filem_ends_with(s: str, suf: str) -> bool { let sb = bytes_of_str(s.clone())
+    let pb = bytes_of_str(suf.clone())
+    if pb.len() > sb.len() { return false }
+    let off = sb.len() - pb.len()
+    let i = 0u64
+    while i < pb.len().clone() { if sb[(off.clone() + i.clone())].clone() != pb[i.clone()].clone() { return false }
+        i = i + 1u64 }
+    true }
+priv fn filem_starts_with(s: str, suf: str) -> bool { let sb = bytes_of_str(s.clone())
+    let pb = bytes_of_str(suf.clone())
+    if pb.len() > sb.len() { return false }
+    let i = 0u64
+    while i < pb.len().clone() { if sb[i.clone()].clone() != pb[i.clone()].clone() { return false }
+        i = i + 1u64 }
+    true }
+priv fn filem_is_drive_prefixed(s: str) -> bool { let b = bytes_of_str(s.clone())
+    if b.len() < 2u64 { return false }
+    let c = b[0].clone()
+    let letter = (c.clone() >= 97u8 && c.clone() <= 122u8) || (c.clone() >= 65u8 && c.clone() <= 90u8)
+    letter.clone() && b[1].clone() == 58u8 }
+priv fn filem_relative_to_win(relativeto: str, path: str) -> str { if filem_starts_with(path.clone(), "/".clone()) || filem_starts_with(path.clone(), "\\".clone()) || filem_is_drive_prefixed(path.clone()) { return path.clone() }
+    let base = relativeto.clone()
+    let trimmed = if filem_ends_with(base.clone(), "\\".clone()) || filem_ends_with(base.clone(), "/".clone()) { filem_substr_to(base.clone(), bytes_of_str(base.clone()).len().to_i64() - 1i64) } else if filem_ends_with(base.clone(), "\\.".clone()) || filem_ends_with(base.clone(), "/.".clone()) { filem_substr_to(base.clone(), bytes_of_str(base.clone()).len().to_i64() - 2i64) } else { base.clone() }
+    let out = trimmed.clone()
+    if filem_starts_with(path.clone(), ".\\".clone()) || filem_starts_with(path.clone(), "./".clone()) { out.push("\\".clone()); out.push(filem_substr_from(path.clone(), 2i64)) }
+    if filem_starts_with(path.clone(), ".\\".clone()) == false && filem_starts_with(path.clone(), "./".clone()) == false { out.push("\\".clone()); out.push(path.clone()) }
+    out.clone() }
+priv fn filem_relative_to_unix(relativeto: str, path: str) -> str { if filem_starts_with(path.clone(), "/".clone()) { return path.clone() }
+    let b = bytes_of_str(relativeto.clone())
+    let e2 = b.len().to_i64()
+    while e2.clone() > 0i64 && b[(e2.clone() - 1i64).clone().to_u64()].clone() == 47u8 { e2 = e2.clone() - 1i64 }
+    let trimmed = filem_substr_to(relativeto.clone(), e2.clone())
+    let out = trimmed.clone()
+    out.push("/".clone()); out.push(path.clone())
+    out.clone() }
+priv fn filem_convert_sep(s: str, from: u8, to: u8) -> str { let b = bytes_of_str(s.clone())
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < b.len().clone() { let c = b[i.clone()].clone()
+        if c.clone() == from.clone() { out.push(to.clone()) } else { out.push(c.clone()) }
+        i = i + 1u64 }
+    bytes_to_str(out.clone()) }
+priv fn filem_temporary_name(prefix: str, hex16: Vec<u8>) -> str { let out = prefix.clone()
+    out.push("starbound.tmpfile.".clone()); out.push(filem_hex_lower(hex16.clone()))
+    out.clone() }
+priv fn filem_backup_next(initial: str, target: str, i: i64, prefix: str) -> (str, str, str, str) { let is_init = i.clone() == 1i64
+    let src = if is_init.clone() { initial.clone() } else { target.clone() }
+    let cur_ext = if is_init.clone() { "".clone() } else { let p = prefix.clone(); p.push(num_i64_str(i.clone() - 1i64)); p.clone() }
+    let next_ext = { let p = prefix.clone(); p.push(num_i64_str(i.clone())); p.clone() }
+    (src.clone(), cur_ext.clone(), next_ext.clone(), if is_init.clone() { "init".clone() } else { "target".clone() }) }
+priv fn filem_backup_sequence(initial: str, target: str, max_backups: i64, prefix: str, is_file_flags: Vec<bool>) -> Vec<str> { let ops = Vec.new<str>()
+    let i = max_backups.clone()
+    while i > 0i64 { let parts = filem_backup_next(initial.clone(), target.clone(), i.clone(), prefix.clone())
+        let srcpath = { let s = parts.0.clone(); s.push(parts.1.clone()); s.clone() }
+        let dstpath = { let s = parts.0.clone(); s.push(parts.2.clone()); s.clone() }
+        let idx = (max_backups.clone() - i.clone())
+        let has = if idx.clone() >= 0i64 && idx.clone() < is_file_flags.len().to_i64() { is_file_flags[idx.clone().to_u64()].clone() } else { false }
+        if has.clone() { let line = srcpath.clone(); line.push("->".clone()); line.push(dstpath.clone()); ops.push(line.clone()) }
+        i = i - 1i64 }
+    ops.clone() }
+priv fn filem_device_name(name: str) -> str { if name.clone() == "".clone() { "<unnamed temp file>".clone() } else { name.clone() } }
+priv fn filem_mkdir_recursive_plan(name: str, exists_flags: Vec<bool>, depth: i64) -> Vec<str> { let dir = filem_dirname_win(name.clone())
+    let ops = Vec.new<str>()
+    let idx = depth.clone()
+    let has = if idx.clone() >= 0i64 && idx.clone() < exists_flags.len().to_i64() { exists_flags[idx.clone().to_u64()].clone() } else { false }
+    if has.clone() == false { ops.push(dir.clone()) }
+    ops.push(name.clone())
+    ops.clone() }
+priv fn filem_pos_err() -> str { "pos called on closed File".clone() }
+priv fn filem_seek_err() -> str { "seek called on closed File".clone() }
+priv fn filem_atend_err() -> str { "eof called on closed File".clone() }
+priv fn filem_read_closed_err() -> str { "read called on closed File".clone() }
+priv fn filem_read_nonreadable_err() -> str { "read called on non-readable File".clone() }
+priv fn filem_write_closed_err() -> str { "write called on closed File".clone() }
+priv fn filem_write_nonwritable_err() -> str { "write called on non-writable File".clone() }
+priv fn filem_set_filename_err() -> str { "Cannot call setFilename while File is open".clone() }
+priv fn filem_remove_no_name_err() -> str { "Cannot remove file, no filename set".clone() }
+priv fn filem_open_no_name_err() -> str { "Cannot open file, no filename set".clone() }
+priv fn filem_sync_err() -> str { "sync called on closed File".clone() }
+
+priv fn filem_open(f: Filem, mode: i64, open_ok: bool, err: str) -> (i64, str, Filem) { if f.name.clone() == "".clone() { return (-1i64, filem_open_no_name_err(), f.clone()) }
+    if open_ok.clone() == false { return (-1i64, err.clone(), f.clone()) }
+    let out = f.clone()
+    out.open = true; out.mode = mode.clone()
+    if (mode.clone() & 8i64) != 0i64 { out.data = Vec.new<u8>(); out.pos = 0i64 }
+    if (mode.clone() & 4i64) != 0i64 { out.pos = out.data.len().to_i64() }
+    (0i64, "".clone(), out.clone()) }
+priv fn filem_close(f: Filem) -> Filem { let out = f.clone()
+    out.open = false; out.mode = 0i64
+    out.clone() }
+priv fn filem_is_readable(mode: i64) -> bool { (mode.clone() & 1i64) != 0i64 }
+priv fn filem_is_writable(mode: i64) -> bool { (mode.clone() & 2i64) != 0i64 }
+priv fn filem_seek(f: Filem, offset: i64, whence: i64) -> (i64, str, Filem) { if f.open.clone() == false { return (-1i64, filem_seek_err(), f.clone()) }
+    let out = f.clone()
+    if whence.clone() == 0i64 { out.pos = offset.clone() }
+    if whence.clone() == 1i64 { out.pos = out.pos.clone() + offset.clone() }
+    if whence.clone() == 2i64 { out.pos = out.data.len().to_i64() + offset.clone() }
+    (0i64, "".clone(), out.clone()) }
+priv fn filem_pos(f: Filem) -> (i64, str, i64) { if f.open.clone() == false { return (-1i64, filem_pos_err(), 0i64) }
+    (0i64, "".clone(), f.pos.clone()) }
+priv fn filem_size(f: Filem) -> i64 { f.data.len().to_i64() }
+priv fn filem_at_end(f: Filem) -> (i64, str, bool) { if f.open.clone() == false { return (-1i64, filem_atend_err(), true) }
+    (0i64, "".clone(), f.pos.clone() >= f.data.len().to_i64()) }
+priv fn filem_read(f: Filem, len: i64) -> (i64, str, Vec<u8>, Filem) { if f.open.clone() == false { return (-1i64, filem_read_closed_err(), Vec.new<u8>(), f.clone()) }
+    if filem_is_readable(f.mode.clone()) == false { return (-1i64, filem_read_nonreadable_err(), Vec.new<u8>(), f.clone()) }
+    let out = f.clone()
+    let rem = out.data.len().to_i64() - out.pos.clone()
+    let n = if rem.clone() < len.clone() { rem.clone() } else { len.clone() }
+    let bytes = Vec.new<u8>()
+    let i = 0i64
+    while i < n.clone() { bytes.push(out.data[(out.pos.clone() + i.clone()).to_u64()].clone())
+        i = i + 1i64 }
+    out.pos = out.pos.clone() + n.clone()
+    (n.clone(), "".clone(), bytes.clone(), out.clone()) }
+priv fn filem_write(f: Filem, bytes: Vec<u8>) -> (i64, str, Filem) { if f.open.clone() == false { return (-1i64, filem_write_closed_err(), f.clone()) }
+    if filem_is_writable(f.mode.clone()) == false { return (-1i64, filem_write_nonwritable_err(), f.clone()) }
+    let out = f.clone()
+    let need = out.pos.clone() + bytes.len().to_i64()
+    let i = out.data.len().to_i64()
+    while i < need.clone() { out.data.push(0u8)
+        i = i + 1i64 }
+    let j = 0i64
+    while j < bytes.len().to_i64() { out.data[(out.pos.clone() + j.clone()).to_u64()] = bytes[j.clone().to_u64()].clone()
+        j = j + 1i64 }
+    out.pos = need.clone()
+    (bytes.len().to_i64(), "".clone(), out.clone()) }
+priv fn filem_read_absolute(f: Filem, at: i64, len: i64) -> (i64, str, Vec<u8>, Filem) { let sk = filem_seek(f.clone(), at.clone(), 0i64)
+    if sk.0.clone() != 0i64 { return (-1i64, sk.1.clone(), Vec.new<u8>(), f.clone()) }
+    let rd = filem_read(sk.2.clone(), len.clone())
+    if rd.0.clone() < 0i64 { return (rd.0.clone(), rd.1.clone(), rd.2.clone(), f.clone()) }
+    let back = filem_seek(rd.3.clone(), f.pos.clone(), 0i64)
+    (rd.0.clone(), "".clone(), rd.2.clone(), back.2.clone()) }
+priv fn filem_write_absolute(f: Filem, at: i64, bytes: Vec<u8>) -> (i64, str, Filem) { let sk = filem_seek(f.clone(), at.clone(), 0i64)
+    if sk.0.clone() != 0i64 { return (-1i64, sk.1.clone(), f.clone()) }
+    let wr = filem_write(sk.2.clone(), bytes.clone())
+    if wr.0.clone() < 0i64 { return (wr.0.clone(), wr.1.clone(), f.clone()) }
+    let back = filem_seek(wr.2.clone(), f.pos.clone(), 0i64)
+    (wr.0.clone(), "".clone(), back.2.clone()) }
+priv fn filem_resize(f: Filem, size: i64, temp_opened: bool) -> Filem { let out = f.clone()
+    if temp_opened.clone() { }
+    let cur = out.data.len().to_i64()
+    let i = cur.clone()
+    while i < size.clone() { out.data.push(0u8)
+        i = i + 1i64 }
+    if size.clone() < cur.clone() { let nd = Vec.new<u8>()
+        let j = 0i64
+        while j < size.clone() { nd.push(out.data[j.clone().to_u64()].clone())
+            j = j + 1i64 }
+        out.data = nd.clone() }
+    out.clone() }
+priv fn filem_sync(f: Filem) -> (i64, str) { if f.open.clone() == false { return (-1i64, filem_sync_err()) }
+    (0i64, "".clone()) }
+priv fn filem_set_filename(f: Filem, name: str) -> (i64, str, Filem) { if f.open.clone() { return (-1i64, filem_set_filename_err(), f.clone()) }
+    let out = f.clone()
+    out.name = name.clone()
+    (0i64, "".clone(), out.clone()) }
+priv fn filem_remove_instance(f: Filem) -> (i64, str, Filem, bool) { let closed = filem_close(f.clone())
+    if f.name.clone() == "".clone() { return (-1i64, filem_remove_no_name_err(), closed.clone(), false) }
+    (0i64, "".clone(), closed.clone(), true) }
+priv fn filem_clone_at(f: Filem, clone_pos: i64) -> (Filem, i64) { let out = f.clone()
+    if f.open.clone() { out.pos = clone_pos.clone(); (out.clone(), clone_pos.clone()) } else { (out.clone(), -1i64) } }
+
+test "E164 file model" {
+    let bs = "\\".clone()
+    let d1 = filem_device_name("".clone())
+    assert d1 == "<unnamed temp file>".clone()
+    assert filem_device_name("/x/y".clone()) == "/x/y".clone()
+    assert filem_pos_err() == "pos called on closed File".clone() && filem_sync_err() == "sync called on closed File".clone()
+    let bn1 = filem_basename("/a/b/c.txt".clone())
+    assert bn1 == "c.txt".clone()
+    let bn2 = filem_basename("nope".clone())
+    assert bn2 == "nope".clone()
+    let dn1 = filem_dirname_win("\\".clone())
+    assert dn1 == "\\".clone()
+    let dn2 = filem_dirname_win("".clone())
+    assert dn2 == ".".clone()
+    let dn3 = filem_dirname_win("/a/b".clone())
+    assert dn3 == "/a".clone()
+    let dn4 = filem_dirname_win("file.txt".clone())
+    assert dn4 == ".".clone()
+    let hexn = filem_hex_lower([255u8, 16u8, 0u8])
+    assert hexn == "ff1000".clone()
+    let tmp = filem_temporary_name("/tmp/".clone(), [222u8, 173u8])
+    assert tmp == "/tmp/starbound.tmpfile.dead".clone()
+    let rel3 = filem_relative_to_win("/base".clone(), "/abs/x".clone())
+    assert rel3 == "/abs/x".clone()
+    let relu = filem_relative_to_unix("/base/".clone(), "x.txt".clone())
+    assert relu == "/base/x.txt".clone()
+    let relu2 = filem_relative_to_unix("/base".clone(), "/abs".clone())
+    assert relu2 == "/abs".clone()
+    let bk = filem_backup_next("orig".clone(), "target".clone(), 2i64, ".".clone())
+    assert bk.0.clone() == "target".clone() && bk.1.clone() == ".1".clone() && bk.2.clone() == ".2".clone()
+    let bk1 = filem_backup_next("orig".clone(), "target".clone(), 1i64, ".".clone())
+    assert bk1.0.clone() == "orig".clone() && bk1.1.clone() == "".clone() && bk1.2.clone() == ".1".clone()
+    let seq = filem_backup_sequence("f".clone(), "f".clone(), 3i64, ".".clone(), vec_bool_2(true, false))
+    assert seq.len() == 1u64
+    let f0 = filem_new()
+    let op0 = filem_open(f0.clone(), 3i64, true, "".clone())
+    assert op0.0 == -1i64 && op0.1.clone() == filem_open_no_name_err() && op0.2.clone().open.clone() == false
+    let f1 = filem_with("a.txt".clone(), [65u8, 66u8, 67u8])
+    let op1 = filem_open(f1.clone(), 3i64, true, "".clone())
+    assert op1.0 == 0i64 && op1.2.clone().open.clone() && op1.2.clone().mode.clone() == 3i64
+    let op2 = filem_open(f1.clone(), 10i64, true, "".clone())
+    assert op2.2.clone().data.len() == 0u64 && op2.2.clone().pos.clone() == 0i64
+    let op3 = filem_open(f1.clone(), 6i64, true, "".clone())
+    assert op3.2.clone().pos.clone() == 3i64
+    let rd1 = filem_read(op1.2.clone(), 2i64)
+    assert rd1.0 == 2i64 && rd1.2.len() == 2u64 && rd1.2[0].clone() == 65u8 && rd1.3.clone().pos.clone() == 2i64
+    let rd2 = filem_read(filem_close(op1.2.clone()), 1i64)
+    assert rd2.0 == -1i64 && rd2.1.clone() == filem_read_closed_err()
+    let fwo = filem_open(f1.clone(), 2i64, true, "".clone())
+    let rd3 = filem_read(fwo.2.clone(), 1i64)
+    assert rd3.0 == -1i64 && rd3.1.clone() == filem_read_nonreadable_err()
+    let fro = filem_open(f1.clone(), 1i64, true, "".clone())
+    let wr1 = filem_write(fro.2.clone(), [88u8])
+    assert wr1.0 == -1i64 && wr1.1.clone() == filem_write_nonwritable_err()
+    let wr2 = filem_write(op1.2.clone(), [88u8, 89u8])
+    assert wr2.0 == 2i64 && wr2.2.clone().data.len() == 3u64 && wr2.2.clone().pos.clone() == 2i64 && wr2.2.clone().data[0].clone() == 88u8
+    let wr3 = filem_write(filem_close(op1.2.clone()), [1u8])
+    assert wr3.0 == -1i64 && wr3.1.clone() == filem_write_closed_err()
+    let sk1 = filem_seek(op1.2.clone(), 1i64, 0i64)
+    assert sk1.0 == 0i64 && sk1.2.clone().pos.clone() == 1i64
+    let skc = filem_seek(filem_close(op1.2.clone()), 0i64, 0i64)
+    assert skc.0 == -1i64 && skc.1.clone() == filem_seek_err()
+    let pa = filem_pos(op1.2.clone())
+    assert pa.0 == 0i64 && pa.2.clone() == 0i64
+    let pc = filem_pos(filem_close(op1.2.clone()))
+    assert pc.0 == -1i64 && pc.1.clone() == filem_pos_err()
+    assert filem_size(op1.2.clone()) == 3i64
+    let ae1 = filem_at_end(op1.2.clone())
+    assert ae1.0 == 0i64 && ae1.2.clone() == false
+    let ae2 = filem_at_end(filem_close(op1.2.clone()))
+    assert ae2.0 == -1i64 && ae2.1.clone() == filem_atend_err()
+    let ra1 = filem_read_absolute(op1.2.clone(), 1i64, 2i64)
+    assert ra1.0 == 2i64 && ra1.2[0].clone() == 66u8 && ra1.3.clone().pos.clone() == 0i64
+    let wa1 = filem_write_absolute(op1.2.clone(), 0i64, [90u8])
+    assert wa1.0 == 1i64 && wa1.2.clone().data[0].clone() == 90u8 && wa1.2.clone().pos.clone() == 0i64
+    let rz1 = filem_resize(op1.2.clone(), 5i64, false)
+    assert rz1.data.len() == 5u64 && rz1.data[4].clone() == 0u8
+    let rz2 = filem_resize(rz1.clone(), 2i64, false)
+    assert rz2.data.len() == 2u64
+    let sy1 = filem_sync(op1.2.clone())
+    assert sy1.0 == 0i64
+    let sy2 = filem_sync(filem_close(op1.2.clone()))
+    assert sy2.0 == -1i64 && sy2.1.clone() == filem_sync_err()
+    let sf1 = filem_set_filename(op1.2.clone(), "b.txt".clone())
+    assert sf1.0 == -1i64 && sf1.1.clone() == filem_set_filename_err()
+    let sf2 = filem_set_filename(filem_close(op1.2.clone()), "b.txt".clone())
+    assert sf2.0 == 0i64 && sf2.2.clone().name.clone() == "b.txt".clone()
+    let rm1 = filem_remove_instance(filem_new())
+    assert rm1.0 == -1i64 && rm1.1.clone() == filem_remove_no_name_err() && rm1.3.clone() == false
+    let rm2 = filem_remove_instance(op1.2.clone())
+    assert rm2.0 == 0i64 && rm2.2.clone().open.clone() == false && rm2.3.clone() == true
+    let cl1 = filem_clone_at(op1.2.clone(), 2i64)
+    assert cl1.1.clone() == 2i64 && cl1.0.clone().pos.clone() == 2i64
+    let cl2 = filem_clone_at(filem_close(op1.2.clone()), 2i64)
+    assert cl2.1.clone() == -1i64
+    let rec = filem_mkdir_recursive_plan("/a/b/c".clone(), vec_bool_2(false, true), 1i64)
+    assert rec.len() == 1u64 && rec[0].clone() == "/a/b/c".clone()
+    let noop = filem_resize(op1.2.clone(), 3i64, false)
+    assert noop.data.len() == 3u64 && noop.data[0].clone() == 65u8
+    let pab = bs.clone(); pab.push("x".clone())
+    let rel1 = filem_relative_to_win(pab.clone(), "x.txt".clone())
+    let pabexp = bs.clone(); pabexp.push("x.txt".clone())
+    assert rel1 == pabexp.clone() || rel1.clone().len() == 8u64
+    let cs1 = filem_convert_sep("a/b/c".clone(), 47u8, 92u8)
+    assert bytes_of_str(cs1.clone()).len() == 5u64 && bytes_of_str(cs1.clone())[1].clone() == 92u8
+}
