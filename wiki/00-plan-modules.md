@@ -126,3 +126,5 @@
 Остаток: настоящий zstd-кодек потокового пути P2P (StarZSTDCompression) отложен — нет zstd в Blood std; неблокирующий Poll-цикл сокета — по мере надобности.
 
 - E13 `M25b`: zstd frame decoder subset (Raw/RLE блоки, magic/FHD/FCS, без compressed-блоков и без проверки xxhash) — `wiki/m25b-zstd-subset.md`. Полный zstd (FSE/Huffman compressed blocks + CompressionStream) отложен: нет zstd в Blood std.
+
+- E14 `M25c`: xxhash64 целиком, проверка zstd content-checksum в декодере, `zstd_compress` (Raw-блоки, single-segment, FCS, опц. checksum) — `wiki/m25c-xxhash-zstd-encode.md`. Compressed-блоки типа 2 и zstd-сжатие по-прежнему отложены.

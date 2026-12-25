@@ -13116,6 +13116,8 @@ priv fn zstd_decompress(data: Vec<u8>, limit: u64) -> Option<Vec<u8>> {
     }
     if checksum {
         if mutp + 4u64 != data.len() { return .None }
+        let stored = data[mutp].to_u64() | (data[mutp + 1u64].to_u64() << 8u64) | (data[mutp + 2u64].to_u64() << 16u64) | (data[mutp + 3u64].to_u64() << 24u64)
+        if (xxh64(out.clone(), 0u64) & 4294967295u64) != stored { return .None }
     } else if mutp != data.len() {
         return .None
     }
@@ -13231,5 +13233,294 @@ test "M25b zstd frame decode subset" {
     while ti + 1u64 < badf.len() { trunc.push(badf[ti].clone()); ti = ti + 1u64 }
     assert zstd_decompress(trunc.clone(), 0u64) is .None
     assert zstd_decompress(Vec.new<u8>(), 0u64) is .None
+}
+
+
+// ----- M25c: xxhash64 + zstd checksum verify + zstd frame encoder (Raw blocks) -----
+priv fn xxh64_read_u64le(bs: Vec<u8>, pos: u64) -> u64 {
+    bs[pos].to_u64() | (bs[pos + 1u64].to_u64() << 8u64) | (bs[pos + 2u64].to_u64() << 16u64) | (bs[pos + 3u64].to_u64() << 24u64) | (bs[pos + 4u64].to_u64() << 32u64) | (bs[pos + 5u64].to_u64() << 40u64) | (bs[pos + 6u64].to_u64() << 48u64) | (bs[pos + 7u64].to_u64() << 56u64)
+}
+priv fn xxh64_read_u32le(bs: Vec<u8>, pos: u64) -> u64 {
+    bs[pos].to_u64() | (bs[pos + 1u64].to_u64() << 8u64) | (bs[pos + 2u64].to_u64() << 16u64) | (bs[pos + 3u64].to_u64() << 24u64)
+}
+@overflow(wrap)
+priv fn xxh64_round(mut acc: u64, val: u64) -> u64 {
+    acc = acc + val * 14029467366897019727u64
+    acc = acc.rotate_left(31u64)
+    acc * 11400714785074694791u64
+}
+@overflow(wrap)
+priv fn xxh64_merge_round(mut h: u64, val: u64) -> u64 {
+    let v = xxh64_round(mut 0u64, val)
+    h = h ^ v
+    h * 11400714785074694791u64 + 9650029242287828579u64
+}
+@overflow(wrap)
+priv fn xxh64_avalanche(mut h: u64) -> u64 {
+    h = h ^ (h >> 33u64)
+    h = h * 14029467366897019727u64
+    h = h ^ (h >> 29u64)
+    h = h * 1609587929392839161u64
+    h ^ (h >> 32u64)
+}
+@overflow(wrap)
+priv fn xxh64(data: Vec<u8>, seed: u64) -> u64 {
+    let n = data.len()
+    let mutp = 0u64
+    let h = 0u64
+    if n >= 32u64 {
+        let v1 = seed + 11400714785074694791u64 + 14029467366897019727u64
+        let v2 = seed + 14029467366897019727u64
+        let v3 = seed
+        let v4 = seed - 11400714785074694791u64
+        while mutp + 32u64 <= n {
+            v1 = xxh64_round(mut v1, xxh64_read_u64le(data.clone(), mutp))
+            v2 = xxh64_round(mut v2, xxh64_read_u64le(data.clone(), mutp + 8u64))
+            v3 = xxh64_round(mut v3, xxh64_read_u64le(data.clone(), mutp + 16u64))
+            v4 = xxh64_round(mut v4, xxh64_read_u64le(data.clone(), mutp + 24u64))
+            mutp = mutp + 32u64
+        }
+        h = v1.rotate_left(1u64) + v2.rotate_left(7u64) + v3.rotate_left(12u64) + v4.rotate_left(18u64)
+        h = xxh64_merge_round(mut h, v1)
+        h = xxh64_merge_round(mut h, v2)
+        h = xxh64_merge_round(mut h, v3)
+        h = xxh64_merge_round(mut h, v4)
+    } else {
+        h = seed + 2870177450012600261u64
+    }
+    h = h + n
+    while mutp + 8u64 <= n {
+        let k = xxh64_round(mut 0u64, xxh64_read_u64le(data.clone(), mutp))
+        h = h ^ k
+        h = h.rotate_left(27u64) * 11400714785074694791u64 + 9650029242287828579u64
+        mutp = mutp + 8u64
+    }
+    if mutp + 4u64 <= n {
+        h = h ^ (xxh64_read_u32le(data.clone(), mutp) * 11400714785074694791u64)
+        h = h.rotate_left(23u64) * 14029467366897019727u64 + 1609587929392839161u64
+        mutp = mutp + 4u64
+    }
+    while mutp < n {
+        h = h ^ (data[mutp].to_u64() * 2870177450012600261u64)
+        h = h.rotate_left(11u64) * 11400714785074694791u64
+        mutp = mutp + 1u64
+    }
+    xxh64_avalanche(mut h)
+}
+priv fn zstd_compress(data: Vec<u8>, with_checksum: bool) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(40u8)
+    out.push(181u8)
+    out.push(47u8)
+    out.push(253u8)
+    let n = data.len()
+    let fcs_flag = if n >= 4294967296u64 { 3u64 } else if n >= 65792u64 { 2u64 } else if n >= 256u64 { 1u64 } else { 0u64 }
+    let fcs_size = if fcs_flag == 0u64 { 1u64 } else if fcs_flag == 1u64 { 2u64 } else if fcs_flag == 2u64 { 4u64 } else { 8u64 }
+    let fhd = (fcs_flag << 6u64) | 32u64
+    if with_checksum { fhd = fhd | 4u64 }
+    out.push(fhd.to_u8())
+    if fcs_size == 1u64 {
+        out.push(n.to_u8())
+    } else if fcs_size == 2u64 {
+        let v = n - 256u64
+        out.push((v & 255u64).to_u8())
+        out.push(((v >> 8u64) & 255u64).to_u8())
+    } else if fcs_size == 4u64 {
+        out.push((n & 255u64).to_u8())
+        out.push(((n >> 8u64) & 255u64).to_u8())
+        out.push(((n >> 16u64) & 255u64).to_u8())
+        out.push(((n >> 24u64) & 255u64).to_u8())
+    } else {
+        let i = 0u64
+        while i < 8u64 { out.push(((n >> (i * 8u64)) & 255u64).to_u8()); i = i + 1u64 }
+    }
+    let block_max = 131072u64
+    if n == 0u64 {
+        out.push(1u8)
+        out.push(0u8)
+        out.push(0u8)
+    } else {
+        let pos = 0u64
+        while pos < n {
+            let remain = n - pos
+            let chunk = if remain > block_max { block_max } else { remain }
+            let is_last = pos + chunk >= n
+            let bh = (chunk << 3u64) | (if is_last { 1u64 } else { 0u64 })
+            out.push((bh & 255u64).to_u8())
+            out.push(((bh >> 8u64) & 255u64).to_u8())
+            out.push(((bh >> 16u64) & 255u64).to_u8())
+            let i = 0u64
+            while i < chunk { out.push(data[pos + i].clone()); i = i + 1u64 }
+            pos = pos + chunk
+        }
+    }
+    if with_checksum {
+        let ck = xxh64(data.clone(), 0u64) & 4294967295u64
+        out.push((ck & 255u64).to_u8())
+        out.push(((ck >> 8u64) & 255u64).to_u8())
+        out.push(((ck >> 16u64) & 255u64).to_u8())
+        out.push(((ck >> 24u64) & 255u64).to_u8())
+    }
+    out
+}
+test "M25c xxhash64 and zstd checksum" {
+    assert xxh64(Vec.new<u8>(), 0u64) == 0xEF46DB3751D8E999u64
+    let hellob = Vec.new<u8>()
+    hellob.push(104u8)
+    hellob.push(101u8)
+    hellob.push(108u8)
+    hellob.push(108u8)
+    hellob.push(111u8)
+    assert xxh64(hellob.clone(), 0u64) == 2794345569481354659u64
+    assert (xxh64(hellob.clone(), 0u64) & 0xFFFFFFFFu64) == 2292149667u64
+    let r100f = Vec.new<u8>()
+    r100f.push(40u8)
+    r100f.push(181u8)
+    r100f.push(47u8)
+    r100f.push(253u8)
+    r100f.push(36u8)
+    r100f.push(100u8)
+    r100f.push(33u8)
+    r100f.push(3u8)
+    r100f.push(0u8)
+    r100f.push(206u8)
+    r100f.push(194u8)
+    r100f.push(102u8)
+    r100f.push(91u8)
+    r100f.push(117u8)
+    r100f.push(127u8)
+    r100f.push(68u8)
+    r100f.push(44u8)
+    r100f.push(128u8)
+    r100f.push(196u8)
+    r100f.push(45u8)
+    r100f.push(250u8)
+    r100f.push(102u8)
+    r100f.push(215u8)
+    r100f.push(110u8)
+    r100f.push(191u8)
+    r100f.push(198u8)
+    r100f.push(108u8)
+    r100f.push(77u8)
+    r100f.push(236u8)
+    r100f.push(91u8)
+    r100f.push(173u8)
+    r100f.push(42u8)
+    r100f.push(44u8)
+    r100f.push(240u8)
+    r100f.push(161u8)
+    r100f.push(206u8)
+    r100f.push(21u8)
+    r100f.push(137u8)
+    r100f.push(3u8)
+    r100f.push(217u8)
+    r100f.push(104u8)
+    r100f.push(185u8)
+    r100f.push(41u8)
+    r100f.push(236u8)
+    r100f.push(101u8)
+    r100f.push(236u8)
+    r100f.push(26u8)
+    r100f.push(183u8)
+    r100f.push(66u8)
+    r100f.push(110u8)
+    r100f.push(82u8)
+    r100f.push(226u8)
+    r100f.push(90u8)
+    r100f.push(90u8)
+    r100f.push(18u8)
+    r100f.push(56u8)
+    r100f.push(11u8)
+    r100f.push(87u8)
+    r100f.push(242u8)
+    r100f.push(214u8)
+    r100f.push(41u8)
+    r100f.push(217u8)
+    r100f.push(44u8)
+    r100f.push(73u8)
+    r100f.push(158u8)
+    r100f.push(2u8)
+    r100f.push(195u8)
+    r100f.push(168u8)
+    r100f.push(69u8)
+    r100f.push(207u8)
+    r100f.push(102u8)
+    r100f.push(28u8)
+    r100f.push(108u8)
+    r100f.push(226u8)
+    r100f.push(131u8)
+    r100f.push(206u8)
+    r100f.push(64u8)
+    r100f.push(181u8)
+    r100f.push(243u8)
+    r100f.push(28u8)
+    r100f.push(67u8)
+    r100f.push(77u8)
+    r100f.push(209u8)
+    r100f.push(63u8)
+    r100f.push(49u8)
+    r100f.push(60u8)
+    r100f.push(73u8)
+    r100f.push(151u8)
+    r100f.push(89u8)
+    r100f.push(90u8)
+    r100f.push(209u8)
+    r100f.push(74u8)
+    r100f.push(106u8)
+    r100f.push(163u8)
+    r100f.push(255u8)
+    r100f.push(119u8)
+    r100f.push(131u8)
+    r100f.push(60u8)
+    r100f.push(185u8)
+    r100f.push(95u8)
+    r100f.push(37u8)
+    r100f.push(147u8)
+    r100f.push(5u8)
+    r100f.push(24u8)
+    r100f.push(172u8)
+    r100f.push(110u8)
+    r100f.push(193u8)
+    r100f.push(204u8)
+    r100f.push(172u8)
+    r100f.push(176u8)
+    r100f.push(252u8)
+    r100f.push(225u8)
+    r100f.push(88u8)
+    let dec = zstd_decompress(r100f.clone(), 0u64)
+    assert dec is .Some(_)
+    let dv = dec ?? Vec.new<u8>()
+    assert dv.len() == 100u64
+    assert dv[0u64] == 206u8
+    assert dv[1u64] == 194u8
+    assert dv[50u64] == 214u8
+    assert dv[99u64] == 172u8
+    assert xxh64(dv.clone(), 0u64) == 7954089845236825264u64
+
+}
+test "M25c zstd compress raw frame" {
+    let e = zstd_compress(Vec.new<u8>(), true)
+    assert e.len() == 13u64 && e[0] == 40u8 && e[4] == 36u8
+    let ed = zstd_decompress(e.clone(), 0u64)
+    assert ed is .Some(_) && (ed ?? Vec.new<u8>()).len() == 0u64
+    let small = Vec.new<u8>()
+    small.push(104u8)
+    small.push(105u8)
+    let sc = zstd_compress(small.clone(), false)
+    let sd = zstd_decompress(sc.clone(), 12345u64)
+    assert sd is .Some(_) && (sd ?? Vec.new<u8>()).len() == 2u64
+    let big = Vec.new<u8>()
+    let bi = 0u64
+    while bi < 200000u64 { big.push((bi & 255u64).to_u8()); bi = bi + 1u64 }
+    let bc = zstd_compress(big.clone(), true)
+    assert bc.len() == 200019u64
+    let bd = zstd_decompress(bc.clone(), 0u64)
+    let bv = bd ?? Vec.new<u8>()
+    assert bv.len() == 200000u64 && bv[0] == 0u8 && bv[131071] == 255u8 && bv[199999] == (199999u64 & 255u64).to_u8()
+    let corrupt = bc.clone()
+    corrupt[20] = corrupt[20] + 1u8
+    assert zstd_decompress(corrupt.clone(), 0u64) is .None
+    let cks = zstd_decompress(e.clone(), 0u64)
+    assert cks is .Some(_) && (cks ?? Vec.new<u8>()).len() == 0u64
 }
 
