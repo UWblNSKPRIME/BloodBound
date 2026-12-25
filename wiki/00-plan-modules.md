@@ -158,3 +158,5 @@
 - E28 `M14d`: Actor movement parameters + modifiers (Maybe merge, JSON, combine) — `wiki/m14d-actor-params.md`.
 
 - E29 `M14e`: Actor params/jump-profile/modifiers DS serialization (Maybe form, groundMovement omitted like original) — `wiki/m14e-actor-params-ds.md`.
+
+- E30 `M08e`: fixInsideOutPoly (orientation fix on JSON poly load, wired into M14d) — `wiki/m08e-fix-inside-out.md`.
