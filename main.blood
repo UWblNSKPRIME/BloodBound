@@ -2398,6 +2398,211 @@ test "M13 random source and perlin" {
     assert pj.typ == 3i64 && pj.octaves == 2i64 && pj.bias == 0.5 && pj.alpha == 2.0
 }
 
+
+// M14: movement integrator subset (StarMovementController.cpp). Pure f64 math;
+// world/collision queries, tickMaster ordering and jump state stay deferred.
+priv struct MoveParams { mass: f64, speed_limit: Option<f64>, gravity_mult: f64, liquid_buoy: f64, air_buoy: f64, liquid_fric: f64, air_fric: f64, ground_fric: f64, friction_enabled: bool }
+priv fn move_new(mass: f64) -> MoveParams { MoveParams { mass: mass, speed_limit: .None, gravity_mult: 1.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false } }
+/// setVelocity (:365-376): clamp magnitude to speedLimit if set.
+priv fn move_set_velocity(p: MoveParams, vel: V2) -> V2 {
+    let lim = maybe_value_or_f64(p.speed_limit, -1.0)
+    let m = v2_mag(vel)
+    if lim >= 0.0 && m > lim && m != 0.0 { return v2_scale(vel, lim / m) }
+    vel
+}
+priv fn move_add_momentum(p: MoveParams, vel: V2, momentum: V2) -> V2 { move_set_velocity(p, v2_add(vel, v2_divs(momentum, p.mass))) }
+priv fn move_accelerate(p: MoveParams, vel: V2, acc: V2, dt: f64) -> V2 { move_set_velocity(p, v2_add(vel, v2_scale(acc, dt))) }
+priv fn move_force(p: MoveParams, vel: V2, force: V2, dt: f64) -> V2 { move_set_velocity(p, v2_add(vel, v2_scale(v2_divs(force, p.mass), dt))) }
+/// approachVelocity (:412-427): maxAccel=F/mass*dt, step scaled by clamped |diff|.
+priv fn move_approach_velocity(p: MoveParams, vel: V2, target: V2, max_force: f64, dt: f64) -> V2 {
+    let diff = v2_sub(target, vel)
+    let dm = v2_mag(diff)
+    if dm == 0.0 { return move_set_velocity(p, vel) }
+    let max_acc = max_force / p.mass * dt
+    let cm = clamp_f64(dm, 0.0, max_acc)
+    move_set_velocity(p, v2_add(vel, v2_scale(diff, cm / dm)))
+}
+/// approachVelocityAlongAngle (:429-452) axes 0/pi/2 via angle.
+priv fn move_approach_along_angle(p: MoveParams, vel: V2, angle: f64, target_vel: f64, max_force: f64, positive_only: bool, dt: f64) -> V2 {
+    let axis = V2 { x: angle.cos(), y: angle.sin() }
+    let along = v2_dot(vel, axis)
+    let diff = target_vel - along
+    if diff == 0.0 { return move_set_velocity(p, vel) }
+    if positive_only && diff < 0.0 { return move_set_velocity(p, vel) }
+    let max_acc = max_force / p.mass * dt
+    let dm = diff.abs()
+    let cm = clamp_f64(dm, 0.0, max_acc)
+    move_set_velocity(p, v2_add(vel, v2_scale(axis, diff * (cm / dm))))
+}
+/// gravity (:1119-1122, :652-661): worldG*gMult*(1-(liqBuoy*lqPct+airBuoy*(1-lqPct))).
+priv fn move_gravity(p: MoveParams, world_g: f64, liquid_pct: f64) -> f64 {
+    let buoy = p.liquid_buoy * liquid_pct + p.air_buoy * (1.0 - liquid_pct)
+    world_g * p.gravity_mult * (1.0 - buoy)
+}
+priv fn move_apply_gravity(p: MoveParams, vel: V2, world_g: f64, liquid_pct: f64, dt: f64) -> V2 {
+    move_set_velocity(p, V2 { x: vel.x, y: vel.y - move_gravity(p, world_g, liquid_pct) * dt })
+}
+/// friction (:676-691): factor=clamp(fric/mass*dt,0,1); vel=lerp(factor,vel,refVel).
+priv fn move_apply_friction(p: MoveParams, vel: V2, liquid_pct: f64, on_ground: bool, ref_vel: V2, dt: f64) -> V2 {
+    if !p.friction_enabled { return move_set_velocity(p, vel) }
+    let fric0 = liquid_pct * p.liquid_fric + (1.0 - liquid_pct) * p.air_fric
+    let fric = if on_ground { fmax(fric0, p.ground_fric) } else { fric0 }
+    let factor = clamp_f64(fric / p.mass * dt, 0.0, 1.0)
+    let rv = if on_ground { ref_vel } else { V2 { x: 0.0, y: 0.0 } }
+    move_set_velocity(p, V2 { x: lerp_f64(factor, vel.x, rv.x), y: lerp_f64(factor, vel.y, rv.y) })
+}
+/// substep count (:518-523): floor(|v|*dt/maxStep)+1.
+priv fn move_substeps(vel: V2, dt: f64, max_step: f64) -> u64 {
+    if max_step <= 0.0 { return 1u64 }
+    (std.f64.floor(v2_mag(vel) * dt / max_step) + 1.0).to_u64()
+}
+priv fn move_integrate(p: MoveParams, pos: V2, vel: V2, acc: V2, dt: f64) -> (V2, V2) {
+    let v2 = move_accelerate(p, vel, acc, dt)
+    (v2_add(pos, v2_scale(v2, dt)), v2)
+}
+test "M14 movement integrator" {
+    let p = move_new(2.0)
+    let pl = MoveParams { mass: 2.0, speed_limit: .Some(5.0), gravity_mult: 1.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false }
+    let c = move_set_velocity(pl, V2 { x: 6.0, y: 8.0 })
+    assert c.x == 3.0 && c.y == 4.0
+    assert move_set_velocity(pl, V2 { x: 1.0, y: 0.0 }).x == 1.0
+    let mom = move_add_momentum(p, V2 { x: 0.0, y: 0.0 }, V2 { x: 4.0, y: 0.0 })
+    assert mom.x == 2.0
+    let acc = move_accelerate(p, V2 { x: 0.0, y: 0.0 }, V2 { x: 60.0, y: 0.0 }, 1.0 / 60.0)
+    assert acc.x == 1.0
+    let frc = move_force(p, V2 { x: 0.0, y: 0.0 }, V2 { x: 120.0, y: 0.0 }, 1.0 / 60.0)
+    assert frc.x == 1.0
+    let ap = move_approach_velocity(p, V2 { x: 0.0, y: 0.0 }, V2 { x: 10.0, y: 0.0 }, 120.0, 1.0 / 60.0)
+    assert ap.x == 1.0
+    let ap2 = move_approach_velocity(p, V2 { x: 9.5, y: 0.0 }, V2 { x: 10.0, y: 0.0 }, 120.0, 1.0 / 60.0)
+    assert ap2.x == 10.0
+    let pa = move_approach_along_angle(p, V2 { x: 0.0, y: 5.0 }, 1.5707963267948966, 0.0, 120.0, false, 1.0 / 60.0)
+    assert pa.y == 4.0
+    let pp = move_approach_along_angle(p, V2 { x: 0.0, y: 5.0 }, 1.5707963267948966, 0.0, 120.0, true, 1.0 / 60.0)
+    assert pp.y == 5.0
+    let pg = MoveParams { mass: 2.0, speed_limit: .None, gravity_mult: 0.5, liquid_buoy: 0.8, air_buoy: 0.2, liquid_fric: 0.0, air_fric: 0.0, ground_fric: 0.0, friction_enabled: false }
+    assert (move_gravity(pg, 100.0, 0.25) - 32.5).abs() < 0.000000001
+    let gv = move_apply_gravity(pg, V2 { x: 0.0, y: 0.0 }, 100.0, 0.25, 1.0 / 60.0)
+    assert (gv.y + 0.5416666666666666).abs() < 0.000000001
+    let pf = MoveParams { mass: 2.0, speed_limit: .None, gravity_mult: 1.0, liquid_buoy: 0.0, air_buoy: 0.0, liquid_fric: 6.0, air_fric: 6.0, ground_fric: 0.0, friction_enabled: true }
+    let fv = move_apply_friction(pf, V2 { x: 10.0, y: 0.0 }, 0.0, false, V2 { x: 0.0, y: 0.0 }, 1.0 / 60.0)
+    assert fv.x == 9.5
+    assert move_substeps(V2 { x: 3.0, y: 4.0 }, 0.5, 1.0) == 3u64
+    assert move_substeps(V2 { x: 0.0, y: 0.0 }, 0.5, 1.0) == 1u64
+    let ig = move_integrate(p, V2 { x: 0.0, y: 0.0 }, V2 { x: 60.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, 0.5)
+    assert ig.0.x == 30.0 && ig.1.x == 60.0
+}
+
+
+// M15: Direction + GameTimer + SlidingWindow (StarGameTypes.hpp:16-41,
+// StarGameTimers.hpp:8-51, StarGameTimers.cpp:7-116). No C++ AI engine exists
+// (behavior is Lua); behavior-tree types defer to M15b.
+priv fn direction_opposite(d: i64) -> i64 { if d == -1i64 { 1i64 } else if d == 1i64 { -1i64 } else { 0i64 } }
+priv fn numerical_direction(d: Option<i64>) -> i64 { maybe_value_or_i64(d, 0i64) }
+priv fn direction_of(n: f64) -> Option<i64> {
+    if n == 0.0 { .None } else if n < 0.0 { .Some(-1i64) } else { .Some(1i64) }
+}
+priv fn direction_name(d: i64) -> str { if d == -1i64 { "Left" } else if d == 1i64 { "Right" } else { "None" } }
+priv fn direction_from_name(s: str) -> i64 {
+    if s == "Left" { return -1i64 }
+    if s == "Right" { return 1i64 }
+    0i64
+}
+@derive(Copy)
+priv struct GameTimer { time: f32, timer: f32 }
+priv fn gtimer_new(time: f32) -> GameTimer { GameTimer { time: time, timer: time } }
+priv fn gtimer_default() -> GameTimer { GameTimer { time: 0.0f32, timer: 0.0f32 } }
+priv fn gtimer_tick(t: GameTimer, dt: f32) -> (GameTimer, bool) {
+    let nt = approach_f64(0.0, t.timer.to_f64(), dt.to_f64()).to_f32()
+    (GameTimer { time: t.time, timer: nt }, nt == 0.0f32)
+}
+priv fn gtimer_ready(t: GameTimer) -> bool { t.timer == 0.0f32 }
+priv fn gtimer_wrap_tick(t: GameTimer, dt: f32) -> (GameTimer, bool) {
+    let r = gtimer_tick(t, dt)
+    if r.1 { (GameTimer { time: t.time, timer: t.time }, true) } else { r }
+}
+priv fn gtimer_reset(t: GameTimer) -> GameTimer { GameTimer { time: t.time, timer: t.time } }
+priv fn gtimer_set_done(t: GameTimer) -> GameTimer { GameTimer { time: t.time, timer: 0.0f32 } }
+priv fn gtimer_invert(t: GameTimer) -> GameTimer { GameTimer { time: t.time, timer: t.time - t.timer } }
+priv fn gtimer_percent(t: GameTimer) -> f32 { if t.time != 0.0f32 { t.timer / t.time } else { 0.0f32 } }
+priv struct SlidingWin { sample: GameTimer, window_size: f32, resolution: u64, cur_min: f32, cur_max: f32, cur_avg: f32, cur_index: u64, window: Vec<f32> }
+priv fn sliding_new(window_size: f32, resolution: u64, initial: f32) -> SlidingWin {
+    let w = Vec.new<f32>()
+    let i = 0u64
+    while i < resolution { w.push(initial); i = i + 1u64 }
+    SlidingWin { sample: gtimer_new(window_size / resolution.to_f32()), window_size: window_size, resolution: resolution, cur_min: initial, cur_max: initial, cur_avg: initial, cur_index: 0u64, window: w }
+}
+priv fn sliding_process(s: SlidingWin, new_value: f32) -> SlidingWin {
+    let idx = (s.cur_index + 1u64) % s.resolution
+    let w = s.window.clone()
+    w[idx] = new_value
+    let mn0: f32 = 3.4028235e38f32
+    let mx0: f32 = 0.0f32
+    let tot0: f32 = 0.0f32
+    let i = 0u64
+    let mn = mn0
+    let mx = mx0
+    let tot = tot0
+    let s2 = s.clone()
+    sliding_scan(move s2, move w, i, mn, mx, tot, idx, new_value)
+}
+priv fn sliding_scan(move s: SlidingWin, move w: Vec<f32>, i: u64, mn: f32, mx: f32, tot: f32, idx: u64, nv: f32) -> SlidingWin {
+    if i >= w.len() {
+        let avg = tot / s.resolution.to_f32()
+        return SlidingWin { sample: s.sample, window_size: s.window_size, resolution: s.resolution, cur_min: mn, cur_max: mx, cur_avg: avg, cur_index: idx, window: w }
+    }
+    let v = w[i]
+    let mn2 = if v < mn { v } else { mn }
+    let mx2 = if v > mx { v } else { mx }
+    sliding_scan(move s, move w, i + 1u64, mn2, mx2, tot + v, idx, nv)
+}
+priv fn sliding_update(s: SlidingWin, dt: f32, new_value: f32) -> (SlidingWin, bool) {
+    let r = gtimer_wrap_tick(s.sample, dt)
+    if r.1 {
+        let s2 = SlidingWin { sample: r.0, window_size: s.window_size, resolution: s.resolution, cur_min: s.cur_min, cur_max: s.cur_max, cur_avg: s.cur_avg, cur_index: s.cur_index, window: s.window.clone() }
+        (sliding_process(s2, new_value), true)
+    } else {
+        (SlidingWin { sample: r.0, window_size: s.window_size, resolution: s.resolution, cur_min: s.cur_min, cur_max: s.cur_max, cur_avg: s.cur_avg, cur_index: s.cur_index, window: s.window.clone() }, false)
+    }
+}
+priv fn sliding_reset(s: SlidingWin, initial: f32) -> SlidingWin {
+    let w = Vec.new<f32>()
+    let i = 0u64
+    while i < s.resolution { w.push(initial); i = i + 1u64 }
+    SlidingWin { sample: gtimer_reset(s.sample), window_size: s.window_size, resolution: s.resolution, cur_min: initial, cur_max: initial, cur_avg: initial, cur_index: 0u64, window: w }
+}
+test "M15 direction and timers" {
+    assert direction_opposite(-1i64) == 1i64 && direction_opposite(1i64) == -1i64 && direction_opposite(0i64) == 0i64
+    assert numerical_direction(.None) == 0i64 && numerical_direction(.Some(-1i64)) == -1i64
+    assert direction_of(0.0) is .None && direction_of(-2.5) == .Some(-1i64) && direction_of(3.0) == .Some(1i64)
+    assert direction_name(-1i64) == "Left" && direction_name(1i64) == "Right"
+    assert direction_from_name("Left") == -1i64 && direction_from_name("bogus") == 0i64
+    let t0 = gtimer_new(0.5f32)
+    assert gtimer_percent(t0) == 1.0f32 && !gtimer_ready(t0)
+    assert gtimer_percent(gtimer_default()) == 0.0f32
+    let t1 = gtimer_tick(t0, 0.25f32)
+    assert !t1.1 && t1.0.timer == 0.25f32
+    let t2 = gtimer_tick(t1.0, 0.25f32)
+    assert t2.1 && gtimer_ready(t2.0)
+    let t3 = gtimer_wrap_tick(t1.0, 0.25f32)
+    assert t3.1 && t3.0.timer == 0.5f32
+    let t4 = gtimer_invert(t1.0)
+    assert t4.timer == 0.25f32
+    let t5 = gtimer_set_done(t0)
+    assert gtimer_ready(t5) && gtimer_percent(t5) == 0.0f32
+    let sw = sliding_new(1.0f32, 4u64, 2.0f32)
+    assert sw.cur_avg == 2.0f32 && sw.window.len() == 4u64
+    let sw2 = sliding_process(sw.clone(), 6.0f32)
+    assert sw2.cur_index == 1u64 && sw2.window[1u64] == 6.0f32 && sw2.cur_max == 6.0f32 && sw2.cur_min == 2.0f32
+    assert sw2.cur_avg == 3.0f32
+    let sw3 = sliding_reset(sw2.clone(), 5.0f32)
+    assert sw3.cur_index == 0u64 && sw3.cur_avg == 5.0f32 && sw3.window[0u64] == 5.0f32
+    let sw4 = sliding_update(sw3.clone(), 0.25f32, 9.0f32)
+    assert sw4.1 && sw4.0.window[1u64] == 9.0f32
+    let sw5 = sliding_update(sw4.0.clone(), 0.01f32, 100.0f32)
+    assert !sw5.1 && sw5.0.window[2u64] == 5.0f32
+}
+
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bloodbound M01 ok\n")?
 }
