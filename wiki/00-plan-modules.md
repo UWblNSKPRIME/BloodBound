@@ -267,3 +267,4 @@
 - E114 M21f: WidgetParser remaining handlers (wiki/m21f-widgetparser-remaining-handlers.md) - radioGroup/portrait/list/tabSet/stack/scrollArea configs + PortraitModeNames (StarWidgetParsing.cpp:292-791).
 - E115 M02e: Vector 3D angle helpers (wiki/m02e-vector-3d-angle-helpers.md) - theta/psi/eulers/fromAngles/angle/nedToEnu over normalized() (StarVector.hpp:725-818); undefined norm() documented, product-of-magnitudes angle() preserved.
 - E116 M24e: Logger tail (wiki/m24e-logger-tail.md) - removeSink, level shorthands debug/info/warn/error, SpatialLogger caps (StarLogging.hpp:59-171, StarLogging.cpp:45-93); stale fly-branch note corrected (E34).
+- E117 M19g: LuaThread/LuaUserData model (wiki/m19g-luathread-userdata-model.md) - threadStatus derivation, resumeThread outcome shapes, pushFunction guard, userdata type-tag is/get (StarLua.hpp:235-264, 1774-1797, 2019-2189; StarLua.cpp:517-540); LuaContext path ops already in M19e.

@@ -31944,3 +31944,131 @@ test "E116 logger tail" {
     assert d2.0[1].lines.len() == 1u64
     assert spatial_max_lines() == 200000u64 && spatial_max_points() == 200000u64 && spatial_text_cap_default() == 10000u64
 }
+
+// ----- E117/M19g: LuaThread/LuaUserData model -----
+// Source: StarLua.hpp:235-264 (LuaThread::Status, resume,
+// pushFunction, status; LuaUserData::is/get), :1774-1797
+// (resume/pushFunction/status/is/get impls), :2019-2050
+// (resumeThread: dead-resume throw, 0/1/variadic return
+// shapes), :2150-2189 (userDataIsType/getUserData),
+// StarLua.cpp:517-540 (threadPushFunction guard,
+// threadStatus). Lua codes: LUA_OK=0 LUA_YIELD=1
+// LUA_ERRRUN=2 LUA_ERRSYNTAX=3 LUA_ERRMEM=4 LUA_ERRERR=5.
+// LuaContext path ops (getPath/containsPath/setPath,
+// StarLua.hpp:319-328) already ported as lctx_* in M19e.
+// Execution itself stays injected-outcome (no lua_State).
+priv fn lt_status_of(lua_status: i64, has_stack: bool, stack_top: u64) -> i64 {
+    // cpp:528-540: non-OK/non-YIELD => Error(2); YIELD or
+    // stack activity => Active(1); else Dead(0)
+    if lua_status != 0i64 && lua_status != 1i64 { return 2i64 }
+    if lua_status == 1i64 || has_stack || stack_top > 0u64 { return 1i64 }
+    0i64
+}
+priv fn lt_resume_guard(lua_status: i64, stack_top: u64) -> bool {
+    // hpp:2026-2028: resume throws iff status != LUA_YIELD
+    // and stack empty; true here means resumable
+    if lua_status != 1i64 && stack_top == 0u64 { return false }
+    true
+}
+priv fn lt_resume_shape(nreturns: u64) -> i64 {
+    // hpp:2039-2049: 0=empty return, 1=single, 2=variadic
+    if nreturns == 0u64 { return 0i64 }
+    if nreturns == 1u64 { return 1i64 }
+    2i64
+}
+priv struct LtRes { kind: i64, vals: Vec<LuaVal>, status: i64 }
+priv fn lt_resume_model(in_status: i64, in_top: u64, res: i64, rets: Vec<LuaVal>) -> LtRes {
+    // kinds: 0=throw (dead/errored resume), 1=nothing
+    // (finished/yielded no values), 2=value(s), 3=error
+    // propagated. Status is post-resume LuaThread::Status.
+    if lt_resume_guard(in_status.clone(), in_top.clone()) == false {
+        return LtRes { kind: 0i64, vals: Vec.new<LuaVal>(), status: lt_status_of(in_status.clone(), false, 0u64) }
+    }
+    if res != 0i64 && res != 1i64 { return LtRes { kind: 3i64, vals: Vec.new<LuaVal>(), status: 2i64 } }
+    let st = if res == 1i64 { 1i64 } else { 0i64 }
+    if rets.len() == 0u64 { return LtRes { kind: 1i64, vals: Vec.new<LuaVal>(), status: st.clone() } }
+    LtRes { kind: 2i64, vals: rets.clone(), status: st.clone() }
+}
+priv struct LtState { lua_status: i64, has_stack: bool, stack_top: u64, pushed: Vec<LuaVal> }
+priv fn lt_push_ok(t: LtState) -> bool {
+    // cpp:522-523: pushFunction throws unless LUA_OK, no
+    // stack frame, empty stack
+    t.lua_status.clone() == 0i64 && t.has_stack.clone() == false && t.stack_top.clone() == 0u64
+}
+priv fn lt_push_function(t: LtState, func: LuaVal) -> Option<LtState> {
+    if lt_push_ok(t.clone()) == false { return .None }
+    let ps = t.pushed.clone()
+    ps.push(func.clone())
+    .Some(LtState { lua_status: t.lua_status.clone(), has_stack: t.has_stack.clone(), stack_top: t.stack_top.clone(), pushed: ps })
+}
+priv struct LudState { type_id: i64, has_mt: bool, registered: Vec<i64>, payload: LuaVal }
+priv fn lud_is(ud: LudState, want: i64) -> (bool, bool) {
+    // hpp:2150-2167: unregistered type => false (no throw);
+    // missing metatable => throw (true 2nd); else type eq.
+    // returns (is, threw)
+    let reg = false
+    let i = 0u64
+    let found = reg.clone()
+    while i < ud.registered.len() { if ud.registered[i].clone() == want.clone() { found = true };
+        i = i + 1u64
+    }
+    if found == false { return (false, false) }
+    if ud.has_mt.clone() == false { return (false, true) }
+    (ud.type_id.clone() == want.clone(), false)
+}
+priv fn lud_get(ud: LudState, want: i64) -> (bool, LuaVal) {
+    // hpp:2171-2189: unregistered type, missing metatable,
+    // or type mismatch all throw (modelled as ok=false)
+    let chk = lud_is(ud.clone(), want.clone())
+    if chk.0 == false { return (false, lua_nil()) }
+    (true, ud.payload.clone())
+}
+test "E117 lua thread userdata model" {
+    assert lt_status_of(0i64, false, 0u64) == 0i64
+    assert lt_status_of(1i64, false, 0u64) == 1i64
+    assert lt_status_of(2i64, false, 0u64) == 2i64
+    assert lt_status_of(0i64, true, 0u64) == 1i64
+    assert lt_status_of(0i64, false, 3u64) == 1i64
+    assert lt_status_of(3i64, false, 5u64) == 2i64
+    assert lt_resume_guard(0i64, 0u64) == false
+    assert lt_resume_guard(1i64, 0u64)
+    assert lt_resume_guard(0i64, 2u64)
+    assert lt_resume_guard(2i64, 0u64) == false
+    assert lt_resume_shape(0u64) == 0i64 && lt_resume_shape(1u64) == 1i64 && lt_resume_shape(2u64) == 2i64 && lt_resume_shape(5u64) == 2i64
+    let r_dead = lt_resume_model(0i64, 0u64, 0i64, Vec.new<LuaVal>())
+    assert r_dead.kind == 0i64 && r_dead.status == 0i64 && r_dead.vals.len() == 0u64
+    let r_y0 = lt_resume_model(1i64, 0u64, 1i64, Vec.new<LuaVal>())
+    assert r_y0.kind == 1i64 && r_y0.status == 1i64
+    let one = Vec.new<LuaVal>()
+    one.push(lua_int(7i64))
+    let r_fin = lt_resume_model(1i64, 0u64, 0i64, one.clone())
+    assert r_fin.kind == 2i64 && r_fin.status == 0i64 && r_fin.vals[0].clone().i == 7i64
+    let r_err = lt_resume_model(1i64, 0u64, 2i64, Vec.new<LuaVal>())
+    assert r_err.kind == 3i64 && r_err.status == 2i64
+    let three = Vec.new<LuaVal>()
+    three.push(lua_int(1i64)); three.push(lua_int(2i64)); three.push(lua_int(3i64))
+    let r_var = lt_resume_model(0i64, 2u64, 1i64, three.clone())
+    assert r_var.kind == 2i64 && r_var.status == 1i64 && r_var.vals.len() == 3u64 && r_var.vals[2].clone().i == 3i64
+    let t0 = LtState { lua_status: 0i64, has_stack: false, stack_top: 0u64, pushed: Vec.new<LuaVal>() }
+    assert lt_push_ok(t0.clone())
+    let p1 = lt_push_function(t0.clone(), lua_function(5i64))
+    if p1 is .Some(st) { assert st.pushed.len() == 1u64 } else { assert false }
+    assert lt_push_function(LtState { lua_status: 1i64, has_stack: false, stack_top: 0u64, pushed: Vec.new<LuaVal>() }, lua_function(5i64)) is .None
+    assert lt_push_function(LtState { lua_status: 0i64, has_stack: true, stack_top: 0u64, pushed: Vec.new<LuaVal>() }, lua_function(5i64)) is .None
+    assert lt_push_function(LtState { lua_status: 0i64, has_stack: false, stack_top: 1u64, pushed: Vec.new<LuaVal>() }, lua_function(5i64)) is .None
+    let regs = Vec.new<i64>()
+    regs.push(10i64); regs.push(20i64)
+    let ud = LudState { type_id: 10i64, has_mt: true, registered: regs.clone(), payload: lua_int(99i64) }
+    assert lud_is(ud.clone(), 10i64).0 && lud_is(ud.clone(), 10i64).1 == false
+    assert lud_is(ud.clone(), 20i64).0 == false && lud_is(ud.clone(), 20i64).1 == false
+    assert lud_is(ud.clone(), 77i64).0 == false && lud_is(ud.clone(), 77i64).1 == false
+    let ud_no_mt = LudState { type_id: 10i64, has_mt: false, registered: regs.clone(), payload: lua_int(1i64) }
+    assert lud_is(ud_no_mt.clone(), 10i64).1
+    let g_ok = lud_get(ud.clone(), 10i64)
+    assert g_ok.0 && g_ok.1.clone().i == 99i64
+    assert lud_get(ud.clone(), 20i64).0 == false
+    assert lud_get(ud_no_mt.clone(), 10i64).0 == false
+    let ctx0 = lkv_new()
+    let s1 = lctx_set_path(ctx0.clone(), "a.b".clone(), lua_int(3i64))
+    assert s1.1 && lctx_contains_path(s1.0.clone(), "a.b".clone()) && lctx_get_path(s1.0.clone(), "a.b".clone()).clone().i == 3i64
+}
