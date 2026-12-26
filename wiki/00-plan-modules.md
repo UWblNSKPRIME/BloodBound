@@ -326,3 +326,4 @@
 - E173/M04be StarByteArray + StarEncode exact models (capacity growth max(2*cap,need,8), sub() end-as-length quirk, hex/base64 capped codecs; PLHasher hash deferred): done, gate 236/236. See wiki/m04be-bytearray-encode.md.
 - E174/M04bf CelestialCoordinate full model (string ctor wrapped range errors incl. 3-part failure, id/filename, hierarchy, distance x/y only, JSON forms; over E101 CelCoord wire): done, gate 237/237. See wiki/m04bf-celestial-coordinate.md.
 - E175/M04bg PeriodicFunction exact + StarHash + StarIterator models (pfx_* single-step update, hash_combine/PLHasher oracles closing E173 deferral, sit/smit/smapit/smitmap index cursors with verbatim texts): done, gate 238/238. See wiki/m04bg-periodicfunction-hash-iterator.md.
+- E176/M04bh StarText + StarBytes + MapMixin models (escape-code strip/processText, byte-order swap, sorted map_* surface with verbatim MapException texts): done, gate 239/239. See wiki/m04bh-text-bytes-map.md.

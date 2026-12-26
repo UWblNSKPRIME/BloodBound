@@ -44508,3 +44508,310 @@ test "bloodbound.E175 periodic function hash iterator models" {
     let smv = smapit_value(sn1.0.clone()); assert smv.0.clone() == 10i64
     let mmpk = smitmap_peek_next(mm.clone()); assert mmpk.0.clone() == "a" && mmpk.1.clone() == 10i64
 }
+// ----- E176/M04bh: StarText + StarBytes + MapMixin models -----
+// Sources: core/StarText.hpp:1-45 + StarText.cpp:1-82 (TextStyle, Text::
+// stripEscapeCodes/processText), core/StarBytes.hpp:7-107
+// (ByteOrder/toByteOrder/fromByteOrder/swapByteOrder), core/StarMap.hpp:
+// 13-319 (MapMixin over sorted pair Vec, key=str, value=i64).
+// TextStyle JSON inputs are pre-extracted scalars (no Json helper);
+// color/shadow arrive as present-flag + 4 bytes mirroring
+// config.opt("color") + jsonToColor(...).toRgba(). processText models
+// the two std::function callbacks as injected outcome streams: text
+// segments and command contents in order, each consumed with a caller
+// supplied accept flag; a false return stops immediately (cpp:60-68).
+// Strip regex \\^[^;^]*; is transcribed by hand (cpp:37): a ^ ... ; run
+// with no ^ or ; inside is removed; an ESC (0x1b) char is ordinary
+// content for the regex, so it survives stripping unless inside a run.
+priv fn bytes_swap_inplace(bs0: Vec<u8>) -> Vec<u8> {
+    let bs = bs0.clone()
+    let n = bs.len()
+    let i = 0u64
+    while i < n.clone() / 2u64 {
+        let a_pos = n.clone() - 1u64 - i.clone()
+        let spare = bs[a_pos].clone()
+        bs[a_pos] = bs[i].clone()
+        bs[i] = spare.clone()
+        i = i + 1u64 }
+    bs.clone() }
+priv fn bytes_swap_copy(src: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < src.len() { out.push(src[src.len() - 1u64 - i.clone()].clone()); i = i + 1u64 }
+    out.clone() }
+priv fn bytes_to_order(order: i64, src: Vec<u8>) -> Vec<u8> {
+    if order.clone() == 2i64 { src.clone() } else if order.clone() == 1i64 { src.clone() } else { bytes_swap_copy(src.clone()) } }
+priv fn bytes_from_order(order: i64, src: Vec<u8>) -> Vec<u8> {
+    if order.clone() == 2i64 { src.clone() } else if order.clone() == 1i64 { src.clone() } else { bytes_swap_copy(src.clone()) } }
+priv fn bytes_platform_order() -> i64 { 1i64 }
+priv struct TextStyleM { line_spacing: f64, color: (u8, u8, u8, u8), shadow: (u8, u8, u8, u8), font_size: i64, font: str, directives: str, back_directives: str }
+priv fn tstyle_default() -> TextStyleM { TextStyleM { line_spacing: 1.3, color: (255u8, 255u8, 255u8, 255u8), shadow: (0u8, 0u8, 0u8, 0u8), font_size: 8i64, font: "".clone(), directives: "".clone(), back_directives: "".clone() } }
+priv fn tstyle_from_string(s: str) -> TextStyleM { let st = tstyle_default()
+    st.font = s.clone()
+    st.clone() }
+priv fn tstyle_load_json(st0: TextStyleM, is_null: bool, line_spacing: f64, has_ls: bool, has_color: bool, color: (u8, u8, u8, u8), has_shadow: bool, shadow: (u8, u8, u8, u8), font_size: i64, has_fs: bool, font: str, has_font: bool, directives: str, has_dir: bool, back_directives: str, has_bdir: bool) -> TextStyleM { let st = st0.clone()
+    if is_null.clone() { return st.clone() }
+    if has_ls.clone() { st.line_spacing = line_spacing.clone() };
+    if has_color.clone() { st.color = color.clone() };
+    if has_shadow.clone() { st.shadow = shadow.clone() };
+    if has_fs.clone() { st.font_size = font_size.clone() };
+    if has_font.clone() { st.font = font.clone() };
+    if has_dir.clone() { st.directives = directives.clone() };
+    if has_bdir.clone() { st.back_directives = back_directives.clone() };
+    st.clone() }
+priv fn text_is_escape_code(c: u8) -> bool { c.clone() == 94u8 || c.clone() == 27u8 }
+priv fn text_strip_escapes(s: str) -> str {
+    let bs = bytes_of_str(s.clone())
+    let outb = Vec.new<u8>()
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i].clone() == 94u8 {
+            let j = i.clone() + 1u64
+            let ok_scan = true
+            while j < bs.len() && ok_scan.clone() {
+                if bs[j].clone() == 59u8 { ok_scan = false } else if bs[j].clone() == 94u8 { ok_scan = false } else { j = j + 1u64 } };
+            if j < bs.len() && bs[j].clone() == 59u8 { i = j.clone() + 1u64 } else { outb.push(bs[i].clone()); i = i + 1u64 }
+        } else { outb.push(bs[i].clone()); i = i + 1u64 } };
+    utf8_or_empty(outb.clone()) }
+priv fn texts_sub(bs: Vec<u8>, a: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < n.clone() { out.push(bs[a.clone() + i.clone()].clone()); i = i + 1u64 }
+    out.clone() }
+priv fn text_process(text: str, include_sides: bool, text_accept: Vec<bool>, cmd_accept: Vec<bool>) -> (Vec<str>, Vec<str>, bool) {
+    let bs = bytes_of_str(text.clone())
+    let segs = Vec.new<str>()
+    let cmds = Vec.new<str>()
+    let ta = text_accept.clone()
+    let ca = cmd_accept.clone()
+    let ti = 0u64
+    let ci = 0u64
+    let start = 0u64
+    let rest = bs.clone()
+    let stopped = false
+    let finished = false
+    while finished.clone() == false {
+        let esc_opt = texts_find_first_of(rest.clone(), start.clone())
+        if esc_opt is .Some(e0) {
+            let e = e0.clone()
+            let fpos_opt = texts_find_first_not_of(rest.clone(), e.clone())
+            if fpos_opt is .Some(f0) {
+                let escape = f0.clone() - 1u64
+                let end_opt = texts_find_first_of_end(rest.clone(), escape.clone() + 1u64)
+                if end_opt is .Some(d0) {
+                    let end = d0.clone()
+                    if rest[end].clone() != 59u8 { start = end.clone() } else {
+                        if escape.clone() > 0u64 {
+                            let seg = utf8_or_empty(texts_sub(rest.clone(), 0u64, escape.clone())); segs.push(seg.clone());
+                            let acc = if ti < ta.len() { ta[ti].clone() } else { true }; ti = ti + 1u64;
+                            if acc.clone() == false { stopped = true; finished = true } };
+                        if finished.clone() == false {
+                            let clen = if include_sides.clone() { end.clone() - escape.clone() + 1u64 } else { end.clone() - escape.clone() - 1u64 };
+                            let cpos = if include_sides.clone() { escape.clone() } else { escape.clone() + 1u64 };
+                            let cmd = utf8_or_empty(texts_sub(rest.clone(), cpos.clone(), clen.clone()));
+                            if cmd.len() > 0u64 { cmds.push(cmd.clone());
+                                let acc2 = if ci < ca.len() { ca[ci].clone() } else { true }; ci = ci + 1u64;
+                                if acc2.clone() == false { stopped = true; finished = true } } };
+                        if finished.clone() == false { rest = texts_sub(rest.clone(), end.clone() + 1u64, rest.len() - end.clone() - 1u64); start = 0u64 } } }
+                else { finished = true } }
+            else { finished = true } }
+        else { finished = true } };
+    if stopped.clone() == false && rest.len() > 0u64 {
+        let tail = utf8_or_empty(rest.clone()); segs.push(tail.clone());
+        let acc3 = if ti < ta.len() { ta[ti].clone() } else { true };
+        if acc3.clone() == false { stopped = true } };
+    (segs.clone(), cmds.clone(), stopped.clone() == false) }
+priv fn texts_find_first_of(bs: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from.clone()
+    while i < bs.len() { if bs[i].clone() == 94u8 || bs[i].clone() == 27u8 { return .Some(i.clone()) }; i = i + 1u64 };
+    .None }
+priv fn texts_find_first_not_of(bs: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from.clone()
+    while i < bs.len() { if bs[i].clone() != 94u8 && bs[i].clone() != 27u8 { return .Some(i.clone()) }; i = i + 1u64 };
+    .None }
+priv fn texts_find_first_of_end(bs: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from.clone()
+    while i < bs.len() { if bs[i].clone() == 94u8 || bs[i].clone() == 27u8 || bs[i].clone() == 59u8 { return .Some(i.clone()) }; i = i + 1u64 };
+    .None }
+priv struct MapPair { k: str, v: i64 }
+priv fn map_new() -> Vec<MapPair> { Vec.new<MapPair>() }
+priv fn map_find(m: Vec<MapPair>, k: str) -> i64 {
+    let i = 0u64
+    let r = -1i64
+    while i < m.len() { if m[i].clone().k.clone() == k.clone() { r = i.clone().to_i64() }; i = i + 1u64 };
+    r.clone() }
+priv fn map_insert(m0: Vec<MapPair>, k: str, v: i64) -> (Vec<MapPair>, bool) {
+    let ix = map_find(m0.clone(), k.clone())
+    if ix >= 0i64 { return (m0.clone(), false) }
+    let out = m0.clone()
+    let pos = 0u64
+    let ins = false
+    let i = 0u64
+    while i < out.len() { if ins.clone() == false && k.clone() < out[i].clone().k.clone() { pos = i.clone(); ins = true }; i = i + 1u64 };
+    if ins.clone() == false { pos = out.len() };
+    let res = Vec.new<MapPair>()
+    let j = 0u64
+    while j < out.len() { if j.clone() == pos.clone() { res.push(MapPair { k: k.clone(), v: v.clone() }) }; res.push(out[j].clone()); j = j + 1u64 };
+    if pos.clone() >= out.len() { res.push(MapPair { k: k.clone(), v: v.clone() }) };
+    (res.clone(), true) }
+priv fn map_set(m0: Vec<MapPair>, k: str, v: i64) -> Vec<MapPair> {
+    let ix = map_find(m0.clone(), k.clone())
+    if ix >= 0i64 { let out = m0.clone(); out[ix.clone().to_u64()] = MapPair { k: k.clone(), v: v.clone() }; return out.clone() }
+    let r = map_insert(m0.clone(), k.clone(), v.clone()); r.0.clone() }
+priv fn map_contains(m: Vec<MapPair>, k: str) -> bool { map_find(m.clone(), k.clone()) >= 0i64 }
+priv fn map_remove(m0: Vec<MapPair>, k: str) -> (Vec<MapPair>, bool) {
+    let ix = map_find(m0.clone(), k.clone())
+    if ix < 0i64 { return (m0.clone(), false) }
+    let out = Vec.new<MapPair>()
+    let i = 0u64
+    while i < m0.len() { if i.clone().to_i64() != ix.clone() { out.push(m0[i].clone()) }; i = i + 1u64 };
+    (out.clone(), true) }
+priv fn map_remove_values(m0: Vec<MapPair>, v: i64) -> (Vec<MapPair>, bool) {
+    let out = Vec.new<MapPair>()
+    let removed = false
+    let i = 0u64
+    while i < m0.len() { if m0[i].clone().v.clone() == v.clone() { removed = true } else { out.push(m0[i].clone()) }; i = i + 1u64 };
+    (out.clone(), removed.clone()) }
+priv fn map_get(m: Vec<MapPair>, k: str) -> (i64, bool, str) {
+    let ix = map_find(m.clone(), k.clone())
+    if ix >= 0i64 { return (m[ix.clone().to_u64()].clone().v.clone(), true, "".clone()) }
+    (0i64, false, apath_cat3("Key '".clone(), k.clone(), "' not found in Map::get()".clone())) }
+priv fn map_take(m0: Vec<MapPair>, k: str) -> (Vec<MapPair>, i64, bool, str) {
+    let r = map_remove(m0.clone(), k.clone())
+    if r.1.clone() { if r.0.clone().len() < m0.len() { let ix = map_find(m0.clone(), k.clone()); return (r.0.clone(), m0[ix.clone().to_u64()].clone().v.clone(), true, "".clone()) } }
+    (m0.clone(), 0i64, false, apath_cat3("Key '".clone(), k.clone(), "' not found in Map::take()".clone())) }
+priv fn map_value(m: Vec<MapPair>, k: str, d: i64) -> i64 {
+    let ix = map_find(m.clone(), k.clone())
+    if ix >= 0i64 { m[ix.clone().to_u64()].clone().v.clone() } else { d.clone() } }
+priv fn map_maybe(m: Vec<MapPair>, k: str) -> Option<i64> {
+    let ix = map_find(m.clone(), k.clone())
+    if ix >= 0i64 { .Some(m[ix.clone().to_u64()].clone().v.clone()) } else { .None } }
+priv fn map_has_value(m: Vec<MapPair>, v: i64) -> bool {
+    let i = 0u64
+    let r = false
+    while i < m.len() { if m[i].clone().v.clone() == v.clone() { r = true }; i = i + 1u64 };
+    r.clone() }
+priv fn map_key_of(m: Vec<MapPair>, v: i64) -> (str, bool, str) {
+    let i = 0u64
+    while i < m.len() { if m[i].clone().v.clone() == v.clone() { return (m[i].clone().k.clone(), true, "".clone()) } ; i = i + 1u64 };
+    ("".clone(), false, apath_cat3("Value '".clone(), num_i64_str(v.clone()), "' not found in Map::keyOf()".clone())) }
+priv fn map_keys_of(m0: Vec<MapPair>, v: i64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < m0.len() { if m0[i].clone().v.clone() == v.clone() { out.push(m0[i].clone().k.clone()) }; i = i + 1u64 };
+    out.clone() }
+priv fn map_keys(m: Vec<MapPair>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < m.len() { out.push(m[i].clone().k.clone()); i = i + 1u64 };
+    out.clone() }
+priv fn map_values(m: Vec<MapPair>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < m.len() { out.push(m[i].clone().v.clone()); i = i + 1u64 };
+    out.clone() }
+priv fn map_add(m0: Vec<MapPair>, k: str, v: i64) -> (Vec<MapPair>, bool, str) {
+    let r = map_insert(m0.clone(), k.clone(), v.clone())
+    if r.1.clone() { return (r.0.clone(), true, "".clone()) }
+    (m0.clone(), false, apath_cat3("Entry with key '".clone(), k.clone(), "' already present.".clone())) }
+priv fn map_merge(m0: Vec<MapPair>, other: Vec<MapPair>, overwrite: bool) -> (Vec<MapPair>, bool) {
+    let out = m0.clone()
+    let clean = true
+    let i = 0u64
+    while i < other.len() {
+        let p = other[i].clone()
+        let ins = map_insert(out.clone(), p.k.clone(), p.v.clone())
+        if ins.1.clone() { out = ins.0.clone() } else if overwrite.clone() { out = map_set(out.clone(), p.k.clone(), p.v.clone()) } else { clean = false };
+        i = i + 1u64 }
+    (out.clone(), clean.clone()) }
+priv fn map_eq(a: Vec<MapPair>, b: Vec<MapPair>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    let r = true
+    while i < a.len() { if map_find(b.clone(), a[i].clone().k.clone()) < 0i64 { r = false } else if b[map_find(b.clone(), a[i].clone().k.clone()).clone().to_u64()].clone().v.clone() != a[i].clone().v.clone() { r = false }; i = i + 1u64 };
+    r.clone() }
+priv fn map_to_string(m: Vec<MapPair>) -> str {
+    let out = "{ ".clone()
+    let i = 0u64
+    while i < m.len() {
+        if i.clone() == 0u64 { out.push("\"".clone()) } else { out.push(", \"".clone()) };
+        out.push(m[i].clone().k.clone());
+        out.push("\" : \"".clone());
+        out.push(num_i64_str(m[i].clone().v.clone()));
+        out.push("\"".clone());
+        i = i + 1u64 };
+    out.push(" }".clone());
+    out.clone() }
+
+test "bloodbound.E176 text bytes map models" {
+    let b3 = Vec.new<u8>(); b3.push(1u8); b3.push(2u8); b3.push(3u8)
+    assert bytes_swap_inplace(b3.clone()) == vec_u8_trio(3u8, 2u8, 1u8)
+    assert bytes_swap_copy(b3.clone()) == vec_u8_trio(3u8, 2u8, 1u8)
+    assert bytes_to_order(0i64, b3.clone()) == vec_u8_trio(3u8, 2u8, 1u8)
+    assert bytes_to_order(1i64, b3.clone()) == b3.clone() && bytes_to_order(2i64, b3.clone()) == b3.clone()
+    assert bytes_from_order(0i64, b3.clone()) == vec_u8_trio(3u8, 2u8, 1u8) && bytes_from_order(1i64, b3.clone()) == b3.clone()
+    assert bytes_platform_order() == 1i64
+    let st = tstyle_default()
+    assert st.line_spacing.clone() == 1.3 && st.font_size.clone() == 8i64 && st.color.clone() == (255u8, 255u8, 255u8, 255u8) && st.shadow.clone() == (0u8, 0u8, 0u8, 0u8)
+    let stf = tstyle_from_string("font.ttf".clone()); assert stf.font.clone() == "font.ttf" && stf.font_size.clone() == 8i64
+    let st2 = tstyle_load_json(st.clone(), false, 2.5, true, true, (1u8, 2u8, 3u8, 4u8), true, (5u8, 6u8, 7u8, 8u8), 12i64, true, "f".clone(), true, "dir".clone(), true, "bdir".clone(), true)
+    assert st2.line_spacing.clone() == 2.5 && st2.font_size.clone() == 12i64 && st2.font.clone() == "f" && st2.directives.clone() == "dir" && st2.back_directives.clone() == "bdir"
+    assert st2.color.clone() == (1u8, 2u8, 3u8, 4u8) && st2.shadow.clone() == (5u8, 6u8, 7u8, 8u8)
+    let st3 = tstyle_load_json(st.clone(), true, 9.0, true, true, (9u8, 9u8, 9u8, 9u8), false, (0u8, 0u8, 0u8, 0u8), 99i64, true, "x".clone(), true, "".clone(), false, "".clone(), false)
+    assert st3.line_spacing.clone() == 1.3 && st3.font_size.clone() == 8i64 && st3.font.clone() == ""
+    assert text_is_escape_code(94u8) && text_is_escape_code(27u8) && text_is_escape_code(65u8) == false
+    assert text_strip_escapes("hello".clone()) == "hello"
+    assert text_strip_escapes("^red;hi^blue;bye".clone()) == "hibye"
+    assert text_strip_escapes("a^b".clone()) == "a^b"
+    assert text_strip_escapes("^a^b;".clone()) == "^a"
+    assert text_strip_escapes("^;x".clone()) == "x"
+    assert text_strip_escapes("keep^run;and^two;end".clone()) == "keepandend"
+    let ta1 = Vec.new<bool>(); ta1.push(true); ta1.push(true)
+    let ca1 = Vec.new<bool>(); ca1.push(true)
+    let pr1 = text_process("hi^red;bye".clone(), false, ta1.clone(), ca1.clone())
+    assert pr1.0.clone().len() == 2u64 && pr1.0.clone()[0].clone() == "hi" && pr1.0.clone()[1].clone() == "bye" && pr1.1.clone().len() == 1u64 && pr1.1.clone()[0].clone() == "red" && pr1.2.clone()
+    let pr2 = text_process("hi^red;bye".clone(), true, ta1.clone(), ca1.clone())
+    assert pr2.1.clone()[0].clone() == "^red;"
+    let plain = text_process("plain".clone(), false, ta1.clone(), ca1.clone())
+    assert plain.0.clone().len() == 1u64 && plain.0.clone()[0].clone() == "plain" && plain.1.clone().len() == 0u64 && plain.2.clone()
+    let ta_no = Vec.new<bool>(); ta_no.push(false)
+    let pr3 = text_process("hi^red;bye".clone(), false, ta_no.clone(), ca1.clone())
+    assert pr3.0.clone().len() == 1u64 && pr3.1.clone().len() == 0u64 && pr3.2.clone() == false
+    let ca_no = Vec.new<bool>(); ca_no.push(false)
+    let pr4 = text_process("hi^red;bye".clone(), false, ta1.clone(), ca_no.clone())
+    assert pr4.0.clone().len() == 1u64 && pr4.1.clone().len() == 1u64 && pr4.2.clone() == false
+    let m0 = map_new()
+    let i1 = map_insert(m0.clone(), "b".clone(), 2i64); let m1 = i1.0.clone()
+    let i2 = map_insert(m1.clone(), "a".clone(), 1i64); let m1a = i2.0.clone()
+    let i3 = map_insert(m1a.clone(), "c".clone(), 3i64); let m = i3.0.clone()
+    assert i1.1.clone() && i2.1.clone() && i3.1.clone() && m.len() == 3u64
+    assert m[0].clone().k.clone() == "a" && m[1].clone().k.clone() == "b" && m[2].clone().k.clone() == "c"
+    let idup = map_insert(m.clone(), "a".clone(), 9i64); assert idup.1.clone() == false
+    let g = map_get(m.clone(), "b".clone()); assert g.0.clone() == 2i64 && g.1.clone()
+    let gerr = map_get(m.clone(), "z".clone()); assert gerr.1.clone() == false && gerr.2.clone() == "Key 'z' not found in Map::get()"
+    assert map_contains(m.clone(), "a".clone()) && map_contains(m.clone(), "z".clone()) == false
+    assert map_value(m.clone(), "z".clone(), 42i64) == 42i64 && map_value(m.clone(), "a".clone(), 42i64) == 1i64
+    let mmv = map_maybe(m.clone(), "a".clone()); assert mmv is .Some(1i64)
+    let mmvn = map_maybe(m.clone(), "z".clone()); assert mmvn is .None
+    let tk = map_take(m.clone(), "b".clone()); assert tk.2.clone() && tk.1.clone() == 2i64 && tk.0.clone().len() == 2u64
+    let tkerr = map_take(m.clone(), "z".clone()); assert tkerr.2.clone() == false && tkerr.3.clone() == "Key 'z' not found in Map::take()"
+    let rm = map_remove(m.clone(), "a".clone()); assert rm.1.clone() && rm.0.clone().len() == 2u64
+    let rmerr = map_remove(m.clone(), "z".clone()); assert rmerr.1.clone() == false
+    let mset = map_set(m.clone(), "b".clone(), 22i64); assert map_get(mset.clone(), "b".clone()).0.clone() == 22i64
+    let mset2 = map_set(m.clone(), "d".clone(), 4i64); assert mset2.len() == 4u64 && mset2[3].clone().k.clone() == "d"
+    let rv = map_remove_values(m.clone(), 2i64); assert rv.1.clone() && rv.0.clone().len() == 2u64
+    let rv2 = map_remove_values(m.clone(), 99i64); assert rv2.1.clone() == false
+    assert map_has_value(m.clone(), 3i64) && map_has_value(m.clone(), 99i64) == false
+    let ko = map_key_of(m.clone(), 3i64); assert ko.0.clone() == "c" && ko.1.clone()
+    let koerr = map_key_of(m.clone(), 99i64); assert koerr.1.clone() == false && koerr.2.clone() == "Value '99' not found in Map::keyOf()"
+    let kos = map_keys_of(m.clone(), 1i64); assert kos.len() == 1u64 && kos[0].clone() == "a"
+    let ks = map_keys(m.clone()); assert ks.len() == 3u64 && ks[0].clone() == "a"
+    let vs = map_values(m.clone()); assert vs.len() == 3u64 && vs[0].clone() == 1i64 && vs[1].clone() == 2i64 && vs[2].clone() == 3i64
+    let ad = map_add(m.clone(), "d".clone(), 4i64); assert ad.1.clone() && ad.0.clone().len() == 4u64
+    let adu = map_add(m.clone(), "a".clone(), 9i64); assert adu.1.clone() == false && adu.2.clone() == "Entry with key 'a' already present."
+    let other = map_insert(map_new(), "a".clone(), 9i64).0.clone()
+    let mg = map_merge(m.clone(), other.clone(), false); assert mg.1.clone() == false && map_get(mg.0.clone(), "a".clone()).0.clone() == 1i64
+    let mg2 = map_merge(m.clone(), other.clone(), true); assert mg2.1.clone() && map_get(mg2.0.clone(), "a".clone()).0.clone() == 9i64
+    assert map_eq(m.clone(), m.clone()) && map_eq(m.clone(), mg2.0.clone()) == false && map_eq(m.clone(), m.clone())
+    assert map_to_string(m.clone()) == "{ \"a\" : \"1\", \"b\" : \"2\", \"c\" : \"3\" }"
+    assert map_to_string(map_new()) == "{  }"
+}
