@@ -1,0 +1,21 @@
+# E171 / M04bc — Assets registry + FramesSpecification models
+
+Originals read: StarAssets.hpp (379 lines) in full; StarAssets.cpp ranges 327-375 (addSource), 426-449 (digest), 506-568 (scan), 788-879 (parseFramesSpecification + aliases), 1009-1057 (bestFramesSpecification); StarJsonExtra.cpp jsonToRectI 166-183, jsonToVec2I 41-46, jsonFromRectU 208-210; StarDataStreamDevices.hpp DataStreamBuffer::serialize 154-159 (digest size encoding). Live loading/caching/workerMain, applyJsonPatches/applyImagePatches, and embedded-data loading stay deferred (no renderer/filesystem in this port); the registry, digest, scan and frame-spec parsing are pure models over caller-supplied path/name lists.
+
+## Assets registry (assets_*)
+
+- assets_reg_new carries the Settings triple (assets_settings_defaults: cache ttl 300, ref ttl 300, ref budget 16777216 - cpp:9-13; assets_asset_type_name/from_name: json/image/audio/font/bytes).
+- assets_reg_add_source transcribes addSource (cpp:327-375): registration-order descriptor overwrite (later source wins, StarAssets.cpp:331-333), case-insensitive file map, m_filesByExtension lowercased extension index - modelled as parallel by_ext/ext_files Vecs; dedupe inside one source keeps the first position and replaces the descriptor.
+- assets_reg_add_patch_file classification (cpp:335-368): `.patchlist` skipped here (handled by assets_reg_add_patchlist below); `.patch.lua` minus 10 and `.patch` minus 6 checked; `.patch0`-`.patch9` minus 7; targets resolved case-insensitively, unmatched patches dropped. Note the port checks `.patch.lua` FIRST because the .cpp order makes the lua branch unreachable (.patch matches first) - the documented intent is preserved; `.patch.lua` before `.patch` matters only for attaching to an extensionless file.
+- assets_reg_add_patchlist: cpp:369-374 expands patchData pairs upfront; patch names are `"{file}:[{pair}].patches[{i}]"` for unnamed entries (assets_patchlist_name) or the string entry itself.
+- assets_digest (cpp:426-449): paths lowercased and sorted ascending; per file ds_w_str_vlq(path) + ds_w_u64be(size) (DataStreamBuffer::serialize(StreamOffset i64be - modelled u64be, sizes non-negative) + patch sizes resolved via removeSubPath lookup; digestIgnore regex becomes injected flat flags; assets_reg_with_digest stores it, assets_digest_of reads it back.
+- Scan (cpp:528-568): assets_scan_extension (extension index, optional leading dot, lowercased match), assets_scan_suffix (simple `.ext` with no second dot -> extension index; empty suffix -> all files; else case-insensitive endsWith), assets_scan (prefix+suffix, simple-extension fast path).
+- assets_descriptor/exists/source_name/source_path/source_metadata, assets_reg_erase (index removal across files/descs/ext index).
+
+## FramesSpecification (fspec_*)
+
+- fspec_parse transcribes parseFramesSpecification (cpp:788-879) frameList: jsonToRectI accepts 4-int arrays or 2-vec2 form (2-element inner arrays); empty rect (x1<=x0 or y1<=y0) -> "Empty rect in frame specification in image {} frame {}" error. frameGrid: begin default [0,0], dimensions zero -> error, names grid rows with row/column out-of-bounds errors, auto-names toString(y*dimX+x).
+- fspec_parse_aliases (cpp:862-879): aliases resolved against the pair list, at most size steps, else "Infinite alias loop detected for alias '{}'"; missing target -> "No such frame '{}' found for alias '{}'". fspec_get_rect resolves one alias hop then the frame table; fspec_to_json emits aliases/frames/file like FramesSpecification::toJson (cpp:896-903 region - object builder with jsonFromRectU pairs).
+- fspec_best_frames (cpp:1009-1057): walks the image directory upward via parent (drop last char, rsplit "/"), trying `<prefix>.frames` then `default.frames` per level; prefix = filename minus extension (substring to last dot; no dot -> whole name via slice clamp).
+
+Gate: blood test 234/234 (E171 single test covers registry add/overwrite/patch attach/patchlist/erase, scan variants, digest shape, best-frames walk, frameList 4-int and 2-vec2 forms, frameGrid auto-names + zero-dimension error, empty-rect error, alias resolve/missing/loop).
