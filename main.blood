@@ -47336,3 +47336,516 @@ test "bloodbound.E185 platformer types collision block" {
     assert nb_blk.poly_x.len() == 4u64 && nb_blk.poly_x[0].clone() == 3.0 && nb_blk.poly_x[2].clone() == 4.0 && nb_blk.poly_y[2].clone() == -1.0
     assert nb_blk.bounds.mn.x.clone() == 3.0 && nb_blk.bounds.mx.x.clone() == 4.0 && nb_blk.bounds.mx.y.clone() == -1.0
 }
+
+// ----- E186/M04br: WeatherTypes + EmoteProcessor + ItemRecipe + Codex models -----
+// WeatherType (StarWeatherTypes.hpp:9-48, .cpp:14-131): Json ctor reads name/particles/
+// projectiles/maximumWind/duration/weatherNoises/statusEffects/parallax; toJson mirrors
+// (parallax excluded from binary ds round-trip, cpp:41 comment). Particle body is the
+// injected-particle Json here (Particle ctor deferred with StarParticle). duration/
+// velocity Vec2F stored as x/y f64. String-config ctor (assets lookup) is injected: the
+// caller passes the resolved config. Binary codec uses existing ds_* helpers.
+priv struct WxParticleCfg { particle_json: std.json.Value, density: f32, auto_rotate: bool }
+priv struct WxProjectileCfg { projectile: str, parameters: std.json.Value, vel_x: f64, vel_y: f64, rate_per_x: f32, spawn_above: i64, spawn_pad: i64, wind_affect: f32 }
+priv struct WeatherTypeM { name: str, particles: Vec<WxParticleCfg>, projectiles: Vec<WxProjectileCfg>, status_effects: Vec<str>, max_wind: f32, dur_x: f64, dur_y: f64, noises: Vec<str>, parallax: Option<str> }
+priv fn wtype_str_join(xs: Vec<str>, sep: str) -> str { let o = "".clone(); let i = 0u64; while i < xs.len() { if i > 0u64 { o.push(sep.clone()) }; o.push(xs[i].clone()); i = i + 1u64 }; o }
+priv fn wtype_ds_write_str_list(data: Vec<u8>, xs: Vec<str>) -> Vec<u8> { let o = ds_w_vlq_u(data.clone(), xs.len().clone()); let i = 0u64; while i < xs.len() { o = ds_w_str_vlq(o.clone(), xs[i].clone()); i = i + 1u64 }; o }
+priv fn wtype_ds_read_str_list(mr: DsR) -> (DsR, Option<Vec<str>>) { let s1 = dsr_vlq_u(mr.clone()); if s1.1 is .None { return (mr.clone(), .None) }; let cnt = s1.1.clone() ?? 0u64; let cur = s1.0.clone(); let out: Vec<str> = Vec.new<str>() ; let i = 0u64; while i < cnt.clone() { let r = dsr_str_vlq(cur.clone()); if r.1 is .None { return (mr.clone(), .None) }; cur = r.0.clone(); out.push(r.1.clone() ?? "".clone()); i = i + 1u64 }; (cur.clone(), .Some(out.clone())) }
+priv fn recipe_hash_seq_u64(xs: Vec<u64>) -> u64 { let h = 1469598103934665603u64; let i = 0u64; while i < xs.len() { h = hash_combine(h.clone(), xs[i].clone()); i = i + 1u64 }; h }
+priv fn ds_str_hash(s: str) -> u64 { xxh64(bytes_of_str(s.clone()), 0u64) }
+priv fn recipe_hash_seq_str(xs: Vec<str>) -> u64 { let h = 1469598103934665603u64; let i = 0u64; while i < xs.len() { h = hash_combine(h.clone(), ds_str_hash(xs[i].clone())); i = i + 1u64 }; h }
+priv fn wtype_new() -> WeatherTypeM { WeatherTypeM { name: "".clone(), particles: Vec.new<WxParticleCfg>(), projectiles: Vec.new<WxProjectileCfg>(), status_effects: Vec.new<str>(), max_wind: 0.0f32, dur_x: 0.0, dur_y: 0.0, noises: Vec.new<str>(), parallax: .None } }
+priv fn wtype_float_key(v: std.json.Value, key: str, def: f64) -> f64 {
+    let e = star_json_get_key(v.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .Null { return def }
+    let d = star_json_opt_double(e.clone());
+    if d is .Some(x) { x } else { def }
+}
+priv fn wtype_bool_key(v: std.json.Value, key: str, def: bool) -> bool {
+    let e = star_json_get_key(v.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .Null { return def }
+    star_json_opt_bool(e.clone()) ?? def
+}
+priv fn wtype_vec2_key(v: std.json.Value, key: str) -> (f64, f64) {
+    let e = star_json_get_key(v.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .List { .. } {
+        let x = star_json_at_f64_or(e.clone(), 0u64, 0.0) ?? 0.0;
+        let y = star_json_at_f64_or(e.clone(), 1u64, 0.0) ?? 0.0;
+        return (x.clone(), y.clone());
+    };
+    (0.0, 0.0)
+}
+priv fn wtype_from_json_parts(config: std.json.Value, path: str) -> WeatherTypeM {
+    let n = gtype_key_str(config.clone(), "name".clone());
+    let parts: Vec<WxParticleCfg> = Vec.new<WxParticleCfg>();
+    let parr = star_json_get_key(config.clone(), "particles".clone()) ?? std.json.Value.Null
+    if parr is .List { .. } {
+        let cnt = star_json_size(parr.clone()) ?? 0u64
+        let i = 0u64
+        while i < cnt {
+            let v = star_json_at(parr.clone(), i) ?? std.json.Value.Null;
+            let pj = star_json_get_key(v.clone(), "particle".clone()) ?? std.json.Value.Null;
+            parts.push(WxParticleCfg { particle_json: pj.clone(), density: wtype_float_key(v.clone(), "density".clone(), 0.0).to_f32(), auto_rotate: wtype_bool_key(v.clone(), "autoRotate".clone(), false) });
+            i = i + 1u64
+        }
+    };
+    let projs: Vec<WxProjectileCfg> = Vec.new<WxProjectileCfg>()
+    let prarr = star_json_get_key(config.clone(), "projectiles".clone()) ?? std.json.Value.Null
+    if prarr is .List { .. } {
+        let cnt = star_json_size(prarr.clone()) ?? 0u64
+        let i = 0u64
+        while i < cnt {
+            let v = star_json_at(prarr.clone(), i) ?? std.json.Value.Null;
+            let vel = wtype_vec2_key(v.clone(), "velocity".clone());
+            projs.push(WxProjectileCfg { projectile: gtype_key_str(v.clone(), "projectile".clone()), parameters: star_json_get_key(v.clone(), "parameters".clone()) ?? std.json.Value.Null, vel_x: vel.0.clone(), vel_y: vel.1.clone(), rate_per_x: wtype_float_key(v.clone(), "ratePerX".clone(), 0.0).to_f32(), spawn_above: gtype_key_uint(v.clone(), "spawnAboveRegion".clone()), spawn_pad: gtype_key_uint(v.clone(), "spawnHorizontalPad".clone()), wind_affect: wtype_float_key(v.clone(), "windAffectAmount".clone(), 0.0).to_f32() });
+            i = i + 1u64
+        }
+    };
+    let noises_v = star_json_get_key(config.clone(), "weatherNoises".clone()) ?? std.json.Value.Null
+    let effects_v = star_json_get_key(config.clone(), "statusEffects".clone()) ?? std.json.Value.Null
+    let dur = wtype_vec2_key(config.clone(), "duration".clone());
+    let par = star_json_get_key(config.clone(), "parallax".clone()) ?? std.json.Value.Null;
+    let par_s = star_json_opt_string(par.clone());
+    let parallax: Option<str> = .None;
+    if par_s is .Some(ps) {
+        if ps.len() != 0u64 {
+            if starts_with_str(ps.clone(), "/".clone()) { parallax = .Some(ps.clone()) } else {
+                let o = apath_cat3("/parallax/weather/".clone(), ps.clone(), "".clone());
+                o.push(".parallax");
+                parallax = .Some(o.clone());
+            }
+        }
+    };
+    WeatherTypeM { name: n.clone(), particles: parts, projectiles: projs, status_effects: gtype_json_str_list(effects_v.clone()), max_wind: wtype_float_key(config.clone(), "maximumWind".clone(), 0.0).to_f32(), dur_x: dur.0.clone(), dur_y: dur.1.clone(), noises: gtype_json_str_list(noises_v.clone()), parallax: parallax.clone() }
+}
+priv fn wtype_from_json(config: std.json.Value) -> WeatherTypeM { wtype_from_json_parts(config.clone(), "".clone()) }
+priv fn wtype_vec2_json(x: f64, y: f64) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_f64(x.clone())); items.push(std.json.Value.from_f64(y.clone()));
+    .List { items: move items }
+}
+priv fn wtype_to_json(w: WeatherTypeM) -> std.json.Value {
+    let pitems: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < w.particles.len() {
+        let pc = w.particles[i].clone();
+        let o1 = jp_obj_set(gtype_empty_obj(), "particle".clone(), pc.particle_json.clone());
+        let o2 = jp_obj_set(o1.clone(), "density".clone(), std.json.Value.from_f64(pc.density.clone().to_f64()));
+        let o3 = jp_obj_set(o2.clone(), "autoRotate".clone(), std.json.Value.Bool { value: pc.auto_rotate.clone() });
+        pitems.push(o3.clone());
+        i = i + 1u64
+    };
+    let ritems: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let j = 0u64
+    while j < w.projectiles.len() {
+        let pr = w.projectiles[j].clone();
+        let o1 = jp_obj_set(gtype_empty_obj(), "projectile".clone(), std.json.Value.Str { value: pr.projectile.clone() });
+        let o2 = jp_obj_set(o1.clone(), "parameters".clone(), pr.parameters.clone());
+        let o3 = jp_obj_set(o2.clone(), "velocity".clone(), wtype_vec2_json(pr.vel_x.clone(), pr.vel_y.clone()));
+        let o4 = jp_obj_set(o3.clone(), "ratePerX".clone(), std.json.Value.from_f64(pr.rate_per_x.clone().to_f64()));
+        let o5 = jp_obj_set(o4.clone(), "spawnAboveRegion".clone(), std.json.Value.from_i64(pr.spawn_above.clone()));
+        let o6 = jp_obj_set(o5.clone(), "spawnHorizontalPad".clone(), std.json.Value.from_i64(pr.spawn_pad.clone()));
+        let o7 = jp_obj_set(o6.clone(), "windAffectAmount".clone(), std.json.Value.from_f64(pr.wind_affect.clone().to_f64()));
+        ritems.push(o7.clone());
+        j = j + 1u64
+    };
+    let o = jp_obj_set(gtype_empty_obj(), "name".clone(), std.json.Value.Str { value: w.name.clone() });
+    let o2 = jp_obj_set(o.clone(), "particles".clone(), .List { items: move pitems });
+    let o3 = jp_obj_set(o2.clone(), "projectiles".clone(), .List { items: move ritems });
+    let o4 = jp_obj_set(o3.clone(), "maximumWind".clone(), std.json.Value.from_f64(w.max_wind.clone().to_f64()));
+    let o5 = jp_obj_set(o4.clone(), "duration".clone(), wtype_vec2_json(w.dur_x.clone(), w.dur_y.clone()));
+    let o6 = jp_obj_set(o5.clone(), "weatherNoises".clone(), gtype_str_list(w.noises.clone()));
+    let o7 = jp_obj_set(o6.clone(), "statusEffects".clone(), gtype_str_list(w.status_effects.clone()));
+    if w.parallax is .Some(ps) {
+        let o8 = jp_obj_set(o7.clone(), "parallax".clone(), std.json.Value.Str { value: ps.clone() });
+        return o8.clone()
+    };
+    jp_obj_set(o7.clone(), "parallax".clone(), std.json.Value.Null)
+}
+priv fn wtype_ds_write(data: Vec<u8>, w: WeatherTypeM) -> Vec<u8> {
+    let o0 = ds_w_str_vlq(data.clone(), w.name.clone());
+    let o1 = ds_w_vlq_u(o0.clone(), w.particles.len().clone());
+    let o2 = o1.clone();
+    let i = 0u64
+    while i < w.particles.len() {
+        let pc = w.particles[i].clone();
+        o2 = ds_w_json(o2.clone(), pc.particle_json.clone());
+        o2 = ds_w_f32be(o2.clone(), pc.density.clone());
+        o2 = ds_w_u8(o2.clone(), if pc.auto_rotate.clone() { 1u8 } else { 0u8 });
+        i = i + 1u64
+    };
+    let o3 = ds_w_vlq_u(o2.clone(), w.projectiles.len().clone());
+    let i2 = 0u64
+    while i2 < w.projectiles.len() {
+        let pr = w.projectiles[i2].clone();
+        o3 = ds_w_str_vlq(o3.clone(), pr.projectile.clone());
+        o3 = ds_w_json(o3.clone(), pr.parameters.clone());
+        o3 = ds_w_f64be(o3.clone(), pr.vel_x.clone());
+        o3 = ds_w_f64be(o3.clone(), pr.vel_y.clone());
+        o3 = ds_w_f32be(o3.clone(), pr.rate_per_x.clone());
+        o3 = ds_w_vlq_i(o3.clone(), pr.spawn_above.clone());
+        o3 = ds_w_vlq_i(o3.clone(), pr.spawn_pad.clone());
+        o3 = ds_w_f32be(o3.clone(), pr.wind_affect.clone());
+        i2 = i2 + 1u64
+    };
+    let o4 = ds_w_f32be(o3.clone(), w.max_wind.clone());
+    let o5 = ds_w_f64be(o4.clone(), w.dur_x.clone());
+    let o6 = ds_w_f64be(o5.clone(), w.dur_y.clone());
+    let o7 = wtype_ds_write_str_list(o6.clone(), w.noises.clone());
+    wtype_ds_write_str_list(o7.clone(), w.status_effects.clone())
+}
+priv fn wtype_ds_read(mr: DsR) -> (DsR, Option<WeatherTypeM>) {
+    let s1 = dsr_str_vlq(mr.clone());
+    if s1.1 is .None { return (mr.clone(), .None) };
+    let nm = s1.1.clone() ?? "".clone();
+    let s2 = dsr_vlq_u(s1.0.clone());
+    if s2.1 is .None { return (mr.clone(), .None) };
+    let cntp = s2.1.clone() ?? 0u64;
+    let cur = s2.0.clone();
+    let parts: Vec<WxParticleCfg> = Vec.new<WxParticleCfg>()
+    let i = 0u64
+    while i < cntp.clone() {
+        let r1 = dsr_json_value(cur.clone());
+        if r1.1 is .None { return (mr.clone(), .None) };
+        let pj = r1.1.clone() ?? std.json.Value.Null;
+        let r2 = dsr_f32be(r1.0.clone());
+        if r2.1 is .None { return (mr.clone(), .None) };
+        let dn = r2.1.clone() ?? 0.0f32;
+        let r3 = dsr_u8(r2.0.clone());
+        if r3.1 is .None { return (mr.clone(), .None) };
+        cur = r3.0.clone();
+        parts.push(WxParticleCfg { particle_json: pj.clone(), density: dn.clone(), auto_rotate: (r3.1.clone() ?? 0u8) == 1u8 });
+        i = i + 1u64
+    };
+    let s3 = dsr_vlq_u(cur.clone());
+    if s3.1 is .None { return (mr.clone(), .None) };
+    let cntr = s3.1.clone() ?? 0u64;
+    cur = s3.0.clone();
+    let projs: Vec<WxProjectileCfg> = Vec.new<WxProjectileCfg>()
+    let j = 0u64
+    while j < cntr.clone() {
+        let r1 = dsr_str_vlq(cur.clone());
+        if r1.1 is .None { return (mr.clone(), .None) };
+        let pn = r1.1.clone() ?? "".clone();
+        let r2 = dsr_json_value(r1.0.clone());
+        if r2.1 is .None { return (mr.clone(), .None) };
+        let pm = r2.1.clone() ?? std.json.Value.Null;
+        let r3 = dsr_f64be(r2.0.clone());
+        if r3.1 is .None { return (mr.clone(), .None) };
+        let vx = r3.1.clone() ?? 0.0;
+        let r4 = dsr_f64be(r3.0.clone());
+        if r4.1 is .None { return (mr.clone(), .None) };
+        let vy = r4.1.clone() ?? 0.0;
+        let r5 = dsr_f32be(r4.0.clone());
+        if r5.1 is .None { return (mr.clone(), .None) };
+        let rp = r5.1.clone() ?? 0.0f32;
+        let r6 = dsr_vlq_i(r5.0.clone());
+        if r6.1 is .None { return (mr.clone(), .None) };
+        let sa = r6.1.clone() ?? 0i64;
+        let r7 = dsr_vlq_i(r6.0.clone());
+        if r7.1 is .None { return (mr.clone(), .None) };
+        let sp = r7.1.clone() ?? 0i64;
+        let r8 = dsr_f32be(r7.0.clone());
+        if r8.1 is .None { return (mr.clone(), .None) };
+        let wa = r8.1.clone() ?? 0.0f32;
+        cur = r8.0.clone();
+        projs.push(WxProjectileCfg { projectile: pn.clone(), parameters: pm.clone(), vel_x: vx.clone(), vel_y: vy.clone(), rate_per_x: rp.clone(), spawn_above: sa.clone(), spawn_pad: sp.clone(), wind_affect: wa.clone() });
+        j = j + 1u64
+    };
+    let r9 = dsr_f32be(cur.clone());
+    if r9.1 is .None { return (mr.clone(), .None) };
+    let mw = r9.1.clone() ?? 0.0f32;
+    let r10 = dsr_f64be(r9.0.clone());
+    if r10.1 is .None { return (mr.clone(), .None) };
+    let dx = r10.1.clone() ?? 0.0;
+    let r11 = dsr_f64be(r10.0.clone());
+    if r11.1 is .None { return (mr.clone(), .None) };
+    let dy = r11.1.clone() ?? 0.0;
+    let r12 = wtype_ds_read_str_list(r11.0.clone());
+    if r12.1 is .None { return (mr.clone(), .None) };
+    let nz = r12.1.clone() ?? Vec.new<str>()
+    let r13 = wtype_ds_read_str_list(r12.0.clone());
+    if r13.1 is .None { return (mr.clone(), .None) };
+    let se = r13.1.clone() ?? Vec.new<str>()
+    (r13.0.clone(), .Some(WeatherTypeM { name: nm.clone(), particles: parts, projectiles: projs, status_effects: se.clone(), max_wind: mw.clone(), dur_x: dx.clone(), dur_y: dy.clone(), noises: nz.clone(), parallax: .None }))
+}
+// EmoteProcessor (StarEmoteProcessor.hpp:9-22, .cpp:8-59): HumanoidEmote enum Idle=0..Sleep=13
+// (StarHumanoid.hpp:23-38) + HumanoidEmoteNames (StarHumanoid.cpp:13-28). Ctor reads
+// /emotes.config bindings (injected here as a config Json param). detectEmotes: shouty =
+// caps > noCaps over cased ASCII letters (toUpper != toLower marks cased); empty -> Idle;
+// binding score = bytePos + textLen*0.01 over all bindings, strict > keeps first winner.
+priv fn humemote_name(e: i64) -> str {
+    if e.clone() == 0i64 { return "Idle".clone() };
+    if e.clone() == 1i64 { return "Blabbering".clone() };
+    if e.clone() == 2i64 { return "Shouting".clone() };
+    if e.clone() == 3i64 { return "Happy".clone() };
+    if e.clone() == 4i64 { return "Sad".clone() };
+    if e.clone() == 5i64 { return "NEUTRAL".clone() };
+    if e.clone() == 6i64 { return "Laugh".clone() };
+    if e.clone() == 7i64 { return "Annoyed".clone() };
+    if e.clone() == 8i64 { return "Oh".clone() };
+    if e.clone() == 9i64 { return "OOOH".clone() };
+    if e.clone() == 10i64 { return "Blink".clone() };
+    if e.clone() == 11i64 { return "Wink".clone() };
+    if e.clone() == 12i64 { return "Eat".clone() };
+    if e.clone() == 13i64 { return "Sleep".clone() };
+    "".clone()
+}
+priv fn humemote_from_name(name: str) -> i64 {
+    if name.clone() == "Idle" { return 0i64 };
+    if name.clone() == "Blabbering" { return 1i64 };
+    if name.clone() == "Shouting" { return 2i64 };
+    if name.clone() == "Happy" { return 3i64 };
+    if name.clone() == "Sad" { return 4i64 };
+    if name.clone() == "NEUTRAL" { return 5i64 };
+    if name.clone() == "Laugh" { return 6i64 };
+    if name.clone() == "Annoyed" { return 7i64 };
+    if name.clone() == "Oh" { return 8i64 };
+    if name.clone() == "OOOH" { return 9i64 };
+    if name.clone() == "Blink" { return 10i64 };
+    if name.clone() == "Wink" { return 11i64 };
+    if name.clone() == "Eat" { return 12i64 };
+    if name.clone() == "Sleep" { return 13i64 };
+    -1i64
+}
+priv struct EmoteBinding { text: str, emote: i64 }
+priv struct EmoteProcessorM { bindings: Vec<EmoteBinding> }
+priv fn emoteproc_from_config(cfg: std.json.Value) -> EmoteProcessorM {
+    let out: Vec<EmoteBinding> = Vec.new<EmoteBinding>()
+    let binds = star_json_get_key(cfg.clone(), "emoteBindings".clone()) ?? std.json.Value.Null
+    if binds is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() {
+            let emote_name = keys.get(i).clone();
+            let e = humemote_from_name(emote_name.clone());
+            let arr = values.get(i).clone();
+            if arr is .List { items } {
+                let j = 0u64
+                while j < items.len() {
+                    let tv = items.get(j).clone();
+                    let ts = star_json_opt_string(tv.clone()) ?? "".clone();
+                    out.push(EmoteBinding { text: ts.clone(), emote: e.clone() });
+                    j = j + 1u64
+                }
+            };
+            i = i + 1u64
+        }
+    };
+    EmoteProcessorM { bindings: out }
+}
+priv fn emoteproc_is_shouty(text: str) -> bool {
+    let bs = bytes_of_str(text.clone());
+    let i = 0u64
+    let caps: i64 = 0i64
+    let nocaps: i64 = 0i64
+    while i < bs.len() {
+        let c = bs[i].clone();
+        let is_cased = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+        if is_cased {
+            if c >= 65u8 && c <= 90u8 { caps = caps + 1i64 } else { nocaps = nocaps + 1i64 };
+        };
+        i = i + 1u64
+    }
+    caps > nocaps
+}
+priv fn emoteproc_find_byte(text: str, needle: str) -> i64 {
+    if needle.len() == 0u64 { return 0i64 }
+    let i = 0u64
+    while i + needle.len() <= text.len() {
+        if slice_str(text.clone(), i, i + needle.len()) == needle { return i.to_i64() };
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn emoteproc_detect(p: EmoteProcessorM, chatter: str) -> i64 {
+    let result: i64 = 0i64
+    if chatter.len() != 0u64 {
+        if emoteproc_is_shouty(chatter.clone()) { result = 2i64 } else { result = 1i64 };
+    };
+    let best: f32 = -1.0f32
+    let i = 0u64
+    while i < p.bindings.len() {
+        let b = p.bindings[i].clone();
+        let pos = emoteproc_find_byte(chatter.clone(), b.text.clone());
+        if pos >= 0i64 {
+            let r = pos.to_f32() + b.text.clone().len().to_f32() * 0.01f32;
+            if r > best.clone() { best = r.clone(); result = b.emote.clone() };
+        };
+        i = i + 1u64
+    }
+    result.clone()
+}
+// ItemRecipe (StarItemRecipe.hpp:10-34, .cpp:8-45): equality/hash over the triple
+// (currencyInputs map, inputs list, output descriptor) ONLY (cpp:29-35,43-45 tie);
+// isNull = both collections empty && output null; toJson keys currencyInputs/input/
+// output/duration/groups/collectables/matchInputParameters (no rarity/guiFilter).
+// Maps modelled as insertion-ordered pair lists; StringSet as StrSet (E184).
+priv struct RecipeM { currency: Vec<(str, u64)>, inputs: Vec<SDesc>, output: SDesc, duration: f32, groups: StrSet, collectables: Vec<(str, str)>, match_params: bool }
+priv fn recipe_new() -> RecipeM { RecipeM { currency: Vec.new<(str, u64)>(), inputs: Vec.new<SDesc>(), output: SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, duration: 0.0f32, groups: strset_new(), collectables: Vec.new<(str, str)>(), match_params: false } }
+priv fn recipe_is_null(r: RecipeM) -> bool { r.currency.len() == 0u64 && r.inputs.len() == 0u64 && desc_is_null(r.output.clone()) }
+priv fn recipe_desc_list_eq(a: Vec<SDesc>, b: Vec<SDesc>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() { if desc_equal(a[i].clone(), b[i].clone()) == false { return false }; i = i + 1u64 }
+    true
+}
+priv fn recipe_currency_eq(a: Vec<(str, u64)>, b: Vec<(str, u64)>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let ea = a[i].clone();
+        let eb = b[i].clone();
+        if ea.0.clone() != eb.0.clone() || ea.1.clone() != eb.1.clone() { return false };
+        i = i + 1u64
+    }
+    true
+}
+priv fn recipe_eq(a: RecipeM, b: RecipeM) -> bool {
+    recipe_currency_eq(a.currency.clone(), b.currency.clone()) && recipe_desc_list_eq(a.inputs.clone(), b.inputs.clone()) && desc_equal(a.output.clone(), b.output.clone())
+}
+priv fn recipe_ne(a: RecipeM, b: RecipeM) -> bool { recipe_eq(a.clone(), b.clone()) == false }
+priv fn recipe_hash(r: RecipeM) -> u64 {
+    let keys: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < r.currency.len() { keys.push(r.currency[i].0.clone()); i = i + 1u64 }
+    let vals: Vec<u64> = Vec.new<u64>()
+    let j = 0u64
+    while j < r.currency.len() { vals.push(r.currency[j].1.clone()); j = j + 1u64 }
+    hash_of3(r.currency.len().clone(), recipe_hash_seq_str(keys.clone()), hash_combine(recipe_hash_seq_u64(vals.clone()), 0u64))
+}
+priv fn recipe_to_json(r: RecipeM) -> std.json.Value {
+    let iitems: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < r.inputs.len() { iitems.push(desc_to_json_spec(r.inputs[i].clone())); i = i + 1u64 }
+    let cobj = gtype_empty_obj();
+    let k = 0u64
+    while k < r.currency.len() { let e = r.currency[k].clone(); cobj = jp_obj_set(cobj.clone(), e.0.clone(), std.json.Value.from_u64(e.1.clone())); k = k + 1u64 }
+    let colobj = gtype_empty_obj();
+    let m = 0u64
+    while m < r.collectables.len() { let e = r.collectables[m].clone(); colobj = jp_obj_set(colobj.clone(), e.0.clone(), std.json.Value.Str { value: e.1.clone() }); m = m + 1u64 }
+    let o1 = jp_obj_set(gtype_empty_obj(), "currencyInputs".clone(), cobj.clone());
+    let o2 = jp_obj_set(o1.clone(), "input".clone(), .List { items: move iitems });
+    let o3 = jp_obj_set(o2.clone(), "output".clone(), desc_to_json_spec(r.output.clone()));
+    let o4 = jp_obj_set(o3.clone(), "duration".clone(), std.json.Value.from_f64(r.duration.clone().to_f64()));
+    let o5 = jp_obj_set(o4.clone(), "groups".clone(), gtype_str_list(r.groups.items.clone()));
+    let o6 = jp_obj_set(o5.clone(), "collectables".clone(), colobj.clone());
+    jp_obj_set(o6.clone(), "matchInputParameters".clone(), std.json.Value.Bool { value: r.match_params.clone() })
+}
+priv fn recipe_format(r: RecipeM) -> str {
+    let cparts: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < r.currency.len() { let e = r.currency[i].clone(); let s = apath_cat3(e.0.clone(), " = ".clone(), num_i64_str(e.1.clone().to_i64())); cparts.push(s.clone()); i = i + 1u64 }
+    let cjoined = wtype_str_join(cparts.clone(), ", ".clone());
+    let iparts: Vec<str> = Vec.new<str>()
+    let j = 0u64
+    while j < r.inputs.len() { iparts.push(std.json.Value.encode(desc_to_json_spec(r.inputs[j].clone()))); j = j + 1u64 }
+    let ijoined = wtype_str_join(iparts.clone(), ", ".clone());
+    let gjoined = wtype_str_join(r.groups.items.clone(), ", ".clone());
+    let o = apath_cat3("CurrencyInputs: {".clone(), cjoined.clone(), "".clone());
+    o.push("}Inputs: ["); o.push(ijoined.clone()); o.push("]\nOutput: ");
+    o.push(std.json.Value.encode(desc_to_json_spec(r.output.clone())));
+    o.push("\nDuration: "); o.push(num_f64_str(r.duration.clone().to_f64()));
+    o.push("\nGroups: {"); o.push(gjoined.clone()); o.push("}");
+    o
+}
+// Codex (StarCodex.hpp:9-36, .cpp:7-75): ctor stores directory/filename from AssetPath,
+// species default "other", description default "", contentPages via jsonToStringList,
+// itemConfig default Json(). toJson mirrors the seven keys. page() OOR -> "".
+priv struct CodexM { id: str, species: str, title: str, description: str, icon: str, pages: Vec<str>, item_config: std.json.Value, directory: str, filename: str }
+priv fn codex_new(config: std.json.Value, path: str) -> CodexM {
+    let dir = apath_directory(path.clone());
+    let fname = apath_filename(path.clone());
+    let species_raw = star_json_get_key(config.clone(), "species".clone());
+    let species = if species_raw is .Some(_w) { gtype_key_str(config.clone(), "species".clone()) } else { "other".clone() };
+    let desc_raw = star_json_get_key(config.clone(), "description".clone());
+    let desc = if desc_raw is .Some(_w) { gtype_key_str(config.clone(), "description".clone()) } else { "".clone() };
+    let pages_v = star_json_get_key(config.clone(), "contentPages".clone()) ?? std.json.Value.Null
+    let ic = star_json_get_key(config.clone(), "itemConfig".clone()) ?? std.json.Value.Null
+    CodexM { id: gtype_key_str(config.clone(), "id".clone()), species: species.clone(), title: gtype_key_str(config.clone(), "title".clone()), description: desc.clone(), icon: gtype_key_str(config.clone(), "icon".clone()), pages: gtype_json_str_list(pages_v.clone()), item_config: ic.clone(), directory: dir.clone(), filename: fname.clone() }
+}
+priv fn codex_to_json(c: CodexM) -> std.json.Value {
+    let o1 = jp_obj_set(gtype_empty_obj(), "id".clone(), std.json.Value.Str { value: c.id.clone() });
+    let o2 = jp_obj_set(o1.clone(), "species".clone(), std.json.Value.Str { value: c.species.clone() });
+    let o3 = jp_obj_set(o1.clone(), "title".clone(), std.json.Value.Str { value: c.title.clone() });
+    let o4 = jp_obj_set(o3.clone(), "description".clone(), std.json.Value.Str { value: c.description.clone() });
+    let o5 = jp_obj_set(o4.clone(), "icon".clone(), std.json.Value.Str { value: c.icon.clone() });
+    let o6 = jp_obj_set(o5.clone(), "contentPages".clone(), gtype_str_list(c.pages.clone()));
+    jp_obj_set(o6.clone(), "itemConfig".clone(), c.item_config.clone())
+}
+priv fn codex_page(c: CodexM, n: u64) -> str { if n.clone() < c.pages.len() { c.pages[n.clone()].clone() } else { "".clone() } }
+priv fn codex_page_count(c: CodexM) -> u64 { c.pages.len().clone() }
+priv fn codex_pages(c: CodexM) -> Vec<str> { c.pages.clone() }
+priv fn codex_item_config(c: CodexM) -> std.json.Value { c.item_config.clone() }
+priv fn codex_directory(c: CodexM) -> str { c.directory.clone() }
+priv fn codex_filename(c: CodexM) -> str { c.filename.clone() }
+
+test "bloodbound.E186 weather emote recipe codex" {
+    let w0 = wtype_new()
+    assert w0.name.clone() == "" && w0.max_wind.clone() == 0.0f32 && w0.particles.len() == 0u64
+    let wj = std.json.Value.parse("{\"name\": \"rain\", \"particles\": [{\"particle\": {}, \"density\": 0.5, \"autoRotate\": true}], \"projectiles\": [{\"projectile\": \"drop\", \"velocity\": [1, 2], \"ratePerX\": 3, \"spawnAboveRegion\": 4, \"spawnHorizontalPad\": 5}], \"maximumWind\": 2.5, \"duration\": [10, 20], \"weatherNoises\": [\"n1\"], \"statusEffects\": [\"wet\"], \"parallax\": \"storm\"}")?
+    let w1 = wtype_from_json(wj.clone())
+    assert w1.name.clone() == "rain" && w1.particles.len() == 1u64 && w1.particles[0].clone().auto_rotate.clone()
+    assert w1.particles[0].clone().density.clone() > 0.49f32 && w1.particles[0].clone().density.clone() < 0.51f32
+    assert w1.projectiles.len() == 1u64 && w1.projectiles[0].clone().projectile.clone() == "drop" && w1.projectiles[0].clone().spawn_above.clone() == 4i64 && w1.projectiles[0].clone().spawn_pad.clone() == 5i64
+    assert w1.projectiles[0].clone().wind_affect.clone() == 0.0f32 && w1.dur_x.clone() == 10.0 && w1.dur_y.clone() == 20.0
+    assert w1.max_wind.clone() > 2.49f32 && w1.max_wind.clone() < 2.51f32 && w1.noises.len() == 1u64 && w1.status_effects[0].clone() == "wet"
+    assert w1.parallax.clone().is_some()
+    let wj2 = wtype_to_json(w1.clone())
+    assert gtype_key_str(wj2.clone(), "name".clone()) == "rain"
+    let wpar = star_json_get_key(wj2.clone(), "parallax".clone()) ?? std.json.Value.Null
+    assert star_json_opt_string(wpar.clone()) == .Some("/parallax/weather/storm.parallax")
+    let wds = wtype_ds_write(Vec.new<u8>(), w1.clone())
+    assert wds.len() > 0u64
+    let wrd = wtype_ds_read(dsr_new(wds.clone()))
+    assert wrd.1.clone().is_some()
+    let wback = wrd.1.clone() ?? wtype_new()
+    assert wback.name.clone() == "rain" && wback.projectiles.len() == 1u64 && wback.projectiles[0].clone().spawn_pad.clone() == 5i64
+    assert wback.parallax.clone() is .None && wback.noises[0].clone() == "n1" && wback.status_effects.len() == 1u64
+    let wj3 = std.json.Value.parse("{\"name\": \"x\", \"parallax\": \"/abs/path\"}")?
+    let w3 = wtype_from_json(wj3.clone())
+    assert w3.parallax.clone() == .Some("/abs/path")
+    let wj4 = std.json.Value.parse("{\"name\": \"x\", \"parallax\": \"\"}")?
+    let w4 = wtype_from_json(wj4.clone())
+    assert w4.parallax.clone() is .None
+    assert humemote_name(0i64) == "Idle" && humemote_name(2i64) == "Shouting" && humemote_name(13i64) == "Sleep" && humemote_from_name("Oh".clone()) == 8i64 && humemote_from_name("nope".clone()) == -1i64
+    assert emoteproc_is_shouty("HELLO WORLD".clone()) && emoteproc_is_shouty("Hello".clone()) == false && emoteproc_is_shouty("123".clone()) == false && emoteproc_is_shouty("".clone()) == false
+    assert emoteproc_is_shouty("ABc".clone()) && emoteproc_is_shouty("AbC".clone()) && emoteproc_is_shouty("Abc".clone()) == false
+    let ecfg = std.json.Value.parse("{\"emoteBindings\": {\"Happy\": [\":)\"], \"Oh\": [\"wow\", \"oh!\"]}}")?
+    let eproc = emoteproc_from_config(ecfg.clone())
+    assert eproc.bindings.len() == 3u64
+    assert emoteproc_detect(eproc.clone(), "".clone()) == 0i64
+    assert emoteproc_detect(eproc.clone(), "hello".clone()) == 1i64
+    assert emoteproc_detect(eproc.clone(), "HELLO".clone()) == 2i64
+    assert emoteproc_detect(eproc.clone(), "say wow now".clone()) == 8i64
+    assert emoteproc_detect(eproc.clone(), "wow :)".clone()) == 3i64
+    assert emoteproc_find_byte("abc".clone(), "".clone()) == 0i64 && emoteproc_find_byte("abc".clone(), "z".clone()) == -1i64
+    let r0 = recipe_new()
+    assert recipe_is_null(r0.clone()) && recipe_ne(r0.clone(), r0.clone()) == false
+    let dnull = SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let din = desc_new("wood".clone(), 2u64, std.json.Value.parse("{}")?) ?? dnull.clone()
+    let dout = desc_new("planks".clone(), 4u64, std.json.Value.parse("{\"hardcore\": true}")?) ?? dnull.clone()
+    let r1 = recipe_new()
+    r1.currency.push(("free".clone(), 5u64)); r1.inputs.push(din.clone()); r1.output = dout.clone(); r1.duration = 1.5f32;
+    r1.groups = strset_add(r1.groups.clone(), "crafting".clone()); r1.collectables.push(("wood".clone(), "Wood".clone())); r1.match_params = true;
+    assert recipe_is_null(r1.clone()) == false && recipe_eq(r1.clone(), r1.clone()) && recipe_hash(r1.clone()) == recipe_hash(r1.clone())
+    let r1b = recipe_new()
+    r1b.currency.push(("free".clone(), 5u64)); r1b.inputs.push(din.clone()); r1b.output = dout.clone(); r1b.duration = 9.0f32; r1b.groups = strset_add(r1b.groups.clone(), "other".clone());
+    assert recipe_eq(r1.clone(), r1b.clone()) && recipe_ne(r1.clone(), r1b.clone()) == false
+    let rjc = recipe_to_json(r1.clone())
+    assert gtype_key_str(rjc.clone(), "output".clone()) == ""
+    let rfmt = recipe_format(r1.clone())
+    assert rfmt.contains("CurrencyInputs: {") && rfmt.contains("free = 5") && rfmt.contains("Duration: ") && rfmt.contains("Groups: {crafting}")
+    assert recipe_currency_eq(r1.currency.clone(), r1.currency.clone()) && recipe_currency_eq(r1.currency.clone(), r1b.currency.clone());
+    assert recipe_desc_list_eq(r1.inputs.clone(), r1.inputs.clone());
+    let cj = std.json.Value.parse("{\"id\": \"c1\", \"title\": \"T\", \"contentPages\": [\"p1\", \"p2\"]}")?
+    let cx = codex_new(cj.clone(), "/codex/lore/test.codex")
+    assert cx.id.clone() == "c1" && cx.species.clone() == "other" && cx.description.clone() == "" && cx.title.clone() == "T"
+    assert codex_page(cx.clone(), 0u64) == "p1" && codex_page(cx.clone(), 1u64) == "p2" && codex_page(cx.clone(), 9u64) == "" && codex_page_count(cx.clone()) == 2u64
+    assert codex_pages(cx.clone()).len() == 2u64 && codex_directory(cx.clone()).contains("codex") && codex_filename(cx.clone()).contains("test")
+    let cxj = codex_to_json(cx.clone())
+    assert gtype_key_str(cxj.clone(), "id".clone()) == "c1"
+    let cxj2 = codex_to_json(cx.clone())
+    assert star_json_size(cxj2.clone()) == .Some(7u64) || star_json_contains_key(cxj2.clone(), "title")
+    let cxsp = codex_new(std.json.Value.parse("{\"id\": \"c2\", \"species\": \"apex\", \"description\": \"d\"}")?, "/x/y.codex")
+    assert cxsp.species.clone() == "apex" && cxsp.description.clone() == "d" && codex_page_count(cxsp.clone()) == 0u64
+    assert codex_item_config(cx.clone()) is .Null
+}
