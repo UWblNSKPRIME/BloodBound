@@ -53186,6 +53186,9 @@ priv fn chatcp_starts_with(s: str, pre: str) -> bool {
     }
     true
 }
+/// Internal slice helper, only called as String::substr(1) on text starting with "/". Unlike
+/// String::substr (StarString.cpp:753-754) it has no OutOfRangeException edge contract: start >= len
+/// saturates to "".
 priv fn chatcp_substr_from(s: str, start: u64) -> str {
     let a = star_chars_vec(s.clone())
     if start >= a.len() { return "".clone() }
@@ -53312,11 +53315,11 @@ priv fn chatcp_connect(p: ChatProc, clientId: u16, nick0: str) -> (ChatProc, str
     let r = chatcp_nick_set(q.clone(), nick.clone(), clientId)
     (r.clone(), nick.clone(), "".clone())
 }
-/// disconnectClient (cpp:29-49): leave every channel, take client (Map::take miss error), remove
-/// nick, notify remaining clients "Player '<nick>' disconnected", return the taken pending list.
+/// disconnectClient (cpp:29-49): leave every channel first (clientChannels scans m_channels and
+/// needs no client entry, so even a ghost membership is cleared before the take), then take client
+/// (Map::take miss error; state keeps the channel cleanup), remove nick, notify remaining clients
+/// "Player '<nick>' disconnected", return the taken pending list.
 priv fn chatcp_disconnect(p: ChatProc, clientId: u16) -> (ChatProc, Vec<ChatRecvMsg>, str) {
-    let ci0 = chatcp_client_idx(p.clone(), clientId)
-    if ci0 < 0i64 { return (p.clone(), Vec.new<ChatRecvMsg>(), chatcp_err_take_u16(clientId)) }
     let q = p.clone()
     let chans = chatcp_client_channels(q.clone(), clientId)
     let j = 0u64
@@ -53326,6 +53329,7 @@ priv fn chatcp_disconnect(p: ChatProc, clientId: u16) -> (ChatProc, Vec<ChatRecv
         j = j + 1u64
     }
     let ci = chatcp_client_idx(q.clone(), clientId)
+    if ci < 0i64 { return (q.clone(), Vec.new<ChatRecvMsg>(), chatcp_err_take_u16(clientId)) }
     let c = q.clients[ci.to_u64()].clone()
     let nc = Vec.new<ChatCpClient>()
     let i = 0u64
@@ -54070,7 +54074,7 @@ test "bloodbound.E200 chatprocessor" {
     assert ex4.0 == "solo" && ex4.1 == ""
     assert chatcp_trim("  a b  ".clone()) == "a b" && chatcp_trim("".clone()) == ""
     assert chatcp_starts_with("//x".clone(), "/".clone()) && chatcp_starts_with("//x".clone(), "//".clone()) && chatcp_starts_with("x".clone(), "//".clone()) == false
-    assert chatcp_substr_from("abc".clone(), 1u64) == "bc" && chatcp_substr_from("abc".clone(), 5u64) == ""
+    assert chatcp_substr_from("abc".clone(), 0u64) == "abc" && chatcp_substr_from("abc".clone(), 1u64) == "bc"
 
     // reset: clears clients/nicks/channels, keeps handler state and promises
     let z0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
@@ -54084,6 +54088,50 @@ test "bloodbound.E200 chatprocessor" {
     assert chatcp_has_client(z5.clone(), 1u16) == false && chatcp_active_channels(z5.clone()).len() == 0u64
     assert chatcp_find_nick(z5.clone(), "Alice".clone()).is_none()
     assert z5.handler_on && z5.rules.len() == 1u64 && z5.proms.len() == 1u64
+
+    // branches added after E200-T3 review
+    // whisper to self: appended twice (source then target)
+    let s1 = chatcp_pull_pending(chatcp_connect(chatcp_new(), 1u16, "Solo".clone()).0.clone(), 1u16).0.clone()
+    let s2 = chatcp_whisper(s1.clone(), 1u16, 1u16, "me".clone(), chatrecv_empty_data())
+    assert s2.1 == ""
+    let sp = chatcp_pull_pending(s2.0.clone(), 1u16)
+    assert sp.1.len() == 2u64 && sp.1[0].ctx.mode == 3u8 && sp.1[1].ctx.mode == 3u8 && sp.1[1].text == "me"
+    // "//" delivers a single "/" as a normal message
+    let sl = chatcp_broadcast(sp.0.clone(), 1u16, "//".clone(), chatrecv_empty_data())
+    assert sl.1 == ""
+    let slp = chatcp_pull_pending(sl.0.clone(), 1u16)
+    assert slp.1.len() == 1u64 && slp.1[0].text == "/" && slp.1[0].ctx.mode == 2u8
+    // handler rule kind other than 0/1: no promise, no response
+    let k0 = chatcp_handler_add(chatcp_handler_on(slp.0.clone()), "odd".clone(), 7i64, "X".clone(), 0u64)
+    let k1 = chatcp_pull_pending(k0.clone(), 1u16).0.clone()
+    let k2 = chatcp_broadcast(k1.clone(), 1u16, "/odd".clone(), chatrecv_empty_data())
+    assert k2.1 == ""
+    let kp = chatcp_pull_pending(k2.0.clone(), 1u16)
+    assert kp.1.len() == 0u64 && kp.0.proms.len() == 0u64
+    // message with a ghost member mid-loop: earlier members already appended, then Map::get error
+    let m0 = chatcp_connect(chatcp_new(), 1u16, "A".clone()).0.clone()
+    let m1 = chatcp_connect(m0.clone(), 2u16, "B".clone()).0.clone()
+    let m2 = chatcp_pull_pending(chatcp_pull_pending(m1.clone(), 1u16).0.clone(), 2u16).0.clone()
+    let m3 = chatcp_join_channel(m2.clone(), 1u16, "trade".clone()).0.clone()
+    let m4 = chatcp_join_channel(m3.clone(), 2u16, "trade".clone()).0.clone()
+    let m5 = chatcp_join_channel(m4.clone(), 99u16, "trade".clone()).0.clone()
+    let m6 = chatcp_message(m5.clone(), 1u16, 2u8, "trade".clone(), "yo".clone(), chatrecv_empty_data())
+    assert m6.1 == "Key '99' not found in Map::get()"
+    let mp1 = chatcp_pull_pending(m6.0.clone(), 1u16)
+    let mp2 = chatcp_pull_pending(mp1.0.clone(), 2u16)
+    assert mp1.1.len() == 1u64 && mp2.1.len() == 1u64 && mp2.1[0].text == "yo"
+    // updatePromises with an unfinished promise before a finished one in the same pass
+    let u0 = chatcp_handler_on(chatcp_new())
+    let u1 = chatcp_handler_add(u0.clone(), "slow".clone(), 1i64, "".clone(), 10u64)
+    let u2 = chatcp_handler_add(u1.clone(), "fast".clone(), 1i64, "".clone(), 20u64)
+    let u3 = chatcp_connect(u2.clone(), 1u16, "A".clone()).0.clone()
+    let u4 = chatcp_pull_pending(chatcp_broadcast(u3.clone(), 1u16, "/slow".clone(), chatrecv_empty_data()).0.clone(), 1u16).0.clone()
+    let u5 = chatcp_pull_pending(chatcp_broadcast(u4.clone(), 1u16, "/fast".clone(), chatrecv_empty_data()).0.clone(), 1u16).0.clone()
+    assert u5.proms.len() == 2u64
+    let u6 = chatcp_update_promises(chatcp_promise_complete(u5.clone(), 20u64, true, "fastdone".clone()))
+    assert u6.1 == "" && u6.0.proms.len() == 1u64 && u6.0.proms[0].id == 10u64
+    let up = chatcp_pull_pending(u6.0.clone(), 1u16)
+    assert up.1.len() == 1u64 && up.1[0].text == "fastdone" && up.1[0].ctx.mode == 4u8
 }
 
 // ----- E201/M04b4: SpawnTypeDatabase + SpawnParameters + SpawnType + SpawnProfile + WeightedPool<String> -----
