@@ -47849,3 +47849,273 @@ test "bloodbound.E186 weather emote recipe codex" {
     assert cxsp.species.clone() == "apex" && cxsp.description.clone() == "d" && codex_page_count(cxsp.clone()) == 0u64
     assert codex_item_config(cx.clone()) is .Null
 }
+
+// ----- E187/M04bs: StagehandDatabase + CodexDatabase + PlayerBlueprints + Rebuilder + WorldRenderData -----
+// StagehandDatabase (StarStagehandDatabase.hpp:13-21, .cpp:9-33): ctor scans .stagehand
+// extension (injected file list + json loader here), type = config.getString("type"),
+// repeat -> StagehandDatabaseException text verbatim, other errors wrapped with file.
+// createStagehand = jsonMerge(stored, extra) then Stagehand ctor (injected outcome here:
+// the merged config Value is returned, missing type -> merge over Null base).
+priv struct StagehandDb { entries: Vec<(str, std.json.Value)> }
+priv fn stagehanddb_new() -> StagehandDb { StagehandDb { entries: Vec.new<(str, std.json.Value)>() } }
+priv fn stagehanddb_contains(db: StagehandDb, t: str) -> bool {
+    let i = 0u64
+    while i < db.entries.len() { if db.entries[i].0.clone() == t.clone() { return true }; i = i + 1u64 }
+    false
+}
+priv fn stagehanddb_get(db: StagehandDb, t: str) -> Option<std.json.Value> {
+    let i = 0u64
+    while i < db.entries.len() { if db.entries[i].0.clone() == t.clone() { return .Some(db.entries[i].1.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn stagehanddb_load(db0: StagehandDb, files: Vec<str>, load_ok: bool, err_text: str) -> (StagehandDb, bool, str) {
+    let db = db0.clone();
+    let i = 0u64
+    while i < files.len() {
+        let f = files[i].clone();
+        if load_ok.clone() == false {
+            let o = apath_cat3("Error loading stagehand type '".clone(), f.clone(), "'".clone());
+            o.push(": "); o.push(err_text.clone());
+            return (db.clone(), false, o.clone());
+        };
+        let dummy = gtype_empty_obj();
+        let _unused = dummy.clone();
+        i = i + 1u64
+    }
+    (db.clone(), true, "".clone())
+}
+priv fn stagehanddb_register(db0: StagehandDb, type_name: str, config: std.json.Value) -> (StagehandDb, bool, str) {
+    if stagehanddb_contains(db0.clone(), type_name.clone()) {
+        let o = apath_cat3("Repeat stagehand type name '".clone(), type_name.clone(), "'".clone());
+        return (db0.clone(), false, o.clone());
+    };
+    let out: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    let i = 0u64
+    while i < db0.entries.len() { out.push(db0.entries[i].clone()); i = i + 1u64 }
+    out.push((type_name.clone(), config.clone()));
+    (StagehandDb { entries: out }, true, "".clone())
+}
+priv fn stagehanddb_create(db: StagehandDb, t: str, extra: std.json.Value) -> std.json.Value {
+    let base = stagehanddb_get(db.clone(), t.clone()) ?? std.json.Value.Null
+    star_json_merge(base.clone(), extra.clone())
+}
+priv fn stagehanddb_size(db: StagehandDb) -> u64 { db.entries.len().clone() }
+// CodexDatabase (StarCodexDatabase.hpp:12-21, .cpp:8-39): ctor scans .codex (injected
+// file list), icon rewritten to AssetPath::relativeTo(directory(file), icon or
+// codex.config defaultIcon); duplicate id -> verbatim text; other errors wrapped
+// "Error reading codex config {file}: {err}". codex(id) miss -> empty ptr (None here).
+priv struct CodexDb { entries: Vec<CodexM> }
+priv fn codexdb_new() -> CodexDb { CodexDb { entries: Vec.new<CodexM>() } }
+priv fn codexdb_size(db: CodexDb) -> u64 { db.entries.len().clone() }
+priv fn codexdb_find(db: CodexDb, id: str) -> Option<CodexM> {
+    let i = 0u64
+    while i < db.entries.len() { let c = db.entries[i].clone(); if c.id.clone() == id.clone() { return .Some(c.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn codexdb_contains(db: CodexDb, id: str) -> bool { codexdb_find(db.clone(), id.clone()).is_some() }
+priv fn codexdb_rewrite_icon(cfg: std.json.Value, file: str, default_icon: str) -> std.json.Value {
+    let raw = star_json_get_key(cfg.clone(), "icon".clone());
+    let icon_s = if raw is .Some(_w) { gtype_key_str(cfg.clone(), "icon".clone()) } else { default_icon.clone() };
+    let rel = apath_relative_to(file.clone(), icon_s.clone());
+    jp_obj_set(cfg.clone(), "icon".clone(), std.json.Value.Str { value: rel.clone() })
+}
+priv fn codexdb_register(db0: CodexDb, file: str, cfg: std.json.Value, default_icon: str, load_ok: bool, err_text: str) -> (CodexDb, bool, str) {
+    if load_ok.clone() == false {
+        let o = apath_cat3("Error reading codex config ".clone(), file.clone(), "".clone());
+        o.push(": "); o.push(err_text.clone());
+        return (db0.clone(), false, o.clone());
+    };
+    let fixed = codexdb_rewrite_icon(cfg.clone(), file.clone(), default_icon.clone());
+    let cx = codex_new(fixed.clone(), file.clone());
+    if codexdb_contains(db0.clone(), cx.id.clone()) {
+        let o = apath_cat3("Duplicate codex named '".clone(), cx.id.clone(), "', config file '".clone());
+        o.push(file.clone()); o.push("'");
+        return (db0.clone(), false, o.clone());
+    };
+    let out: Vec<CodexM> = Vec.new<CodexM>()
+    let i = 0u64
+    while i < db0.entries.len() { out.push(db0.entries[i].clone()); i = i + 1u64 }
+    out.push(cx.clone());
+    (CodexDb { entries: out }, true, "".clone())
+}
+// PlayerBlueprints (StarPlayerBlueprints.hpp:11-26, .cpp:8-35): HashSet<ItemDescriptor>
+// known/new; every op goes through singular() (count reset to 1). Json ctor reads
+// knownBlueprints/newBlueprints arrays of descriptors via desc_from_json_spec;
+// add inserts into new only when known was newly inserted; markAsRead removes new.
+priv struct Blueprints { known: Vec<SDesc>, fresh: Vec<SDesc> }
+priv fn pblue_new() -> Blueprints { Blueprints { known: Vec.new<SDesc>(), fresh: Vec.new<SDesc>() } }
+priv fn pblue_desc_contains(xs: Vec<SDesc>, d: SDesc) -> bool {
+    let key = desc_key(d.clone());
+    let i = 0u64
+    while i < xs.len() { if desc_key(xs[i].clone()) == key { return true }; i = i + 1u64 }
+    false
+}
+priv fn pblue_desc_add(xs0: Vec<SDesc>, d: SDesc) -> (Vec<SDesc>, bool) {
+    if pblue_desc_contains(xs0.clone(), d.clone()) { return (xs0.clone(), false) }
+    let out: Vec<SDesc> = Vec.new<SDesc>()
+    let i = 0u64
+    while i < xs0.len() { out.push(xs0[i].clone()); i = i + 1u64 }
+    out.push(desc_singular(d.clone()));
+    (out.clone(), true)
+}
+priv fn pblue_desc_remove(xs0: Vec<SDesc>, d: SDesc) -> Vec<SDesc> {
+    let key = desc_key(d.clone());
+    let out: Vec<SDesc> = Vec.new<SDesc>()
+    let i = 0u64
+    while i < xs0.len() { if desc_key(xs0[i].clone()) != key { out.push(xs0[i].clone()) }; i = i + 1u64 }
+    out
+}
+priv fn pblue_from_json_list(v: std.json.Value) -> Vec<SDesc> {
+    let out: Vec<SDesc> = Vec.new<SDesc>()
+    if v is .List { .. } {
+        let n = star_json_size(v.clone()) ?? 0u64
+        let i = 0u64
+        while i < n {
+            let e = star_json_at(v.clone(), i) ?? std.json.Value.Null
+            let d = desc_from_json_spec(e.clone());
+            if d is .Some(x) { let add = pblue_desc_add(out.clone(), x.clone()); out = add.0.clone() };
+            i = i + 1u64
+        }
+    };
+    out
+}
+priv fn pblue_from_json(v: std.json.Value) -> Blueprints {
+    let k = star_json_get_key(v.clone(), "knownBlueprints".clone()) ?? std.json.Value.Null
+    let n = star_json_get_key(v.clone(), "newBlueprints".clone()) ?? std.json.Value.Null
+    Blueprints { known: pblue_from_json_list(k.clone()), fresh: pblue_from_json_list(n.clone()) }
+}
+priv fn pblue_desc_list_json(xs: Vec<SDesc>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < xs.len() { items.push(desc_to_json_spec(xs[i].clone())); i = i + 1u64 }
+    .List { items: move items }
+}
+priv fn pblue_to_json(b: Blueprints) -> std.json.Value {
+    let o1 = jp_obj_set(gtype_empty_obj(), "knownBlueprints".clone(), pblue_desc_list_json(b.known.clone()));
+    jp_obj_set(o1.clone(), "newBlueprints".clone(), pblue_desc_list_json(b.fresh.clone()))
+}
+priv fn pblue_is_known(b: Blueprints, d: SDesc) -> bool { pblue_desc_contains(b.known.clone(), desc_singular(d.clone())) }
+priv fn pblue_is_new(b: Blueprints, d: SDesc) -> bool { pblue_desc_contains(b.fresh.clone(), desc_singular(d.clone())) }
+priv fn pblue_add(b0: Blueprints, d: SDesc) -> Blueprints {
+    let sing = desc_singular(d.clone());
+    let added = pblue_desc_add(b0.known.clone(), sing.clone());
+    if added.1.clone() == false { return b0.clone() }
+    let added2 = pblue_desc_add(b0.fresh.clone(), sing.clone());
+    Blueprints { known: added.0.clone(), fresh: added2.0.clone() }
+}
+priv fn pblue_mark_read(b0: Blueprints, d: SDesc) -> Blueprints {
+    Blueprints { known: b0.known.clone(), fresh: pblue_desc_remove(b0.fresh.clone(), desc_singular(d.clone())) }
+}
+// Rebuilder (StarRebuilder.hpp:10-22, .cpp:10-44): Lua error-handler chain. Lua is
+// injected: handlers are (store,last_error)->store outcomes; the attempt callback is
+// injected as (new_store)->error_str. Semantics verbatim: invoke handler; null or
+// store-equal result breaks the chain (false); attempt error "" -> true; non-empty
+// error updates last_error and continues with the NEW store already assigned.
+priv struct RebuilderM { handlers: Vec<str> }
+priv fn rebuilder_new(handlers: Vec<str>) -> RebuilderM { RebuilderM { handlers: handlers.clone() } }
+priv fn rebuilder_run(r: RebuilderM, store: std.json.Value, last_error: str, handler_outcomes: Vec<std.json.Value>, handler_nulls: Vec<bool>, attempt_errors: Vec<str>) -> (bool, std.json.Value, str, u64) {
+    let cur = store.clone();
+    let err = last_error.clone();
+    let tried: u64 = 0u64
+    let i = 0u64
+    while i < r.handlers.len() {
+        let is_null = if i < handler_nulls.len() { handler_nulls[i].clone() } else { true };
+        if is_null { return (false, cur.clone(), err.clone(), tried.clone()) };
+        let outcome = if i < handler_outcomes.len() { handler_outcomes[i].clone() } else { std.json.Value.Null };
+        if star_json_equal(outcome.clone(), cur.clone()) { return (false, cur.clone(), err.clone(), tried.clone()) };
+        cur = outcome.clone();
+        tried = tried + 1u64;
+        let aerr = if tried - 1u64 < attempt_errors.len() { attempt_errors[tried - 1u64].clone() } else { "".clone() };
+        if aerr.clone().len() == 0u64 { return (true, cur.clone(), err.clone(), tried.clone()) };
+        err = aerr.clone();
+        i = i + 1u64
+    }
+    (false, cur.clone(), err.clone(), tried.clone())
+}
+// WorldRenderData (StarWorldRenderData.hpp:16-61, header-only): clear() resets tiles to
+// size {0,0} (capacity kept), entityDrawables/particles/overheadBars/nametags/
+// backgroundOverlays/foregroundOverlays/parallaxLayers cleared; geometry/tile/light
+// origins/lightMap/skyRenderData/isFullbright/dimLevel/dimColor untouched. Render
+// payloads (Drawable/Particle/ParallaxLayer) modelled as ids (i64 lists).
+priv struct WorldRenderM { tiles_w: i64, tiles_h: i64, entity_drawables: Vec<i64>, has_particles: bool, overhead_bars: Vec<i64>, nametags: Vec<i64>, bg_overlays: Vec<i64>, fg_overlays: Vec<i64>, parallax_layers: Vec<i64>, is_fullbright: bool, dim_level: f32 }
+priv fn wrender_new() -> WorldRenderM { WorldRenderM { tiles_w: 0i64, tiles_h: 0i64, entity_drawables: Vec.new<i64>(), has_particles: false, overhead_bars: Vec.new<i64>(), nametags: Vec.new<i64>(), bg_overlays: Vec.new<i64>(), fg_overlays: Vec.new<i64>(), parallax_layers: Vec.new<i64>(), is_fullbright: false, dim_level: 0.0f32 } }
+priv fn wrender_clear(w0: WorldRenderM) -> WorldRenderM {
+    WorldRenderM { tiles_w: 0i64, tiles_h: 0i64, entity_drawables: Vec.new<i64>(), has_particles: false, overhead_bars: Vec.new<i64>(), nametags: Vec.new<i64>(), bg_overlays: Vec.new<i64>(), fg_overlays: Vec.new<i64>(), parallax_layers: Vec.new<i64>(), is_fullbright: w0.is_fullbright.clone(), dim_level: w0.dim_level.clone() }
+}
+
+test "bloodbound.E187 databases blueprints rebuilder render" {
+    let sdb0 = stagehanddb_new()
+    assert stagehanddb_size(sdb0.clone()) == 0u64 && stagehanddb_contains(sdb0.clone(), "guard".clone()) == false
+    let scfg = std.json.Value.parse("{\"type\": \"guard\", \"hp\": 10}")?
+    let reg1 = stagehanddb_register(sdb0.clone(), "guard".clone(), scfg.clone())
+    assert reg1.1.clone() && stagehanddb_size(reg1.0.clone()) == 1u64
+    let reg2 = stagehanddb_register(reg1.0.clone(), "guard".clone(), scfg.clone())
+    assert reg2.1.clone() == false && reg2.2.contains("Repeat stagehand type name") && reg2.2.contains("guard")
+    let merged = stagehanddb_create(reg1.0.clone(), "guard".clone(), std.json.Value.parse("{\"hp\": 99}")?)
+    assert star_json_size(merged.clone()) == .Some(2u64)
+    let hp2 = star_json_get_key(merged.clone(), "hp".clone()) ?? std.json.Value.Null
+    assert star_json_opt_int(hp2.clone()) == .Some(99i64)
+    assert stagehanddb_get(reg1.0.clone(), "nope".clone()) is .None
+    let lerr = stagehanddb_load(reg1.0.clone(), Vec.new<str>(), false, "boom".clone())
+    assert lerr.1.clone()
+    let files1: Vec<str> = Vec.new<str>(); files1.push("/stagehands/guard.stagehand".clone())
+    let lerr2 = stagehanddb_load(sdb0.clone(), files1.clone(), false, "bad json".clone())
+    assert lerr2.1.clone() == false && lerr2.2.contains("Error loading stagehand type") && lerr2.2.contains("bad json")
+    let cdb0 = codexdb_new()
+    assert codexdb_size(cdb0.clone()) == 0u64 && codexdb_contains(cdb0.clone(), "c1".clone()) == false
+    let ccfg = std.json.Value.parse("{\"id\": \"c1\", \"title\": \"T\", \"icon\": \"icon.png\", \"contentPages\": [\"p1\"]}")?
+    let creg = codexdb_register(cdb0.clone(), "/codex/lore/c1.codex".clone(), ccfg.clone(), "default.png".clone(), true, "".clone())
+    assert creg.1.clone() && codexdb_size(creg.0.clone()) == 1u64
+    let found = codexdb_find(creg.0.clone(), "c1".clone());
+    assert found.is_some()
+    let crow = creg.0.clone().entries[0].clone()
+    assert crow.icon.clone().contains("icon.png") && codex_page(crow.clone(), 0u64) == "p1"
+    let cdup = codexdb_register(creg.0.clone(), "/codex/lore/c1b.codex".clone(), ccfg.clone(), "default.png".clone(), true, "".clone())
+    assert cdup.1.clone() == false && cdup.2.contains("Duplicate codex named") && cdup.2.contains("c1b.codex")
+    let cerr = codexdb_register(cdb0.clone(), "/codex/bad.codex".clone(), ccfg.clone(), "d.png".clone(), false, "io fail".clone())
+    assert cerr.1.clone() == false && cerr.2.contains("Error reading codex config") && cerr.2.contains("io fail")
+    let cnoicon = std.json.Value.parse("{\"id\": \"c9\"}")?
+    let fixed = codexdb_rewrite_icon(cnoicon.clone(), "/codex/a/c9.codex".clone(), "deficon.png".clone())
+    let fic = star_json_get_key(fixed.clone(), "icon".clone()) ?? std.json.Value.Null
+    assert star_json_opt_string(fic.clone()) == .Some("/codex/a/deficon.png")
+    let b0 = pblue_new()
+    let dnull2 = SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    let din2 = desc_new("wood".clone(), 5u64, std.json.Value.parse("{}")?) ?? dnull2.clone()
+    assert pblue_is_known(b0.clone(), din2.clone()) == false && pblue_is_new(b0.clone(), din2.clone()) == false
+    let b1 = pblue_add(b0.clone(), din2.clone())
+    assert pblue_is_known(b1.clone(), din2.clone()) && pblue_is_new(b1.clone(), din2.clone())
+    let b2 = pblue_add(b1.clone(), din2.clone())
+    assert b2.known.len() == 1u64 && b2.fresh.len() == 1u64
+    let b3 = pblue_mark_read(b2.clone(), din2.clone())
+    assert pblue_is_known(b3.clone(), din2.clone()) && pblue_is_new(b3.clone(), din2.clone()) == false
+    let bj = pblue_to_json(b3.clone())
+    let bback = pblue_from_json(bj.clone())
+    assert bback.known.len() == 1u64 && bback.fresh.len() == 0u64 && pblue_is_known(bback.clone(), din2.clone())
+    let rstore = std.json.Value.parse("{\"a\": 1}")?
+    let rnew = std.json.Value.parse("{\"a\": 2}")?
+    let rb = rebuilder_new(Vec.new<str>())
+    let rr0 = rebuilder_run(rb.clone(), rstore.clone(), "e0".clone(), Vec.new<std.json.Value>(), Vec.new<bool>(), Vec.new<str>())
+    assert rr0.0.clone() == false && rr0.3.clone() == 0u64
+    let rbc = rebuilder_new(vec_of_2());
+    let outs1: Vec<std.json.Value> = Vec.new<std.json.Value>(); outs1.push(rnew.clone())
+    let nulls1: Vec<bool> = Vec.new<bool>(); nulls1.push(false)
+    let errs1: Vec<str> = Vec.new<str>(); errs1.push("".clone())
+    let rr1 = rebuilder_run(rbc.clone(), rstore.clone(), "e0".clone(), outs1.clone(), nulls1.clone(), errs1.clone())
+    assert rr1.0.clone() && rr1.3.clone() == 1u64 && rr1.2.clone() == "e0"
+    let errs2: Vec<str> = Vec.new<str>(); errs2.push("still bad".clone()); errs2.push("".clone())
+    let outs2: Vec<std.json.Value> = Vec.new<std.json.Value>(); outs2.push(rnew.clone()); outs2.push(rnew.clone())
+    let nulls2: Vec<bool> = Vec.new<bool>(); nulls2.push(false); nulls2.push(false)
+    let rr2 = rebuilder_run(rbc.clone(), rstore.clone(), "e0".clone(), outs2.clone(), nulls2.clone(), errs2.clone())
+    assert rr2.0.clone() == false && rr2.3.clone() == 1u64
+    let nulls3: Vec<bool> = Vec.new<bool>(); nulls3.push(true)
+    let rr3 = rebuilder_run(rbc.clone(), rstore.clone(), "e0".clone(), outs1.clone(), nulls3.clone(), errs1.clone())
+    assert rr3.0.clone() == false && rr3.3.clone() == 0u64
+    let w0 = wrender_new()
+    let w1 = w0.clone()
+    w1.tiles_w = 9i64; w1.tiles_h = 7i64; w1.entity_drawables.push(1i64); w1.has_particles = true; w1.overhead_bars.push(2i64); w1.nametags.push(3i64); w1.bg_overlays.push(4i64); w1.fg_overlays.push(5i64); w1.parallax_layers.push(6i64); w1.is_fullbright = true; w1.dim_level = 0.5f32
+    let w2 = wrender_clear(w1.clone())
+    assert w2.tiles_w.clone() == 0i64 && w2.tiles_h.clone() == 0i64 && w2.entity_drawables.len() == 0u64 && w2.has_particles.clone() == false
+    assert w2.overhead_bars.len() == 0u64 && w2.nametags.len() == 0u64 && w2.bg_overlays.len() == 0u64 && w2.fg_overlays.len() == 0u64 && w2.parallax_layers.len() == 0u64
+    assert w2.is_fullbright.clone() && w2.dim_level.clone() > 0.49f32
+}
+priv fn vec_of_2() -> Vec<str> { let o: Vec<str> = Vec.new<str>(); o.push("h1".clone()); o.push("h2".clone()); o }
