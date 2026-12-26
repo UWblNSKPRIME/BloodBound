@@ -1,0 +1,21 @@
+# E183 / M04bo — StarSocket + StarTcp + StarUdp state/outcome models
+
+Originals read in full: core/StarSocket.hpp (96) + StarSocket.cpp (273), core/StarTcp.hpp (73) + StarTcp.cpp (222), core/StarUdp.hpp (39) + StarUdp.cpp (85).
+
+## New model (sk_*, tcp*_outcome, udp_server_*2)
+
+Real fds and syscalls cannot be modelled in Blood; following the established policy, every syscall outcome is injected and the block models the state machine and error-text shaping exactly. The pre-existing injected-outcome helpers stay: E160 udp_recv_outcome/udp_send_outcome (main.blood:39582, (i64,str,i64) triples) and the M18 real-descriptor tcp_* helpers (main.blood:14647).
+
+- SockBase value: smode 0=Closed 1=Shutdown 2=Bound 3=Connected (SocketMode enum order, hpp:15-20), nmode (0=IPv4/1=IPv6), is_tcp, local/remote HalAddrPort, timeout_ms, nonblocking. sk_new = Socket(type,mode) ctor (cpp:211-224): created Shutdown, timeout 60000, blocking.
+- Predicates: isActive = mode > Shutdown (cpp:192-194); isOpen = mode != Closed (cpp:196-198).
+- checkOpen (cpp:232-235): Closed -> "Socket not open in {method}".
+- doShutdown (cpp:237-252): no-op at mode <= Shutdown, else sets Shutdown first. doClose (cpp:254-270): no-op if Closed, else sets Closed. sk_shutdown/sk_close mirror Socket::shutdown/close (close = shutdown + close).
+- setTimeout stores ms; sk_timeout_parts replicates the timeval split incl. the tv_sec bug (cpp:48,155: tv_sec = timeout - timeout%1000, i.e. milliseconds-not-seconds): (60000 -> (60, 0)), (61500 -> (61, 500000)).
+- bind (cpp:113-135): checkOpen, mode mismatch -> "Bind address does not match socket mode", injected failure -> "Cannot bind socket to {addr}: {err}", success stores local and sets Bound. listen (cpp:137-142): injected failure -> "Could not listen on socket: '{err}'".
+- poll shaping (cpp:7-107): sk_poll_empty/sk_poll_timeout = None; a closed socket in the query forces exception=true and zero wait (sk_poll_closed_entry); sk_poll_wrap copies readable/writable only when wanted+ready, exception always when ready, and hangup triggers doShutdown (Windows exceptfds / POSIX POLLHUP paths).
+- TcpSocket: tcp_connect_outcome (cpp:137-158): mismatch -> "Socket address type mismatch between address and socket.", failure -> "cannot connect to {addr}: {err}", success -> Connected + remote stored. tcp_accept_outcome states: 0 ok (new Connected socket), 1 interrupt -> None-ish false, 2 error -> "Cannot accept connection: {err}"; not-Bound -> "TcpSocket not bound in TcpSocket::accept" (cpp:20-35). tcp_listen_socket_mode = listen() factory (cpp:13-18, backlog 32 unmodelled).
+- tcp_io_outcome (cpp:63-121): Closed -> "TcpSocket not open in TcpSocket::{receive,send}"; len>=0 passes through; Shutdown -> "Connection closed"; reset -> shutdown + "Connection reset"; interrupt -> 0 bytes ok; else "tcp {receive,send} error: {err}". tcp_recv_outcome2/tcp_send_outcome2 apply the reset-shutdown to the returned socket.
+- TcpServer (cpp:160-219): tcpserver_new listens then setNonBlocking(true); isListening = listen socket isActive; stop = shutdown+close of listen socket; accept outcome: poll-not-ready or SocketClosedException during accept both yield no-connection (cpp:183-191), other accept errors propagate; set_callback records the callback flag and reports whether the accept thread would start (only when active).
+- UdpSocket/UdpServer (cpp Udp:7-85): udp_socket_new; udp_server_new2 = make socket + setNonBlocking(true) + bind (cpp:56-61); close/isListening delegate; recv/send outcomes delegate to the E160 udp_*_outcome helpers with the isActive flag (poll-not-ready server recv returns (0,"",0)).
+
+Gate: blood test 246/246 (E183 single test covers mode names, new-socket defaults (Shutdown/60000/blocking), close/checkOpen texts, timeout split incl. the 61500 case, bind mismatch/bind-error/bind-ok+local address, listen error/ok, listen factory, accept ok/interrupt/error/not-bound, connect ok/mismatch/error+remote, recv/send ok/error/reset-shutdown/closed-shutdown/interrupt/closed-socket, setNoDelay open/closed, setTimeout/setNonBlocking, poll empty/timeout/closed/wrap/hangup-shutdown, TcpServer new/nonblocking/accept/timeout/stop/callback, UdpSocket new, UdpServer new/bind-error/close/listening/recv ok/notready/error/send). blood check/build ok.

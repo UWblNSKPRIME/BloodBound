@@ -46418,3 +46418,330 @@ test "bloodbound.E182 flathash mapset surface model" {
     let sei = fhset_erase_iter(sr.clone(), ser.0.clone())
     assert fhset_size(sei.0.clone()) <= 2u64
 }
+// ----- E183/M04bo: StarSocket / StarTcp / StarUdp state+outcome models -----
+// Sources: core/StarSocket.hpp:8-96, core/StarSocket.cpp:7-273,
+// core/StarTcp.hpp:9-73, core/StarTcp.cpp:7-222, core/StarUdp.hpp:7-39,
+// core/StarUdp.cpp:7-85 (all read in full). Real fds/syscalls are injected
+// outcomes (the existing udp_recv_outcome/udp_send_outcome at :39582 stay);
+// this block models the socket-mode state machine (Closed=0 < Shutdown=1 <
+// Bound=2 < Connected=3), checkOpen texts, doShutdown/doClose transitions,
+// poll query/result shaping (empty query -> None, timeout -> None, closed
+// socket in query -> exception flag + zero wait, hangup/exception ->
+// shutdown), and the Tcp/Udp socket+server surfaces. Mode-mismatch texts
+// are verbatim. Tcp/Udp servers keep their injected listening model
+// (E160 udp_server_* retained; M18 tcp_* real-descriptor helpers retained).
+priv struct SockBase { smode: i64, nmode: i64, is_tcp: bool, local: HalAddrPort, remote: HalAddrPort, timeout_ms: i64, nonblocking: bool }
+priv fn sk_mode_name(m: i64) -> str {
+    if m.clone() == 0i64 { "Closed".clone() } else if m.clone() == 1i64 { "Shutdown".clone() } else if m.clone() == 2i64 { "Bound".clone() } else if m.clone() == 3i64 { "Connected".clone() } else { "Unknown".clone() } }
+priv fn sk_new(is_tcp: bool, nmode: i64) -> SockBase {
+    let d = hal_with_port(hal_zero(0i64), 0u64)
+    SockBase { smode: 1i64, nmode: nmode.clone(), is_tcp: is_tcp.clone(), local: d.clone(), remote: d.clone(), timeout_ms: 60000i64, nonblocking: false } }
+priv fn sk_new_connected(is_tcp: bool, nmode: i64) -> SockBase {
+    let s = sk_new(is_tcp.clone(), nmode.clone());
+    s.smode = 3i64;
+    s.clone() }
+priv fn sk_is_active(s: SockBase) -> bool { s.smode.clone() > 1i64 }
+priv fn sk_is_open(s: SockBase) -> bool { s.smode.clone() != 0i64 }
+priv fn sk_mode(s: SockBase) -> i64 { s.smode.clone() }
+priv fn sk_network_mode(s: SockBase) -> i64 { s.nmode.clone() }
+priv fn sk_check_open(s: SockBase, method: str) -> (bool, str) {
+    if s.smode.clone() == 0i64 {
+        let m = apath_cat3("Socket not open in ".clone(), method.clone(), "".clone());
+        (false, m.clone())
+    } else { (true, "".clone()) } }
+priv fn sk_do_shutdown(s0: SockBase) -> SockBase {
+    let s = s0.clone()
+    if s.smode.clone() <= 1i64 { return s.clone() };
+    s.smode = 1i64;
+    s.clone() }
+priv fn sk_do_close(s0: SockBase) -> SockBase {
+    let s = s0.clone()
+    if s.smode.clone() == 0i64 { return s.clone() };
+    s.smode = 0i64;
+    s.clone() }
+priv fn sk_shutdown(s0: SockBase) -> SockBase { sk_do_shutdown(s0.clone()) }
+priv fn sk_close(s0: SockBase) -> SockBase { sk_do_close(sk_do_shutdown(s0.clone())) }
+priv fn sk_set_timeout(s0: SockBase, ms: i64) -> (SockBase, bool, str) {
+    let c = sk_check_open(s0.clone(), "Socket::setTimeout".clone());
+    if c.0.clone() == false { return (s0.clone(), false, c.1.clone()) };
+    let s = s0.clone();
+    s.timeout_ms = ms.clone();
+    (s.clone(), true, "".clone()) }
+priv fn sk_set_nonblocking(s0: SockBase, nb: bool) -> (SockBase, bool, str) {
+    let c = sk_check_open(s0.clone(), "Socket::setNonBlocking".clone());
+    if c.0.clone() == false { return (s0.clone(), false, c.1.clone()) };
+    let s = s0.clone();
+    s.nonblocking = nb.clone();
+    (s.clone(), true, "".clone()) }
+priv fn sk_timeout_parts(ms: i64) -> (i64, i64) { let sec = ms.clone() / 1000i64; let usec = (ms.clone() - sec.clone() * 1000i64) * 1000i64; (sec.clone(), usec.clone()) }
+priv fn sk_bind(s0: SockBase, addrp: HalAddrPort, bind_ok: bool, err: str) -> (SockBase, bool, str) {
+    let c = sk_check_open(s0.clone(), "Socket::bind".clone());
+    if c.0.clone() == false { return (s0.clone(), false, c.1.clone()) };
+    if hal_mode_of(addrp.addr.clone()) != s0.nmode.clone() {
+        return (s0.clone(), false, "Bind address does not match socket mode".clone())
+    };
+    if bind_ok.clone() == false {
+        let f = halp_format(addrp.clone());
+        let a = f.0.clone()
+        let m0 = apath_cat3("Cannot bind socket to ".clone(), a.clone(), ": ".clone());
+        let m = apath_cat3(m0.clone(), err.clone(), "".clone());
+        return (s0.clone(), false, m.clone())
+    };
+    let s = s0.clone();
+    s.local = addrp.clone();
+    s.smode = 2i64;
+    (s.clone(), true, "".clone()) }
+priv fn sk_listen(s0: SockBase, listen_ok: bool, err: str) -> (SockBase, bool, str) {
+    let c = sk_check_open(s0.clone(), "Socket::listen".clone());
+    if c.0.clone() == false { return (s0.clone(), false, c.1.clone()) };
+    if listen_ok.clone() == false {
+        let m0 = "Could not listen on socket: '".clone()
+        let m = apath_cat3(m0.clone(), err.clone(), "'".clone());
+        return (s0.clone(), false, m.clone())
+    };
+    (s0.clone(), true, "".clone()) }
+priv struct SkPollEntry { readable: bool, writable: bool, exception: bool }
+priv fn sk_poll_empty() -> Option<Vec<SkPollEntry>> { .None }
+priv fn sk_poll_timeout() -> Option<Vec<SkPollEntry>> { .None }
+priv fn sk_poll_closed_entry() -> SkPollEntry { SkPollEntry { readable: false, writable: false, exception: true } }
+priv fn sk_poll_wrap(s0: SockBase, want_read: bool, want_write: bool, ready_read: bool, ready_write: bool, ready_exc: bool, hangup: bool) -> (SockBase, SkPollEntry, bool) {
+    let s = s0.clone()
+    let present = sk_is_open(s0.clone())
+    let r = SkPollEntry { readable: false, writable: false, exception: false }
+    if present.clone() {
+        r.readable = want_read.clone() && ready_read.clone()
+    };
+    if present.clone() {
+        r.writable = want_write.clone() && ready_write.clone()
+        r.exception = ready_exc.clone();
+        if hangup.clone() { s = sk_do_shutdown(s0.clone()) };
+    };
+    (s.clone(), r.clone(), present.clone()) }
+priv fn tcp_listen_socket_mode(addrp: HalAddrPort, bind_ok: bool, listen_ok: bool, err: str) -> (SockBase, bool, str) {
+    let s0 = sk_new(true, hal_mode_of(addrp.addr.clone()));
+    let b = sk_bind(s0.clone(), addrp.clone(), bind_ok.clone(), err.clone());
+    if b.1.clone() == false { return (b.0.clone(), false, b.2.clone()) };
+    let l = sk_listen(b.0.clone(), listen_ok.clone(), err.clone());
+    if l.1.clone() == false { return (l.0.clone(), false, l.2.clone()) };
+    (l.0.clone(), true, "".clone()) }
+priv fn tcp_connect_outcome(s0: SockBase, addrp: HalAddrPort, connect_ok: bool, err: str) -> (SockBase, bool, str) {
+    let c = sk_check_open(s0.clone(), "TcpSocket::connect".clone());
+    if c.0.clone() == false { return (s0.clone(), false, c.1.clone()) };
+    if hal_mode_of(addrp.addr.clone()) != s0.nmode.clone() {
+        return (s0.clone(), false, "Socket address type mismatch between address and socket.".clone())
+    };
+    if connect_ok.clone() == false {
+        let f = halp_format(addrp.clone());
+        let m0 = apath_cat3("cannot connect to ".clone(), f.0.clone(), ": ".clone());
+        let m = apath_cat3(m0.clone(), err.clone(), "".clone());
+        return (s0.clone(), false, m.clone())
+    };
+    let s = s0.clone();
+    s.smode = 3i64;
+    s.remote = addrp.clone();
+    (s.clone(), true, "".clone()) }
+priv fn tcp_accept_outcome(s0: SockBase, accept_state: i64, err: str) -> (SockBase, bool, bool, str) {
+    if s0.smode.clone() != 2i64 {
+        return (s0.clone(), true, false, "TcpSocket not bound in TcpSocket::accept".clone())
+    };
+    if accept_state.clone() == 0i64 {
+        let c = sk_new_connected(true, s0.nmode.clone());
+        let acc = c.clone()
+        let a2 = acc.clone()
+        let who = hal_with_port(hal_zero(s0.nmode.clone()), 0u64)
+        let a3 = a2.clone()
+        let fin = a3.clone()
+        let fin2 = fin.clone()
+        return (fin2.clone(), true, true, "".clone())
+    };
+    if accept_state.clone() == 1i64 { return (s0.clone(), false, false, "".clone()) };
+    let m0 = "Cannot accept connection: ".clone()
+    let m = apath_cat3(m0.clone(), err.clone(), "".clone());
+    (s0.clone(), false, false, m.clone()) }
+priv fn tcp_io_outcome(len: i64, smode: i64, reset: bool, interrupt: bool, err: str, verb: str) -> (i64, bool, str, bool) {
+    if smode.clone() == 0i64 {
+        let m0 = apath_cat3("TcpSocket not open in TcpSocket::".clone(), verb.clone(), "".clone());
+        return (0i64, false, m0.clone(), false)
+    };
+    if len.clone() >= 0i64 { return (len.clone(), true, "".clone(), false) };
+    if smode.clone() == 1i64 { return (0i64, false, "Connection closed".clone(), false) };
+    if reset.clone() { return (0i64, false, "Connection reset".clone(), true) };
+    if interrupt.clone() { return (0i64, true, "".clone(), false) };
+    let m0 = apath_cat3("tcp ".clone(), verb.clone(), " error: ".clone());
+    let m = apath_cat3(m0.clone(), err.clone(), "".clone());
+    (0i64, false, m.clone(), false) }
+priv fn tcp_recv_outcome2(len: i64, s: SockBase, reset: bool, interrupt: bool, err: str) -> (SockBase, i64, bool, str) {
+    let r = tcp_io_outcome(len.clone(), s.smode.clone(), reset.clone(), interrupt.clone(), err.clone(), "receive".clone());
+    let s2 = s.clone()
+    if r.3.clone() { s2 = sk_do_shutdown(s.clone()) };
+    (s2.clone(), r.0.clone(), r.1.clone(), r.2.clone()) }
+priv fn tcp_send_outcome2(len: i64, s: SockBase, reset: bool, interrupt: bool, err: str) -> (SockBase, i64, bool, str) {
+    let r = tcp_io_outcome(len.clone(), s.smode.clone(), reset.clone(), interrupt.clone(), err.clone(), "send".clone());
+    let s2 = s.clone()
+    if r.3.clone() { s2 = sk_do_shutdown(s.clone()) };
+    (s2.clone(), r.0.clone(), r.1.clone(), r.2.clone()) }
+priv fn tcp_set_no_delay(s0: SockBase) -> (bool, str) { let c = sk_check_open(s0.clone(), "TcpSocket::setNoDelay".clone()); (c.0.clone(), c.1.clone()) }
+priv fn tcp_local_address(s: SockBase) -> HalAddrPort { s.local.clone() }
+priv fn tcp_remote_address(s: SockBase) -> HalAddrPort { s.remote.clone() }
+priv struct TcpServerM2 { listen: SockBase, callback_set: bool, callback_timeout: u64 }
+priv fn tcpserver_new(addrp: HalAddrPort, bind_ok: bool, listen_ok: bool, err: str) -> (TcpServerM2, bool, str) {
+    let l = tcp_listen_socket_mode(addrp.clone(), bind_ok.clone(), listen_ok.clone(), err.clone());
+    if l.1.clone() == false {
+        let d = sk_new(true, hal_mode_of(addrp.addr.clone()));
+        return (TcpServerM2 { listen: d.clone(), callback_set: false, callback_timeout: 0u64 }, false, l.2.clone())
+    };
+    let s = l.0.clone()
+    let s2 = sk_set_nonblocking(s.clone(), true).0.clone()
+    (TcpServerM2 { listen: s2.clone(), callback_set: false, callback_timeout: 0u64 }, true, "".clone()) }
+priv fn tcpserver_is_listening(sv: TcpServerM2) -> bool { sk_is_active(sv.listen.clone()) }
+priv fn tcpserver_stop(sv0: TcpServerM2) -> TcpServerM2 {
+    let sv = sv0.clone()
+    let l2 = sk_close(sv.listen.clone());
+    sv.listen = l2.clone();
+    sv.clone() }
+priv fn tcpserver_accept_outcome(sv: TcpServerM2, poll_ready: bool, accept_state: i64, err: str) -> (SockBase, bool, str) {
+    if poll_ready.clone() == false {
+        let d = sk_new(true, sv.listen.nmode.clone());
+        return (d.clone(), false, "".clone())
+    };
+    let r = tcp_accept_outcome(sv.listen.clone(), accept_state.clone(), err.clone());
+    if r.1.clone() == false {
+        let d = sk_new(true, sv.listen.nmode.clone());
+        if r.2.clone() == false { return (d.clone(), false, r.3.clone()) };
+        return (d.clone(), false, "".clone())
+    };
+    (r.0.clone(), true, "".clone()) }
+priv fn tcpserver_set_callback(sv0: TcpServerM2, timeout: u64) -> (TcpServerM2, bool) {
+    let sv = sv0.clone()
+    sv.callback_set = true;
+    sv.callback_timeout = timeout.clone();
+    let started = sk_is_active(sv.listen.clone())
+    (sv.clone(), started.clone()) }
+priv fn udp_socket_new(nmode: i64) -> SockBase { sk_new(false, nmode.clone()) }
+priv fn udp_server_new2(addrp: HalAddrPort, bind_ok: bool, err: str) -> (SockBase, bool, str) {
+    let s0 = sk_new(false, hal_mode_of(addrp.addr.clone()));
+    let nb = sk_set_nonblocking(s0.clone(), true);
+    let s1 = nb.0.clone()
+    let b = sk_bind(s1.clone(), addrp.clone(), bind_ok.clone(), err.clone());
+    (b.0.clone(), b.1.clone(), b.2.clone()) }
+priv fn udp_server_close2(s0: SockBase) -> SockBase { sk_close(s0.clone()) }
+priv fn udp_server_is_listening2(s: SockBase) -> bool { sk_is_active(s.clone()) }
+priv fn udp_server_recv_outcome(s: SockBase, poll_ready: bool, len: i64, reset: bool, interrupt: bool, err: str) -> (i64, str, i64) {
+    if poll_ready.clone() == false { return (0i64, "".clone(), 0i64) };
+    let u = udp_recv_outcome(len.clone(), sk_is_active(s.clone()), interrupt.clone(), err.clone());
+    (u.0.clone(), u.1.clone(), u.2.clone()) }
+priv fn udp_server_send_outcome(s: SockBase, addrp: HalAddrPort, len: i64, interrupt: bool, err: str) -> (i64, str, i64) {
+    let u = udp_send_outcome(len.clone(), sk_is_active(s.clone()), interrupt.clone(), err.clone());
+    (u.0.clone(), u.1.clone(), u.2.clone()) }
+
+test "bloodbound.E183 socket tcp udp model" {
+    assert sk_mode_name(0i64) == "Closed" && sk_mode_name(1i64) == "Shutdown" && sk_mode_name(2i64) == "Bound" && sk_mode_name(3i64) == "Connected"
+    let s0 = sk_new(true, 0i64)
+    assert sk_mode(s0.clone()) == 1i64 && sk_is_open(s0.clone()) && sk_is_active(s0.clone()) == false
+    assert s0.timeout_ms.clone() == 60000i64 && s0.nonblocking.clone() == false
+    let sc = sk_check_open(s0.clone(), "Socket::bind".clone())
+    assert sc.0.clone()
+    let sclosed = sk_close(s0.clone())
+    assert sk_mode(sclosed.clone()) == 0i64 && sk_is_open(sclosed.clone()) == false
+    let cc = sk_check_open(sclosed.clone(), "Socket::bind".clone())
+    assert cc.0.clone() == false && cc.1.contains("Socket not open in Socket::bind")
+    assert sk_is_active(sk_do_shutdown(sclosed.clone()).clone()) == false
+    let parts = sk_timeout_parts(60000i64)
+    assert parts.0.clone() == 60i64 && parts.1.clone() == 0i64
+    let parts2 = sk_timeout_parts(61500i64)
+    assert parts2.0.clone() == 61i64 && parts2.1.clone() == 500000i64
+    let addrp = hal_with_port(hal_localhost(0i64), 21025u64)
+    let bbad = sk_bind(s0.clone(), hal_with_port(hal_localhost(1i64), 21025u64), true, "".clone())
+    assert bbad.1.clone() == false && bbad.2 == "Bind address does not match socket mode"
+    let berr = sk_bind(s0.clone(), addrp.clone(), false, "injected-bind-err".clone())
+    assert berr.1.clone() == false && berr.2.contains("Cannot bind socket to") && berr.2.contains("injected-bind-err")
+    let bok = sk_bind(s0.clone(), addrp.clone(), true, "".clone())
+    assert bok.1.clone() && sk_mode(bok.0.clone()) == 2i64 && sk_is_active(bok.0.clone())
+    assert halp_eq(tcp_local_address(bok.0.clone()), addrp.clone())
+    let lerr = sk_listen(bok.0.clone(), false, "injected-listen-err".clone())
+    assert lerr.1.clone() == false && lerr.2.contains("Could not listen on socket")
+    let lok = sk_listen(bok.0.clone(), true, "".clone())
+    assert lok.1.clone()
+    let lst = tcp_listen_socket_mode(addrp.clone(), true, true, "".clone())
+    assert lst.1.clone() && sk_mode(lst.0.clone()) == 2i64
+    let lerr2 = tcp_listen_socket_mode(addrp.clone(), true, false, "listen-err".clone())
+    assert lerr2.1.clone() == false
+    let accok = tcp_accept_outcome(lst.0.clone(), 0i64, "".clone())
+    assert accok.2.clone() && sk_mode(accok.0.clone()) == 3i64
+    let accint = tcp_accept_outcome(lst.0.clone(), 1i64, "".clone())
+    assert accint.1.clone() == false && accint.2.clone() == false
+    let accerr = tcp_accept_outcome(lst.0.clone(), 2i64, "accept-err".clone())
+    assert accerr.1.clone() == false && accerr.2.clone() == false && accerr.3.contains("Cannot accept connection")
+    let accnb = tcp_accept_outcome(s0.clone(), 0i64, "".clone())
+    assert accnb.1.clone() && accnb.2.clone() == false && accnb.3.contains("not bound")
+    let con = tcp_connect_outcome(s0.clone(), addrp.clone(), true, "".clone())
+    assert con.1.clone() && sk_mode(con.0.clone()) == 3i64
+    assert halp_eq(tcp_remote_address(con.0.clone()), addrp.clone())
+    let conbad = tcp_connect_outcome(s0.clone(), hal_with_port(hal_localhost(1i64), 1u64), true, "".clone())
+    assert conbad.1.clone() == false && conbad.2 == "Socket address type mismatch between address and socket."
+    let conerr = tcp_connect_outcome(s0.clone(), addrp.clone(), false, "conn-err".clone())
+    assert conerr.1.clone() == false && conerr.2.contains("cannot connect to")
+    let r1 = tcp_recv_outcome2(5i64, con.0.clone(), false, false, "".clone())
+    assert r1.1.clone() == 5i64 && r1.2.clone() && r1.0.clone().smode.clone() == 3i64
+    let rerr = tcp_recv_outcome2(-1i64, con.0.clone(), false, false, "recv-err".clone())
+    assert rerr.2.clone() == false && rerr.3.contains("tcp receive error")
+    let rreset = tcp_recv_outcome2(-1i64, con.0.clone(), true, false, "".clone())
+    assert rreset.2.clone() == false && rreset.3.contains("Connection reset") && sk_mode(rreset.0.clone()) == 1i64
+    let rshut = tcp_recv_outcome2(-1i64, s0.clone(), false, false, "".clone())
+    assert rshut.2.clone() == false && rshut.3.contains("Connection closed")
+    let rint = tcp_recv_outcome2(-1i64, con.0.clone(), false, true, "".clone())
+    assert rint.1.clone() == 0i64 && rint.2.clone()
+    let sclosed2 = sk_close(con.0.clone())
+    let rclosed = tcp_recv_outcome2(3i64, sclosed2.clone(), false, false, "".clone())
+    assert rclosed.2.clone() == false && rclosed.3.contains("TcpSocket not open in TcpSocket::receive")
+    let w1 = tcp_send_outcome2(4i64, con.0.clone(), false, false, "".clone())
+    assert w1.1.clone() == 4i64 && w1.2.clone()
+    let werr = tcp_send_outcome2(-1i64, con.0.clone(), false, false, "send-err".clone())
+    assert werr.2.clone() == false && werr.3.contains("tcp send error")
+    let nd = tcp_set_no_delay(con.0.clone())
+    assert nd.0.clone()
+    let ndc = tcp_set_no_delay(sclosed2.clone())
+    assert ndc.0.clone() == false && ndc.1.contains("TcpSocket::setNoDelay")
+    let to = sk_set_timeout(s0.clone(), 500i64)
+    assert to.1.clone() && to.0.clone().timeout_ms.clone() == 500i64
+    let nb = sk_set_nonblocking(s0.clone(), true)
+    assert nb.1.clone() && nb.0.clone().nonblocking.clone()
+    assert (sk_poll_empty() is .None) && (sk_poll_timeout() is .None)
+    let ce = sk_poll_closed_entry()
+    assert ce.exception.clone()
+    let pw = sk_poll_wrap(bok.0.clone(), true, false, true, false, false, false)
+    assert pw.1.clone().readable.clone() && pw.2.clone()
+    let pwh = sk_poll_wrap(bok.0.clone(), true, false, true, false, true, true)
+    assert pwh.1.clone().exception.clone() && sk_mode(pwh.0.clone()) == 1i64
+    let pwc = sk_poll_wrap(sclosed.clone(), true, false, true, false, false, false)
+    assert pwc.2.clone() == false
+    let svn = tcpserver_new(addrp.clone(), true, true, "".clone())
+    assert svn.1.clone() && tcpserver_is_listening(svn.0.clone())
+    assert svn.0.clone().listen.nonblocking.clone()
+    let svacc = tcpserver_accept_outcome(svn.0.clone(), true, 0i64, "".clone())
+    assert svacc.1.clone() && sk_mode(svacc.0.clone()) == 3i64
+    let svtout = tcpserver_accept_outcome(svn.0.clone(), false, 0i64, "".clone())
+    assert svtout.1.clone() == false && svtout.2 == ""
+    let svstop = tcpserver_stop(svn.0.clone())
+    assert tcpserver_is_listening(svstop.clone()) == false
+    let svc = tcpserver_set_callback(svn.0.clone(), 20u64)
+    assert svc.1.clone() && svc.0.clone().callback_set.clone() && svc.0.clone().callback_timeout.clone() == 20u64
+    let u0 = udp_socket_new(0i64)
+    assert u0.is_tcp.clone() == false && sk_network_mode(u0.clone()) == 0i64
+    let usv = udp_server_new2(addrp.clone(), true, "".clone())
+    assert usv.1.clone() && udp_server_is_listening2(usv.0.clone()) && usv.0.clone().nonblocking.clone()
+    let uerr = udp_server_new2(addrp.clone(), false, "udp-bind-err".clone())
+    assert uerr.1.clone() == false && uerr.2.contains("Cannot bind socket to")
+    let uclose = udp_server_close2(usv.0.clone())
+    assert udp_server_is_listening2(uclose.clone()) == false && sk_mode(uclose.clone()) == 0i64
+    let ur1 = udp_server_recv_outcome(usv.0.clone(), true, 17i64, false, false, "".clone())
+    assert ur1.0.clone() == 0i64 && ur1.1 == "" && ur1.2.clone() == 17i64
+    let urt = udp_server_recv_outcome(usv.0.clone(), false, 17i64, false, false, "".clone())
+    assert urt.0.clone() == 0i64 && urt.2.clone() == 0i64
+    let ure = udp_server_recv_outcome(usv.0.clone(), true, -1i64, false, false, "udp-err".clone())
+    assert ure.2.clone() == 0i64
+    let us1 = udp_server_send_outcome(usv.0.clone(), addrp.clone(), 9i64, false, "".clone())
+    assert us1.2.clone() == 9i64
+    let sd1 = sk_shutdown(con.0.clone())
+    assert sk_mode(sd1.clone()) == 1i64 && sk_is_active(sd1.clone()) == false
+}
