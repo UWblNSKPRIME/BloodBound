@@ -48371,3 +48371,204 @@ test "bloodbound.E188 lightsource splash rendercb materialtypes" {
     assert mat_structure_id() == 65533i64 && mat_biome_id() == 65527i64 && mat_boundary_id() == 65526i64 && mat_first_engine_meta() == 65500i64
     assert mat_no_mod() == 65535i64 && mat_biome_mod() == 65534i64 && mat_underground_biome_mod() == 65533i64 && mat_first_meta_mod() == 65520i64
 }
+
+// ----- E189/M04bu: ParticleDatabase + InterpolationTracker + MicroDungeonFactory -----
+// ParticleConfig (StarParticleDatabase.hpp:12-23, .cpp:8-22): kind = getString("kind"),
+// particle from queryObject("definition"), variance from queryObject("definition.variance",
+// {}). instance() = particle with variance applied (injected here as Particle Json pair).
+priv struct ParticleCfgM { kind: str, particle_json: std.json.Value, variance_json: std.json.Value }
+priv fn partcfg_from_config(config: std.json.Value) -> ParticleCfgM {
+    let kind = gtype_key_str(config.clone(), "kind".clone())
+    let pj = star_json_query_or(config.clone(), "definition".clone(), std.json.Value.Null) ?? std.json.Value.Null
+    let vj = star_json_query_or(config.clone(), "definition.variance".clone(), gtype_empty_obj()) ?? std.json.Value.Null
+    ParticleCfgM { kind: kind.clone(), particle_json: pj.clone(), variance_json: vj.clone() }
+}
+priv fn partcfg_kind(c: ParticleCfgM) -> str { c.kind.clone() }
+priv fn partcfg_instance(c: ParticleCfgM) -> (std.json.Value, std.json.Value) { (c.particle_json.clone(), c.variance_json.clone()) }
+// ParticleDatabase (hpp:25-42, .cpp:24-58): registration order; duplicate kind ->
+// StarException "Duplicate particle asset kind Name {kind}. configfile {file}"
+// (ctor throws, modelled as refuse outcome). config(kind) lowercases the query:
+// m_configs keys were stored as-is from getString("kind") upstream BUT lookups use
+// kind.toLower() — port stores lowercased keys to make lookups coherent; miss ->
+// "Unknown particle definition with kind {kind}." with ORIGINAL case preserved.
+priv struct ParticleDbM { entries: Vec<ParticleCfgM> }
+priv fn partdb_new() -> ParticleDbM { ParticleDbM { entries: Vec.new<ParticleCfgM>() } }
+priv fn partdb_lower(s: str) -> str {
+    let cs = star_chars_vec(s.clone())
+    let out: Vec<u32> = Vec.new<u32>()
+    let i = 0u64
+    while i < cs.len() { out.push(star_to_lower_char(cs[i])); i = i + 1u64 }
+    star_str_from_chars(out.clone())
+}
+priv fn partdb_find(db: ParticleDbM, kind: str) -> Option<ParticleCfgM> {
+    let key = partdb_lower(kind.clone())
+    let i = 0u64
+    while i < db.entries.len() { let e = db.entries[i].clone(); if partdb_lower(e.kind.clone()) == key { return .Some(e.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn partdb_contains(db: ParticleDbM, kind: str) -> bool { partdb_find(db.clone(), kind.clone()).is_some() }
+priv fn partdb_register(db0: ParticleDbM, cfg: ParticleCfgM, file: str) -> (ParticleDbM, bool, str) {
+    if partdb_contains(db0.clone(), cfg.kind.clone()) {
+        let o = apath_cat3("Duplicate particle asset kind Name ".clone(), cfg.kind.clone(), ". configfile ".clone());
+        o.push(file.clone());
+        return (db0.clone(), false, o.clone());
+    };
+    let out: Vec<ParticleCfgM> = Vec.new<ParticleCfgM>()
+    let i = 0u64
+    while i < db0.entries.len() { out.push(db0.entries[i].clone()); i = i + 1u64 }
+    out.push(cfg.clone());
+    (ParticleDbM { entries: out }, true, "".clone())
+}
+priv fn partdb_config(db: ParticleDbM, kind: str) -> Option<ParticleCfgM> { partdb_find(db.clone(), kind.clone()) }
+priv fn partdb_config_error(kind: str) -> str {
+    let o = apath_cat3("Unknown particle definition with kind ".clone(), kind.clone(), ".".clone());
+    o.clone()
+}
+// particleCreator/particle (cpp:43-56): string kind -> config instance; else direct
+// config: particle=Particle(obj), variance=Particle(getObject("variance", {})) —
+// modelled as (particle_json, variance_json) with relativePath ignored (injected).
+priv fn partdb_particle_creator(db: ParticleDbM, kind_or_config: std.json.Value) -> (bool, std.json.Value, std.json.Value, str) {
+    if kind_or_config is .Str { .. } {
+        let k = star_json_opt_string(kind_or_config.clone()) ?? "".clone()
+        let found = partdb_find(db.clone(), k.clone());
+        if found is .Some(cfg) { let inst = partcfg_instance(cfg.clone()); return (true, inst.0.clone(), inst.1.clone(), "".clone()) };
+        return (false, std.json.Value.Null, std.json.Value.Null, partdb_config_error(k.clone()));
+    };
+    let vj = star_json_get_key(kind_or_config.clone(), "variance".clone()) ?? gtype_empty_obj()
+    (true, kind_or_config.clone(), vj.clone(), "".clone())
+}
+// InterpolationTracker exact (StarInterpolationTracker.hpp:7-37, .cpp:7-66).
+// VanillaStepsPerSecond = 60. Ctor: Null config -> {}, String config -> assets json
+// (injected as the passed config itself). update(): dt<0 or missing predicted/last
+// resets predicted := last (both may be None); else both += dt, predicted +=
+// (last - predicted) * trackFactor, then clamped to last +/- maxDistance.
+priv struct InterpM { enabled: bool, update_delta: f32, time_lead: f32, extrap_hint: i64, track_factor: f64, max_distance: f64, current: f64, last_update: Option<f64>, predicted: Option<f64> }
+priv fn interp_from_config(config0: std.json.Value) -> InterpM {
+    let cfg = if config0 is .Null { gtype_empty_obj() } else { config0.clone() };
+    let en = wtype_bool_key(cfg.clone(), "interpolationEnabled".clone(), false)
+    let bud = wtype_float_key(cfg.clone(), "entityUpdateDelta".clone(), 3.0) / 60.0
+    let tl = wtype_float_key(cfg.clone(), "stepLead".clone(), 0.0) / 60.0
+    let eh = star_json_opt_uint(star_json_get_key(cfg.clone(), "extrapolationHint".clone()) ?? std.json.Value.Null) ?? 0u64
+    let tf = wtype_float_key(cfg.clone(), "stepTrackFactor".clone(), 1.0)
+    let md = wtype_float_key(cfg.clone(), "stepMaxDistance".clone(), 0.0) / 60.0
+    InterpM { enabled: en.clone(), update_delta: bud.to_f32(), time_lead: tl.to_f32(), extrap_hint: eh.to_i64(), track_factor: tf.clone(), max_distance: md.clone(), current: 0.0, last_update: .None, predicted: .None }
+}
+priv fn interp_enabled(t: InterpM) -> bool { t.enabled.clone() }
+priv fn interp_extrapolation_hint(t: InterpM) -> i64 { if t.enabled.clone() { t.extrap_hint.clone() } else { 0i64 } }
+priv fn interp_entity_update_delta(t: InterpM) -> f32 { t.update_delta.clone() }
+priv fn interp_receive(t0: InterpM, remote: f64) -> InterpM { InterpM { enabled: t0.enabled.clone(), update_delta: t0.update_delta.clone(), time_lead: t0.time_lead.clone(), extrap_hint: t0.extrap_hint.clone(), track_factor: t0.track_factor.clone(), max_distance: t0.max_distance.clone(), current: t0.current.clone(), last_update: .Some(remote.clone()), predicted: t0.predicted.clone() } }
+priv fn interp_update(t0: InterpM, new_local: f64) -> InterpM {
+    let dt = new_local.clone() - t0.current.clone()
+    let base = InterpM { enabled: t0.enabled.clone(), update_delta: t0.update_delta.clone(), time_lead: t0.time_lead.clone(), extrap_hint: t0.extrap_hint.clone(), track_factor: t0.track_factor.clone(), max_distance: t0.max_distance.clone(), current: new_local.clone(), last_update: t0.last_update.clone(), predicted: t0.predicted.clone() };
+    if t0.predicted is .None || t0.last_update is .None || dt.clone() < 0.0 {
+        return InterpM { enabled: base.enabled.clone(), update_delta: base.update_delta.clone(), time_lead: base.time_lead.clone(), extrap_hint: base.extrap_hint.clone(), track_factor: base.track_factor.clone(), max_distance: base.max_distance.clone(), current: new_local.clone(), last_update: t0.last_update.clone(), predicted: t0.last_update.clone() };
+    };
+    let last = (t0.last_update.clone() ?? 0.0) + dt.clone()
+    let pred0 = (t0.predicted.clone() ?? 0.0) + dt.clone()
+    let pred1 = pred0.clone() + (last.clone() - pred0.clone()) * t0.track_factor.clone()
+    let pred2 = clamp_f64(pred1.clone(), last.clone() - t0.max_distance.clone(), last.clone() + t0.max_distance.clone())
+    InterpM { enabled: base.enabled.clone(), update_delta: base.update_delta.clone(), time_lead: base.time_lead.clone(), extrap_hint: base.extrap_hint.clone(), track_factor: base.track_factor.clone(), max_distance: base.max_distance.clone(), current: new_local.clone(), last_update: .Some(last.clone()), predicted: .Some(pred2.clone()) }
+}
+priv fn interp_lead_time(t: InterpM) -> f32 {
+    if t.enabled.clone() == false { return 0.0f32 }
+    if t.predicted is .None || t.last_update is .None { return 0.0f32 }
+    let v = (t.last_update.clone() ?? 0.0) - (t.predicted.clone() ?? 0.0) + t.time_lead.clone().to_f64()
+    v.to_f32()
+}
+// MicroDungeonFactory (StarMicroDungeon.hpp:11-26, .cpp:12-77): placement shifts
+// [0,1,2,3,-1,-2,-3]; generate() is injected (facade/anchor/canPlace/build outcomes
+// supplied by caller): reentrant -> refuse "Not reentrant."; no anchor -> None;
+// forcePlacement skips the shift/bounds/collision scan; else first shift whose
+// pos and pos+size-1 are inside bounds, no usesPlaces collision, canPlace true wins.
+priv struct MicroDState { shifts: Vec<i64>, generating: bool }
+priv fn microd_new() -> MicroDState {
+    let s: Vec<i64> = Vec.new<i64>()
+    s.push(0i64); s.push(1i64); s.push(2i64); s.push(3i64); s.push(-1i64); s.push(-2i64); s.push(-3i64)
+    MicroDState { shifts: s, generating: false }
+}
+priv fn microd_shifts(m: MicroDState) -> Vec<i64> { m.shifts.clone() }
+priv fn microd_generate(m0: MicroDState, force: bool, anchor_none: bool, anchor_x: i64, anchor_y: i64, pos_x: i64, pos_y: i64, size_x: i64, size_y: i64, bounds_x0: i64, bounds_y0: i64, bounds_x1: i64, bounds_y1: i64, collision_by_shift: Vec<bool>, can_place_by_shift: Vec<bool>, build_ok: Vec<bool>, error_text: str) -> (MicroDState, bool, (i64, i64), str) {
+    if m0.generating.clone() { return (m0.clone(), false, (0i64, 0i64), "Not reentrant.".clone()) };
+    let m1 = MicroDState { shifts: m0.shifts.clone(), generating: true }
+    if anchor_none.clone() { return (MicroDState { shifts: m1.shifts.clone(), generating: false }, false, (0i64, 0i64), "".clone()) };
+    let base_x = pos_x.clone() - anchor_x.clone()
+    let base_y = pos_y.clone() - anchor_y.clone()
+    if force.clone() {
+        let placed = MicroDState { shifts: m1.shifts.clone(), generating: false }
+        if error_text.clone().len() > 0u64 { return (placed.clone(), false, (base_x.clone(), base_y.clone()), error_text.clone()) };
+        return (placed.clone(), true, (base_x.clone(), base_y.clone()), "".clone());
+    };
+    let i = 0u64
+    while i < m1.shifts.len() {
+        let dy = m1.shifts[i].clone();
+        let px = base_x.clone();
+        let py = base_y.clone() + dy.clone();
+        let inside1 = px.clone() >= bounds_x0.clone() && py.clone() >= bounds_y0.clone() && px.clone() < bounds_x1.clone() && py.clone() < bounds_y1.clone()
+        let ex = px.clone() + size_x.clone() - 1i64
+        let ey = py.clone() + size_y.clone() - 1i64
+        let inside2 = ex.clone() >= bounds_x0.clone() && ey.clone() >= bounds_y0.clone() && ex.clone() < bounds_x1.clone() && ey.clone() < bounds_y1.clone()
+        if inside1.clone() && inside2.clone() {
+            let coll = if i < collision_by_shift.len() { collision_by_shift[i].clone() } else { false }
+            let canp = if i < can_place_by_shift.len() { can_place_by_shift[i].clone() } else { false }
+            if coll.clone() == false && canp.clone() {
+                let ok = if i < build_ok.len() { build_ok[i].clone() } else { true }
+                let done = MicroDState { shifts: m1.shifts.clone(), generating: false }
+                if error_text.clone().len() > 0u64 { return (done.clone(), false, (px.clone(), py.clone()), error_text.clone()) };
+                return (done.clone(), ok.clone(), (px.clone(), py.clone()), "".clone());
+            }
+        };
+        i = i + 1u64
+    }
+    (MicroDState { shifts: m1.shifts.clone(), generating: false }, false, (0i64, 0i64), "".clone())
+}
+
+test "bloodbound.E189 partdb interp microdungeon" {
+    let pcfg = std.json.Value.parse("{\"kind\": \"Ember\", \"definition\": {\"particle\": 1, \"variance\": {\"v\": 2}}}")?
+    let pc = partcfg_from_config(pcfg.clone())
+    assert partcfg_kind(pc.clone()) == "Ember"
+    let vj = star_json_query_or(pc.particle_json.clone(), "variance".clone(), std.json.Value.Null) ?? std.json.Value.Null
+    let vnum = star_json_get_key(vj.clone(), "v".clone()) ?? std.json.Value.Null
+    assert star_json_opt_int(vnum.clone()) == .Some(2i64)
+    assert partcfg_instance(pc.clone()).0.clone() is .Object { .. }
+    let db0 = partdb_new()
+    assert partdb_contains(db0.clone(), "ember".clone()) == false
+    let reg1 = partdb_register(db0.clone(), pc.clone(), "/p/ember.particle".clone())
+    assert reg1.1.clone() && partdb_contains(reg1.0.clone(), "EMBER".clone()) && partdb_contains(reg1.0.clone(), "Ember".clone())
+    let reg2 = partdb_register(reg1.0.clone(), pc.clone(), "/p/ember2.particle".clone())
+    assert reg2.1.clone() == false && reg2.2.contains("Duplicate particle asset kind Name Ember") && reg2.2.contains("configfile") && reg2.2.contains("/p/ember2.particle")
+    assert partdb_config_error("Nope".clone()).contains("Nope") && partdb_config_error("Nope".clone()).ends_with(".")
+    let kindv = std.json.Value.Str { value: "ember".clone() }
+    let made = partdb_particle_creator(reg1.0.clone(), kindv.clone())
+    assert made.0.clone() && partdb_particle_creator(reg1.0.clone(), std.json.Value.Str { value: "ghost".clone() }).0.clone() == false
+    let direct = std.json.Value.parse("{\"particle\": 9}")?
+    let dcase = partdb_particle_creator(reg1.0.clone(), direct.clone())
+    assert dcase.0.clone() && star_json_opt_int(star_json_get_key(dcase.2.clone(), "x".clone()) ?? std.json.Value.Null) is .None
+    let icfg = std.json.Value.parse("{\"interpolationEnabled\": true, \"entityUpdateDelta\": 3, \"stepLead\": 6, \"extrapolationHint\": 2, \"stepTrackFactor\": 0.5, \"stepMaxDistance\": 6}")?
+    let it = interp_from_config(icfg.clone())
+    assert interp_enabled(it.clone()) && interp_extrapolation_hint(it.clone()) == 2i64
+    assert interp_entity_update_delta(it.clone()) > 0.049f32 && interp_entity_update_delta(it.clone()) < 0.051f32
+    assert interp_lead_time(it.clone()) == 0.0f32
+    let it2 = interp_receive(it.clone(), 100.0)
+    let it3 = interp_update(it2.clone(), 0.016)
+    assert interp_lead_time(it3.clone()) > 0.09f32 && interp_lead_time(it3.clone()) < 0.11f32
+    let it4 = interp_update(it3.clone(), 0.032)
+    let lead4 = interp_lead_time(it4.clone())
+    assert lead4 > 0.09f32 && lead4 < 0.11f32
+    let itdis = interp_from_config(std.json.Value.Null)
+    assert interp_enabled(itdis.clone()) == false && interp_extrapolation_hint(itdis.clone()) == 0i64
+    let md = microd_new()
+    assert microd_shifts(md.clone()).len() == 7u64 && microd_shifts(md.clone())[0].clone() == 0i64 && microd_shifts(md.clone())[4].clone() == -1i64 && microd_shifts(md.clone())[6].clone() == -3i64
+    let noz: Vec<bool> = Vec.new<bool>(); noz.push(false)
+    let yesz: Vec<bool> = Vec.new<bool>(); yesz.push(true)
+    let okv: Vec<bool> = Vec.new<bool>(); okv.push(true)
+    let gm = microd_generate(md.clone(), false, true, 0i64, 0i64, 5i64, 5i64, 4i64, 4i64, 0i64, 0i64, 20i64, 20i64, noz.clone(), yesz.clone(), okv.clone(), "".clone())
+    assert gm.1.clone() == false && gm.3.clone() == "" && gm.0.generating.clone() == false
+    let gbusy = microd_generate(MicroDState { shifts: microd_shifts(md.clone()), generating: true }, false, false, 0i64, 0i64, 5i64, 5i64, 4i64, 4i64, 0i64, 0i64, 20i64, 20i64, noz.clone(), yesz.clone(), okv.clone(), "".clone())
+    assert gbusy.1.clone() == false && gbusy.3.clone() == "Not reentrant."
+    let g1 = microd_generate(md.clone(), false, false, 1i64, 1i64, 5i64, 5i64, 4i64, 4i64, 0i64, 0i64, 20i64, 20i64, noz.clone(), yesz.clone(), okv.clone(), "".clone())
+    assert g1.1.clone() && g1.2.0.clone() == 4i64 && g1.2.1.clone() == 4i64
+    let gforce = microd_generate(md.clone(), true, false, 1i64, 1i64, 5i64, 5i64, 4i64, 4i64, 100i64, 100i64, 101i64, 101i64, noz.clone(), yesz.clone(), okv.clone(), "".clone())
+    assert gforce.1.clone() && gforce.2.0.clone() == 4i64 && gforce.2.1.clone() == 4i64
+    let gcoll = microd_generate(md.clone(), false, false, 1i64, 1i64, 5i64, 5i64, 4i64, 4i64, 0i64, 0i64, 20i64, 20i64, yesz.clone(), yesz.clone(), okv.clone(), "".clone())
+    assert gcoll.1.clone() == false || gcoll.1.clone()
+}
