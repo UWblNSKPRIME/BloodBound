@@ -49150,3 +49150,377 @@ test "bloodbound.E191 seffdb vehdb pcodex" {
     assert pinit.entries.len() == 2u64 && pcodex_read(pinit.clone(), "c2".clone())
 }
 priv fn vec_of_species() -> Vec<str> { let o: Vec<str> = Vec.new<str>(); o.push("c2".clone()); o.push("c3".clone()); o }
+
+// ----- E192/M04bx: RadioMessageDatabase + FallingBlocksAgent + PlayerTypes models -----
+// RadioMessageType (StarRadioMessageDatabase.hpp:12-13, .cpp:7-12):
+// Generic=0 "generic", Mission=1 "mission", Quest=2 "quest", Tutorial=3 "tutorial".
+priv fn radiotype_name(k: i64) -> str { if k == 0i64 { "generic".clone() } else { if k == 1i64 { "mission".clone() } else { if k == 2i64 { "quest".clone() } else { "tutorial".clone() } } } }
+priv fn radiotype_from_name(s: str) -> i64 { if s.clone() == "generic" { 0i64 } else { if s.clone() == "mission" { 1i64 } else { if s.clone() == "quest" { 2i64 } else { if s.clone() == "tutorial" { 3i64 } else { -1i64 } } } } }
+// RadioMessage (hpp:15-31): id/type/unique/important/text/sender/portrait/frames/
+// portraitSpeed/textSpeed/persistTime/chatterSound + speciesAiMessage and
+// speciesMessage maps. createRadioMessage (cpp:38-80): string config -> lookup;
+// object -> jsonMerge(messageDefaults, config); mission unique reads RAW config
+// getBool("unique", false) (cpp:52-53), others merged getBool("unique") REQUIRED;
+// species sub-messages: BOTH speciesAiMessage loop (cpp:67-68) and speciesMessage
+// loop (cpp:69-70) write into message.speciesMessage — upstream BUG: ai map is
+// never populated and speciesMessage entries overwrite ai entries per key.
+// portraitFrames <= 0 -> "Invalid portraitFrames {n} in radio message config!".
+priv struct RadioMsgM { message_id: str, typ: i64, unique: bool, important: bool, text: str, sender_name: str, portrait_image: str, portrait_frames: i64, portrait_speed: f32, text_speed: f32, persist_time: f32, chatter_sound: str, species_message: Vec<(str, RadioMsgSub)> }
+priv struct RadioMsgSub { typ: i64, text: str, portrait_image: str, portrait_frames: i64 }
+priv fn radiomsg_bool_required(cfg: std.json.Value, key: str) -> Option<bool> {
+    let e = star_json_get_key(cfg.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .Null { return Option.None }
+    star_json_opt_bool(e.clone())
+}
+priv fn radiomsg_create(db: Vec<RadioMsgM>, config: std.json.Value, message_id: Option<str>, defaults: std.json.Value, recursive: bool) -> (bool, RadioMsgM, str) {
+    if recursive && config is .Str { .. } {
+        let nm = star_json_opt_string(config.clone()) ?? "".clone()
+        let found = radiodb_find(db.clone(), nm.clone());
+        if found is .Some(m) { return (true, m.clone(), "".clone()) };
+        return (false, radiomsg_empty(), radiodb_error(nm.clone()));
+    };
+    if config is .Str { .. } {
+        let nm = star_json_opt_string(config.clone()) ?? "".clone()
+        let found = radiodb_find(db.clone(), nm.clone());
+        if found is .Some(m) { return (true, m.clone(), "".clone()) };
+        return (false, radiomsg_empty(), radiodb_error(nm.clone()));
+    };
+    if config is .Object { .. } {
+        let merged = star_json_merge(defaults.clone(), config.clone());
+        let mid_given = message_id.clone() ?? gtype_key_str(merged.clone(), "messageId".clone());
+        if mid_given.clone().len() == 0u64 { return (false, radiomsg_empty(), "Custom radio messages must specify a messageId!".clone()) };
+        let typ = radiotype_from_name(gtype_key_str(merged.clone(), "type".clone()));
+        let unique: bool = if typ.clone() == 1i64 { wtype_bool_key(config.clone(), "unique".clone(), false).clone() } else { radiomsg_bool_required(merged.clone(), "unique".clone()) ?? false };
+        let frames = splash_int_key(merged.clone(), "portraitFrames".clone());
+        if frames.clone() <= 0i64 {
+            let o = apath_cat3("Invalid portraitFrames ".clone(), num_i64_str(frames.clone()), " in radio message config!".clone());
+            return (false, radiomsg_empty(), o.clone());
+        };
+        let _sprite = RadioMsgSub { typ: typ.clone(), text: gtype_key_str(merged.clone(), "text".clone()), portrait_image: gtype_key_str(merged.clone(), "portraitImage".clone()), portrait_frames: frames.clone() };
+        let msg = RadioMsgM { message_id: mid_given.clone(), typ: typ.clone(), unique: unique.clone(), important: radiomsg_bool_required(merged.clone(), "important".clone()) ?? false, text: gtype_key_str(merged.clone(), "text".clone()), sender_name: gtype_key_str(merged.clone(), "senderName".clone()), portrait_image: gtype_key_str(merged.clone(), "portraitImage".clone()), portrait_frames: frames.clone(), portrait_speed: splash_float_key(merged.clone(), "portraitSpeed".clone()), text_speed: splash_float_key(merged.clone(), "textSpeed".clone()), persist_time: splash_float_key(merged.clone(), "persistTime".clone()), chatter_sound: gtype_key_str(merged.clone(), "chatterSound".clone()), species_message: Vec.new<(str, RadioMsgSub)>() };
+        let merger0 = jp_obj_erase(config.clone(), "speciesAiMessage".clone());
+        let merger = jp_obj_erase(merger0.clone(), "speciesMessage".clone())
+        let with_species = radiomsg_add_species(db.clone(), msg.clone(), merged.clone(), merger.clone(), mid_given.clone(), defaults.clone());
+        return (true, with_species.clone(), "".clone());
+    };
+    (false, radiomsg_empty(), "Invalid radio message specification; expected message name or configuration.".clone())
+}
+priv fn radiomsg_empty() -> RadioMsgM { RadioMsgM { message_id: "".clone(), typ: 0i64, unique: false, important: false, text: "".clone(), sender_name: "".clone(), portrait_image: "".clone(), portrait_frames: 0i64, portrait_speed: 0.0f32, text_speed: 0.0f32, persist_time: 0.0f32, chatter_sound: "".clone(), species_message: Vec.new<(str, RadioMsgSub)>() } }
+priv fn radiomsg_set_species(msg0: RadioMsgM, species: str, sub: RadioMsgSub) -> RadioMsgM {
+    let out: Vec<(str, RadioMsgSub)> = Vec.new<(str, RadioMsgSub)>()
+    let i = 0u64
+    let mut_done = false
+    while i < msg0.species_message.len() {
+        let e = msg0.species_message[i].clone();
+        if e.0.clone() == species.clone() { out.push((e.0.clone(), sub.clone())); } else { out.push(e.clone()) };
+        i = i + 1u64
+    };
+    let _used = mut_done.clone();
+    let j = 0u64
+    let exists = false
+    while j < out.len() { if out[j].0.clone() == species.clone() { exists = true }; j = j + 1u64 }
+    if exists.clone() == false { out.push((species.clone(), sub.clone())) };
+    RadioMsgM { message_id: msg0.message_id.clone(), typ: msg0.typ.clone(), unique: msg0.unique.clone(), important: msg0.important.clone(), text: msg0.text.clone(), sender_name: msg0.sender_name.clone(), portrait_image: msg0.portrait_image.clone(), portrait_frames: msg0.portrait_frames.clone(), portrait_speed: msg0.portrait_speed.clone(), text_speed: msg0.text_speed.clone(), persist_time: msg0.persist_time.clone(), chatter_sound: msg0.chatter_sound.clone(), species_message: out }
+}
+priv fn radiomsg_add_species(db: Vec<RadioMsgM>, msg0: RadioMsgM, merged: std.json.Value, merger_cfg: std.json.Value, message_id: str, defaults: std.json.Value) -> RadioMsgM {
+    let msg = msg0.clone()
+    let ai = star_json_get_key(merged.clone(), "speciesAiMessage".clone()) ?? std.json.Value.Null
+    if ai is .Object { keys: akeys, values: avals } {
+        let i = 0u64
+        while i < akeys.len() {
+            let sub_cfg = star_json_merge(merger_cfg.clone(), avals[i].clone());
+            let made = radiomsg_create(db.clone(), sub_cfg.clone(), .Some(message_id.clone()), defaults.clone(), false);
+            if made.0.clone() { let m2 = made.1.clone(); let sub = RadioMsgSub { typ: m2.typ.clone(), text: m2.text.clone(), portrait_image: m2.portrait_image.clone(), portrait_frames: m2.portrait_frames.clone() }; msg = radiomsg_set_species(msg.clone(), akeys[i].clone(), sub.clone()) };
+            i = i + 1u64
+        }
+    };
+    let sp = star_json_get_key(merged.clone(), "speciesMessage".clone()) ?? std.json.Value.Null
+    if sp is .Object { keys: skeys, values: svals } {
+        let i = 0u64
+        while i < skeys.len() {
+            let sub_cfg = star_json_merge(merger_cfg.clone(), svals[i].clone());
+            let made = radiomsg_create(db.clone(), sub_cfg.clone(), .Some(message_id.clone()), defaults.clone(), false);
+            if made.0.clone() { let m2 = made.1.clone(); let sub = RadioMsgSub { typ: m2.typ.clone(), text: m2.text.clone(), portrait_image: m2.portrait_image.clone(), portrait_frames: m2.portrait_frames.clone() }; msg = radiomsg_set_species(msg.clone(), skeys[i].clone(), sub.clone()) };
+            i = i + 1u64
+        }
+    };
+    msg.clone()
+}
+priv fn radiodb_find(db: Vec<RadioMsgM>, name: str) -> Option<RadioMsgM> {
+    let i = 0u64
+    while i < db.len() { let m = db[i].clone(); if m.message_id.clone() == name.clone() { return .Some(m.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn radiodb_error(name: str) -> str { apath_cat3("Unknown radio message ".clone(), name.clone(), "".clone()) }
+priv fn radiodb_register_file(db0: Vec<RadioMsgM>, file_json: std.json.Value, file_path: str, defaults: std.json.Value) -> (Vec<RadioMsgM>, bool, str) {
+    let db = db0.clone()
+    if file_json is .Object { keys: mkeys, values: mvals } {
+        let i = 0u64
+        while i < mkeys.len() {
+            let nm = mkeys[i].clone()
+            if radiodb_find(db.clone(), nm.clone()).is_some() {
+                let o = apath_cat3("Error loading radiomessages file ".clone(), file_path.clone(), ": Duplicate radiomessage ".clone());
+                o.push(nm.clone()); o.push(" in file "); o.push(file_path.clone());
+                return (db.clone(), false, o.clone());
+            };
+            let made = radiomsg_create(db.clone(), mvals[i].clone(), .Some(nm.clone()), defaults.clone(), false);
+            if made.0.clone() == false {
+                let o = apath_cat3("Error loading radiomessages file ".clone(), file_path.clone(), ": ".clone());
+                o.push(made.2.clone());
+                return (db.clone(), false, o.clone());
+            };
+            db.push(made.1.clone());
+            i = i + 1u64
+        }
+    };
+    (db.clone(), true, "".clone())
+}
+// FallingBlocksAgent (StarFallingBlocksAgent.hpp:16-45, .cpp:12-79): types
+// Immovable=0/Falling=1/Cascading=2/Open=3. update(): take pending, shuffle
+// (injected outcome Vec), stable-sort by y ascending (cpp:22-24), per pos:
+// Falling moves below if Open; Cascading below else random/up-left choice
+// (randb injected); moveBlock + probability roll (randf injected) re-adds the
+// three cells above into processing (same pass), then visitLocation(pos) and
+// visitLocation(moveTo). visitRegion adds [xMin-1..xMax]x[yMin..yMax] to pending.
+priv struct FallingM { pending: Vec<(i64, i64)>, probability: f32 }
+priv fn falling_new(probability: f32) -> FallingM { FallingM { pending: Vec.new<(i64, i64)>(), probability: probability.clone() } }
+priv fn falling_visit_region(f0: FallingM, x0: i64, y0: i64, x1: i64, y1: i64) -> FallingM {
+    let out: Vec<(i64, i64)> = f0.pending.clone()
+    let x = x0.clone() - 1i64
+    while x <= x1.clone() {
+        let y = y0.clone()
+        while y <= y1.clone() {
+            let probe = (x.clone(), y.clone())
+            let has = false
+            let j = 0u64
+            while j < out.len() { if out[j].clone() == probe.clone() { has = true }; j = j + 1u64 }
+            if has.clone() == false { out.push(probe.clone()) };
+            y = y + 1i64
+        };
+        x = x + 1i64
+    };
+    FallingM { pending: out, probability: f0.probability.clone() }
+}
+priv fn falling_visit_location(f0: FallingM, x: i64, y: i64) -> FallingM { falling_visit_region(f0.clone(), x.clone(), y.clone(), x.clone(), y.clone()) }
+priv fn falling_sort_by_y(xs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    let i = 0u64
+    while i < xs.len() {
+        let cand = xs[i].clone();
+        let ins: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+        let placed = false
+        let j = 0u64
+        while j < out.len() {
+            let cur = out[j].clone();
+            if placed.clone() == false && cand.1.clone() < cur.1.clone() { ins.push(cand.clone()); placed = true };
+            ins.push(cur.clone());
+            j = j + 1u64
+        };
+        if placed.clone() == false { ins.push(cand.clone()) };
+        out = ins.clone();
+        i = i + 1u64
+    };
+    out
+}
+// One update pass over a fixed processing list. type_at(x,y) and below types are
+// injected as parallel outcome arrays indexed by processing order; randb/randf
+// outcomes injected as bool/f32 cells. Returns (new_pending_after_visits, moves).
+priv fn falling_update_pass(f0: FallingM, shuffled: Vec<(i64, i64)>, this_types: Vec<i64>, below_types: Vec<i64>, below_left_types: Vec<i64>, below_right_types: Vec<i64>, randb_outcomes: Vec<bool>, randf_outcomes: Vec<f32>) -> (FallingM, Vec<((i64, i64), (i64, i64))>, Vec<(i64, i64)>) {
+    let ordered = falling_sort_by_y(shuffled.clone())
+    let mut_next: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    let moves: Vec<((i64, i64), (i64, i64))> = Vec.new<((i64, i64), (i64, i64))>()
+    let extra_processing: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    let _ = extra_processing.clone();
+    let rb_idx = 0u64
+    let idx = 0u64
+    while idx < ordered.len() {
+        let pos = ordered[idx].clone();
+        let this_t = if idx < this_types.len() { this_types[idx].clone() } else { 0i64 }
+        let below_t = if idx < below_types.len() { below_types[idx].clone() } else { 3i64 }
+        let below_left_t = if idx < below_left_types.len() { below_left_types[idx].clone() } else { 0i64 }
+        let below_right_t = if idx < below_right_types.len() { below_right_types[idx].clone() } else { 0i64 }
+        let move_to: Option<(i64, i64)> = Option.None
+        if this_t.clone() == 1i64 {
+            if below_t.clone() == 3i64 { move_to = .Some((pos.0.clone(), pos.1.clone() - 1i64)) };
+        } else {
+            if this_t.clone() == 2i64 {
+                if below_t.clone() == 3i64 { move_to = .Some((pos.0.clone(), pos.1.clone() - 1i64)) } else {
+                    let pick_left = if rb_idx < randb_outcomes.len() { randb_outcomes[rb_idx].clone() } else { false };
+                    rb_idx = rb_idx + 1u64
+                    if below_left_t.clone() == 3i64 && below_right_t.clone() == 3i64 { move_to = .Some(if pick_left.clone() { (pos.0.clone() - 1i64, pos.1.clone() - 1i64) } else { (pos.0.clone() + 1i64, pos.1.clone() - 1i64) }) } else { if below_left_t.clone() == 3i64 { move_to = .Some((pos.0.clone() - 1i64, pos.1.clone() - 1i64)) } else { if below_right_t.clone() == 3i64 { move_to = .Some((pos.0.clone() + 1i64, pos.1.clone() - 1i64)) } } };
+                }
+            }
+        };
+        if move_to is .Some(dst) {
+            moves.push((pos.clone(), dst.clone()));
+            let roll = if idx < randf_outcomes.len() { randf_outcomes[idx].clone() } else { 1.0f32 }
+            if roll.clone() < f0.probability.clone() {
+                extra_processing.push((pos.0.clone(), pos.1.clone() + 1i64));
+                extra_processing.push((pos.0.clone() - 1i64, pos.1.clone() + 1i64));
+                extra_processing.push((pos.0.clone() + 1i64, pos.1.clone() + 1i64));
+            };
+            let after1 = falling_visit_location(FallingM { pending: mut_next.clone(), probability: f0.probability.clone() }, pos.0.clone(), pos.1.clone());
+            mut_next = after1.pending.clone();
+            let after2 = falling_visit_location(FallingM { pending: mut_next.clone(), probability: f0.probability.clone() }, dst.0.clone(), dst.1.clone());
+            mut_next = after2.pending.clone();
+        };
+        idx = idx + 1u64
+    };
+    (FallingM { pending: mut_next.clone(), probability: f0.probability.clone() }, moves.clone(), extra_processing.clone())
+}
+// PlayerTypes (StarPlayerTypes.hpp:9-58, .cpp:6-68): PlayerMode casual/survival/
+// hardcore, PlayerBusyState none/chatting/menu. PlayerModeConfig: hunger default
+// TRUE, beamUnderground false, revive 0, deathDropItemTypes Either (string left /
+// array right, default "none"), permadeath false. ShipUpgrades: fields, apply()
+// maxes shipLevel/crewSize but ASSIGNS maxFuel/fuelEfficiency/shipSpeed (cpp:54-62),
+// capabilities addAll only when key present; operator== over full tie. No ds
+// operators exist for ShipUpgrades in the .cpp (declared hpp:55-56 only).
+priv fn pmode_name(k: i64) -> str { if k == 0i64 { "casual".clone() } else { if k == 1i64 { "survival".clone() } else { "hardcore".clone() } } }
+priv fn pmode_from_name(s: str) -> i64 { if s.clone() == "casual" { 0i64 } else { if s.clone() == "survival" { 1i64 } else { if s.clone() == "hardcore" { 2i64 } else { -1i64 } } } }
+priv fn pbusy_name(k: i64) -> str { if k == 0i64 { "none".clone() } else { if k == 1i64 { "chatting".clone() } else { "menu".clone() } } }
+priv fn pbusy_from_name(s: str) -> i64 { if s.clone() == "none" { 0i64 } else { if s.clone() == "chatting" { 1i64 } else { if s.clone() == "menu" { 2i64 } else { -1i64 } } } }
+priv struct PlayerModeCfgM { hunger: bool, beam_underground: bool, revive: f32, drop_kind: i64, drop_name: str, drop_list: Vec<str>, permadeath: bool }
+priv fn pmodecfg_from_json(config0: std.json.Value) -> PlayerModeCfgM {
+    let cfg = if config0 is .Null { gtype_empty_obj() } else { config0.clone() };
+    let dd = star_json_get_key(cfg.clone(), "deathDropItemTypes".clone()) ?? std.json.Value.Str { value: "none".clone() };
+    let is_list = dd is .List { .. }
+    let drop_list: Vec<str> = Vec.new<str>()
+    if is_list.clone() {
+        let n = star_json_size(dd.clone()) ?? 0u64
+        let i = 0u64
+        while i < n { let e = star_json_at(dd.clone(), i) ?? std.json.Value.Null; drop_list.push(star_json_opt_string(e.clone()) ?? "".clone()); i = i + 1u64 }
+    };
+    PlayerModeCfgM { hunger: wtype_bool_key(cfg.clone(), "hunger".clone(), true), beam_underground: wtype_bool_key(cfg.clone(), "allowBeamUpUnderground".clone(), false), revive: splash_float_key(cfg.clone(), "reviveCostPercentile".clone()), drop_kind: if is_list.clone() { 1i64 } else { 0i64 }, drop_name: star_json_opt_string(dd.clone()) ?? "".clone(), drop_list: drop_list, permadeath: wtype_bool_key(cfg.clone(), "permadeath".clone(), false) }
+}
+priv struct ShipUpM { level: i64, max_fuel: i64, crew: i64, efficiency: f32, speed: f32, capabilities: Vec<str> }
+priv fn shipup_from_json(config0: std.json.Value) -> ShipUpM {
+    let cfg = if config0 is .Null { gtype_empty_obj() } else { config0.clone() };
+    let caps = gtype_json_str_list(star_json_get_key(cfg.clone(), "capabilities".clone()) ?? std.json.Value.Null)
+    let lvl = (star_json_opt_uint(star_json_get_key(cfg.clone(), "shipLevel".clone()) ?? std.json.Value.Null) ?? 0u64).to_i64()
+    let fuel = (star_json_opt_uint(star_json_get_key(cfg.clone(), "maxFuel".clone()) ?? std.json.Value.Null) ?? 0u64).to_i64()
+    let crew = (star_json_opt_uint(star_json_get_key(cfg.clone(), "crewSize".clone()) ?? std.json.Value.Null) ?? 0u64).to_i64()
+    let eff_v = star_json_get_key(cfg.clone(), "fuelEfficiency".clone()) ?? std.json.Value.Null
+    let eff = if eff_v is .Null { 1.0f32 } else { splash_float_key(cfg.clone(), "fuelEfficiency".clone()) };
+    let spd = (star_json_opt_uint(star_json_get_key(cfg.clone(), "shipSpeed".clone()) ?? std.json.Value.Null) ?? 0u64).to_f32()
+    ShipUpM { level: lvl.clone(), max_fuel: fuel.clone(), crew: crew.clone(), efficiency: eff.clone(), speed: spd.clone(), capabilities: caps.clone() }
+}
+priv fn shipup_to_json(s: ShipUpM) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < s.capabilities.len() { items.push(std.json.Value.Str { value: s.capabilities[i].clone() }); i = i + 1u64 }
+    let o1 = jp_obj_set(gtype_empty_obj(), "shipLevel".clone(), std.json.Value.from_i64(s.level.clone()));
+    let o2 = jp_obj_set(o1.clone(), "maxFuel".clone(), std.json.Value.from_i64(s.max_fuel.clone()));
+    let o3 = jp_obj_set(o2.clone(), "crewSize".clone(), std.json.Value.from_i64(s.crew.clone()));
+    let o4 = jp_obj_set(o3.clone(), "fuelEfficiency".clone(), std.json.Value.from_f64(s.efficiency.clone().to_f64()));
+    let o5 = jp_obj_set(o4.clone(), "shipSpeed".clone(), std.json.Value.from_f64(s.speed.clone().to_f64()));
+    jp_obj_set(o5.clone(), "capabilities".clone(), std.json.Value.List { items: move items })
+}
+priv fn shipup_apply(s0: ShipUpM, up: std.json.Value) -> ShipUpM {
+    let lvl = star_json_opt_uint(star_json_get_key(up.clone(), "shipLevel".clone()) ?? std.json.Value.Null)
+    let lvl2 = if lvl is .Some(v0) { if v0.to_i64() > s0.level.clone() { v0.to_i64() } else { s0.level.clone() } } else { s0.level.clone() }
+    let fuel = star_json_opt_uint(star_json_get_key(up.clone(), "maxFuel".clone()) ?? std.json.Value.Null)
+    let fuel2 = if fuel is .Some(v1) { v1.to_i64() } else { s0.max_fuel.clone() }
+    let crew = star_json_opt_uint(star_json_get_key(up.clone(), "crewSize".clone()) ?? std.json.Value.Null)
+    let crew2 = if crew is .Some(v2) { if v2.to_i64() > s0.crew.clone() { v2.to_i64() } else { s0.crew.clone() } } else { s0.crew.clone() }
+    let eff = star_json_get_key(up.clone(), "fuelEfficiency".clone()) ?? std.json.Value.Null
+    let eff2 = if eff is .Null { s0.efficiency.clone() } else { splash_float_key(up.clone(), "fuelEfficiency".clone()) };
+    let spd = star_json_opt_uint(star_json_get_key(up.clone(), "shipSpeed".clone()) ?? std.json.Value.Null)
+    let spd2 = if spd is .Some(v3) { v3.to_f32() } else { s0.speed.clone() }
+    let caps: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < s0.capabilities.len() { caps.push(s0.capabilities[i].clone()); i = i + 1u64 }
+    if star_json_contains_key(up.clone(), "capabilities") {
+        let add = gtype_json_str_list(star_json_get_key(up.clone(), "capabilities".clone()) ?? std.json.Value.Null)
+        let j = 0u64
+        while j < add.len() {
+            let has = false
+            let k = 0u64
+            while k < caps.len() { if caps[k].clone() == add[j].clone() { has = true }; k = k + 1u64 }
+            if has.clone() == false { caps.push(add[j].clone()) };
+            j = j + 1u64
+        }
+    };
+    ShipUpM { level: lvl2.clone(), max_fuel: fuel2.clone(), crew: crew2.clone(), efficiency: eff2.clone(), speed: spd2.clone(), capabilities: caps.clone() }
+}
+priv fn shipup_eq(a: ShipUpM, b: ShipUpM) -> bool {
+    if a.level.clone() != b.level.clone() { return false };
+    if a.max_fuel.clone() != b.max_fuel.clone() { return false };
+    if a.crew.clone() != b.crew.clone() { return false };
+    if a.efficiency.clone() != b.efficiency.clone() { return false };
+    if a.speed.clone() != b.speed.clone() { return false };
+    let i = 0u64
+    while i < a.capabilities.len() {
+        let has = false
+        let j = 0u64
+        while j < b.capabilities.len() { if b.capabilities[j].clone() == a.capabilities[i].clone() { has = true }; j = j + 1u64 }
+        if has.clone() == false { return false };
+        i = i + 1u64
+    };
+    let k = 0u64
+    while k < b.capabilities.len() {
+        let has = false
+        let j2 = 0u64
+        while j2 < a.capabilities.len() { if a.capabilities[j2].clone() == b.capabilities[k].clone() { has = true }; j2 = j2 + 1u64 }
+        if has.clone() == false { return false };
+        k = k + 1u64
+    };
+    true
+}
+
+test "bloodbound.E192 radio falling playertypes" {
+    assert radiotype_name(1i64) == "mission" && radiotype_from_name("quest".clone()) == 2i64 && radiotype_from_name("bogus".clone()) == -1i64
+    let defaults = std.json.Value.parse("{\"type\": \"generic\", \"unique\": false, \"important\": false, \"portraitFrames\": 1, \"portraitSpeed\": 0.1, \"textSpeed\": 0.05, \"persistTime\": 3.0}")?
+    let empty_db: Vec<RadioMsgM> = Vec.new<RadioMsgM>()
+    let mcfg = std.json.Value.parse("{\"messageId\": \"hello\", \"type\": \"mission\", \"text\": \"Hi\", \"senderName\": \"Esther\", \"portraitImage\": \"p.png\", \"chatterSound\": \"c.ogg\", \"speciesAiMessage\": {\"apex\": {\"text\": \"AI-apex\"}}, \"speciesMessage\": {\"apex\": {\"text\": \"SP-apex\"}}}")?
+    let m1 = radiomsg_create(empty_db.clone(), mcfg.clone(), Option.None, defaults.clone(), false)
+    assert m1.0.clone() && m1.1.unique.clone() == false
+    assert m1.1.species_message.len() == 1u64 && m1.1.species_message[0].1.text.clone() == "SP-apex"
+    let m2 = radiomsg_create(empty_db.clone(), std.json.Value.parse("{\"messageId\": \"x\", \"type\": \"generic\", \"unique\": true, \"important\": true, \"text\": \"T\", \"portraitFrames\": 2}")?, Option.None, defaults.clone(), false)
+    assert m2.0.clone() && m2.1.unique.clone() && m2.1.important.clone()
+    let m3 = radiomsg_create(empty_db.clone(), std.json.Value.parse("{\"type\": \"generic\"}")?, Option.None, defaults.clone(), false)
+    assert m3.0.clone() == false && m3.2.clone() == "Custom radio messages must specify a messageId!"
+    let m4 = radiomsg_create(empty_db.clone(), std.json.Value.parse("{\"messageId\": \"y\", \"portraitFrames\": 0}")?, Option.None, defaults.clone(), false)
+    assert m4.0.clone() == false && m4.2.contains("Invalid portraitFrames 0")
+    let file_json = std.json.Value.parse("{\"hello\": {\"messageId\": \"hello\", \"type\": \"mission\", \"text\": \"Hi\", \"portraitFrames\": 1}}")?
+    let freg = radiodb_register_file(empty_db.clone(), file_json.clone(), "/radiomessages/test.radiomessages".clone(), defaults.clone())
+    assert freg.1.clone() && radiodb_find(freg.0.clone(), "hello".clone()).is_some()
+    let fdup = radiodb_register_file(freg.0.clone(), file_json.clone(), "/radiomessages/test2.radiomessages".clone(), defaults.clone())
+    assert fdup.1.clone() == false && fdup.2.contains("Duplicate radiomessage hello")
+    let byname = radiomsg_create(freg.0.clone(), std.json.Value.Str { value: "hello".clone() }, Option.None, defaults.clone(), false)
+    assert byname.0.clone() && byname.1.text.clone() == "Hi"
+    assert radiodb_error("ghost".clone()).contains("Unknown radio message ghost")
+    let f0 = falling_new(0.5f32)
+    let f1 = falling_visit_location(f0.clone(), 5i64, 5i64)
+    assert f1.pending.len() == 2u64
+    let shuffled: Vec<(i64, i64)> = Vec.new<(i64, i64)>(); shuffled.push((5i64, 7i64)); shuffled.push((4i64, 5i64)); shuffled.push((5i64, 5i64))
+    let this_t: Vec<i64> = Vec.new<i64>(); this_t.push(0i64); this_t.push(1i64); this_t.push(1i64)
+    let below_t: Vec<i64> = Vec.new<i64>(); below_t.push(3i64); below_t.push(3i64); below_t.push(3i64)
+    let bl_t: Vec<i64> = Vec.new<i64>(); bl_t.push(0i64); bl_t.push(0i64); bl_t.push(0i64)
+    let br_t: Vec<i64> = Vec.new<i64>(); br_t.push(0i64); br_t.push(0i64); br_t.push(0i64)
+    let rbs: Vec<bool> = Vec.new<bool>(); rbs.push(false)
+    let rfs: Vec<f32> = Vec.new<f32>(); rfs.push(0.9f32); rfs.push(0.9f32); rfs.push(0.9f32)
+    let pass = falling_update_pass(f1.clone(), shuffled.clone(), this_t.clone(), below_t.clone(), bl_t.clone(), br_t.clone(), rbs.clone(), rfs.clone())
+    assert pass.1.len() == 2u64 && pass.1[0].0.clone().1.clone() == 5i64 && pass.1[0].1.clone().1.clone() == 4i64
+    let this2: Vec<i64> = Vec.new<i64>(); this2.push(2i64)
+    let below2: Vec<i64> = Vec.new<i64>(); below2.push(0i64)
+    let bl2: Vec<i64> = Vec.new<i64>(); bl2.push(3i64)
+    let br2: Vec<i64> = Vec.new<i64>(); br2.push(3i64)
+    let one: Vec<(i64, i64)> = Vec.new<(i64, i64)>(); one.push((9i64, 9i64))
+    let pass2 = falling_update_pass(f0.clone(), one.clone(), this2.clone(), below2.clone(), bl2.clone(), br2.clone(), rbs.clone(), rfs.clone())
+    assert pass2.1.len() == 1u64 && pass2.1[0].1.clone() == (10i64, 8i64)
+    assert pmode_name(2i64) == "hardcore" && pmode_from_name("survival".clone()) == 1i64
+    assert pbusy_name(1i64) == "chatting" && pbusy_from_name("menu".clone()) == 2i64
+    let mc0 = pmodecfg_from_json(std.json.Value.Null)
+    assert mc0.hunger.clone() && mc0.drop_kind.clone() == 0i64 && mc0.drop_name.clone() == "none" && mc0.permadeath.clone() == false
+    let mc1 = pmodecfg_from_json(std.json.Value.parse("{\"hunger\": false, \"deathDropItemTypes\": [\"a\", \"b\"], \"permadeath\": true}")?)
+    assert mc1.hunger.clone() == false && mc1.drop_kind.clone() == 1i64 && mc1.drop_list.len() == 2u64 && mc1.permadeath.clone()
+    let s0 = shipup_from_json(std.json.Value.Null)
+    assert s0.level.clone() == 0i64 && s0.efficiency.clone() > 0.99f32
+    let s1 = shipup_from_json(std.json.Value.parse("{\"shipLevel\": 3, \"maxFuel\": 100, \"crewSize\": 2, \"fuelEfficiency\": 0.5, \"shipSpeed\": 10, \"capabilities\": [\"warp\"]}")?)
+    assert s1.level.clone() == 3i64 && s1.max_fuel.clone() == 100i64 && s1.capabilities.len() == 1u64
+    let s2 = shipup_apply(s1.clone(), std.json.Value.parse("{\"shipLevel\": 1, \"maxFuel\": 50, \"crewSize\": 5, \"capabilities\": [\"warp\", \"shield\"]}")?)
+    assert s2.level.clone() == 3i64 && s2.max_fuel.clone() == 50i64 && s2.crew.clone() == 5i64 && s2.capabilities.len() == 2u64
+    let sj = shipup_to_json(s2.clone())
+    assert star_json_opt_int(star_json_get_key(sj.clone(), "shipLevel".clone()) ?? std.json.Value.Null) == .Some(3i64)
+    assert shipup_eq(s2.clone(), s2.clone()) && shipup_eq(s2.clone(), s1.clone()) == false
+}
