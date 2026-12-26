@@ -49908,3 +49908,474 @@ test "bloodbound.E193 stats playertypes tech deployment" {
     let rc = pdeploy_render_counts(pd4.clone(), 2i64, 3i64, 1i64);
     assert rc == (2i64, 3i64, 1i64) && pdeploy_render_light_sources(pd4.clone(), 4i64) == 4i64
 }
+
+// ----- E194/M04bz: EffectEmitter + UniverseSettings + Biome models -----
+// EffectEmitter (StarEffectEmitter.hpp:12-39, .cpp:10-108): NetElementGroup
+// state facade. newSources/activeSources are the upstream Set<pair<String,String>>
+// -> lexicographic sorted unique Vec<(position, source)>. EffectSource instances
+// and their tick/particle/sound outcomes are injected. Direction: Left=0,
+// Right=1 (StarGameTypes.hpp:16-19).
+priv struct EffectSourceM { kind: str, spawn_location: str, expired: bool, stopped: bool }
+priv struct FefxParticleM { position: (f32, f32), velocity: (f32, f32), final_velocity: (f32, f32), flip: bool }
+priv struct FefxM { new_sources: Vec<(str, str)>, sources: Vec<EffectSourceM>, active_sources: Vec<(str, str)>, positions: Vec<(str, (f32, f32))>, direction: i64, base_velocity: (f32, f32), renders: bool }
+priv fn fefx_pair_lt(a: (str, str), b: (str, str)) -> bool {
+    if a.0.clone() < b.0.clone() { return true };
+    if a.0.clone() > b.0.clone() { return false };
+    a.1.clone() < b.1.clone()
+}
+priv fn fefx_pair_eq(a: (str, str), b: (str, str)) -> bool { a.0.clone() == b.0.clone() && a.1.clone() == b.1.clone() }
+priv fn fefx_set_contains(xs: Vec<(str, str)>, p: (str, str)) -> bool {
+    let i = 0u64
+    while i < xs.len() { if fefx_pair_eq(xs[i].clone(), p.clone()) { return true }; i = i + 1u64 };
+    false
+}
+priv fn fefx_set_add(xs: Vec<(str, str)>, p: (str, str)) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let placed = false
+    let i = 0u64
+    while i < xs.len() {
+        let cur = xs[i].clone();
+        if fefx_pair_eq(cur.clone(), p.clone()) { return xs.clone() };
+        if placed == false && fefx_pair_lt(p.clone(), cur.clone()) { out.push(p.clone()); placed = true };
+        out.push(cur.clone());
+        i = i + 1u64
+    };
+    if placed == false { out.push(p.clone()) };
+    out
+}
+priv fn fefx_new() -> FefxM { FefxM { new_sources: Vec.new<(str, str)>(), sources: Vec.new<EffectSourceM>(), active_sources: Vec.new<(str, str)>(), positions: Vec.new<(str, (f32, f32))>(), direction: 1i64, base_velocity: (0.0f32, 0.0f32), renders: false } }
+priv fn fefx_add_effect_sources(e: FefxM, position: str, effect_sources: Vec<str>) -> FefxM {
+    let ns = e.new_sources.clone();
+    let i = 0u64
+    while i < effect_sources.len() { ns = fefx_set_add(ns.clone(), (position.clone(), effect_sources[i].clone())); i = i + 1u64 };
+    FefxM { new_sources: ns.clone(), sources: e.sources.clone(), active_sources: e.active_sources.clone(), positions: e.positions.clone(), direction: e.direction.clone(), base_velocity: e.base_velocity.clone(), renders: e.renders.clone() }
+}
+priv fn fefx_set_source_position(e: FefxM, name: str, x: f32, y: f32) -> FefxM {
+    let out: Vec<(str, (f32, f32))> = Vec.new<(str, (f32, f32))>();
+    let found = false
+    let i = 0u64
+    while i < e.positions.len() { let q = e.positions[i].clone(); if q.0.clone() == name.clone() { out.push((q.0.clone(), (x.clone(), y.clone()))); found = true } else { out.push(q.clone()) }; i = i + 1u64 };
+    if found == false { out.push((name.clone(), (x.clone(), y.clone()))) };
+    FefxM { new_sources: e.new_sources.clone(), sources: e.sources.clone(), active_sources: e.active_sources.clone(), positions: out.clone(), direction: e.direction.clone(), base_velocity: e.base_velocity.clone(), renders: e.renders.clone() }
+}
+priv fn fefx_pos_lookup(e: FefxM, name: str) -> (f32, f32) {
+    let i = 0u64
+    while i < e.positions.len() { let q = e.positions[i].clone(); if q.0.clone() == name.clone() { return q.1.clone() }; i = i + 1u64 };
+    (0.0f32, 0.0f32)
+}
+priv fn fefx_set_direction(e: FefxM, d: i64) -> FefxM { FefxM { new_sources: e.new_sources.clone(), sources: e.sources.clone(), active_sources: e.active_sources.clone(), positions: e.positions.clone(), direction: d.clone(), base_velocity: e.base_velocity.clone(), renders: e.renders.clone() } }
+priv fn fefx_set_base_velocity(e: FefxM, x: f32, y: f32) -> FefxM { FefxM { new_sources: e.new_sources.clone(), sources: e.sources.clone(), active_sources: e.active_sources.clone(), positions: e.positions.clone(), direction: e.direction.clone(), base_velocity: (x.clone(), y.clone()), renders: e.renders.clone() } }
+// tick (cpp:33-61): Master moves newSources into activeSources; non-master with
+// pending new sources -> "EffectEmitters can only be added to the master entity."
+// If renders: drop expired (injected expired flags parallel to sources), tick
+// each (injected suggestedSpawnLocation per surviving source), build current set
+// in source order, stop sources whose entry is not active, then append factory
+// instances for active entries missing from current (factory outcomes injected:
+// None -> default instance from the entry).
+priv fn fefx_tick(e: FefxM, master: bool, expired_flags: Vec<bool>, suggested: Vec<str>, factory: Vec<Option<EffectSourceM>>) -> (FefxM, str) {
+    let active = e.active_sources.clone();
+    let news = e.new_sources.clone();
+    if master { active = news.clone(); news = Vec.new<(str, str)>() } else {
+        if news.len() > 0u64 { return (e.clone(), "EffectEmitters can only be added to the master entity.".clone()) };
+    };
+    let srcs: Vec<EffectSourceM> = Vec.new<EffectSourceM>();
+    if e.renders {
+        let i = 0u64
+        while i < e.sources.len() {
+            let s = e.sources[i].clone();
+            let exp = if i < expired_flags.len() { expired_flags[i].clone() } else { false };
+            if s.expired.clone() == false && exp == false {
+                let loc = if i < suggested.len() { suggested[i].clone() } else { s.spawn_location.clone() };
+                srcs.push(EffectSourceM { kind: s.kind.clone(), spawn_location: loc.clone(), expired: false, stopped: s.stopped.clone() });
+            };
+            i = i + 1u64
+        };
+        let cur: Vec<(str, str)> = Vec.new<(str, str)>();
+        let j = 0u64
+        while j < srcs.len() {
+            let s = srcs[j].clone();
+            let entry = (s.spawn_location.clone(), s.kind.clone());
+            cur = fefx_set_add(cur.clone(), entry.clone());
+            if fefx_set_contains(active.clone(), entry.clone()) == false {
+                srcs[j] = EffectSourceM { kind: s.kind.clone(), spawn_location: s.spawn_location.clone(), expired: s.expired.clone(), stopped: true };
+            };
+            j = j + 1u64
+        };
+        let f_idx = 0u64
+        let k = 0u64
+        while k < active.len() {
+            let c = active[k].clone();
+            if fefx_set_contains(cur.clone(), c.clone()) == false {
+                let fo: Option<EffectSourceM> = if f_idx < factory.len() { factory[f_idx].clone() } else { Option.None };
+                f_idx = f_idx + 1u64;
+                if fo is .Some(inst) { srcs.push(inst.clone()) } else { srcs.push(EffectSourceM { kind: c.1.clone(), spawn_location: c.0.clone(), expired: false, stopped: false }) };
+            };
+            k = k + 1u64
+        };
+    };
+    let n = FefxM { new_sources: news.clone(), sources: srcs.clone(), active_sources: active.clone(), positions: e.positions.clone(), direction: e.direction.clone(), base_velocity: e.base_velocity.clone(), renders: e.renders.clone() };
+    (n.clone(), "".clone())
+}
+priv fn fefx_reset(e: FefxM) -> FefxM { FefxM { new_sources: Vec.new<(str, str)>(), sources: Vec.new<EffectSourceM>(), active_sources: Vec.new<(str, str)>(), positions: e.positions.clone(), direction: e.direction.clone(), base_velocity: e.base_velocity.clone(), renders: e.renders.clone() } }
+// render (cpp:69-93): sets renders=true; empty sources -> nothing. Per source:
+// position from positions map (missing key -> (0,0) placeholder; upstream throws),
+// Left flips particle (flip=true, negate position/velocity/finalVelocity x), then
+// velocity/finalVelocity += baseVelocity, position += pos. Sounds forwarded as
+// injected per-source counts. postRender runs on every source at end.
+priv fn fefx_render(e: FefxM, particles: Vec<(i64, FefxParticleM)>, sounds: Vec<(i64, i64)>) -> (FefxM, Vec<FefxParticleM>, i64, i64) {
+    let n = FefxM { new_sources: e.new_sources.clone(), sources: e.sources.clone(), active_sources: e.active_sources.clone(), positions: e.positions.clone(), direction: e.direction.clone(), base_velocity: e.base_velocity.clone(), renders: true };
+    let out: Vec<FefxParticleM> = Vec.new<FefxParticleM>();
+    let aud: i64 = 0i64;
+    if n.sources.len() == 0u64 { return (n.clone(), out.clone(), aud.clone(), 0i64) };
+    let s = 0u64
+    while s < n.sources.len() {
+        let src = n.sources[s].clone();
+        let pos = fefx_pos_lookup(n.clone(), src.spawn_location.clone());
+        let i = 0u64
+        while i < particles.len() {
+            let pp = particles[i].clone();
+            if pp.0.clone() == s.clone().to_i64() {
+                let p = pp.1.clone();
+                let left = n.direction.clone() == 0i64;
+                let fl = p.flip.clone() || left.clone();
+                let px = if left.clone() { 0.0f32 - p.position.clone().0.clone() } else { p.position.clone().0.clone() };
+                let py = p.position.clone().1.clone();
+                let vx = if left.clone() { 0.0f32 - p.velocity.clone().0.clone() } else { p.velocity.clone().0.clone() };
+                let vy = p.velocity.clone().1.clone();
+                let fx = if left.clone() { 0.0f32 - p.final_velocity.clone().0.clone() } else { p.final_velocity.clone().0.clone() };
+                let fy = p.final_velocity.clone().1.clone();
+                let bv = n.base_velocity.clone();
+                out.push(FefxParticleM { position: (px.clone() + bv.0.clone() + pos.0.clone(), py.clone() + bv.1.clone() + pos.1.clone()), velocity: (vx.clone() + bv.0.clone(), vy.clone() + bv.1.clone()), final_velocity: (fx.clone() + bv.0.clone(), fy.clone() + bv.1.clone()), flip: fl.clone() });
+            };
+            i = i + 1u64
+        };
+        let k = 0u64
+        while k < sounds.len() { let snd = sounds[k].clone(); if snd.0.clone() == s.clone().to_i64() { aud = aud + snd.1.clone() }; k = k + 1u64 };
+        s = s + 1u64
+    };
+    (n.clone(), out.clone(), aud.clone(), n.sources.len().to_i64())
+}
+priv fn fefx_to_json(e: FefxM) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let i = 0u64
+    while i < e.active_sources.len() {
+        let p = e.active_sources[i].clone();
+        let o1 = jp_obj_set(gtype_empty_obj(), "position".clone(), std.json.Value.Str { value: p.0.clone() });
+        let o2 = jp_obj_set(o1.clone(), "source".clone(), std.json.Value.Str { value: p.1.clone() });
+        items.push(o2.clone());
+        i = i + 1u64
+    };
+    jp_obj_set(gtype_empty_obj(), "activeSources".clone(), std.json.Value.List { items: move items })
+}
+priv fn fefx_from_json(e: FefxM, json: std.json.Value) -> FefxM {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>();
+    let arr = star_json_get_key(json.clone(), "activeSources".clone()) ?? std.json.Value.Null;
+    if arr is .List { .. } {
+        let n = star_json_size(arr.clone()) ?? 0u64;
+        let i = 0u64;
+        while i < n {
+            let v = star_json_at(arr.clone(), i) ?? std.json.Value.Null;
+            let pos = gtype_key_str(v.clone(), "position".clone());
+            let src = gtype_key_str(v.clone(), "source".clone());
+            out = fefx_set_add(out.clone(), (pos.clone(), src.clone()));
+            i = i + 1u64;
+        };
+    };
+    FefxM { new_sources: e.new_sources.clone(), sources: e.sources.clone(), active_sources: out.clone(), positions: e.positions.clone(), direction: e.direction.clone(), base_velocity: e.base_velocity.clone(), renders: e.renders.clone() }
+}
+// UniverseSettings (StarUniverseSettings.hpp:12-47, .cpp:8-104): flags StrSet +
+// flag actions map loaded from injected /universeflags.config json. Action kinds:
+// 0 = PlaceDungeonFlagAction. parseUniverseFlagAction: unknown type ->
+// "Unsupported universe flag action type {t}". Uuid kept as raw string (hex
+// formatting not modelled). setFlag only acts on NEW flags (add returns bool);
+// appends configured actions to pending; log strings approximate Logger text.
+priv struct FlagActM { kind: i64, dungeon_id: str, target_instance: str, target_x: i64, target_y: i64 }
+priv struct USetM { uuid: str, flags: StrSet, flag_actions: Vec<(str, Vec<FlagActM>)>, pending: Vec<FlagActM> }
+priv fn uset_vec2i(v: std.json.Value) -> (i64, i64) {
+    let x = star_json_opt_int(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null) ?? 0i64;
+    let y = star_json_opt_int(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null) ?? 0i64;
+    (x.clone(), y.clone())
+}
+priv fn uset_parse_action(json: std.json.Value) -> (Option<FlagActM>, str) {
+    let typ = gtype_key_str(json.clone(), "type".clone());
+    if typ.clone() == "placeDungeon" {
+        let tp = uset_vec2i(star_json_get_key(json.clone(), "targetPosition".clone()) ?? std.json.Value.Null);
+        return (.Some(FlagActM { kind: 0i64, dungeon_id: gtype_key_str(json.clone(), "dungeonId".clone()), target_instance: gtype_key_str(json.clone(), "targetInstance".clone()), target_x: tp.0.clone(), target_y: tp.1.clone() }), "".clone());
+    };
+    let o = "Unsupported universe flag action type ".clone(); o.push(typ.clone());
+    (Option.None, o.clone())
+}
+priv fn uset_load_flag_actions(cfg: std.json.Value) -> (Vec<(str, Vec<FlagActM>)>, str) {
+    let out: Vec<(str, Vec<FlagActM>)> = Vec.new<(str, Vec<FlagActM>)>();
+    if cfg is .Object { keys: fkeys, values: fvals } {
+        let i = 0u64;
+        while i < fkeys.len() {
+            let acts: Vec<FlagActM> = Vec.new<FlagActM>();
+            let arr = star_json_get_key(fvals[i].clone(), "actions".clone()) ?? std.json.Value.Null;
+            if arr is .List { .. } {
+                let n = star_json_size(arr.clone()) ?? 0u64;
+                let j = 0u64;
+                while j < n {
+                    let a = star_json_at(arr.clone(), j) ?? std.json.Value.Null;
+                    let parsed = uset_parse_action(a.clone());
+                    if parsed.0 is .Some(fa) { acts.push(fa.clone()) } else { return (Vec.new<(str, Vec<FlagActM>)>(), parsed.1.clone()) };
+                    j = j + 1u64;
+                };
+            };
+            out.push((fkeys[i].clone(), acts.clone()));
+            i = i + 1u64;
+        };
+    };
+    (out.clone(), "".clone())
+}
+priv fn uset_new(cfg: std.json.Value) -> (USetM, str) {
+    let acts = uset_load_flag_actions(cfg.clone());
+    (USetM { uuid: "".clone(), flags: strset_new(), flag_actions: acts.0.clone(), pending: Vec.new<FlagActM>() }, acts.1.clone())
+}
+priv fn uset_from_json(json: std.json.Value, cfg: std.json.Value) -> (USetM, str) {
+    let u = gtype_key_str(json.clone(), "uuid".clone());
+    let fl = strset_add_all(strset_new(), gtype_json_str_list(star_json_get_key(json.clone(), "flags".clone()) ?? std.json.Value.Null));
+    let acts = uset_load_flag_actions(cfg.clone());
+    (USetM { uuid: u.clone(), flags: fl.clone(), flag_actions: acts.0.clone(), pending: Vec.new<FlagActM>() }, acts.1.clone())
+}
+priv fn uset_to_json(s: USetM) -> std.json.Value {
+    let fl: Vec<str> = Vec.new<str>();
+    let i = 0u64;
+    while i < s.flags.items.len() { fl.push(s.flags.items[i].clone()); i = i + 1u64 };
+    let o1 = jp_obj_set(gtype_empty_obj(), "uuid".clone(), std.json.Value.Str { value: s.uuid.clone() });
+    jp_obj_set(o1.clone(), "flags".clone(), gtype_str_list(fl.clone()))
+}
+priv fn uset_set_flag(s: USetM, flag: str) -> (USetM, bool, Vec<str>) {
+    let log: Vec<str> = Vec.new<str>();
+    if strset_contains(s.flags.clone(), flag.clone()) { return (s.clone(), false, log.clone()) };
+    let nf = strset_add(s.flags.clone(), flag.clone());
+    let l1 = "Universe flags set to ".clone();
+    let i = 0u64;
+    while i < nf.items.len() { if i > 0u64 { l1.push(", ".clone()) }; l1.push(nf.items[i].clone()); i = i + 1u64 };
+    log.push(l1.clone());
+    let pend = s.pending.clone();
+    let found = false
+    let j = 0u64
+    while j < s.flag_actions.len() {
+        let e = s.flag_actions[j].clone();
+        if e.0.clone() == flag.clone() {
+            found = true;
+            let k = 0u64;
+            while k < e.1.len() { pend.push(e.1[k].clone()); k = k + 1u64 };
+        };
+        j = j + 1u64
+    };
+    if found == false { let l2 = "No actions configured for universe flag ".clone(); l2.push(flag.clone()); log.push(l2.clone()) };
+    (USetM { uuid: s.uuid.clone(), flags: nf.clone(), flag_actions: s.flag_actions.clone(), pending: pend.clone() }, true, log.clone())
+}
+priv fn uset_pull_pending(s: USetM) -> (USetM, Option<Vec<FlagActM>>) {
+    if s.pending.len() == 0u64 { return (s.clone(), Option.None) };
+    let out: Vec<FlagActM> = Vec.new<FlagActM>();
+    let i = 0u64;
+    while i < s.pending.len() { out.push(s.pending[i].clone()); i = i + 1u64 };
+    let n = USetM { uuid: s.uuid.clone(), flags: s.flags.clone(), flag_actions: s.flag_actions.clone(), pending: Vec.new<FlagActM>() };
+    (n.clone(), .Some(out.clone()))
+}
+priv fn uset_current_actions(s: USetM) -> Vec<FlagActM> {
+    let out: Vec<FlagActM> = Vec.new<FlagActM>();
+    let i = 0u64;
+    while i < s.flags.items.len() {
+        let fl = s.flags.items[i].clone();
+        let j = 0u64;
+        while j < s.flag_actions.len() {
+            let e = s.flag_actions[j].clone();
+            if e.0.clone() == fl.clone() { let k = 0u64; while k < e.1.len() { out.push(e.1[k].clone()); k = k + 1u64 } };
+            j = j + 1u64
+        };
+        i = i + 1u64
+    };
+    out
+}
+priv fn uset_current_actions_for_instance(s: USetM, instance: str) -> Vec<FlagActM> {
+    let all = uset_current_actions(s.clone());
+    let out: Vec<FlagActM> = Vec.new<FlagActM>();
+    let i = 0u64;
+    while i < all.len() {
+        let a = all[i].clone();
+        if a.kind.clone() == 0i64 && a.target_instance.clone() == instance.clone() { out.push(a.clone()) };
+        i = i + 1u64
+    };
+    out
+}
+priv fn uset_reset_flags(s: USetM) -> USetM { USetM { uuid: s.uuid.clone(), flags: strset_new(), flag_actions: s.flag_actions.clone(), pending: s.pending.clone() } }
+// Biome (StarBiome.hpp:13-57, .cpp:8-92): BiomePlaceables + Biome. Child structs
+// BiomeItemDistribution (StarBiomePlacement), SpawnProfile, Parallax,
+// AmbientNoisesDescription are not modelled: itemDistributions kept as raw Json
+// list and firstTreeType takes the injected TreeVariant outcome (None = none);
+// spawnProfile/parallax/ambientNoises/musicTrack kept as raw Optional Json,
+// toJson emits Null placeholder for absent values (upstream emits default
+// SpawnProfile json / Json() nulls). NoModId=0; EmptyMaterialId=65535
+// (mat_empty_id, E188). Missing scalar keys default instead of throwing.
+priv struct BiomePlM { grass_mod: i64, grass_density: f32, ceiling_mod: i64, ceiling_density: f32, item_distributions: Vec<std.json.Value> }
+priv struct BiomeM { base_name: str, description: str, main_block: i64, sub_blocks: Vec<i64>, ores: Vec<(i64, f32)>, hue_shift: f32, material_hue: i64, surface: BiomePlM, underground: BiomePlM, spawn_profile: Option<std.json.Value>, parallax: Option<std.json.Value>, ambient_noises: Option<std.json.Value>, music_track: Option<std.json.Value> }
+priv fn biomepl_new() -> BiomePlM { BiomePlM { grass_mod: 0i64, grass_density: 0.0f32, ceiling_mod: 0i64, ceiling_density: 0.0f32, item_distributions: Vec.new<std.json.Value>() } }
+priv fn biomepl_from_json(json: std.json.Value) -> BiomePlM {
+    let its: Vec<std.json.Value> = Vec.new<std.json.Value>();
+    let arr = star_json_get_key(json.clone(), "itemDistributions".clone()) ?? std.json.Value.Null;
+    if arr is .List { .. } {
+        let n = star_json_size(arr.clone()) ?? 0u64;
+        let i = 0u64;
+        while i < n { its.push(star_json_at(arr.clone(), i) ?? std.json.Value.Null); i = i + 1u64 };
+    };
+    BiomePlM { grass_mod: gtype_key_uint(json.clone(), "grassMod".clone()), grass_density: splash_float_key(json.clone(), "grassModDensity".clone()), ceiling_mod: gtype_key_uint(json.clone(), "ceilingGrassMod".clone()), ceiling_density: splash_float_key(json.clone(), "ceilingGrassModDensity".clone()), item_distributions: its.clone() }
+}
+priv fn biomepl_to_json(p: BiomePlM) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let i = 0u64;
+    while i < p.item_distributions.len() { items.push(p.item_distributions[i].clone()); i = i + 1u64 };
+    let o1 = jp_obj_set(gtype_empty_obj(), "grassMod".clone(), std.json.Value.from_i64(p.grass_mod.clone()));
+    let o2 = jp_obj_set(o1.clone(), "grassModDensity".clone(), std.json.Value.from_f64(p.grass_density.clone().to_f64()));
+    let o3 = jp_obj_set(o2.clone(), "ceilingGrassMod".clone(), std.json.Value.from_i64(p.ceiling_mod.clone()));
+    let o4 = jp_obj_set(o3.clone(), "ceilingGrassModDensity".clone(), std.json.Value.from_f64(p.ceiling_density.clone().to_f64()));
+    jp_obj_set(o4.clone(), "itemDistributions".clone(), std.json.Value.List { items: move items })
+}
+priv fn biomepl_first_tree(p: BiomePlM, injected: Option<i64>) -> Option<i64> { let _ = p.item_distributions.len(); injected.clone() }
+priv fn biome_new() -> BiomeM { BiomeM { base_name: "".clone(), description: "".clone(), main_block: 65535i64, sub_blocks: Vec.new<i64>(), ores: Vec.new<(i64, f32)>(), hue_shift: 0.0f32, material_hue: 0i64, surface: biomepl_new(), underground: biomepl_new(), spawn_profile: Option.None, parallax: Option.None, ambient_noises: Option.None, music_track: Option.None } }
+priv fn biome_from_json(store: std.json.Value) -> BiomeM {
+    let subs: Vec<i64> = Vec.new<i64>();
+    let sarr = star_json_get_key(store.clone(), "subBlocks".clone()) ?? std.json.Value.Null;
+    if sarr is .List { .. } {
+        let n = star_json_size(sarr.clone()) ?? 0u64;
+        let i = 0u64;
+        while i < n { let e = star_json_at(sarr.clone(), i) ?? std.json.Value.Null; subs.push((star_json_opt_uint(e.clone()) ?? 0u64).to_i64()); i = i + 1u64 };
+    };
+    let olist: Vec<(i64, f32)> = Vec.new<(i64, f32)>();
+    let oarr = star_json_get_key(store.clone(), "ores".clone()) ?? std.json.Value.Null;
+    if oarr is .List { .. } {
+        let n = star_json_size(oarr.clone()) ?? 0u64;
+        let i = 0u64;
+        while i < n {
+            let e = star_json_at(oarr.clone(), i) ?? std.json.Value.Null;
+            let ore = (star_json_opt_uint(star_json_at(e.clone(), 0u64) ?? std.json.Value.Null) ?? 0u64).to_i64();
+            let com = (star_json_opt_double(star_json_at(e.clone(), 1u64) ?? std.json.Value.Null) ?? 0.0f64).to_f32();
+            olist.push((ore.clone(), com.clone()));
+            i = i + 1u64;
+        };
+    };
+    let sp: Option<std.json.Value> = if star_json_contains_key(store.clone(), "spawnProfile") { .Some(star_json_get_key(store.clone(), "spawnProfile".clone()) ?? std.json.Value.Null) } else { Option.None };
+    let px: Option<std.json.Value> = if star_json_contains_key(store.clone(), "parallax") { .Some(star_json_get_key(store.clone(), "parallax".clone()) ?? std.json.Value.Null) } else { Option.None };
+    let an: Option<std.json.Value> = if star_json_contains_key(store.clone(), "ambientNoises") { .Some(star_json_get_key(store.clone(), "ambientNoises".clone()) ?? std.json.Value.Null) } else { Option.None };
+    let mt: Option<std.json.Value> = if star_json_contains_key(store.clone(), "musicTrack") { .Some(star_json_get_key(store.clone(), "musicTrack".clone()) ?? std.json.Value.Null) } else { Option.None };
+    BiomeM { base_name: gtype_key_str(store.clone(), "baseName".clone()), description: gtype_key_str(store.clone(), "description".clone()), main_block: gtype_key_uint(store.clone(), "mainBlock".clone()), sub_blocks: subs.clone(), ores: olist.clone(), hue_shift: splash_float_key(store.clone(), "hueShift".clone()), material_hue: gtype_key_uint(store.clone(), "materialHueShift".clone()), surface: biomepl_from_json(star_json_get_key(store.clone(), "surfacePlaceables".clone()) ?? std.json.Value.Null), underground: biomepl_from_json(star_json_get_key(store.clone(), "undergroundPlaceables".clone()) ?? std.json.Value.Null), spawn_profile: sp.clone(), parallax: px.clone(), ambient_noises: an.clone(), music_track: mt.clone() }
+}
+priv fn biome_opt_json_or_null(v: Option<std.json.Value>) -> std.json.Value { if v is .Some(j) { j.clone() } else { std.json.Value.Null } }
+priv fn biome_to_json(b: BiomeM) -> std.json.Value {
+    let subs: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let i = 0u64; while i < b.sub_blocks.len() { subs.push(std.json.Value.from_i64(b.sub_blocks[i].clone())); i = i + 1u64 };
+    let ores: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let j = 0u64;
+    while j < b.ores.len() {
+        let pr = b.ores[j].clone();
+        let pair_items: buf<std.json.Value> = std.buf.new<std.json.Value>();
+        pair_items.push(std.json.Value.from_i64(pr.0.clone())); pair_items.push(std.json.Value.from_f64(pr.1.clone().to_f64()));
+        ores.push(std.json.Value.List { items: move pair_items });
+        j = j + 1u64;
+    };
+    let o1 = jp_obj_set(gtype_empty_obj(), "baseName".clone(), std.json.Value.Str { value: b.base_name.clone() });
+    let o2 = jp_obj_set(o1.clone(), "description".clone(), std.json.Value.Str { value: b.description.clone() });
+    let o3 = jp_obj_set(o2.clone(), "mainBlock".clone(), std.json.Value.from_i64(b.main_block.clone()));
+    let o4 = jp_obj_set(o3.clone(), "subBlocks".clone(), std.json.Value.List { items: move subs });
+    let o5 = jp_obj_set(o4.clone(), "ores".clone(), std.json.Value.List { items: move ores });
+    let o6 = jp_obj_set(o5.clone(), "hueShift".clone(), std.json.Value.from_f64(b.hue_shift.clone().to_f64()));
+    let o7 = jp_obj_set(o6.clone(), "materialHueShift".clone(), std.json.Value.from_i64(b.material_hue.clone()));
+    let o8 = jp_obj_set(o7.clone(), "surfacePlaceables".clone(), biomepl_to_json(b.surface.clone()));
+    let o9 = jp_obj_set(o8.clone(), "undergroundPlaceables".clone(), biomepl_to_json(b.underground.clone()));
+    let o10 = jp_obj_set(o9.clone(), "spawnProfile".clone(), biome_opt_json_or_null(b.spawn_profile.clone()));
+    let o11 = jp_obj_set(o10.clone(), "parallax".clone(), biome_opt_json_or_null(b.parallax.clone()));
+    let o12 = jp_obj_set(o11.clone(), "ambientNoises".clone(), biome_opt_json_or_null(b.ambient_noises.clone()));
+    jp_obj_set(o12.clone(), "musicTrack".clone(), biome_opt_json_or_null(b.music_track.clone()))
+}
+
+test "bloodbound.E194 effectemitter universesettings biome" {
+    let e0 = fefx_new();
+    assert e0.direction == 1i64 && e0.renders == false && e0.active_sources.len() == 0u64
+    let names: Vec<str> = Vec.new<str>(); names.push("b".clone()); names.push("a".clone());
+    let e1 = fefx_add_effect_sources(e0.clone(), "spawn".clone(), names.clone());
+    assert e1.new_sources.len() == 2u64 && e1.new_sources[0].1.clone() == "a" && e1.new_sources[1].1.clone() == "b"
+    let nof: Vec<bool> = Vec.new<bool>(); let nos: Vec<str> = Vec.new<str>(); let nofac: Vec<Option<EffectSourceM>> = Vec.new<Option<EffectSourceM>>()
+    let e2 = fefx_tick(e1.clone(), true, nof.clone(), nos.clone(), nofac.clone());
+    assert e2.1.clone().len() == 0u64 && e2.0.active_sources.len() == 2u64 && e2.0.new_sources.len() == 0u64
+    let names1: Vec<str> = Vec.new<str>(); names1.push("a".clone());
+    let e3 = fefx_add_effect_sources(e2.0.clone(), "p".clone(), names1.clone());
+    let e3bad = fefx_tick(e3.clone(), false, nof.clone(), nos.clone(), nofac.clone());
+    assert e3bad.1.clone() == "EffectEmitters can only be added to the master entity."
+    let e3m = fefx_tick(e3.clone(), true, nof.clone(), nos.clone(), nofac.clone());
+    assert e3m.0.active_sources.len() == 1u64 && e3m.0.active_sources[0].0.clone() == "p" && e3m.0.new_sources.len() == 0u64
+    let e4 = fefx_set_base_velocity(e3m.0.clone(), 10.0f32, 20.0f32);
+    let e5 = fefx_set_source_position(e4.clone(), "p".clone(), 100.0f32, 200.0f32);
+    let e6 = fefx_set_direction(e5.clone(), 0i64);
+    let pp: Vec<(i64, FefxParticleM)> = Vec.new<(i64, FefxParticleM)>();
+    let nothing = Vec.new<(i64, i64)>();
+    let r0 = fefx_render(e6.clone(), pp.clone(), nothing.clone());
+    assert r0.0.renders.clone() && r0.3.clone() == 0i64
+    let fac: Vec<Option<EffectSourceM>> = Vec.new<Option<EffectSourceM>>();
+    fac.push(.Some(EffectSourceM { kind: "k".clone(), spawn_location: "p".clone(), expired: false, stopped: false }));
+    let e7 = fefx_tick(r0.0.clone(), false, nof.clone(), nos.clone(), fac.clone());
+    assert e7.1.clone().len() == 0u64 && e7.0.sources.len() == 1u64 && e7.0.sources[0].kind.clone() == "k"
+    let part = FefxParticleM { position: (1.0f32, 2.0f32), velocity: (3.0f32, 4.0f32), final_velocity: (5.0f32, 6.0f32), flip: false };
+    pp.push((0i64, part.clone()));
+    let snd: Vec<(i64, i64)> = Vec.new<(i64, i64)>(); snd.push((0i64, 3i64));
+    let r1 = fefx_render(e7.0.clone(), pp.clone(), snd.clone());
+    assert r1.1.len() == 1u64 && r1.1[0].flip.clone() && r1.1[0].position.clone() == (109.0f32, 222.0f32)
+    assert r1.1[0].velocity.clone() == (7.0f32, 24.0f32) && r1.1[0].final_velocity.clone() == (5.0f32, 26.0f32)
+    assert r1.2.clone() == 3i64 && r1.3.clone() == 1i64
+    let ej = fefx_to_json(r1.0.clone());
+    let arr = star_json_get_key(ej.clone(), "activeSources".clone()) ?? std.json.Value.Null;
+    assert (star_json_size(arr.clone()) ?? 0u64) == 1u64
+    let e8 = fefx_from_json(fefx_new(), ej.clone());
+    assert e8.active_sources.len() == 1u64 && e8.active_sources[0].0.clone() == "p" && e8.active_sources[0].1.clone() == "a"
+    let e9 = fefx_reset(e8.clone());
+    assert e9.active_sources.len() == 0u64 && e9.sources.len() == 0u64 && e9.new_sources.len() == 0u64
+    let bad_act = uset_parse_action(std.json.Value.parse("{\"type\": \"bogus\"}")?);
+    assert bad_act.0.is_none() && bad_act.1.clone() == "Unsupported universe flag action type bogus"
+    let cfg = std.json.Value.parse("{\"flag1\": {\"actions\": [{\"type\": \"placeDungeon\", \"dungeonId\": \"d1\", \"targetInstance\": \"instA\", \"targetPosition\": [3, 4]}]}, \"flag2\": {\"actions\": []}}")?
+    let u0 = uset_new(cfg.clone());
+    assert u0.1.clone().len() == 0u64 && u0.0.flag_actions.len() == 2u64
+    let u1 = uset_from_json(std.json.Value.parse("{\"uuid\": \"abc\", \"flags\": []}")?, cfg.clone());
+    assert u1.1.clone().len() == 0u64 && u1.0.uuid.clone() == "abc"
+    let us1 = uset_set_flag(u1.0.clone(), "flag1".clone());
+    assert us1.1.clone() && us1.2.len() == 1u64 && us1.2[0].contains("Universe flags set to flag1") && us1.0.pending.len() == 1u64
+    let us2 = uset_set_flag(us1.0.clone(), "flag1".clone());
+    assert us2.1.clone() == false && us2.2.len() == 0u64 && us2.0.pending.len() == 1u64
+    let us3 = uset_set_flag(us2.0.clone(), "flag3".clone());
+    assert us3.1.clone() && us3.2.len() == 2u64 && us3.2[1].contains("No actions configured for universe flag flag3")
+    let cur = uset_current_actions(us3.0.clone());
+    assert cur.len() == 1u64 && cur[0].dungeon_id.clone() == "d1" && cur[0].target_x.clone() == 3i64 && cur[0].target_y.clone() == 4i64
+    assert uset_current_actions_for_instance(us3.0.clone(), "instA".clone()).len() == 1u64 && uset_current_actions_for_instance(us3.0.clone(), "instB".clone()).len() == 0u64
+    let pulled = uset_pull_pending(us3.0.clone());
+    if pulled.1 is .Some(xs) { assert xs.len() == 1u64 && xs[0].target_instance.clone() == "instA" } else { assert false };
+    assert uset_pull_pending(pulled.0.clone()).1.is_none()
+    let uj = uset_to_json(us3.0.clone());
+    let ufl = star_json_get_key(uj.clone(), "flags".clone()) ?? std.json.Value.Null;
+    assert (star_json_size(ufl.clone()) ?? 0u64) == 2u64
+    let ur = uset_reset_flags(us3.0.clone());
+    assert ur.flags.items.len() == 0u64 && uset_current_actions(ur.clone()).len() == 0u64 && ur.pending.len() == 1u64
+    let ubad = uset_new(std.json.Value.parse("{\"f\": {\"actions\": [{\"type\": \"nope\"}]}}")?);
+    assert ubad.1.clone() == "Unsupported universe flag action type nope"
+    let b0 = biome_new();
+    assert b0.main_block == 65535i64 && b0.hue_shift.clone() == 0.0f32 && b0.surface.grass_mod == 0i64
+    assert biomepl_first_tree(b0.surface.clone(), .Some(2i64)) == .Some(2i64) && biomepl_first_tree(b0.surface.clone(), Option.None).is_none()
+    let bstore = std.json.Value.parse("{\"baseName\": \"Forest\", \"description\": \"d\", \"mainBlock\": 42, \"subBlocks\": [1, 2], \"ores\": [[7, 0.5]], \"hueShift\": 0.25, \"materialHueShift\": 3, \"surfacePlaceables\": {\"grassMod\": 5, \"grassModDensity\": 0.5, \"ceilingGrassMod\": 0, \"ceilingGrassModDensity\": 0.0, \"itemDistributions\": [{\"a\": 1}]}, \"undergroundPlaceables\": {\"grassMod\": 0, \"grassModDensity\": 0.0, \"ceilingGrassMod\": 0, \"ceilingGrassModDensity\": 0.0, \"itemDistributions\": []}, \"spawnProfile\": {\"x\": 1}, \"parallax\": {\"p\": 1}, \"ambientNoises\": {\"n\": 1}, \"musicTrack\": {\"m\": 1}}")?
+    let b1 = biome_from_json(bstore.clone());
+    assert b1.base_name.clone() == "Forest" && b1.main_block == 42i64 && b1.sub_blocks.len() == 2u64 && b1.sub_blocks[1] == 2i64
+    assert b1.ores.len() == 1u64 && b1.ores[0].0.clone() == 7i64 && b1.ores[0].1.clone() == 0.5f32
+    assert b1.hue_shift.clone() == 0.25f32 && b1.material_hue == 3i64
+    assert b1.surface.grass_mod == 5i64 && b1.surface.grass_density.clone() == 0.5f32 && b1.surface.item_distributions.len() == 1u64
+    assert b1.spawn_profile.is_some() && b1.parallax.is_some() && b1.ambient_noises.is_some() && b1.music_track.is_some()
+    let bj = biome_to_json(b1.clone());
+    assert (star_json_size(bj.clone()) ?? 0u64) == 13u64
+    assert star_json_opt_string(star_json_get_key(bj.clone(), "baseName".clone()) ?? std.json.Value.Null) == .Some("Forest")
+    let spj = star_json_get_key(bj.clone(), "spawnProfile".clone()) ?? std.json.Value.Null;
+    assert star_json_contains_key(spj.clone(), "x")
+    let pj = biomepl_to_json(b1.surface.clone());
+    assert (star_json_size(pj.clone()) ?? 0u64) == 5u64
+    let bn = biome_to_json(b0.clone());
+    assert (star_json_size(bn.clone()) ?? 0u64) == 13u64
+    let pn = star_json_get_key(bn.clone(), "parallax".clone()) ?? std.json.Value.Null;
+    assert pn is .Null
+}
