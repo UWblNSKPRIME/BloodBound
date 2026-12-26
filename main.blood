@@ -50379,3 +50379,622 @@ test "bloodbound.E194 effectemitter universesettings biome" {
     let pn = star_json_get_key(bn.clone(), "parallax".clone()) ?? std.json.Value.Null;
     assert pn is .Null
 }
+
+// ----- E195/M04b0: IdMapWrapper (StarIdMap.hpp) + PatternedNameGenerator (StarNameGenerator.hpp/.cpp) -----
+// IdMapWrapper<BaseMap>: MappedType fixed to str; entries kept sorted by id (Map<Key,Value> order);
+// default ctor (lowest/highest) and HashMap variant (IdHashMap) not modelled.
+priv struct IdMapM { min_id: i64, max_id: i64, next_id: i64, entries: Vec<(i64, str)> }
+priv fn idmap_cycle_inc(val: i64, min_id: i64, max_id: i64) -> i64 {
+    if val < min_id || val >= max_id { min_id } else { val + 1i64 }
+}
+priv fn idmap_contains(m: IdMapM, id: i64) -> bool {
+    let i = 0u64
+    while i < m.entries.len() { if m.entries[i].0.clone() == id { return true }; i = i + 1u64 }
+    false
+}
+priv fn idmap_get(m: IdMapM, id: i64) -> Option<str> {
+    let i = 0u64
+    while i < m.entries.len() { if m.entries[i].0.clone() == id { return .Some(m.entries[i].1.clone()) }; i = i + 1u64 }
+    Option.None
+}
+priv fn idmap_size(m: IdMapM) -> u64 { m.entries.len() }
+// ctor(min,max): starAssert(max > min) is a precondition (not checked). Generated ids cycle in [min, max).
+priv fn idmap_new(min_id: i64, max_id: i64) -> IdMapM {
+    IdMapM { min_id: min_id, max_id: max_id, next_id: min_id, entries: Vec.new<(i64, str)>() }
+}
+// Returns (state with updated next_id, Some(id), "") or (unchanged, None, "No id space left in IdMapWrapper").
+// When the [min,max) window is exhausted (size == max-min) upstream loops forever; model reports the same error.
+priv fn idmap_next_id(m: IdMapM) -> (IdMapM, Option<i64>, str) {
+    if m.entries.len().to_i64() > m.max_id - m.min_id {
+        return (m.clone(), Option.None, "No id space left in IdMapWrapper".clone())
+    }
+    let nid = m.next_id.clone()
+    let span = m.max_id - m.min_id
+    let steps = 0i64
+    while idmap_contains(m.clone(), nid.clone()) && steps <= span {
+        nid = idmap_cycle_inc(nid.clone(), m.min_id.clone(), m.max_id.clone())
+        steps = steps + 1i64
+    }
+    if idmap_contains(m.clone(), nid.clone()) {
+        return (m.clone(), Option.None, "No id space left in IdMapWrapper".clone())
+    }
+    let out = IdMapM { min_id: m.min_id.clone(), max_id: m.max_id.clone(), next_id: idmap_cycle_inc(nid.clone(), m.min_id.clone(), m.max_id.clone()), entries: m.entries.clone() }
+    (out, .Some(nid), "".clone())
+}
+priv fn idmap_add(m: IdMapM, id: i64, val: str) -> (IdMapM, str) {
+    if idmap_contains(m.clone(), id.clone()) {
+        let e = "IdMapWrapper::add(id, value) called with pre-existing id '".clone()
+        e.push(num_i64_str(id.clone()))
+        e.push("'".clone())
+        return (m.clone(), e.clone())
+    }
+    let out: Vec<(i64, str)> = Vec.new<(i64, str)>()
+    let i = 0u64
+    let placed = false
+    while i < m.entries.len() {
+        let e = m.entries[i].clone()
+        if placed == false && id < e.0.clone() { out.push((id.clone(), val.clone())); placed = true }
+        out.push(e.clone())
+        i = i + 1u64
+    }
+    if placed == false { out.push((id.clone(), val.clone())) }
+    (IdMapM { min_id: m.min_id.clone(), max_id: m.max_id.clone(), next_id: m.next_id.clone(), entries: out }, "".clone())
+}
+priv fn idmap_add_auto(m: IdMapM, val: str) -> (IdMapM, Option<i64>, str) {
+    let nx = idmap_next_id(m.clone())
+    if nx.1 is .Some(id) {
+        let added = idmap_add(nx.0.clone(), id.clone(), val.clone())
+        return (added.0.clone(), .Some(id.clone()), "".clone())
+    }
+    (m.clone(), Option.None, nx.2.clone())
+}
+priv fn idmap_clear(m: IdMapM) -> IdMapM {
+    IdMapM { min_id: m.min_id.clone(), max_id: m.max_id.clone(), next_id: m.min_id.clone(), entries: Vec.new<(i64, str)>() }
+}
+priv fn idmap_eq(a: IdMapM, b: IdMapM) -> bool {
+    if a.min_id.clone() != b.min_id.clone() || a.max_id.clone() != b.max_id.clone() { return false }
+    if a.entries.len() != b.entries.len() { return false }
+    let i = 0u64
+    while i < a.entries.len() {
+        if a.entries[i].0.clone() != b.entries[i].0.clone() || a.entries[i].1.clone() != b.entries[i].1.clone() { return false }
+        i = i + 1u64
+    }
+    true
+}
+// DataStream: writeMapContainer = vlqU(size) + per pair (i64 key, str value default operators), then min, max, nextId (BE 8-byte).
+priv fn idmap_to_ds(m: IdMapM) -> Vec<u8> {
+    let d = ds_w_vlq_u(Vec.new<u8>(), m.entries.len())
+    let i = 0u64
+    while i < m.entries.len() {
+        let e = m.entries[i].clone()
+        d = ds_w_u64be(d, e.0.clone().to_u64())
+        d = ds_w_str_vlq(d.clone(), e.1.clone())
+        i = i + 1u64
+    }
+    let d2 = ds_w_u64be(d, m.min_id.clone().to_u64())
+    let d3 = ds_w_u64be(d2, m.max_id.clone().to_u64())
+    ds_w_u64be(d3, m.next_id.clone().to_u64())
+}
+priv fn idmap_from_ds(data: Vec<u8>) -> Option<IdMapM> {
+    let r0 = dsr_new(data.clone())
+    let s0 = dsr_vlq_u(r0.clone())
+    if s0.1 is .Some(n) {
+        let entries: Vec<(i64, str)> = Vec.new<(i64, str)>()
+        let r = s0.0.clone()
+        let i = 0u64
+        let ok = true
+        while i < n && ok {
+            let k = dsr_u64be(r.clone())
+            if k.1 is .Some(kb) {
+                let v = dsr_str_vlq(k.0.clone())
+                if v.1 is .Some(vs) {
+                    entries.push((kb.clone().to_i64(), vs.clone()))
+                    r = v.0.clone()
+                } else { ok = false }
+            } else { ok = false }
+            i = i + 1u64
+        }
+        if ok {
+            let mn = dsr_u64be(r.clone())
+            if mn.1 is .Some(mnb) {
+                let mx = dsr_u64be(mn.0.clone())
+                if mx.1 is .Some(mxb) {
+                    let nx = dsr_u64be(mx.0.clone())
+                    if nx.1 is .Some(nxb) {
+                        return .Some(IdMapM { min_id: mnb.clone().to_i64(), max_id: mxb.clone().to_i64(), next_id: nxb.clone().to_i64(), entries: entries.clone() })
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+// PatternedNameGenerator: upstream StringMap/StringSet are hashes (unspecified order); model keeps insertion order.
+priv struct MarkovSrcM { prefix_size: i64, end_size: i64, starts: Vec<str>, chains: Vec<(str, Vec<str>)>, ends: StrSet }
+priv struct NameGenM { sources: Vec<(str, MarkovSrcM)>, profanity: StrSet }
+priv struct NgRand { vals: Vec<i64>, pos: i64 }
+priv fn ngrand_new(vals: Vec<i64>) -> NgRand { NgRand { vals: vals.clone(), pos: 0i64 } }
+// Injected RandomSource feed: each call consumes vals[pos % len]; result = lo + (v mod (hi - lo + 1)) in [lo, hi].
+priv fn ngrand_pick(r0: NgRand, lo: i64, hi: i64) -> (NgRand, i64) {
+    if r0.vals.len() == 0u64 { return (r0.clone(), lo) }
+    let n = r0.vals.len().to_i64()
+    let idx = r0.pos % n
+    let v = r0.vals[idx.to_u64()].clone()
+    let span = hi - lo + 1i64
+    let m0 = v % span
+    let m = if m0 < 0i64 { m0 + span } else { m0 }
+    (NgRand { vals: r0.vals.clone(), pos: r0.pos + 1i64 }, lo + m)
+}
+priv fn namegen_lower(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c: u32 in s.chars() { b.push_char(std.text.Char(star_to_lower_char(c))) }
+    b.finish()
+}
+// Star::slice(a, b, 1) semantics (StarPythonic.hpp:78-133): negative index counts from end,
+// out-of-range clamps, start >= end -> empty. Negative a comes from size_t underflow truncated to int.
+priv fn namegen_slice(s: str, a: i64, b: i64) -> str {
+    let size = s.len().to_i64()
+    if size == 0i64 { return "".clone() }
+    let start = if a < 0i64 { if -a > size - 1i64 { 0i64 } else { size + a } } else { if a > size { size } else { a } }
+    let end = if b < 0i64 { if -b > size - 1i64 { -1i64 } else { size + b } } else { if b > size - 1i64 { size } else { b } }
+    if start >= end { return "".clone() }
+    let bs = bytes_of_str(s.clone())
+    let o = Vec.new<u8>()
+    let i = start
+    while i < end { o.push(bs[i.to_u64()]); i = i + 1i64 }
+    jp_seg_str(o.clone()) ?? "".clone()
+}
+priv fn namegen_find(hay: str, needle: str) -> Option<u64> {
+    let h = bytes_of_str(hay.clone())
+    let n = bytes_of_str(needle.clone())
+    if n.len() == 0u64 { return .Some(0u64) }
+    if h.len() < n.len() { return Option.None }
+    let lim = h.len() - n.len()
+    let i = 0u64
+    while i <= lim {
+        let ok = true
+        let j = 0u64
+        while j < n.len() && ok {
+            if h[i + j] != n[j] { ok = false }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+// splitAny(" -"): chars string non-empty -> hasCharOrWhitespace == hasChar (StarString.cpp:415-420), split on space/hyphen only, empties skipped.
+priv fn namegen_split_dash(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let bs = bytes_of_str(s.clone())
+    let cur = Vec.new<u8>()
+    let i = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c == 32u8 || c == 45u8 {
+            if cur.len() > 0u64 { let t = jp_seg_str(cur.clone()); if t is .Some(x) { out.push(x.clone()) }; cur = Vec.new<u8>() }
+        } else { cur.push(c) }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 { let t = jp_seg_str(cur.clone()); if t is .Some(x) { out.push(x.clone()) } }
+    out
+}
+priv fn namegen_markov_source(prefix_size: i64, end_size: i64, source_names: Vec<str>) -> MarkovSrcM {
+    let starts: Vec<str> = Vec.new<str>()
+    let chains: Vec<(str, Vec<str>)> = Vec.new<(str, Vec<str>)>()
+    let ends = strset_new()
+    let s = 0u64
+    while s < source_names.len() {
+        let raw = source_names[s].clone()
+        let rlen = raw.len().to_i64()
+        if rlen >= prefix_size && rlen >= end_size {
+            let nm = namegen_lower(raw.clone())
+            let len = nm.len().to_i64()
+            ends = strset_add(ends.clone(), namegen_slice(nm.clone(), len - end_size, len))
+            let i = 0i64
+            while i + prefix_size <= len {
+                let prefix = namegen_slice(nm.clone(), i.clone(), i + prefix_size)
+                if i == 0i64 { starts.push(prefix.clone()) }
+                if i + prefix_size < len {
+                    let ch = namegen_slice(nm.clone(), i + prefix_size, i + prefix_size + 1i64)
+                    let cidx = -1i64
+                    let c = 0u64
+                    while c < chains.len() { if chains[c].0.clone() == prefix.clone() { cidx = c.to_i64() }; c = c + 1u64 }
+                    if cidx < 0i64 {
+                        let nl: Vec<str> = Vec.new<str>(); nl.push(ch.clone())
+                        chains.push((prefix.clone(), nl.clone()))
+                    } else {
+                        let at = cidx.to_u64()
+                        let old = chains[at].1.clone()
+                        let nl2: Vec<str> = Vec.new<str>()
+                        let q = 0u64
+                        while q < old.len() { nl2.push(old[q].clone()); q = q + 1u64 }
+                        nl2.push(ch.clone())
+                        let rebuilt: Vec<(str, Vec<str>)> = Vec.new<(str, Vec<str>)>()
+                        let z = 0u64
+                        while z < chains.len() {
+                            if z == at { rebuilt.push((chains[z].0.clone(), nl2.clone())) } else { rebuilt.push(chains[z].clone()) }
+                            z = z + 1u64
+                        }
+                        chains = rebuilt
+                    }
+                }
+                i = i + 1i64
+            }
+        }
+        s = s + 1u64
+    }
+    MarkovSrcM { prefix_size: prefix_size, end_size: end_size, starts: starts.clone(), chains: chains.clone(), ends: ends.clone() }
+}
+// configs: injected scanExtension("namesource") assets as (file, Option<Json>); None -> failed load.
+// profanity_words: injected /names/profanityfilter.config array (lowercased, deduped).
+// Error wrapping: outer "Error reading name source config {file}" (+ ": " + inner when duplicate).
+priv fn namegen_new(configs: Vec<(str, Option<std.json.Value>)>, profanity_words: Vec<str>) -> (NameGenM, str) {
+    let sources: Vec<(str, MarkovSrcM)> = Vec.new<(str, MarkovSrcM)>()
+    let prof = strset_new()
+    let i = 0u64
+    while i < configs.len() {
+        let file = configs[i].0.clone()
+        let outer = "Error reading name source config ".clone()
+        outer.push(file.clone())
+        let oj = configs[i].1.clone()
+        let bad = true
+        if oj is .Some(cfg) {
+            let nv = star_json_get_key(cfg.clone(), "name".clone()) ?? std.json.Value.Null
+            let ns = star_json_opt_string(nv.clone())
+            if ns is .Some(name) {
+                let dup = false
+                let k = 0u64
+                while k < sources.len() { if sources[k].0.clone() == name.clone() { dup = true }; k = k + 1u64 }
+                if dup {
+                    let msg = outer.clone()
+                    msg.push(": Duplicate name source '".clone())
+                    msg.push(name.clone())
+                    msg.push("', config file '".clone())
+                    msg.push(file.clone())
+                    msg.push("'".clone())
+                    return (NameGenM { sources: sources.clone(), profanity: prof.clone() }, msg.clone())
+                }
+                let sv0 = star_json_get_key(cfg.clone(), "sourceNames".clone()) ?? std.json.Value.Null
+                if sv0 is .Null { return (NameGenM { sources: sources.clone(), profanity: prof.clone() }, outer.clone()) }
+                let pv = star_json_get_key(cfg.clone(), "prefixSize".clone()) ?? std.json.Value.Null
+                let ev = star_json_get_key(cfg.clone(), "endSize".clone()) ?? std.json.Value.Null
+                let prefix = star_json_opt_uint(pv.clone()) ?? 1u64
+                let esize = star_json_opt_uint(ev.clone()) ?? 1u64
+                let src = namegen_markov_source(prefix.to_i64(), esize.to_i64(), gtype_json_str_list(sv0.clone()))
+                sources.push((name.clone(), src.clone()))
+                bad = false
+            }
+        }
+        if bad { return (NameGenM { sources: sources.clone(), profanity: prof.clone() }, outer.clone()) }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < profanity_words.len() { prof = strset_add(prof.clone(), namegen_lower(profanity_words[j].clone())); j = j + 1u64 }
+    (NameGenM { sources: sources.clone(), profanity: prof.clone() }, "".clone())
+}
+priv fn namegen_is_profane(g: NameGenM, name: str) -> bool {
+    let lowered = namegen_lower(name.clone())
+    let r13 = star_rot13(lowered.clone())
+    let parts = namegen_split_dash(r13.clone())
+    let w = 0u64
+    while w < g.profanity.items.len() {
+        let nw = g.profanity.items[w].clone()
+        let nwlen = nw.len().to_i64()
+        let m = 0u64
+        while m < parts.len() {
+            let mn = parts[m].clone()
+            let f = namegen_find(mn.clone(), nw.clone())
+            if f is .Some(pos) {
+                if pos == 0u64 || nwlen + 1i64 >= mn.len().to_i64() { return true }
+            }
+            m = m + 1u64
+        }
+        w = w + 1u64
+    }
+    false
+}
+// Json::toString: strings give their value, everything else the JSON encoding.
+priv fn namegen_json_str(v: std.json.Value) -> str {
+    let sv = star_json_opt_string(v.clone())
+    if sv is .Some(x) { return x.clone() }
+    std.json.Value.encode(v.clone())
+}
+priv fn namegen_process_rule(g: NameGenM, rule: std.json.Value, r0: NgRand) -> (str, NgRand, str) {
+    let n = star_json_size(rule.clone()) ?? 0u64
+    if n == 0u64 { return ("".clone(), r0.clone(), "".clone()) }
+    let meta = std.json.Value.Null
+    let result = "".clone()
+    let mode = "alts".clone()
+    let index = 0u64
+    let title_case = false
+    let first = star_json_at(rule.clone(), 0u64) ?? std.json.Value.Null
+    if first is .Object { .. } {
+        meta = first.clone()
+        let mv = star_json_get_key(meta.clone(), "mode".clone()) ?? std.json.Value.Null
+        let ms = star_json_opt_string(mv.clone())
+        if ms is .Some(x) { mode = x.clone() }
+        let tv = star_json_get_key(meta.clone(), "titleCase".clone()) ?? std.json.Value.Null
+        title_case = star_json_opt_bool(tv.clone()) ?? false
+        index = 1u64
+    }
+    let r = r0.clone()
+    let err = "".clone()
+    if mode == "serie" {
+        while index < n {
+            let entry = star_json_at(rule.clone(), index) ?? std.json.Value.Null
+            if entry is .List { .. } {
+                let sub = namegen_process_rule(g.clone(), entry.clone(), r.clone())
+                result.push(sub.0.clone())
+                r = sub.1.clone()
+                if sub.2 != "" { return (result.clone(), r.clone(), sub.2.clone()) }
+            } else {
+                result.push(namegen_json_str(entry.clone()))
+            }
+            index = index + 1u64
+        }
+    } else {
+        if mode == "alts" {
+            if n <= index { return (result.clone(), r.clone(), "".clone()) }
+            let pk = ngrand_pick(r.clone(), 0i64, (n - 1u64 - index).to_i64())
+            r = pk.0.clone()
+            let pick_i = index + pk.1.to_u64()
+            let entry = star_json_at(rule.clone(), pick_i) ?? std.json.Value.Null
+            if entry is .List { .. } {
+                let sub = namegen_process_rule(g.clone(), entry.clone(), r.clone())
+                result.push(sub.0.clone())
+                r = sub.1.clone()
+                if sub.2 != "" { return (result.clone(), r.clone(), sub.2.clone()) }
+            } else {
+                result.push(namegen_json_str(entry.clone()))
+            }
+        } else {
+            if mode == "markov" {
+                let sv = star_json_get_key(meta.clone(), "source".clone()) ?? std.json.Value.Null
+                let ss = star_json_opt_string(sv.clone())
+                let sname = "".clone()
+                if ss is .Some(x) { sname = x.clone() }
+                let si = -1i64
+                let k = 0u64
+                while k < g.sources.len() {
+                    if g.sources[k].0.clone() == sname.clone() { si = k.to_i64() }
+                    k = k + 1u64
+                }
+                if si < 0i64 {
+                    err = "Unknown name source '".clone()
+                    err.push(sname.clone())
+                    err.push("'".clone())
+                    return (result.clone(), r.clone(), err.clone())
+                }
+                let src = g.sources[si.to_u64()].1.clone()
+                let lr = star_json_get_key(meta.clone(), "targetLength".clone()) ?? std.json.Value.Null
+                let lr0 = star_json_opt_int(star_json_at(lr.clone(), 0u64) ?? std.json.Value.Null) ?? 0i64
+                let lr1 = star_json_opt_int(star_json_at(lr.clone(), 1u64) ?? std.json.Value.Null) ?? 0i64
+                let tl = ngrand_pick(r.clone(), lr0.clone(), lr1.clone())
+                r = tl.0.clone()
+                let target = tl.1.clone()
+                let tries = 0i64
+                let piece = "".clone()
+                let again = true
+                while again {
+                    tries = tries + 1i64
+                    if src.starts.len() == 0u64 {
+                        piece = "".clone()
+                    } else {
+                        let sp = ngrand_pick(r.clone(), 0i64, src.starts.len().to_i64() - 1i64)
+                        r = sp.0.clone()
+                        piece = src.starts[sp.1.to_u64()].clone()
+                    }
+                    let guard = true
+                    let gloop = 0i64
+                    while guard && gloop < 10000i64 {
+                        gloop = gloop + 1i64
+                        let plen = piece.len().to_i64()
+                        let tail = namegen_slice(piece.clone(), plen - src.end_size, plen)
+                        if plen >= target && strset_contains(src.ends.clone(), tail.clone()) {
+                            guard = false
+                        } else {
+                            let link = namegen_slice(piece.clone(), plen - src.prefix_size, plen)
+                            let ci = -1i64
+                            let c = 0u64
+                            while c < src.chains.len() { if src.chains[c].0.clone() == link.clone() { ci = c.to_i64() }; c = c + 1u64 }
+                            if ci < 0i64 { guard = false } else {
+                                let list = src.chains[ci.to_u64()].1.clone()
+                                if list.len() == 0u64 { guard = false } else {
+                                    let p = ngrand_pick(r.clone(), 0i64, list.len().to_i64() - 1i64)
+                                    r = p.0.clone()
+                                    piece.push(list[p.1.to_u64()].clone())
+                                }
+                            }
+                        }
+                    }
+                    if piece.len() > lr1.to_u64() && tries < 10i64 { again = true } else { again = false }
+                }
+                result.push(piece.clone())
+            } else {
+                err = "Unknown mode: ".clone()
+                err.push(mode.clone())
+                return (result.clone(), r.clone(), err.clone())
+            }
+        }
+    }
+    if title_case { result = star_title_case(result.clone()) }
+    (result.clone(), r.clone(), err.clone())
+}
+priv fn namegen_generate(g: NameGenM, rules: std.json.Value, r0: NgRand) -> (str, NgRand, str) {
+    let res = "".clone()
+    let tries = 100i64
+    let r = r0.clone()
+    while (res == "" || namegen_is_profane(g.clone(), res.clone())) && tries > 0i64 {
+        tries = tries - 1i64
+        let pr = namegen_process_rule(g.clone(), rules.clone(), r.clone())
+        res = pr.0.clone()
+        r = pr.1.clone()
+        if pr.2 != "" { return (res.clone(), r.clone(), pr.2.clone()) }
+    }
+    (res.clone(), r.clone(), "".clone())
+}
+
+test "bloodbound.E195 idmap namegenerator" {
+    assert idmap_cycle_inc(3i64, 0i64, 4i64) == 4i64 && idmap_cycle_inc(4i64, 0i64, 4i64) == 0i64 && idmap_cycle_inc(-1i64, 0i64, 4i64) == 0i64
+    let m0 = idmap_new(0i64, 4i64);
+    assert m0.next_id == 0i64 && idmap_size(m0.clone()) == 0u64 && idmap_contains(m0.clone(), 0i64) == false
+    let a1 = idmap_add_auto(m0.clone(), "zero".clone());
+    if a1.1 is .Some(id0) { assert id0 == 0i64 } else { assert false };
+    assert a1.2 == "" && a1.0.next_id == 1i64
+    let a2 = idmap_add_auto(a1.0.clone(), "one".clone());
+    if a2.1 is .Some(id1) { assert id1 == 1i64 } else { assert false };
+    assert a2.0.next_id == 2i64 && idmap_size(a2.0.clone()) == 2u64
+    let mx = idmap_add(a2.0.clone(), 2i64, "two".clone());
+    assert mx.1 == "" && mx.0.next_id == 2i64 && idmap_size(mx.0.clone()) == 3u64
+    let m3 = idmap_add(mx.0.clone(), 3i64, "three".clone()).0.clone();
+    assert m3.entries.len() == 4u64 && m3.entries[2].0.clone() == 2i64 && m3.entries[3].0.clone() == 3i64
+    let wr = idmap_next_id(m3.clone());
+    if wr.1 is .Some(w0) { assert w0 == 4i64 } else { assert false };
+    assert wr.2 == "" && wr.0.next_id == 0i64
+    let m4 = idmap_add(m3.clone(), 4i64, "four".clone()).0.clone();
+    assert idmap_size(m4.clone()) == 5u64 && m4.entries[4].0.clone() == 4i64 && m4.entries[4].1.clone() == "four"
+    let full = idmap_next_id(m4.clone());
+    assert full.1.is_none() && full.2 == "No id space left in IdMapWrapper" && idmap_size(full.0.clone()) == 5u64
+    let full2 = idmap_add_auto(m4.clone(), "x".clone());
+    assert full2.1.is_none() && full2.2 == "No id space left in IdMapWrapper"
+    let dup = idmap_add(m3.clone(), 1i64, "dup".clone());
+    assert dup.1 == "IdMapWrapper::add(id, value) called with pre-existing id '1'" && idmap_size(dup.0.clone()) == 4u64
+    let m2 = idmap_new(0i64, 2i64);
+    let b1 = idmap_add_auto(m2.clone(), "a".clone());
+    let b2 = idmap_add_auto(b1.0.clone(), "b".clone());
+    let b3 = idmap_add_auto(b2.0.clone(), "c".clone());
+    if b1.1 is .Some(v1) { assert v1 == 0i64 } else { assert false };
+    if b2.1 is .Some(v2) { assert v2 == 1i64 } else { assert false };
+    if b3.1 is .Some(v3) { assert v3 == 2i64 } else { assert false };
+    assert b3.2 == ""
+    let b4 = idmap_next_id(b3.0.clone());
+    assert b4.1.is_none() && b4.2 == "No id space left in IdMapWrapper"
+    if idmap_get(m3.clone(), 2i64) is .Some(gv) { assert gv == "two" } else { assert false };
+    assert idmap_get(m3.clone(), 99i64).is_none()
+    assert idmap_contains(m3.clone(), 3i64) && idmap_contains(m3.clone(), 9i64) == false
+    let eq_src = idmap_add_auto(idmap_new(0i64, 4i64), "x".clone());
+    let eq_other = idmap_add(idmap_new(0i64, 4i64), 0i64, "x".clone()).0.clone();
+    assert idmap_eq(eq_src.0.clone(), eq_other.clone()) && eq_src.0.next_id == 1i64 && eq_other.next_id == 0i64
+    assert idmap_eq(m3.clone(), m3.clone()) == true && idmap_eq(m3.clone(), m4.clone()) == false
+    assert idmap_eq(m3.clone(), idmap_new(0i64, 5i64)) == false && idmap_eq(m3.clone(), idmap_new(1i64, 4i64)) == false
+    let cl = idmap_clear(m4.clone());
+    assert idmap_size(cl.clone()) == 0u64 && cl.next_id == 0i64 && cl.min_id == 0i64 && cl.max_id == 4i64
+    let re0 = idmap_add_auto(cl.clone(), "again".clone());
+    if re0.1 is .Some(rv) { assert rv == 0i64 } else { assert false };
+    assert re0.0.next_id == 1i64
+    let ser = idmap_add(idmap_add(idmap_new(2i64, 9i64), 5i64, "five".clone()).0.clone(), 3i64, "three".clone()).0.clone();
+    let dsb = idmap_to_ds(ser.clone());
+    let back = idmap_from_ds(dsb.clone());
+    assert back.is_some();
+    if back is .Some(bm) {
+    assert bm.entries.len() == 2u64 && bm.entries[0].0.clone() == 3i64 && bm.entries[0].1.clone() == "three"
+    assert bm.entries[1].0.clone() == 5i64 && bm.entries[1].1.clone() == "five" && bm.min_id == 2i64 && bm.max_id == 9i64 && bm.next_id == 2i64
+    assert idmap_eq(ser.clone(), bm.clone())
+    } else { assert false }
+    assert idmap_from_ds(Vec.new<u8>()).is_none()
+    let ds_short = Vec.new<u8>(); ds_short.push(dsb[0]); ds_short.push(dsb[1]);
+    assert idmap_from_ds(ds_short.clone()).is_none()
+    let cfg1 = std.json.Value.parse("{\"name\": \"s1\", \"prefixSize\": 2, \"endSize\": 2, \"sourceNames\": [\"Abc\", \"Bca\", \"zz\", \"Q\"]}")?;
+    let cfgs: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>();
+    cfgs.push(("a.namesource".clone(), .Some(cfg1.clone())));
+    let ng0 = namegen_new(cfgs.clone(), ["onq".clone(), "RIVY".clone(), "onq".clone()]);
+    assert ng0.1 == "" && ng0.0.sources.len() == 1u64 && ng0.0.profanity.items.len() == 2u64 && ng0.0.profanity.items[1].clone() == "rivy"
+    let src1 = ng0.0.sources[0].1.clone();
+    assert src1.prefix_size == 2i64 && src1.end_size == 2i64
+    assert src1.starts.len() == 3u64 && src1.starts[0].clone() == "ab" && src1.starts[1].clone() == "bc" && src1.starts[2].clone() == "zz"
+    assert src1.chains.len() == 2u64 && src1.chains[0].0.clone() == "ab" && src1.chains[0].1[0].clone() == "c"
+    assert src1.chains[1].0.clone() == "bc" && src1.chains[1].1[0].clone() == "a"
+    assert src1.ends.items.len() == 3u64 && strset_contains(src1.ends.clone(), "bc".clone()) && strset_contains(src1.ends.clone(), "ca".clone()) && strset_contains(src1.ends.clone(), "zz".clone())
+    assert namegen_lower("AbC!z") == "abc!z"
+    assert namegen_slice("abcdef".clone(), 1i64, 4i64) == "bcd" && namegen_slice("abcdef".clone(), 4i64, 2i64) == ""
+    assert namegen_slice("abcdef".clone(), -2i64, 6i64) == "ef" && namegen_slice("ab".clone(), -1i64, 2i64) == "b"
+    assert namegen_slice("ab".clone(), -5i64, 2i64) == "ab" && namegen_slice("abcdef".clone(), 2i64, 100i64) == "cdef"
+    assert namegen_slice("abc".clone(), 0i64, -1i64) == "ab" && namegen_slice("".clone(), 0i64, 1i64) == ""
+    if namegen_find("hello world".clone(), "o w".clone()) is .Some(f0) { assert f0 == 4u64 } else { assert false };
+    assert namegen_find("abc".clone(), "zz".clone()).is_none()
+    if namegen_find("abc".clone(), "".clone()) is .Some(f1) { assert f1 == 0u64 } else { assert false }
+    let sp = namegen_split_dash("oh-my dear".clone());
+    assert sp.len() == 3u64 && sp[0].clone() == "oh" && sp[1].clone() == "my" && sp[2].clone() == "dear"
+    assert namegen_split_dash(" -a--b- ".clone()).len() == 2u64 && namegen_split_dash(" ".clone()).len() == 0u64
+    let dsr = ng0.0.clone();
+    assert namegen_is_profane(dsr.clone(), "uzzle".clone()) == false
+    assert namegen_is_profane(dsr.clone(), "xbadx".clone()) == false
+    assert namegen_is_profane(dsr.clone(), "X-Bad".clone()) == true && namegen_is_profane(dsr.clone(), "bad".clone()) == true
+    assert namegen_is_profane(dsr.clone(), "abxba".clone()) == false && namegen_is_profane(dsr.clone(), "evil".clone()) == true
+    assert namegen_is_profane(dsr.clone(), "Kbad".clone()) == true && namegen_is_profane(dsr.clone(), "rivy".clone()) == false
+    assert namegen_json_str(std.json.Value.Str { value: "hi".clone() }) == "hi" && namegen_json_str(std.json.Value.Null) == "null"
+    let jn = std.json.Value.from_i64(7i64);
+    assert namegen_json_str(jn.clone()) == "7"
+    let rr = ngrand_new([0i64, 1i64, 2i64]);
+    let gp = ngrand_pick(rr.clone(), 0i64, 4i64);
+    assert gp.1 == 0i64 && gp.0.pos == 1i64
+    let gp2 = ngrand_pick(gp.0.clone(), 10i64, 11i64);
+    assert gp2.1 == 11i64 && gp2.0.pos == 2i64
+    let gp3 = ngrand_pick(gp2.0.clone(), 0i64, 0i64);
+    assert gp3.1 == 0i64 && gp3.0.pos == 3i64
+    let gp4 = ngrand_pick(ngrand_new(Vec.new<i64>()), 5i64, 9i64);
+    assert gp4.1 == 5i64 && gp4.0.pos == 0i64
+    let srule = std.json.Value.parse("[{\"mode\": \"serie\"}, [{\"mode\": \"markov\", \"source\": \"s1\", \"targetLength\": [3, 3]}], [\"Hello\", [\"A\", \"B\"]]]")?;
+    let sero = namegen_process_rule(dsr.clone(), srule.clone(), ngrand_new([0i64, 0i64, 0i64, 0i64]));
+    assert sero.2 == "" && sero.0 == "abcHello" && sero.1.pos == 4i64
+    let alt1 = namegen_process_rule(dsr.clone(), srule.clone(), ngrand_new([0i64, 0i64, 0i64, 1i64, 0i64]));
+    assert alt1.2 == "" && alt1.0 == "abcA" && alt1.1.pos == 5i64
+    let alt2 = namegen_process_rule(dsr.clone(), srule.clone(), ngrand_new([0i64, 0i64, 0i64, 1i64, 1i64]));
+    assert alt2.2 == "" && alt2.0 == "abcB" && alt2.1.pos == 5i64
+    let zz = std.json.Value.parse("[{\"mode\": \"markov\", \"source\": \"s1\", \"targetLength\": [4, 4]}, 0, 1, 2, 3, 4]")?;
+    let zzr = namegen_process_rule(dsr.clone(), zz.clone(), ngrand_new([0i64, 2i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]));
+    assert zzr.2 == "" && zzr.0 == "zz"
+    let mr = namegen_process_rule(dsr.clone(), std.json.Value.parse("[{\"mode\": \"alts\", \"titleCase\": true}, \"hELLO\", [\"wORLD\", \"tOWN\"]]")?, ngrand_new([1i64]));
+    assert mr.2 == "" && mr.0 == "Town"
+    let m2r = namegen_process_rule(dsr.clone(), std.json.Value.parse("[{\"mode\": \"alts\", \"titleCase\": true}, \"hELLO\", [\"wORLD\", \"tOWN\"]]")?, ngrand_new([0i64]));
+    assert m2r.2 == "" && m2r.0 == "Hello"
+    let emptyr = namegen_process_rule(dsr.clone(), std.json.Value.parse("[]")?, ngrand_new(Vec.new<i64>()));
+    assert emptyr.2 == "" && emptyr.0 == ""
+    let bad_src = namegen_process_rule(dsr.clone(), std.json.Value.parse("[{\"mode\": \"markov\", \"source\": \"nope\", \"targetLength\": [1, 2]}]")?, ngrand_new([0i64]));
+    assert bad_src.2 == "Unknown name source 'nope'"
+    let bad_mode = namegen_process_rule(dsr.clone(), std.json.Value.parse("[{\"mode\": \"bogus\"}]")?, ngrand_new([0i64]));
+    assert bad_mode.2 == "Unknown mode: bogus"
+    let bad_serie = namegen_process_rule(dsr.clone(), std.json.Value.parse("[{\"mode\": \"serie\"}, [{\"mode\": \"markov\", \"source\": \"nope\", \"targetLength\": [1, 2]}]]")?, ngrand_new([0i64]));
+    assert bad_serie.2 == "Unknown name source 'nope'"
+    let bad_alt = namegen_process_rule(dsr.clone(), std.json.Value.parse("[\"ok\", [{\"mode\": \"markov\", \"source\": \"nope\", \"targetLength\": [1, 2]}]]")?, ngrand_new([1i64, 0i64]));
+    assert bad_alt.2 == "Unknown name source 'nope'"
+    let noalt = namegen_process_rule(dsr.clone(), std.json.Value.parse("[{\"mode\": \"alts\"}]")?, ngrand_new(Vec.new<i64>()));
+    assert noalt.2 == "" && noalt.0 == ""
+    let rules_bad = std.json.Value.parse("[{\"mode\": \"markov\", \"source\": \"nope\", \"targetLength\": [1, 2]}]")?;
+    let gen_bad = namegen_generate(dsr.clone(), rules_bad.clone(), ngrand_new([0i64]));
+    assert gen_bad.2 == "Unknown name source 'nope'" && gen_bad.0 == ""
+    let rules_prof = std.json.Value.parse("[\"Bad\", \"Good\"]")?;
+    let fb = namegen_generate(dsr.clone(), rules_prof.clone(), ngrand_new([0i64, 1i64]));
+    assert fb.2 == "" && fb.0 == "Good" && fb.1.pos == 2i64
+    let fb2 = namegen_generate(dsr.clone(), rules_prof.clone(), ngrand_new([0i64, 0i64, 0i64]));
+    assert fb2.2 == "" && fb2.0 == "Bad" && fb2.1.pos == 100i64
+    let gen_ok = namegen_generate(dsr.clone(), std.json.Value.parse("[\"Abc\", \"Bca\"]")?, ngrand_new([0i64, 0i64]));
+    assert gen_ok.2 == "" && gen_ok.0 == "Abc" && gen_ok.1.pos == 1i64
+    let gen_empty = namegen_generate(dsr.clone(), std.json.Value.parse("[{\"mode\": \"serie\"}]")?, ngrand_new(Vec.new<i64>()));
+    assert gen_empty.2 == "" && gen_empty.0 == "" && gen_empty.1.pos == 0i64
+    let errs: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>();
+    errs.push(("missing.namesource".clone(), Option.None));
+    let ne1 = namegen_new(errs.clone(), Vec.new<str>());
+    assert ne1.1 == "Error reading name source config missing.namesource" && ne1.0.sources.len() == 0u64
+    let dupc: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>();
+    dupc.push(("one.namesource".clone(), .Some(cfg1.clone())));
+    dupc.push(("two.namesource".clone(), .Some(cfg1.clone())));
+    let ne2 = namegen_new(dupc.clone(), Vec.new<str>());
+    assert ne2.1 == "Error reading name source config two.namesource: Duplicate name source 's1', config file 'two.namesource'"
+    let noname: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>();
+    noname.push(("bad.namesource".clone(), .Some(std.json.Value.parse("{\"prefixSize\": 1, \"sourceNames\": []}")?)));
+    assert namegen_new(noname.clone(), Vec.new<str>()).1 == "Error reading name source config bad.namesource"
+    let nosrc: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>();
+    nosrc.push(("bad.namesource".clone(), .Some(std.json.Value.parse("{\"name\": \"q\"}")?)));
+    assert namegen_new(nosrc.clone(), Vec.new<str>()).1 == "Error reading name source config bad.namesource"
+    let dflt: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>();
+    dflt.push(("d.namesource".clone(), .Some(std.json.Value.parse("{\"name\": \"d\", \"sourceNames\": [\"Aba\", \"Bab\"]}")?)));
+    let ngd = namegen_new(dflt.clone(), Vec.new<str>());
+    assert ngd.1 == "" && ngd.0.sources[0].1.prefix_size == 1i64 && ngd.0.sources[0].1.end_size == 1i64
+    assert ngd.0.sources[0].1.starts.len() == 2u64 && ngd.0.sources[0].1.starts[0].clone() == "a" && ngd.0.sources[0].1.starts[1].clone() == "b"
+    assert ngd.0.sources[0].1.chains[0].0.clone() == "a" && ngd.0.sources[0].1.chains[0].1.len() == 2u64
+    assert ngd.0.sources[0].1.chains[0].1[0].clone() == "b" && ngd.0.sources[0].1.chains[0].1[1].clone() == "b"
+    assert ngd.0.sources[0].1.chains[1].0.clone() == "b" && ngd.0.sources[0].1.chains[1].1.len() == 2u64 && ngd.0.sources[0].1.chains[1].1[1].clone() == "a"
+    assert ngd.0.sources[0].1.ends.items.len() == 2u64 && strset_contains(ngd.0.sources[0].1.ends.clone(), "a".clone()) && strset_contains(ngd.0.sources[0].1.ends.clone(), "b".clone())
+}
