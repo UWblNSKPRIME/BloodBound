@@ -52659,3 +52659,455 @@ test "bloodbound.E197 particle" {
     assert ls[1].0.x == 3.0 && ls[1].0.y == 4.0
     assert (ls[1].1.x - 10.0 / 255.0).abs() < 0.00001 && (ls[1].1.y - 20.0 / 255.0).abs() < 0.00001 && (ls[1].1.z - 30.0 / 255.0).abs() < 0.00001
 }
+// ----- E198/M13e: Perlin parity (StarPerlin.hpp) -----
+// Sources read: StarPerlin.hpp:22-103,105-119,121-129,131-269,270-362,579-716; StarPerlin.cpp:5-10;
+// StarBiMap.hpp:121-125 (EnumMap case-insensitive); StarJson.cpp:181-236,429,432-509,1026-1036;
+// StarMap.hpp:184,192 (Map::get miss).
+// Adds the full JSON-ctor contract: seed (getUInt, required) + type (getString, required, lowercase
+// names via EnumMap) with optional octaves(1)/frequency(1)/amplitude(1)/bias(0)/alpha(2)/beta(2)/
+// offset(1)/gain(2); seeded ctor Perlin(config.set("seed", seed)); toJson() key order seed,
+// octaves,frequency,amplitude,bias,alpha,beta,offset,gain,type; default-ctor Uninitialized state;
+// copy-assign reset when the source is Uninitialized; get* error-returning variants.
+// Existing M13/M13b/M13c helpers and their internal typ codes stay unchanged: Blood code
+// 2 = RidgedMulti, 3 = Billow (upstream enum order is Billow=2, RidgedMulti=3); JSON names are
+// the lowercase strings of StarPerlin.cpp:5-10. Optional numeric fields stay lenient: a
+// wrong-typed/non-numeric optional value falls back to its default (upstream toInt/toDouble throw).
+priv fn perlin_type_from_name_lower(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "uninitialized") { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "perlin") { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "billow") { return (3i64, "".clone()) }
+    if color_name_eq(s.clone(), "ridgedmulti") { return (2i64, "".clone()) }
+    let e = "Key '".clone(); e.push(s.clone()); e.push("' not found in Map::get()".clone())
+    (-1i64, e.clone())
+}
+priv fn perlin_type_name_lower(typ: i64) -> str {
+    if typ == 0i64 { return "uninitialized".clone() }
+    if typ == 1i64 { return "perlin".clone() }
+    if typ == 3i64 { return "billow".clone() }
+    if typ == 2i64 { return "ridgedMulti".clone() }
+    "".clone()
+}
+/// Perlin() (hpp:131-143): Uninitialized, all scalars 0, tables null (empty Vecs).
+priv fn perlin_default() -> PerlinD {
+    PerlinD { typ: 0i64, seed: 0u64, octaves: 0i64, freq: 0.0, amp: 0.0, bias: 0.0, alpha: 0.0, beta: 0.0, offset: 0.0, gain: 0.0, p: Vec.new<i64>(), g1: Vec.new<f64>(), g2: Vec.new<V2>(), g3: Vec.new<V3>() }
+}
+priv fn perlinf_default() -> PerlinF {
+    PerlinF { typ: 0i64, seed: 0u64, octaves: 0i64, freq: 0.0f32, amp: 0.0f32, bias: 0.0f32, alpha: 0.0f32, beta: 0.0f32, offset: 0.0f32, gain: 0.0f32, p: Vec.new<i64>(), g1: Vec.new<f32>(), g2: Vec.new<LV2>(), g3: Vec.new<LV3>() }
+}
+/// Perlin(type,octaves,freq,amp,bias,alpha,beta,seed) init body (hpp:484-522) with explicit
+/// offset/gain (json ctor hpp:187-203 stores getDouble("offset",1.0)/getDouble("gain",2.0)).
+priv fn perlin_new_full(typ: i64, octaves: i64, freq: f64, amp: f64, bias: f64, alpha: f64, beta: f64, offset: f64, gain: f64, seed: u64) -> PerlinD {
+    let p = Vec.new<i64>()
+    let g1 = Vec.new<f64>()
+    let g2 = Vec.new<V2>()
+    let g3 = Vec.new<V3>()
+    let i = 0i64
+    while i < 1026i64 { p.push(0i64); g1.push(0.0); g2.push(V2 { x: 0.0, y: 0.0 }); g3.push(V3 { x: 0.0, y: 0.0, z: 0.0 }); i = i + 1i64 }
+    let r = rs_new(seed)
+    let k = 0i64
+    while k < 512i64 {
+        p[k.to_u64()] = k
+        let a = rs_randint_range(r, -512i64, 512i64); r = a.1; g1[k.to_u64()] = a.0.to_f64() / 512.0
+        let b1 = rs_randint_range(r, -512i64, 512i64); r = b1.1
+        let b2 = rs_randint_range(r, -512i64, 512i64); r = b2.1
+        g2[k.to_u64()] = perlin_normalize2(b1.0.to_f64() / 512.0, b2.0.to_f64() / 512.0)
+        let c1 = rs_randint_range(r, -512i64, 512i64); r = c1.1
+        let c2 = rs_randint_range(r, -512i64, 512i64); r = c2.1
+        let c3 = rs_randint_range(r, -512i64, 512i64); r = c3.1
+        g3[k.to_u64()] = perlin_normalize3(c1.0.to_f64() / 512.0, c2.0.to_f64() / 512.0, c3.0.to_f64() / 512.0)
+        k = k + 1i64
+    }
+    let s = 511i64
+    while s >= 1i64 {
+        let u = rs_randuint(r, 511u64); r = u.1
+        let j = u.0.to_i64()
+        let tmp = p[s.to_u64()]
+        p[s.to_u64()] = p[j.to_u64()]
+        p[j.to_u64()] = tmp
+        s = s - 1i64
+    }
+    let m = 0i64
+    while m < 514i64 {
+        p[(512i64 + m).to_u64()] = p[m.to_u64()]
+        g1[(512i64 + m).to_u64()] = g1[m.to_u64()]
+        g2[(512i64 + m).to_u64()] = g2[m.to_u64()]
+        g3[(512i64 + m).to_u64()] = g3[m.to_u64()]
+        m = m + 1i64
+    }
+    PerlinD { typ: typ, seed: seed, octaves: octaves, freq: freq, amp: amp, bias: bias, alpha: alpha, beta: beta, offset: offset, gain: gain, p: p, g1: g1, g2: g2, g3: g3 }
+}
+/// Same for PerlinF (hpp:484-522 instantiated with Float=float; randints /512 stay f32).
+priv fn perlin_new_full_f32(typ: i64, octaves: i64, freq: f32, amp: f32, bias: f32, alpha: f32, beta: f32, offset: f32, gain: f32, seed: u64) -> PerlinF {
+    let p = Vec.new<i64>()
+    let g1 = Vec.new<f32>()
+    let g2 = Vec.new<LV2>()
+    let g3 = Vec.new<LV3>()
+    let i = 0i64
+    while i < 1026i64 { p.push(0i64); g1.push(0.0f32); g2.push(LV2 { x: 0.0f32, y: 0.0f32 }); g3.push(LV3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }); i = i + 1i64 }
+    let r = rs_new(seed)
+    let k = 0i64
+    while k < 512i64 {
+        p[k.to_u64()] = k
+        let a = rs_randint_range(r, -512i64, 512i64); r = a.1; g1[k.to_u64()] = a.0.to_f32() / 512.0f32
+        let b1 = rs_randint_range(r, -512i64, 512i64); r = b1.1
+        let b2 = rs_randint_range(r, -512i64, 512i64); r = b2.1
+        g2[k.to_u64()] = perlin_normalize2_f32(b1.0.to_f32() / 512.0f32, b2.0.to_f32() / 512.0f32)
+        let c1 = rs_randint_range(r, -512i64, 512i64); r = c1.1
+        let c2 = rs_randint_range(r, -512i64, 512i64); r = c2.1
+        let c3 = rs_randint_range(r, -512i64, 512i64); r = c3.1
+        g3[k.to_u64()] = perlin_normalize3_f32(c1.0.to_f32() / 512.0f32, c2.0.to_f32() / 512.0f32, c3.0.to_f32() / 512.0f32)
+        k = k + 1i64
+    }
+    let s = 511i64
+    while s >= 1i64 {
+        let u = rs_randuint(r, 511u64); r = u.1
+        let j = u.0.to_i64()
+        let tmp = p[s.to_u64()]
+        p[s.to_u64()] = p[j.to_u64()]
+        p[j.to_u64()] = tmp
+        s = s - 1i64
+    }
+    let m = 0i64
+    while m < 514i64 {
+        p[(512i64 + m).to_u64()] = p[m.to_u64()]
+        g1[(512i64 + m).to_u64()] = g1[m.to_u64()]
+        g2[(512i64 + m).to_u64()] = g2[m.to_u64()]
+        g3[(512i64 + m).to_u64()] = g3[m.to_u64()]
+        m = m + 1i64
+    }
+    PerlinF { typ: typ, seed: seed, octaves: octaves, freq: freq, amp: amp, bias: bias, alpha: alpha, beta: beta, offset: offset, gain: gain, p: p, g1: g1, g2: g2, g3: g3 }
+}
+/// Json::get(key) + Json::ptr(key) behaviour (StarJson.cpp:429,1026-1028):
+/// non-object root -> "Cannot call get with key on Json type <type>, must be Object type";
+/// missing key -> "No such key in Json::get(\"<key>\")".
+priv fn perlin_json_req(cfg: std.json.Value, key: str) -> (Option<std.json.Value>, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone(); e.push(star_json_type_name(cfg.clone())); e.push(", must be Object type".clone())
+        return (.None, e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None {
+        let e = "No such key in Json::get(\"".clone(); e.push(key.clone()); e.push("\")".clone())
+        return (.None, e.clone())
+    }
+    (.Some(g ?? std.json.Value.Null), "".clone())
+}
+/// Required seed (getUInt: missing -> Json::get message; non-number -> "Improper conversion to
+/// unsigned int from <type>", StarJson.cpp:210-218) and required type (getString -> toString
+/// "Cannot convert from <type> to string", StarJson.cpp:220-222; then EnumMap.getLeft).
+priv fn perlin_json_common(cfg: std.json.Value) -> (u64, i64, str) {
+    let sr = perlin_json_req(cfg.clone(), "seed".clone())
+    if sr.1.clone() != "" { return (0u64, 0i64, sr.1.clone()) }
+    let sv = sr.0 ?? std.json.Value.Null
+    let sd = star_json_opt_uint(sv.clone())
+    if sd.is_none() {
+        let e = "Improper conversion to unsigned int from ".clone(); e.push(star_json_type_name(sv.clone()))
+        return (0u64, 0i64, e.clone())
+    }
+    let tr = perlin_json_req(cfg.clone(), "type".clone())
+    if tr.1.clone() != "" { return (0u64, 0i64, tr.1.clone()) }
+    let tv = tr.0 ?? std.json.Value.Null
+    let ts = star_json_opt_string(tv.clone())
+    if ts.is_none() {
+        let e = "Cannot convert from ".clone(); e.push(star_json_type_name(tv.clone())); e.push(" to string".clone())
+        return (0u64, 0i64, e.clone())
+    }
+    let tl = perlin_type_from_name_lower(ts ?? "".clone())
+    if tl.1.clone() != "" { return (0u64, 0i64, tl.1.clone()) }
+    (sd ?? 0u64, tl.0.clone(), "".clone())
+}
+/// explicit Perlin(Json const& json) (hpp:187-203): reads seed, octaves, frequency, amplitude,
+/// bias, alpha, beta, offset, gain, type then init(seed) (hpp:202) — init runs for every type.
+priv fn perlin_from_json_full(cfg: std.json.Value) -> (PerlinD, str) {
+    let c = perlin_json_common(cfg.clone())
+    if c.2.clone() != "" { return (perlin_default(), c.2.clone()) }
+    let oct = star_json_opt_key_int(cfg.clone(), "octaves".clone()) ?? 1i64
+    let fr = star_json_opt_key_double(cfg.clone(), "frequency".clone()) ?? 1.0
+    let am = star_json_opt_key_double(cfg.clone(), "amplitude".clone()) ?? 1.0
+    let bi = star_json_opt_key_double(cfg.clone(), "bias".clone()) ?? 0.0
+    let al = star_json_opt_key_double(cfg.clone(), "alpha".clone()) ?? 2.0
+    let be = star_json_opt_key_double(cfg.clone(), "beta".clone()) ?? 2.0
+    let of = star_json_opt_key_double(cfg.clone(), "offset".clone()) ?? 1.0
+    let ga = star_json_opt_key_double(cfg.clone(), "gain".clone()) ?? 2.0
+    (perlin_new_full(c.1.clone(), oct, fr, am, bi, al, be, of, ga, c.0.clone()), "".clone())
+}
+/// explicit PerlinF(Json const& json): doubles are narrowed to Float on store (hpp:189-198).
+priv fn perlinf_from_json_full(cfg: std.json.Value) -> (PerlinF, str) {
+    let c = perlin_json_common(cfg.clone())
+    if c.2.clone() != "" { return (perlinf_default(), c.2.clone()) }
+    let oct = star_json_opt_key_int(cfg.clone(), "octaves".clone()) ?? 1i64
+    let fr = (star_json_opt_key_double(cfg.clone(), "frequency".clone()) ?? 1.0).to_f32()
+    let am = (star_json_opt_key_double(cfg.clone(), "amplitude".clone()) ?? 1.0).to_f32()
+    let bi = (star_json_opt_key_double(cfg.clone(), "bias".clone()) ?? 0.0).to_f32()
+    let al = (star_json_opt_key_double(cfg.clone(), "alpha".clone()) ?? 2.0).to_f32()
+    let be = (star_json_opt_key_double(cfg.clone(), "beta".clone()) ?? 2.0).to_f32()
+    let of = (star_json_opt_key_double(cfg.clone(), "offset".clone()) ?? 1.0).to_f32()
+    let ga = (star_json_opt_key_double(cfg.clone(), "gain".clone()) ?? 2.0).to_f32()
+    (perlin_new_full_f32(c.1.clone(), oct, fr, am, bi, al, be, of, ga, c.0.clone()), "".clone())
+}
+/// Perlin(Json const& config, uint64 seed) : Perlin(config.set("seed", seed)) (hpp:183-185);
+/// Json::set uses toObject() (StarJson.cpp:750-754) -> "Improper conversion to JsonObject from <type>".
+priv fn perlin_from_json_seed(cfg: std.json.Value, seed: u64) -> (PerlinD, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Improper conversion to JsonObject from ".clone(); e.push(star_json_type_name(cfg.clone()))
+        return (perlin_default(), e.clone())
+    }
+    perlin_from_json_full(jp_obj_set(cfg.clone(), "seed".clone(), std.json.Value.from_u64(seed)))
+}
+priv fn perlinf_from_json_seed(cfg: std.json.Value, seed: u64) -> (PerlinF, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Improper conversion to JsonObject from ".clone(); e.push(star_json_type_name(cfg.clone()))
+        return (perlinf_default(), e.clone())
+    }
+    perlinf_from_json_full(jp_obj_set(cfg.clone(), "seed".clone(), std.json.Value.from_u64(seed)))
+}
+/// Perlin::toJson (hpp:348-362): exact key order seed, octaves, frequency, amplitude, bias,
+/// alpha, beta, offset, gain, type; type is the lowercase EnumMap name.
+priv fn perlin_to_json(p: PerlinD) -> std.json.Value {
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "octaves".clone(), std.json.Value.from_i64(p.octaves.clone()))
+    o = jp_obj_set(o.clone(), "frequency".clone(), std.json.Value.from_f64(p.freq.clone()))
+    o = jp_obj_set(o.clone(), "amplitude".clone(), std.json.Value.from_f64(p.amp.clone()))
+    o = jp_obj_set(o.clone(), "bias".clone(), std.json.Value.from_f64(p.bias.clone()))
+    o = jp_obj_set(o.clone(), "alpha".clone(), std.json.Value.from_f64(p.alpha.clone()))
+    o = jp_obj_set(o.clone(), "beta".clone(), std.json.Value.from_f64(p.beta.clone()))
+    o = jp_obj_set(o.clone(), "offset".clone(), std.json.Value.from_f64(p.offset.clone()))
+    o = jp_obj_set(o.clone(), "gain".clone(), std.json.Value.from_f64(p.gain.clone()))
+    o = jp_obj_set(o.clone(), "type".clone(), std.json.Value.Str { value: perlin_type_name_lower(p.typ.clone()) })
+    o.clone()
+}
+priv fn perlinf_to_json(p: PerlinF) -> std.json.Value {
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "octaves".clone(), std.json.Value.from_i64(p.octaves.clone()))
+    o = jp_obj_set(o.clone(), "frequency".clone(), std.json.Value.from_f64(p.freq.to_f64()))
+    o = jp_obj_set(o.clone(), "amplitude".clone(), std.json.Value.from_f64(p.amp.to_f64()))
+    o = jp_obj_set(o.clone(), "bias".clone(), std.json.Value.from_f64(p.bias.to_f64()))
+    o = jp_obj_set(o.clone(), "alpha".clone(), std.json.Value.from_f64(p.alpha.to_f64()))
+    o = jp_obj_set(o.clone(), "beta".clone(), std.json.Value.from_f64(p.beta.to_f64()))
+    o = jp_obj_set(o.clone(), "offset".clone(), std.json.Value.from_f64(p.offset.to_f64()))
+    o = jp_obj_set(o.clone(), "gain".clone(), std.json.Value.from_f64(p.gain.to_f64()))
+    o = jp_obj_set(o.clone(), "type".clone(), std.json.Value.Str { value: perlin_type_name_lower(p.typ.clone()) })
+    o.clone()
+}
+/// get(x)/get(x,y)/get(x,y,z) (hpp:271-311): default switch -> PerlinException
+/// "::get called on uninitialized Perlin". Value 0 on error.
+priv fn perlin_get1_err(pl: PerlinD, x: f64) -> (f64, str) {
+    if pl.typ == 0i64 { return (0.0, "::get called on uninitialized Perlin".clone()) }
+    (perlin_get1(pl.clone(), x.clone()), "".clone())
+}
+priv fn perlin_get2_err(pl: PerlinD, x: f64, y: f64) -> (f64, str) {
+    if pl.typ == 0i64 { return (0.0, "::get called on uninitialized Perlin".clone()) }
+    (perlin_get2(pl.clone(), x.clone(), y.clone()), "".clone())
+}
+priv fn perlin_get3_err(pl: PerlinD, x: f64, y: f64, z: f64) -> (f64, str) {
+    if pl.typ == 0i64 { return (0.0, "::get called on uninitialized Perlin".clone()) }
+    (perlin_get3(pl.clone(), x.clone(), y.clone(), z.clone()), "".clone())
+}
+priv fn perlinf_get1_err(pl: PerlinF, x: f32) -> (f32, str) {
+    if pl.typ == 0i64 { return (0.0f32, "::get called on uninitialized Perlin".clone()) }
+    (perlinf_get1(pl.clone(), x.clone()), "".clone())
+}
+priv fn perlinf_get2_err(pl: PerlinF, x: f32, y: f32) -> (f32, str) {
+    if pl.typ == 0i64 { return (0.0f32, "::get called on uninitialized Perlin".clone()) }
+    (perlinf_get2(pl.clone(), x.clone(), y.clone()), "".clone())
+}
+priv fn perlinf_get3_err(pl: PerlinF, x: f32, y: f32, z: f32) -> (f32, str) {
+    if pl.typ == 0i64 { return (0.0f32, "::get called on uninitialized Perlin".clone()) }
+    (perlinf_get3(pl.clone(), x.clone(), y.clone(), z.clone()), "".clone())
+}
+/// operator=(Perlin const&) (hpp:215-248): an Uninitialized source sets target type to
+/// Uninitialized and resets the four tables; other scalars of the target stay. Non-uninitialized
+/// source deep-copies everything.
+priv fn perlin_assign(dst: PerlinD, src: PerlinD) -> PerlinD {
+    if src.typ == 0i64 {
+        let r = dst.clone()
+        r.typ = 0i64
+        r.p = Vec.new<i64>()
+        r.g1 = Vec.new<f64>()
+        r.g2 = Vec.new<V2>()
+        r.g3 = Vec.new<V3>()
+        return r.clone()
+    }
+    src.clone()
+}
+priv fn perlinf_assign(dst: PerlinF, src: PerlinF) -> PerlinF {
+    if src.typ == 0i64 {
+        let r = dst.clone()
+        r.typ = 0i64
+        r.p = Vec.new<i64>()
+        r.g1 = Vec.new<f32>()
+        r.g2 = Vec.new<LV2>()
+        r.g3 = Vec.new<LV3>()
+        return r.clone()
+    }
+    src.clone()
+}
+
+test "bloodbound.E198 perlin parity" {
+    // --- lowercase type names via EnumMap (case-insensitive, StarBiMap.hpp:121-125; StarPerlin.cpp:5-10)
+    let t0 = perlin_type_from_name_lower("uninitialized")
+    assert t0.0 == 0i64 && t0.1 == ""
+    assert perlin_type_from_name_lower("perlin").0 == 1i64
+    assert perlin_type_from_name_lower("BILLOW").0 == 3i64
+    assert perlin_type_from_name_lower("ridgedmulti").0 == 2i64
+    assert perlin_type_from_name_lower("RidgedMulti").0 == 2i64 && perlin_type_from_name_lower("RidgedMulti").1 == ""
+    let tm = perlin_type_from_name_lower("nope")
+    assert tm.0 == -1i64 && tm.1 == "Key 'nope' not found in Map::get()"
+    assert perlin_type_name_lower(0i64) == "uninitialized" && perlin_type_name_lower(1i64) == "perlin"
+    assert perlin_type_name_lower(3i64) == "billow" && perlin_type_name_lower(2i64) == "ridgedMulti" && perlin_type_name_lower(9i64) == ""
+
+    // --- default ctor (hpp:131-143): Uninitialized, scalars 0, empty tables
+    let pd = perlin_default()
+    assert pd.typ == 0i64 && pd.seed == 0u64 && pd.octaves == 0i64 && pd.freq == 0.0 && pd.amp == 0.0 && pd.bias == 0.0
+    assert pd.alpha == 0.0 && pd.beta == 0.0 && pd.offset == 0.0 && pd.gain == 0.0
+    assert pd.p.len() == 0u64 && pd.g1.len() == 0u64 && pd.g2.len() == 0u64 && pd.g3.len() == 0u64
+    let pfd = perlinf_default()
+    assert pfd.typ == 0i64 && pfd.seed == 0u64 && pfd.octaves == 0i64 && pfd.freq == 0.0f32 && pfd.amp == 0.0f32 && pfd.bias == 0.0f32
+    assert pfd.alpha == 0.0f32 && pfd.beta == 0.0f32 && pfd.offset == 0.0f32 && pfd.gain == 0.0f32
+    assert pfd.p.len() == 0u64 && pfd.g1.len() == 0u64 && pfd.g2.len() == 0u64 && pfd.g3.len() == 0u64
+
+    // --- rich JSON == full ctor (hpp:187-203): offset/gain read from JSON, init runs
+    let rich = star_json_parse_value("{\"seed\":42,\"type\":\"perlin\",\"octaves\":2,\"frequency\":0.5,\"amplitude\":2,\"bias\":0.1,\"alpha\":2,\"beta\":2,\"offset\":1,\"gain\":2}") ?? std.json.Value.Null
+    let rj = perlin_from_json_full(rich.clone())
+    assert rj.1 == ""
+    let rp = rj.0.clone()
+    let rn = perlin_new(1i64, 2i64, 0.5, 2.0, 0.1, 2.0, 2.0, 42u64)
+    assert rp.typ == 1i64 && rp.seed == 42u64 && rp.octaves == 2i64 && rp.freq == 0.5 && rp.amp == 2.0 && rp.bias == 0.1
+    assert rp.alpha == 2.0 && rp.beta == 2.0 && rp.offset == 1.0 && rp.gain == 2.0
+    assert rp.p.len() == 1026u64 && rp.g1.len() == 1026u64 && rp.g2.len() == 1026u64 && rp.g3.len() == 1026u64
+    assert rp.p[512u64] == rp.p[0u64] && rp.p[3u64] == rn.p[3u64] && rp.g1[7u64] == rn.g1[7u64] && rp.g2[7u64].x == rn.g2[7u64].x && rp.g3[7u64].z == rn.g3[7u64].z
+    assert perlin_get1(rp.clone(), 0.37) == perlin_get1(rn.clone(), 0.37)
+    assert perlin_get2(rp.clone(), 1.7, -2.3) == perlin_get2(rn.clone(), 1.7, -2.3)
+    assert perlin_get3(rp.clone(), 0.37, -1.25, 2.5) == perlin_get3(rn.clone(), 0.37, -1.25, 2.5)
+
+    // --- minimal billow JSON: defaults octaves 1, freq 1, amp 1, bias 0, alpha 2, beta 2, offset 1, gain 2
+    let minb = star_json_parse_value("{\"seed\":7,\"type\":\"billow\"}") ?? std.json.Value.Null
+    let mb = perlin_from_json_full(minb.clone())
+    assert mb.1 == ""
+    let bp = mb.0.clone()
+    assert bp.typ == 3i64 && bp.seed == 7u64 && bp.octaves == 1i64 && bp.freq == 1.0 && bp.amp == 1.0 && bp.bias == 0.0
+    assert bp.alpha == 2.0 && bp.beta == 2.0 && bp.offset == 1.0 && bp.gain == 2.0
+    assert perlin_get2(bp.clone(), 0.0, 0.0) == -0.5
+
+    // --- ridgedMulti offset/gain (JSON names are case-insensitive; internal Body code 2 = RidgedMulti)
+    let rmc = star_json_parse_value("{\"seed\":9,\"type\":\"RidgedMulti\",\"octaves\":1,\"offset\":0.8,\"gain\":1.5}") ?? std.json.Value.Null
+    let rm = perlin_from_json_full(rmc.clone())
+    assert rm.1 == "" && rm.0.typ == 2i64 && rm.0.offset == 0.8 && rm.0.gain == 1.5 && rm.0.seed == 9u64
+    assert (perlin_get2(rm.0.clone(), 0.0, 0.0) + 0.2).abs() < 0.000001
+    let rmd = perlin_from_json_full(star_json_parse_value("{\"seed\":9,\"type\":\"ridgedmulti\",\"octaves\":1}") ?? std.json.Value.Null)
+    assert rmd.1 == "" && rmd.0.typ == 2i64 && rmd.0.offset == 1.0 && rmd.0.gain == 2.0
+    assert (perlin_get3(rmd.0.clone(), 0.0, 0.0, 0.0) - 0.25).abs() < 0.000001
+
+    // --- JSON ctor error strings (StarJson.cpp:429,1026-1028,210-222; StarMap.hpp:184,192)
+    let e1 = perlin_from_json_full(star_json_parse_value("{\"type\":\"perlin\"}") ?? std.json.Value.Null)
+    assert e1.1 == "No such key in Json::get(\"seed\")"
+    let e2 = perlin_from_json_full(star_json_parse_value("{\"seed\":1}") ?? std.json.Value.Null)
+    assert e2.1 == "No such key in Json::get(\"type\")"
+    let e3 = perlin_from_json_full(star_json_parse_value("{\"seed\":1,\"type\":5}") ?? std.json.Value.Null)
+    assert e3.1 == "Cannot convert from int to string"
+    let e4 = perlin_from_json_full(star_json_parse_value("{\"seed\":\"x\",\"type\":\"perlin\"}") ?? std.json.Value.Null)
+    assert e4.1 == "Improper conversion to unsigned int from string"
+    let e5 = perlin_from_json_full(star_json_parse_value("{\"seed\":null,\"type\":\"perlin\"}") ?? std.json.Value.Null)
+    assert e5.1 == "Improper conversion to unsigned int from null"
+    let e6 = perlin_from_json_full(star_json_parse_value("{\"seed\":1,\"type\":\"nope\"}") ?? std.json.Value.Null)
+    assert e6.1 == "Key 'nope' not found in Map::get()"
+    let e7 = perlin_from_json_full(star_json_parse_value("[1,2]") ?? std.json.Value.Null)
+    assert e7.1 == "Cannot call get with key on Json type array, must be Object type"
+    let e8 = perlin_from_json_seed(star_json_parse_value("[]") ?? std.json.Value.Null, 5u64)
+    assert e8.1 == "Improper conversion to JsonObject from array"
+
+    // --- seeded ctor = config.set("seed", seed) (hpp:183-185; StarJson.cpp:750-754)
+    let s1 = perlin_from_json_seed(star_json_parse_value("{\"seed\":1,\"type\":\"perlin\",\"bias\":0.5}") ?? std.json.Value.Null, 99u64)
+    assert s1.1 == "" && s1.0.seed == 99u64 && s1.0.bias == 0.5
+    assert perlin_get1(s1.0.clone(), 0.37) == perlin_get1(perlin_new(1i64, 1i64, 1.0, 1.0, 0.5, 2.0, 2.0, 99u64), 0.37)
+    let sf = perlinf_from_json_seed(star_json_parse_value("{\"seed\":1,\"type\":\"perlin\",\"frequency\":0.1,\"bias\":0.25}") ?? std.json.Value.Null, 11u64)
+    assert sf.1 == "" && sf.0.seed == 11u64 && sf.0.freq == (0.1f64).to_f32() && sf.0.bias == 0.25f32 && sf.0.octaves == 1i64
+    assert perlinf_get2(sf.0.clone(), 0.37f32, -1.25f32) == perlinf_get2(perlin_new_f32(1i64, 1i64, (0.1f64).to_f32(), 1.0f32, 0.25f32, 2.0f32, 2.0f32, 11u64), 0.37f32, -1.25f32)
+    let sf2 = perlinf_from_json_seed(star_json_parse_value("5") ?? std.json.Value.Null, 1u64)
+    assert sf2.1 == "Improper conversion to JsonObject from int"
+    let fem = perlinf_from_json_full(star_json_parse_value("{\"seed\":1,\"type\":\"nope\"}") ?? std.json.Value.Null)
+    assert fem.1 == "Key 'nope' not found in Map::get()"
+    let fem2 = perlinf_from_json_full(star_json_parse_value("{\"type\":\"perlin\"}") ?? std.json.Value.Null)
+    assert fem2.1 == "No such key in Json::get(\"seed\")"
+    let fmin = perlinf_from_json_full(star_json_parse_value("{\"seed\":7,\"type\":\"billow\"}") ?? std.json.Value.Null)
+    assert fmin.1 == "" && fmin.0.typ == 3i64 && fmin.0.seed == 7u64 && fmin.0.octaves == 1i64 && fmin.0.freq == 1.0f32 && fmin.0.amp == 1.0f32 && fmin.0.bias == 0.0f32 && fmin.0.alpha == 2.0f32 && fmin.0.beta == 2.0f32 && fmin.0.offset == 1.0f32 && fmin.0.gain == 2.0f32
+    assert perlinf_get2(fmin.0.clone(), 0.0f32, 0.0f32) == -0.5f32
+    let frm = perlinf_from_json_full(star_json_parse_value("{\"seed\":9,\"type\":\"ridgedMulti\",\"octaves\":1,\"offset\":0.8,\"gain\":1.5}") ?? std.json.Value.Null)
+    assert frm.1 == "" && frm.0.typ == 2i64 && frm.0.offset == 0.8f32 && frm.0.gain == 1.5f32
+    assert (perlinf_get2(frm.0.clone(), 0.0f32, 0.0f32) + 0.2f32).abs() < 0.00001f32
+
+    // --- toJson key order (hpp:348-362) + round-trip
+    let tj = perlin_to_json(rp.clone())
+    let tj_keys_ok = false
+    let tj_type_ok = false
+    if tj is .Object { keys, values } {
+        tj_keys_ok = keys.len() == 10u64 && keys[0] == "seed" && keys[1] == "octaves" && keys[2] == "frequency" && keys[3] == "amplitude" && keys[4] == "bias" && keys[5] == "alpha" && keys[6] == "beta" && keys[7] == "offset" && keys[8] == "gain" && keys[9] == "type"
+        let ts = star_json_opt_string(values.get(9u64).clone())
+        if ts is .Some(tv) { tj_type_ok = tv == "perlin" }
+        let vs = star_json_opt_uint(values.get(0u64).clone()) ?? 0u64
+        let vo = star_json_opt_int(values.get(1u64).clone()) ?? 0i64
+        let vf = star_json_opt_double(values.get(2u64).clone()) ?? -1.0
+        let vb = star_json_opt_double(values.get(4u64).clone()) ?? -1.0
+        let vg = star_json_opt_double(values.get(8u64).clone()) ?? -1.0
+        assert vs == 42u64 && vo == 2i64 && vf == 0.5 && vb == 0.1 && vg == 2.0
+    }
+    assert tj_keys_ok && tj_type_ok
+    let rt = perlin_from_json_full(tj.clone())
+    assert rt.1 == "" && rt.0.seed == 42u64 && rt.0.typ == 1i64 && rt.0.octaves == 2i64 && rt.0.freq == 0.5 && rt.0.amp == 2.0 && rt.0.bias == 0.1 && rt.0.alpha == 2.0 && rt.0.beta == 2.0 && rt.0.offset == 1.0 && rt.0.gain == 2.0
+    assert perlin_get2(rt.0.clone(), 1.7, -2.3) == perlin_get2(rp.clone(), 1.7, -2.3)
+    assert perlin_get3(rt.0.clone(), 0.37, -1.25, 2.5) == perlin_get3(rp.clone(), 0.37, -1.25, 2.5)
+    let trm = perlin_to_json(rm.0.clone())
+    let trm_type = ""
+    if trm is .Object { keys, values } {
+        let tts = star_json_opt_string(values.get(9u64).clone())
+        if tts is .Some(tv) { trm_type = tv.clone() }
+    }
+    assert trm_type == "ridgedMulti"
+    let tpf = perlinf_to_json(sf.0.clone())
+    let tpf_keys_ok = false
+    let tpf_type_ok = false
+    if tpf is .Object { keys, values } {
+        tpf_keys_ok = keys.len() == 10u64 && keys[0] == "seed" && keys[6] == "beta" && keys[7] == "offset" && keys[8] == "gain" && keys[9] == "type"
+        let ts3 = star_json_opt_string(values.get(9u64).clone())
+        if ts3 is .Some(tv3) { tpf_type_ok = tv3 == "perlin" }
+        let vff = star_json_opt_double(values.get(2u64).clone()) ?? -1.0
+        assert vff == (0.1f64).to_f32().to_f64()
+    }
+    assert tpf_keys_ok && tpf_type_ok
+    let rtf = perlinf_from_json_full(tpf.clone())
+    assert rtf.1 == "" && rtf.0.seed == 11u64 && rtf.0.typ == 1i64 && rtf.0.freq == (0.1f64).to_f32() && rtf.0.bias == 0.25f32 && rtf.0.octaves == 1i64 && rtf.0.alpha == 2.0f32 && rtf.0.gain == 2.0f32 && rtf.0.offset == 1.0f32
+    assert perlinf_get2(rtf.0.clone(), 0.37f32, -1.25f32) == perlinf_get2(sf.0.clone(), 0.37f32, -1.25f32)
+
+    // --- get*_err: Uninitialized -> PerlinException text (hpp:271-311)
+    let gd1 = perlin_get1_err(perlin_default(), 0.5)
+    assert gd1.0 == 0.0 && gd1.1 == "::get called on uninitialized Perlin"
+    let gd2 = perlin_get2_err(perlin_default(), 0.5, 0.5)
+    assert gd2.0 == 0.0 && gd2.1 == "::get called on uninitialized Perlin"
+    let gd3 = perlin_get3_err(perlin_default(), 0.5, 0.5, 0.5)
+    assert gd3.0 == 0.0 && gd3.1 == "::get called on uninitialized Perlin"
+    let gf1 = perlinf_get1_err(perlinf_default(), 0.5f32)
+    assert gf1.0 == 0.0f32 && gf1.1 == "::get called on uninitialized Perlin"
+    let gf2 = perlinf_get2_err(perlinf_default(), 0.5f32, 0.5f32)
+    assert gf2.0 == 0.0f32 && gf2.1 == "::get called on uninitialized Perlin"
+    let gf3 = perlinf_get3_err(perlinf_default(), 0.5f32, 0.5f32, 0.5f32)
+    assert gf3.0 == 0.0f32 && gf3.1 == "::get called on uninitialized Perlin"
+    let gd_ok = perlin_get1_err(rn.clone(), 0.37)
+    assert gd_ok.1 == "" && gd_ok.0 == perlin_get1(rn.clone(), 0.37)
+    let gf_ok = perlinf_get3_err(sf.0.clone(), 0.1f32, 0.2f32, 0.3f32)
+    assert gf_ok.1 == "" && gf_ok.0 == perlinf_get3(sf.0.clone(), 0.1f32, 0.2f32, 0.3f32)
+
+    // --- operator= (hpp:215-248): Uninitialized source keeps dst scalars, resets type and tables
+    let ad = perlin_new(1i64, 2i64, 0.5, 2.0, 0.25, 2.0, 2.0, 7u64)
+    let ax = perlin_assign(ad.clone(), perlin_default())
+    assert ax.typ == 0i64 && ax.seed == 7u64 && ax.octaves == 2i64 && ax.freq == 0.5 && ax.amp == 2.0 && ax.bias == 0.25 && ax.alpha == 2.0 && ax.beta == 2.0 && ax.offset == 1.0 && ax.gain == 2.0
+    assert ax.p.len() == 0u64 && ax.g1.len() == 0u64 && ax.g2.len() == 0u64 && ax.g3.len() == 0u64
+    let ax2 = perlin_assign(perlin_default(), rn.clone())
+    assert ax2.typ == 1i64 && ax2.seed == 42u64 && ax2.p.len() == 1026u64 && perlin_get2(ax2.clone(), 1.7, -2.3) == perlin_get2(rn.clone(), 1.7, -2.3)
+    let af = perlinf_assign(perlin_new_f32(1i64, 2i64, 0.5f32, 2.0f32, 0.25f32, 2.0f32, 2.0f32, 7u64), perlinf_default())
+    assert af.typ == 0i64 && af.seed == 7u64 && af.octaves == 2i64 && af.freq == 0.5f32 && af.bias == 0.25f32 && af.alpha == 2.0f32 && af.offset == 1.0f32 && af.gain == 2.0f32
+    assert af.p.len() == 0u64 && af.g1.len() == 0u64 && af.g2.len() == 0u64 && af.g3.len() == 0u64
+    let af2 = perlinf_assign(perlinf_default(), sf.0.clone())
+    assert af2.typ == 1i64 && af2.seed == 11u64 && af2.p.len() == 1026u64 && af2.g3.len() == 1026u64 && perlinf_get2(af2.clone(), 0.37f32, -1.25f32) == perlinf_get2(sf.0.clone(), 0.37f32, -1.25f32)
+}
