@@ -44263,3 +44263,248 @@ test "bloodbound.E174 celestial coordinate model" {
     let blob = celcoord_write(Vec.new<u8>(), sat.clone())
     let back = celcoord_read(dsr_new(blob.clone())); if back.1 is .Some(bv) { assert celc_eq(bv, sat.clone()) } else { assert false }
 }
+// ----- E175/M04bg: PeriodicFunction exact + StarHash + StarIterator models -----
+// Sources: core/StarPeriodicFunction.hpp:14-77, core/StarHash.hpp:14-96,
+// core/StarIterator.hpp:15-432. PeriodicFunction f64 instantiation:
+// Random::randf(-1,1) draws are injected as the `draws` Vec (values already
+// in [-1,1); exhausted reads 0.0). update() draws at most one pair and
+// advances the timer only once no matter how large delta is (hpp:58-67).
+// value() weight operator is caller-supplied as (w0,w1): result is
+// target*w0 + source*w1 with w from weight(tm/tmMax) (hpp:72-77); the
+// linear convenience uses w=(1-t/tm, t/tm). Note the older M10 pf_* model
+// is a simplified flicker and diverges; pfx_* is the exact transcription.
+// StarHash: hashCombine XORs comb*2654435761 + 0x9e3779b9 + (h<<6)+(h>>2)
+// (hpp:14-16), PLHasher h=h*101+b (hpp:19-35) — this also closes the
+// E173 PLHasher deferral (barr_hash_of). Tuple hash folds from the right
+// (hpp:61-71) and hashOf(a,b,c...) = combine(h_a, hashOf(rest)) (hpp:90-95).
+// Iterators are index-cursor models over owned Vec copies; every
+// IteratorException text is verbatim, including the const/mutable
+// previous() wording difference (hpp:73 vs hpp:192). Map iterators start
+// with curr==end: the first next() jumps to begin (hpp:280-289).
+priv struct PfxFn { half_period: f64, mn: f64, mx: f64, half_period_variance: f64, magnitude_variance: f64, timer_max: f64, timer: f64, source: f64, target: f64, target_mode: bool }
+priv fn pfx_draw(draws: Vec<f64>, idx: u64) -> f64 { if idx < draws.len() { draws[idx].clone() } else { 0.0 } }
+priv fn pfx_new(period: f64, mn: f64, mx: f64, period_variance: f64, magnitude_variance: f64, draws: Vec<f64>) -> PfxFn {
+    let half_period = period.clone() / 2.0
+    let half_period_variance = period_variance.clone() / 2.0
+    PfxFn { half_period: half_period.clone(), mn: mn.clone(), mx: mx.clone(), half_period_variance: half_period_variance.clone(), magnitude_variance: magnitude_variance.clone(), timer_max: half_period.clone(), timer: 0.0, source: mx.clone() + pfx_draw(draws.clone(), 0u64) * magnitude_variance.clone(), target: mn.clone() + pfx_draw(draws.clone(), 1u64) * magnitude_variance.clone(), target_mode: true } }
+priv fn pfx_update(p0: PfxFn, delta: f64, draws: Vec<f64>) -> (PfxFn, i64) { let p = p0.clone()
+    p.timer = p.timer.clone() - delta.clone()
+    if p.timer.clone() <= 0.0 {
+        p.source = p.target.clone()
+        let base = if p.target_mode.clone() { p.mx.clone() } else { p.mn.clone() }
+        p.target = base.clone() + pfx_draw(draws.clone(), 0u64) * p.magnitude_variance.clone()
+        p.target_mode = p.target_mode.clone() == false
+        p.timer_max = p.half_period.clone() + pfx_draw(draws.clone(), 1u64) * p.half_period_variance.clone()
+        let advanced = p.timer.clone() + p.timer_max.clone()
+        p.timer = if advanced.clone() > 0.0 { advanced.clone() } else { 0.0 }
+        return (p.clone(), 2i64) }
+    (p.clone(), 0i64) }
+priv fn pfx_value_weights(p: PfxFn, w0: f64, w1: f64) -> f64 { p.target.clone() * w0.clone() + p.source.clone() * w1.clone() }
+priv fn pfx_value_linear(p: PfxFn) -> f64 { let w = p.timer.clone() / p.timer_max.clone()
+    pfx_value_weights(p.clone(), 1.0 - w.clone(), w.clone()) }
+@overflow(wrap)
+priv fn hash_combine(h: u64, comb: u64) -> u64 {
+    let mixed = comb.clone() * 2654435761u64 + 2654435769u64 + (h.clone() << 6u64) + (h.clone() >> 2u64)
+    h.clone() ^ mixed.clone() }
+@overflow(wrap)
+priv fn hash_pair(h1: u64, h2: u64) -> u64 { hash_combine(h1.clone(), h2.clone()) }
+@overflow(wrap)
+priv fn hash_of3(a: u64, b: u64, c: u64) -> u64 { hash_combine(a.clone(), hash_combine(b.clone(), c.clone())) }
+priv fn hash_enum(v: i64) -> u64 { if v.clone() >= 0i64 { v.clone().to_u64() } else { 18446744073709551615u64 - ((-v.clone() - 1i64).clone().to_u64()) } }
+priv struct PlHash { h: u64 }
+priv fn plh_new(initial: u64) -> PlHash { PlHash { h: initial.clone() } }
+@overflow(wrap)
+priv fn plh_put(p0: PlHash, b: u64) -> PlHash { let p = p0.clone(); p.h = p.h.clone() * 101u64 + b.clone(); p.clone() }
+priv fn plh_hash(p: PlHash) -> u64 { p.h.clone() }
+priv fn plh_put_bytes(p0: PlHash, bs: Vec<u8>) -> PlHash { let p = p0.clone()
+    let i = 0u64
+    let acc = p.clone()
+    while i < bs.len() { acc = plh_put(acc.clone(), bs[i].clone().to_u64()); i = i + 1u64 }
+    acc.clone() }
+priv fn barr_hash_of(bs: Vec<u8>, initial: u64) -> u64 { plh_hash(plh_put_bytes(plh_new(initial.clone()), bs.clone())) }
+priv fn vec_i64_insert_at(v: Vec<i64>, pos: u64, x: i64) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = 0u64
+    while i < v.len() { if i.clone() == pos.clone() { out.push(x.clone()) }; out.push(v[i].clone()); i = i + 1u64 }
+    if pos.clone() >= v.len() { out.push(x.clone()) };
+    out.clone() }
+priv fn vec_i64_erase_at(v: Vec<i64>, pos: u64) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = 0u64
+    while i < v.len() { if i.clone() != pos.clone() { out.push(v[i].clone()) }; i = i + 1u64 }
+    out.clone() }
+priv fn vec_str_erase_at(v: Vec<str>, pos: u64) -> Vec<str> { let out = Vec.new<str>()
+    let i = 0u64
+    while i < v.len() { if i.clone() != pos.clone() { out.push(v[i].clone()) }; i = i + 1u64 }
+    out.clone() }
+priv struct Sit { items: Vec<i64>, curr: i64, dir: i64 }
+priv fn sit_new(items: Vec<i64>) -> Sit { Sit { items: items.clone(), curr: 0i64, dir: 0i64 } }
+priv fn sit_to_back(it0: Sit) -> Sit { let it = it0.clone(); it.curr = it.items.len().to_i64(); it.dir = 0i64; it.clone() }
+priv fn sit_has_next(it: Sit) -> bool { it.curr.clone() < it.items.len().to_i64() }
+priv fn sit_has_previous(it: Sit) -> bool { it.curr.clone() > 0i64 }
+priv fn sit_value(it: Sit) -> (i64, bool, str) {
+    if it.dir.clone() == 1i64 { if it.curr.clone() < it.items.len().to_i64() && it.items.len() > 0u64 { return (it.items[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+        return (0i64, false, "value() called on end()".clone()) }
+    if it.dir.clone() == -1i64 { if it.curr.clone() > 0i64 && it.items.len() > 0u64 { return (it.items[(it.curr.clone() - 1i64).clone().to_u64()].clone(), true, "".clone()) }
+        return (0i64, false, "value() called on begin()".clone()) }
+    (0i64, false, "value() called without previous next() or previous()".clone()) }
+priv fn sit_next(it0: Sit) -> (Sit, i64, bool, str) { let it = it0.clone()
+    if sit_has_next(it.clone()) { it.dir = -1i64; let v = it.items[it.curr.clone().to_u64()].clone(); it.curr = it.curr.clone() + 1i64; return (it.clone(), v.clone(), true, "".clone()) }
+    (it.clone(), 0i64, false, "next() called on end".clone()) }
+priv fn sit_previous(it0: Sit) -> (Sit, i64, bool, str) { let it = it0.clone()
+    if sit_has_previous(it.clone()) { it.dir = 1i64; it.curr = it.curr.clone() - 1i64; let v = it.items[it.curr.clone().to_u64()].clone(); return (it.clone(), v.clone(), true, "".clone()) }
+    (it.clone(), 0i64, false, "prev() called on beginning".clone()) }
+priv fn sit_peek_next(it: Sit) -> (i64, bool, str) { let r = sit_next(it.clone()); (r.1.clone(), r.2.clone(), r.3.clone()) }
+priv fn sit_peek_previous(it: Sit) -> (i64, bool, str) { let r = sit_previous(it.clone()); (r.1.clone(), r.2.clone(), r.3.clone()) }
+priv fn sit_dist_front(it: Sit) -> i64 { it.curr.clone() }
+priv fn sit_dist_back(it: Sit) -> i64 { it.items.len().to_i64() - it.curr.clone() }
+priv struct Smit { items: Vec<i64>, curr: i64, dir: i64 }
+priv fn smit_new(items: Vec<i64>) -> Smit { Smit { items: items.clone(), curr: 0i64, dir: 0i64 } }
+priv fn smit_to_back(it0: Smit) -> Smit { let it = it0.clone(); it.curr = it.items.len().to_i64(); it.dir = 0i64; it.clone() }
+priv fn smit_has_next(it: Smit) -> bool { it.curr.clone() < it.items.len().to_i64() }
+priv fn smit_has_previous(it: Smit) -> bool { it.curr.clone() > 0i64 }
+priv fn smit_insert(it0: Smit, x: i64) -> Smit { let it = it0.clone(); it.items = vec_i64_insert_at(it.items.clone(), it.curr.clone().to_u64(), x.clone()); it.curr = it.curr.clone() + 1i64; it.dir = -1i64; it.clone() }
+priv fn smit_remove(it0: Smit) -> (Smit, bool, str) { let it = it0.clone()
+    if it.dir.clone() == 1i64 { it.dir = 0i64; if it.curr.clone() < it.items.len().to_i64() && it.items.len() > 0u64 { it.items = vec_i64_erase_at(it.items.clone(), it.curr.clone().to_u64()); return (it.clone(), true, "".clone()) }
+        return (it.clone(), false, "remove() called on end()".clone()) }
+    if it.dir.clone() == -1i64 { it.dir = 0i64; if it.curr.clone() > 0i64 && it.items.len() > 0u64 { it.curr = it.curr.clone() - 1i64; it.items = vec_i64_erase_at(it.items.clone(), it.curr.clone().to_u64()); return (it.clone(), true, "".clone()) }
+        return (it.clone(), false, "remove() called on begin()".clone()) }
+    (it.clone(), false, "remove() called without previous next() or previous()".clone()) }
+priv fn smit_value(it: Smit) -> (i64, bool, str) {
+    if it.dir.clone() == 1i64 { if it.curr.clone() < it.items.len().to_i64() && it.items.len() > 0u64 { return (it.items[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+        return (0i64, false, "value() called on end()".clone()) }
+    if it.dir.clone() == -1i64 { if it.curr.clone() > 0i64 && it.items.len() > 0u64 { return (it.items[(it.curr.clone() - 1i64).clone().to_u64()].clone(), true, "".clone()) }
+        return (0i64, false, "value() called on begin()".clone()) }
+    (0i64, false, "value() called without previous next() or previous()".clone()) }
+priv fn smit_set_value(it0: Smit, x: i64) -> (Smit, bool, str) { let it = it0.clone()
+    if it.dir.clone() == 1i64 { if it.curr.clone() < it.items.len().to_i64() && it.items.len() > 0u64 { it.items = vec_i64_erase_at(it.items.clone(), it.curr.clone().to_u64()); it.items = vec_i64_insert_at(it.items.clone(), it.curr.clone().to_u64(), x.clone()); return (it.clone(), true, "".clone()) }
+        return (it.clone(), false, "value() called on end()".clone()) }
+    if it.dir.clone() == -1i64 { if it.curr.clone() > 0i64 && it.items.len() > 0u64 { let pos = (it.curr.clone() - 1i64).clone().to_u64(); it.items = vec_i64_erase_at(it.items.clone(), pos.clone()); it.items = vec_i64_insert_at(it.items.clone(), pos.clone(), x.clone()); return (it.clone(), true, "".clone()) }
+        return (it.clone(), false, "value() called on begin()".clone()) }
+    (it.clone(), false, "value() called without previous next() or previous()".clone()) }
+priv fn smit_next(it0: Smit) -> (Smit, i64, bool, str) { let it = it0.clone()
+    if it.curr.clone() >= it.items.len().to_i64() { return (it.clone(), 0i64, false, "next() called on end".clone()) }
+    it.dir = -1i64; let v = it.items[it.curr.clone().to_u64()].clone(); it.curr = it.curr.clone() + 1i64; (it.clone(), v.clone(), true, "".clone()) }
+priv fn smit_previous(it0: Smit) -> (Smit, i64, bool, str) { let it = it0.clone()
+    if it.curr.clone() <= 0i64 { return (it.clone(), 0i64, false, "previous() called on begin".clone()) }
+    it.dir = 1i64; it.curr = it.curr.clone() - 1i64; let v = it.items[it.curr.clone().to_u64()].clone(); (it.clone(), v.clone(), true, "".clone()) }
+priv fn smit_peek_next(it: Smit) -> (i64, bool, str) { let r = smit_next(it.clone()); (r.1.clone(), r.2.clone(), r.3.clone()) }
+priv fn smit_peek_previous(it: Smit) -> (i64, bool, str) { let r = smit_previous(it.clone()); (r.1.clone(), r.2.clone(), r.3.clone()) }
+priv fn smit_dist_front(it: Smit) -> i64 { it.curr.clone() }
+priv fn smit_dist_back(it: Smit) -> i64 { it.items.len().to_i64() - it.curr.clone() }
+priv struct SmapIt { keys: Vec<str>, vals: Vec<i64>, curr: i64 }
+priv fn smapit_new(keys: Vec<str>, vals: Vec<i64>) -> SmapIt { SmapIt { keys: keys.clone(), vals: vals.clone(), curr: vals.len().to_i64() } }
+priv fn smapit_to_back(it0: SmapIt) -> SmapIt { let it = it0.clone(); it.curr = it.vals.len().to_i64(); if it.curr.clone() > 0i64 { it.curr = it.curr.clone() - 1i64 }; it.clone() }
+priv fn smapit_has_next(it: SmapIt) -> bool { if it.curr.clone() >= it.vals.len().to_i64() { it.vals.len() > 0u64 } else { it.curr.clone() + 1i64 != it.vals.len().to_i64() } }
+priv fn smapit_key(it: SmapIt) -> (str, bool, str) { if it.curr.clone() < it.vals.len().to_i64() { return (it.keys[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+    ("".clone(), false, "key() called on begin()".clone()) }
+priv fn smapit_value(it: SmapIt) -> (i64, bool, str) { if it.curr.clone() < it.vals.len().to_i64() { return (it.vals[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+    (0i64, false, "value() called on begin()".clone()) }
+priv fn smapit_next(it0: SmapIt) -> (SmapIt, str, i64, bool, str) { let it = it0.clone()
+    if smapit_has_next(it.clone()) { if it.curr.clone() >= it.vals.len().to_i64() { it.curr = 0i64 } else { it.curr = it.curr.clone() + 1i64 };
+        return (it.clone(), it.keys[it.curr.clone().to_u64()].clone(), it.vals[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+    (it.clone(), "".clone(), 0i64, false, "next() called on end".clone()) }
+priv fn smapit_peek_next(it: SmapIt) -> (str, i64, bool, str) { let r = smapit_next(it.clone()); (r.1.clone(), r.2.clone(), r.3.clone(), r.4.clone()) }
+priv fn smapit_dist_front(it: SmapIt) -> i64 { it.curr.clone() }
+priv fn smapit_dist_back(it: SmapIt) -> i64 { it.vals.len().to_i64() - it.curr.clone() - 1i64 }
+priv struct SmitMap { keys: Vec<str>, vals: Vec<i64>, curr: i64, rem: bool }
+priv fn smitmap_new(keys: Vec<str>, vals: Vec<i64>) -> SmitMap { SmitMap { keys: keys.clone(), vals: vals.clone(), curr: vals.len().to_i64(), rem: false } }
+priv fn smitmap_to_back(it0: SmitMap) -> SmitMap { let it = it0.clone(); it.curr = it.vals.len().to_i64(); if it.curr.clone() > 0i64 { it.curr = it.curr.clone() - 1i64 }; it.clone() }
+priv fn smitmap_has_next(it: SmitMap) -> bool {
+    if it.curr.clone() >= it.vals.len().to_i64() { it.vals.len() > 0u64 && it.rem.clone() == false }
+    else if it.rem.clone() { it.curr.clone() < it.vals.len().to_i64() }
+    else { it.curr.clone() + 1i64 != it.vals.len().to_i64() } }
+priv fn smitmap_key(it: SmitMap) -> (str, bool, str) {
+    if it.rem.clone() { return ("".clone(), false, "key() called after remove()".clone()) }
+    if it.curr.clone() < it.vals.len().to_i64() { return (it.keys[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+    ("".clone(), false, "key() called on begin()".clone()) }
+priv fn smitmap_value(it: SmitMap) -> (i64, bool, str) {
+    if it.rem.clone() { return (0i64, false, "value() called after remove()".clone()) }
+    if it.curr.clone() < it.vals.len().to_i64() { return (it.vals[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+    (0i64, false, "value() called on begin()".clone()) }
+priv fn smitmap_next(it0: SmitMap) -> (SmitMap, str, i64, bool, str) { let it = it0.clone()
+    if smitmap_has_next(it.clone()) {
+        if it.curr.clone() >= it.vals.len().to_i64() { it.curr = 0i64 } else if it.rem.clone() { it.rem = false } else { it.curr = it.curr.clone() + 1i64 };
+        return (it.clone(), it.keys[it.curr.clone().to_u64()].clone(), it.vals[it.curr.clone().to_u64()].clone(), true, "".clone()) }
+    (it.clone(), "".clone(), 0i64, false, "next() called on end".clone()) }
+priv fn smitmap_peek_next(it: SmitMap) -> (str, i64, bool, str) { let r = smitmap_next(it.clone()); (r.1.clone(), r.2.clone(), r.3.clone(), r.4.clone()) }
+priv fn smitmap_remove(it0: SmitMap) -> (SmitMap, bool, str) { let it = it0.clone()
+    if it.rem.clone() { return (it.clone(), false, "remove() called twice".clone()) }
+    if it.curr.clone() >= it.vals.len().to_i64() { return (it.clone(), false, "remove() called at front".clone()) }
+    if it.curr.clone() == 0i64 { it.keys = vec_str_erase_at(it.keys.clone(), 0u64); it.vals = vec_i64_erase_at(it.vals.clone(), 0u64); it.curr = it.vals.len().to_i64(); return (it.clone(), true, "".clone()) }
+    let pos = it.curr.clone().to_u64(); it.keys = vec_str_erase_at(it.keys.clone(), pos.clone()); it.vals = vec_i64_erase_at(it.vals.clone(), pos.clone()); it.rem = true; (it.clone(), true, "".clone()) }
+priv fn smitmap_dist_front(it: SmitMap) -> i64 { if it.curr.clone() >= it.vals.len().to_i64() { 0i64 } else if it.rem.clone() { it.curr.clone() - 1i64 } else { it.curr.clone() } }
+priv fn smitmap_dist_back(it: SmitMap) -> i64 { if it.curr.clone() >= it.vals.len().to_i64() { it.vals.len().to_i64() } else if it.rem.clone() { it.vals.len().to_i64() - it.curr.clone() } else { it.vals.len().to_i64() - it.curr.clone() - 1i64 } }
+
+test "bloodbound.E175 periodic function hash iterator models" {
+    let draws0 = Vec.new<f64>(); draws0.push(0.5); draws0.push(-0.5)
+    let f0 = pfx_new(2.0, 0.0, 10.0, 0.4, 2.0, draws0.clone())
+    assert f0.half_period.clone() == 1.0 && f0.half_period_variance.clone() == 0.2 && f0.timer_max.clone() == 1.0 && f0.timer.clone() == 0.0
+    assert f0.source.clone() == 11.0 && f0.target.clone() == -1.0 && f0.target_mode.clone()
+    let u1 = pfx_update(f0.clone(), 0.4, draws0.clone()); assert u1.1.clone() == 2i64
+    let f1 = u1.0.clone(); assert f1.source.clone() == -1.0 && f1.target.clone() == 11.0 && f1.target_mode.clone() == false
+    assert f1.timer_max.clone() == 0.9 && f1.timer.clone() == 0.5
+    let u2 = pfx_update(f1.clone(), 0.2, draws0.clone()); assert u2.1.clone() == 0i64 && u2.0.clone().timer.clone() == 0.3
+    let vlin = pfx_value_linear(f1.clone()); assert vlin.clone() > 0.0
+    let vw = pfx_value_weights(f1.clone(), 1.0, 0.0); assert vw == f1.target.clone()
+    let vw2 = pfx_value_weights(f1.clone(), 0.0, 1.0); assert vw2 == f1.source.clone()
+    let draws_b = Vec.new<f64>(); draws_b.push(0.0); draws_b.push(0.0)
+    let u3 = pfx_update(f1.clone(), 100.0, draws_b.clone()); assert u3.1.clone() == 2i64 && u3.0.clone().timer.clone() == 0.0
+    assert hash_combine(2654435769u64, 0u64) == 175247769566u64
+    assert hash_enum(-1i64) == 18446744073709551615u64 && hash_enum(5i64) == 5u64
+    let ph = plh_put_bytes(plh_new(0u64), bytes_of_str("abc".clone()))
+    assert plh_hash(ph.clone()) == 999494u64 && ph.h.clone() == 999494u64
+    assert barr_hash_of(bytes_of_str("abc".clone()), 0u64) == 999494u64
+    let ph2 = plh_put(plh_new(7u64), 3u64); assert plh_hash(ph2.clone()) == 710u64
+    let hp = hash_pair(1u64, 2u64); assert hp.clone() == hp.clone() && hp.clone() != 0u64
+    let ho3 = hash_of3(1u64, 2u64, 3u64); assert ho3.clone() == hash_combine(1u64, hash_pair(2u64, 3u64))
+    let items = Vec.new<i64>(); items.push(10i64); items.push(20i64); items.push(30i64)
+    let it = sit_new(items.clone()); assert sit_has_next(it.clone()) && sit_has_previous(it.clone()) == false
+    let iv = sit_value(it.clone()); assert iv.1.clone() == false && iv.2.clone() == "value() called without previous next() or previous()"
+    let n1 = sit_next(it.clone()); assert n1.1.clone() == 10i64 && n1.2.clone()
+    let pn = sit_peek_next(n1.0.clone()); assert pn.0.clone() == 20i64
+    let n2 = sit_next(n1.0.clone()); let n3 = sit_next(n2.0.clone()); assert n3.1.clone() == 30i64
+    let nerr = sit_next(n3.0.clone()); assert nerr.2.clone() == false && nerr.3.clone() == "next() called on end"
+    let pv = sit_value(n3.0.clone()); assert pv.0.clone() == 30i64
+    let pv2 = sit_previous(n3.0.clone()); assert pv2.1.clone() == 30i64 && pv2.2.clone()
+    let df = sit_dist_front(n3.0.clone()); let db = sit_dist_back(n3.0.clone()); assert df.clone() == 3i64 && db.clone() == 0i64
+    let back = sit_to_back(sit_new(items.clone())); assert sit_has_previous(back.clone()) && sit_has_next(back.clone()) == false
+    let berr = sit_previous(sit_new(items.clone())); assert berr.2.clone() == false && berr.3.clone() == "prev() called on beginning"
+    let pkp = sit_peek_previous(n3.0.clone()); assert pkp.0.clone() == 30i64
+    let mt = smit_new(items.clone())
+    let mi = smit_insert(mt.clone(), 99i64); assert mi.items.len() == 4u64 && mi.items[0].clone() == 99i64
+    let mv = smit_value(mi.clone()); assert mv.0.clone() == 99i64
+    let mr = smit_remove(mi.clone()); assert mr.1.clone() && mr.0.clone().items.len() == 3u64
+    let merr = smit_remove(mt.clone()); assert merr.1.clone() == false && merr.2.clone() == "remove() called without previous next() or previous()"
+    let mn = smit_next(mt.clone()); assert mn.1.clone() == 10i64
+    let mserr = smit_set_value(mt.clone(), 5i64); assert mserr.1.clone() == false
+    let mset = smit_set_value(mn.0.clone(), 42i64); assert mset.1.clone() && mset.0.clone().items[0].clone() == 42i64
+    let mperr = smit_previous(smit_new(items.clone())); assert mperr.2.clone() == false && mperr.3.clone() == "previous() called on begin"
+    let mpk = smit_peek_next(mt.clone()); assert mpk.0.clone() == 10i64
+    let mpkp = smit_peek_previous(mn.0.clone()); assert mpkp.0.clone() == 10i64
+    let mdf = smit_dist_front(mn.0.clone()); let mdb = smit_dist_back(mn.0.clone()); assert mdf.clone() == 1i64 && mdb.clone() == 2i64
+    let mb = smit_to_back(smit_new(items.clone())); assert smit_has_previous(mb.clone())
+    let keys = Vec.new<str>(); keys.push("a".clone()); keys.push("b".clone()); keys.push("c".clone())
+    let vals = items.clone()
+    let sm = smapit_new(keys.clone(), vals.clone()); assert smapit_has_next(sm.clone())
+    let skerr = smapit_key(sm.clone()); assert skerr.1.clone() == false && skerr.2.clone() == "key() called on begin()"
+    let sn1 = smapit_next(sm.clone()); assert sn1.1.clone() == "a" && sn1.2.clone() == 10i64
+    let spk = smapit_peek_next(sm.clone()); assert spk.0.clone() == "a" && spk.1.clone() == 10i64
+    let sn2 = smapit_next(sn1.0.clone()); let sn3 = smapit_next(sn2.0.clone()); assert sn3.2.clone() == 30i64
+    let snerr = smapit_next(sn3.0.clone()); assert snerr.3.clone() == false && snerr.4.clone() == "next() called on end"
+    let sback = smapit_to_back(smapit_new(keys.clone(), vals.clone())); assert smapit_key(sback.clone()).0.clone() == "c"
+    let sdf = smapit_dist_front(sn1.0.clone()); let sdb = smapit_dist_back(sn1.0.clone()); assert sdf.clone() == 0i64 && sdb.clone() == 2i64
+    let mm = smitmap_new(keys.clone(), vals.clone())
+    let mmn = smitmap_next(mm.clone()); assert mmn.1.clone() == "a"
+    let mmr = smitmap_remove(mmn.0.clone()); assert mmr.1.clone() && mmr.0.clone().vals.len() == 2u64
+    let mmk = smitmap_key(mmr.0.clone()); assert mmk.1.clone() == false && mmk.2.clone() == "key() called on begin()"
+    let mmnext = smitmap_next(mmr.0.clone()); assert mmnext.1.clone() == "b" && mmnext.2.clone() == 20i64
+    let mmtwice = smitmap_remove(mmr.0.clone()); assert mmtwice.1.clone() == false && mmtwice.2.clone() == "remove() called at front"
+    let mmv = smitmap_value(mm.clone()); assert mmv.1.clone() == false && mmv.2.clone() == "value() called on begin()"
+    let mmfront = smitmap_remove(mm.clone()); assert mmfront.1.clone() == false && mmfront.2.clone() == "remove() called at front"
+    let mmback = smitmap_to_back(smitmap_new(keys.clone(), vals.clone())); assert smitmap_key(mmback.clone()).0.clone() == "c"
+    let mmdf = smitmap_dist_front(mmn.0.clone()); let mmdb = smitmap_dist_back(mmn.0.clone()); assert mmdf.clone() == 0i64 && mmdb.clone() == 2i64
+    let mmdf2 = smitmap_dist_front(mmr.0.clone()); let mmdb2 = smitmap_dist_back(mmr.0.clone()); assert mmdf2.clone() == 0i64 && mmdb2.clone() == 2i64
+    let mmhas = smitmap_has_next(mmr.0.clone()); assert mmhas
+    assert smit_has_next(smit_to_back(smit_new(items.clone())).clone()) == false
+    let smv = smapit_value(sn1.0.clone()); assert smv.0.clone() == 10i64
+    let mmpk = smitmap_peek_next(mm.clone()); assert mmpk.0.clone() == "a" && mmpk.1.clone() == 10i64
+}
