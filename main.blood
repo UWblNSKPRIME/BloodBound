@@ -51529,3 +51529,1133 @@ test "bloodbound.E196 orderedmap" {
     // clear
     assert omap_clear(m2.clone()).entries.len() == 0u64
 }
+// ----- E197/M04b2: Particle + typed ParticleConfig/ParticleDatabase + ParticleManager -----
+// Sources: StarParticle.hpp/.cpp (125/318), StarParticleDatabase.hpp/.cpp (45/59),
+// StarParticleManager.hpp/.cpp (41/116). Builds on the E189 JSON-pair ParticleCfgM/ParticleDbM
+// (partcfg_from_config/partdb_register/partdb_find/partdb_config_error), which stay unchanged.
+// Vec2F fields are modelled as V2 (f64, repo convention); float fields as f32; enum values as i64:
+//   Type: 0 Variance, 1 Ember, 2 Textured, 3 Animated, 4 Streak, 5 Text
+//   DestructionAction: 0 None, 1 Image, 2 Fade, 3 Shrink
+//   Layer: 0 Back, 1 Middle, 2 Front
+// Enum lookups mirror EnumMap<Enum> (case-insensitive, miss -> "Key '<given>' not found in Map::get()").
+// Animation (StarAnimation) is deferred: anim_inited/anim_path model Maybe<Animation> +
+// initializeAnimation's removeDirectives string; update's animation->update(dt) is a no-op.
+priv struct PartM {
+    typ: i64, size: f32, base_size: f32,
+    string: str, image: str, directives: str,
+    anim_inited: bool, anim_path: str,
+    color: StarColor, light: StarColor, fade: f32, fullbright: bool,
+    position: V2, velocity: V2, final_velocity: V2, approach: V2,
+    flippable: bool, flip: bool, rotation: f32, angular_velocity: f32, length: f32,
+    destruction_action: i64, destruction_image: str, destruction_time: f32, destruction_set: bool,
+    time_to_live: f32, layer: i64,
+    collides_foreground: bool, collides_liquid: bool, underwater_only: bool,
+    ignore_wind: bool, trail: bool
+}
+priv fn part_type_name(typ: i64) -> str {
+    if typ == 0i64 { return "variance".clone() }
+    if typ == 1i64 { return "ember".clone() }
+    if typ == 2i64 { return "textured".clone() }
+    if typ == 3i64 { return "animated".clone() }
+    if typ == 4i64 { return "streak".clone() }
+    if typ == 5i64 { return "text".clone() }
+    "".clone()
+}
+priv fn part_action_name(a: i64) -> str {
+    if a == 0i64 { return "none".clone() }
+    if a == 1i64 { return "image".clone() }
+    if a == 2i64 { return "fade".clone() }
+    if a == 3i64 { return "shrink".clone() }
+    "".clone()
+}
+priv fn part_layer_name(l: i64) -> str {
+    if l == 0i64 { return "back".clone() }
+    if l == 1i64 { return "middle".clone() }
+    if l == 2i64 { return "front".clone() }
+    "".clone()
+}
+priv fn part_enum_err(s: str) -> str { let e = "Key '".clone(); e.push(s.clone()); e.push("' not found in Map::get()".clone()); e.clone() }
+priv fn part_type_lookup(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "variance") { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "ember") { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "textured") { return (2i64, "".clone()) }
+    if color_name_eq(s.clone(), "animated") { return (3i64, "".clone()) }
+    if color_name_eq(s.clone(), "streak") { return (4i64, "".clone()) }
+    if color_name_eq(s.clone(), "text") { return (5i64, "".clone()) }
+    (-1i64, part_enum_err(s.clone()))
+}
+priv fn part_action_lookup(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "none") { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "image") { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "fade") { return (2i64, "".clone()) }
+    if color_name_eq(s.clone(), "shrink") { return (3i64, "".clone()) }
+    (-1i64, part_enum_err(s.clone()))
+}
+priv fn part_layer_lookup(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "back") { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "middle") { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "front") { return (2i64, "".clone()) }
+    (-1i64, part_enum_err(s.clone()))
+}
+/// Particle::Particle() (cpp:25-49): Variance, size 0, color White, light Clear, layer Middle,
+/// collidesForeground/Liquid true, ignoreWind true, flippable true, everything else zero/false.
+priv fn part_default() -> PartM {
+    PartM {
+        typ: 0i64, size: 0.0f32, base_size: 0.0f32,
+        string: "".clone(), image: "".clone(), directives: "".clone(),
+        anim_inited: false, anim_path: "".clone(),
+        color: color_rgbf(1.0f32, 1.0f32, 1.0f32), light: color_default(), fade: 0.0f32, fullbright: false,
+        position: V2 { x: 0.0, y: 0.0 }, velocity: V2 { x: 0.0, y: 0.0 }, final_velocity: V2 { x: 0.0, y: 0.0 }, approach: V2 { x: 0.0, y: 0.0 },
+        flippable: true, flip: false, rotation: 0.0f32, angular_velocity: 0.0f32, length: 0.0f32,
+        destruction_action: 0i64, destruction_image: "".clone(), destruction_time: 0.0f32, destruction_set: false,
+        time_to_live: 0.0f32, layer: 1i64,
+        collides_foreground: true, collides_liquid: true, underwater_only: false,
+        ignore_wind: true, trail: false
+    }
+}
+/// jsonFromColor (StarJsonExtra.cpp:228-236): [r,g,b] bytes, alpha appended only if alpha < 255.
+priv fn part_json_from_color(c: StarColor) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_i64(color_red(c.clone()).to_i64()))
+    items.push(std.json.Value.from_i64(color_green(c.clone()).to_i64()))
+    items.push(std.json.Value.from_i64(color_blue(c.clone()).to_i64()))
+    if color_alpha(c.clone()) < 255u8 { items.push(std.json.Value.from_i64(color_alpha(c.clone()).to_i64())) }
+    .List { items: move items }
+}
+/// jsonToColor (StarJsonExtra.cpp:212-226): array of 3 or 4 -> components/255.0f (HDR allowed),
+/// string -> Color(String) (NamedColors or '#'hex), else throws "Json of type {typeName} ...".
+/// Non-numeric array components read as 0.0 (lenient; upstream getFloat would throw).
+priv fn part_json_to_color(v: std.json.Value) -> (StarColor, str) {
+    if v is .List { .. } {
+        let n = star_json_size(v.clone()) ?? 0u64
+        if n != 3u64 && n != 4u64 { return (color_default(), "Json not an array of size 3 or 4 in jsonToColor".clone()) }
+        let r0 = (star_json_at_f64_or(v.clone(), 0u64, 0.0) ?? 0.0).to_f32()
+        let g0 = (star_json_at_f64_or(v.clone(), 1u64, 0.0) ?? 0.0).to_f32()
+        let b0 = (star_json_at_f64_or(v.clone(), 2u64, 0.0) ?? 0.0).to_f32()
+        let c = color_rgbaf(r0 / 255.0f32, g0 / 255.0f32, b0 / 255.0f32, 1.0f32)
+        if n == 4u64 {
+            let a0 = (star_json_at_f64_or(v.clone(), 3u64, 0.0) ?? 0.0).to_f32()
+            return (color_set_alpha_f(c.clone(), a0 / 255.0f32), "".clone())
+        }
+        return (c, "".clone())
+    }
+    if v is .Str { .. } {
+        let s = star_json_opt_string(v.clone()) ?? "".clone()
+        let named = color_from_name(s.clone())
+        if named is .Some(cc) { return (cc.clone(), "".clone()) }
+        let e = "Named color ".clone(); e.push(s.clone()); e.push(" not found".clone())
+        return (color_default(), e.clone())
+    }
+    let e2 = "Json of type ".clone(); e2.push(star_json_type_name(v.clone())); e2.push(" cannot be converted to color".clone())
+    (color_default(), e2.clone())
+}
+/// jsonToVec2F (StarJsonExtra.cpp:30-35): array of size 2 else error.
+priv fn part_json_to_vec2f(v: std.json.Value) -> (V2, str) {
+    if v is .List { .. } {
+        let n = star_json_size(v.clone()) ?? 0u64
+        if n == 2u64 {
+            let x = star_json_at_f64_or(v.clone(), 0u64, 0.0) ?? 0.0
+            let y = star_json_at_f64_or(v.clone(), 1u64, 0.0) ?? 0.0
+            return (V2 { x: x.clone(), y: y.clone() }, "".clone())
+        }
+    }
+    (V2 { x: 0.0, y: 0.0 }, "Json not an array of size 2 in jsonToVec2F".clone())
+}
+/// jsonFromVec2F (StarJsonExtra.cpp:37-39).
+priv fn part_json_from_vec2f(v: V2) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_f64(v.x.clone())); items.push(std.json.Value.from_f64(v.y.clone()));
+    .List { items: move items }
+}
+/// Json::getString(key, def) with lenient fallback on non-string / JSON null.
+priv fn part_cfg_str(cfg: std.json.Value, key: str, def: str) -> str {
+    let e = star_json_get_key(cfg.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .Null { return def.clone() }
+    let s = star_json_opt_string(e.clone())
+    if s is .Some(x) { return x.clone() }
+    def.clone()
+}
+priv fn part_cfg_vec2f(cfg: std.json.Value, key: str, dx: f64, dy: f64) -> (V2, str) {
+    let e = star_json_get_key(cfg.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .Null { return (V2 { x: dx.clone(), y: dy.clone() }, "".clone()) }
+    part_json_to_vec2f(e.clone())
+}
+/// Particle(Json const& config, String const& path = "/") (StarParticle.cpp:51-126).
+/// Returns (default particle, error) on any lookup/parse failure.
+priv fn part_from_config(cfg: std.json.Value, path: str) -> (PartM, str) {
+    let p = part_default()
+    let tr = part_type_lookup(part_cfg_str(cfg.clone(), "type".clone(), "variance".clone()))
+    if tr.1.clone() != "" { return (part_default(), tr.1.clone()) }
+    p.typ = tr.0.clone()
+    if p.typ == 0i64 { p.size = 0.0f32; p.color = color_default() } else { p.size = 1.0f32; p.color = color_rgbf(1.0f32, 1.0f32, 1.0f32) }
+    p.size = wtype_float_key(cfg.clone(), "size".clone(), p.size.to_f64()).to_f32()
+    p.base_size = p.size.clone()
+    let s = part_cfg_str(cfg.clone(), "string".clone(), "".clone())
+    s = part_cfg_str(cfg.clone(), "animation".clone(), s.clone())
+    s = part_cfg_str(cfg.clone(), "text".clone(), s.clone())
+    s = part_cfg_str(cfg.clone(), "image".clone(), s.clone())
+    if p.typ == 2i64 || p.typ == 3i64 { s = apath_relative_to(path.clone(), s.clone()) }
+    p.string = s.clone()
+    p.image = s.clone()
+    if p.typ == 3i64 {
+        let bs = bytes_of_str(p.string.clone())
+        let q = apath_find_char(bs.clone(), 63u8, 0u64)
+        if q < 0i64 { p.directives = "".clone() } else { p.directives = apath_slice(p.string.clone(), q.clone(), bs.len().to_i64()) }
+        p.anim_inited = true
+        p.anim_path = apath_remove_directives(p.string.clone())
+    }
+    if star_json_contains_key(cfg.clone(), "color".clone()) {
+        let cv = star_json_get_key(cfg.clone(), "color".clone()) ?? std.json.Value.Null
+        let cr = part_json_to_color(cv.clone())
+        if cr.1.clone() != "" { return (part_default(), cr.1.clone()) }
+        p.color = cr.0.clone()
+    }
+    let lv = star_json_get_key(cfg.clone(), "light".clone()) ?? std.json.Value.Null
+    if (lv is .Null) == false {
+        let lr = part_json_to_color(lv.clone())
+        if lr.1.clone() != "" { return (part_default(), lr.1.clone()) }
+        p.light = lr.0.clone()
+    }
+    p.fade = wtype_float_key(cfg.clone(), "fade".clone(), 0.0).to_f32()
+    p.fullbright = wtype_bool_key(cfg.clone(), "fullbright".clone(), false)
+    let pr = part_cfg_vec2f(cfg.clone(), "position".clone(), 0.0, 0.0)
+    if pr.1.clone() != "" { return (part_default(), pr.1.clone()) }
+    p.position = pr.0.clone()
+    let vr = part_cfg_vec2f(cfg.clone(), "velocity".clone(), 0.0, 0.0)
+    if vr.1.clone() != "" { return (part_default(), vr.1.clone()) }
+    let vel = vr.0.clone()
+    let ivr = part_cfg_vec2f(cfg.clone(), "initialVelocity".clone(), vel.x.clone(), vel.y.clone())
+    if ivr.1.clone() != "" { return (part_default(), ivr.1.clone()) }
+    vel = ivr.0.clone()
+    p.velocity = vel.clone()
+    if p.typ == 0i64 { p.final_velocity = V2 { x: 0.0, y: 0.0 } } else { p.final_velocity = vel.clone() }
+    let fvr = part_cfg_vec2f(cfg.clone(), "finalVelocity".clone(), p.final_velocity.x.clone(), p.final_velocity.y.clone())
+    if fvr.1.clone() != "" { return (part_default(), fvr.1.clone()) }
+    p.final_velocity = fvr.0.clone()
+    let ar = part_cfg_vec2f(cfg.clone(), "approach".clone(), 0.0, 0.0)
+    if ar.1.clone() != "" { return (part_default(), ar.1.clone()) }
+    p.approach = ar.0.clone()
+    p.flip = wtype_bool_key(cfg.clone(), "flip".clone(), false)
+    p.flippable = wtype_bool_key(cfg.clone(), "flippable".clone(), true)
+    p.rotation = (wtype_float_key(cfg.clone(), "rotation".clone(), 0.0) * PI / 180.0).to_f32()
+    p.angular_velocity = (wtype_float_key(cfg.clone(), "angularVelocity".clone(), 0.0) * PI / 180.0).to_f32()
+    p.length = wtype_float_key(cfg.clone(), "length".clone(), 10.0).to_f32()
+    let dar = part_action_lookup(part_cfg_str(cfg.clone(), "destructionAction".clone(), "None".clone()))
+    if dar.1.clone() != "" { return (part_default(), dar.1.clone()) }
+    p.destruction_action = dar.0.clone()
+    let di = part_cfg_str(cfg.clone(), "destructionImage".clone(), "".clone())
+    if p.destruction_action == 1i64 { di = apath_relative_to(path.clone(), di.clone()) }
+    p.destruction_image = di.clone()
+    p.destruction_time = wtype_float_key(cfg.clone(), "destructionTime".clone(), 0.0).to_f32()
+    p.time_to_live = wtype_float_key(cfg.clone(), "timeToLive".clone(), 0.0).to_f32()
+    let lr2 = part_layer_lookup(part_cfg_str(cfg.clone(), "layer".clone(), "middle".clone()))
+    if lr2.1.clone() != "" { return (part_default(), lr2.1.clone()) }
+    p.layer = lr2.0.clone()
+    p.underwater_only = wtype_bool_key(cfg.clone(), "underwaterOnly".clone(), false)
+    let cf_def = if p.layer != 2i64 || p.underwater_only { true } else { false }
+    p.collides_foreground = wtype_bool_key(cfg.clone(), "collidesForeground".clone(), cf_def.clone())
+    let cl_def = if p.typ == 1i64 { true } else { false }
+    p.collides_liquid = wtype_bool_key(cfg.clone(), "collidesLiquid".clone(), cl_def.clone())
+    p.ignore_wind = wtype_bool_key(cfg.clone(), "ignoreWind".clone(), true)
+    p.trail = wtype_bool_key(cfg.clone(), "trail".clone(), false)
+    (p.clone(), "".clone())
+}
+/// Particle::toJson (cpp:128-155): key order type,size,string,color,light,fade,fullbright,
+/// position,velocity,finalVelocity,approach,flip,flippable,rotation(deg),angularVelocity(deg),
+/// length,destructionAction,destructionImage,destructionTime,timeToLive,layer,
+/// collidesForeground,collidesLiquid,underwaterOnly,ignoreWind,trail.
+priv fn part_to_json(p: PartM) -> std.json.Value {
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "type".clone(), std.json.Value.Str { value: part_type_name(p.typ.clone()) })
+    o = jp_obj_set(o.clone(), "size".clone(), std.json.Value.from_f64(p.size.to_f64()))
+    o = jp_obj_set(o.clone(), "string".clone(), std.json.Value.Str { value: p.string.clone() })
+    o = jp_obj_set(o.clone(), "color".clone(), part_json_from_color(p.color.clone()))
+    o = jp_obj_set(o.clone(), "light".clone(), part_json_from_color(p.light.clone()))
+    o = jp_obj_set(o.clone(), "fade".clone(), std.json.Value.from_f64(p.fade.to_f64()))
+    o = jp_obj_set(o.clone(), "fullbright".clone(), std.json.Value.Bool { value: p.fullbright.clone() })
+    o = jp_obj_set(o.clone(), "position".clone(), part_json_from_vec2f(p.position.clone()))
+    o = jp_obj_set(o.clone(), "velocity".clone(), part_json_from_vec2f(p.velocity.clone()))
+    o = jp_obj_set(o.clone(), "finalVelocity".clone(), part_json_from_vec2f(p.final_velocity.clone()))
+    o = jp_obj_set(o.clone(), "approach".clone(), part_json_from_vec2f(p.approach.clone()))
+    o = jp_obj_set(o.clone(), "flip".clone(), std.json.Value.Bool { value: p.flip.clone() })
+    o = jp_obj_set(o.clone(), "flippable".clone(), std.json.Value.Bool { value: p.flippable.clone() })
+    o = jp_obj_set(o.clone(), "rotation".clone(), std.json.Value.from_f64((p.rotation * 180.0f32 / 3.141592653589793f32).to_f64()))
+    o = jp_obj_set(o.clone(), "angularVelocity".clone(), std.json.Value.from_f64((p.angular_velocity * 180.0f32 / 3.141592653589793f32).to_f64()))
+    o = jp_obj_set(o.clone(), "length".clone(), std.json.Value.from_f64(p.length.to_f64()))
+    o = jp_obj_set(o.clone(), "destructionAction".clone(), std.json.Value.Str { value: part_action_name(p.destruction_action.clone()) })
+    o = jp_obj_set(o.clone(), "destructionImage".clone(), std.json.Value.Str { value: p.destruction_image.clone() })
+    o = jp_obj_set(o.clone(), "destructionTime".clone(), std.json.Value.from_f64(p.destruction_time.to_f64()))
+    o = jp_obj_set(o.clone(), "timeToLive".clone(), std.json.Value.from_f64(p.time_to_live.to_f64()))
+    o = jp_obj_set(o.clone(), "layer".clone(), std.json.Value.Str { value: part_layer_name(p.layer.clone()) })
+    o = jp_obj_set(o.clone(), "collidesForeground".clone(), std.json.Value.Bool { value: p.collides_foreground.clone() })
+    o = jp_obj_set(o.clone(), "collidesLiquid".clone(), std.json.Value.Bool { value: p.collides_liquid.clone() })
+    o = jp_obj_set(o.clone(), "underwaterOnly".clone(), std.json.Value.Bool { value: p.underwater_only.clone() })
+    o = jp_obj_set(o.clone(), "ignoreWind".clone(), std.json.Value.Bool { value: p.ignore_wind.clone() })
+    o = jp_obj_set(o.clone(), "trail".clone(), std.json.Value.Bool { value: p.trail.clone() })
+    o.clone()
+}
+/// translate (cpp:157-159).
+priv fn part_translate(p0: PartM, d: V2) -> PartM {
+    let p = p0.clone()
+    p.position = v2_add(p.position.clone(), d.clone())
+    p.clone()
+}
+/// Float approach (StarMathCommon.hpp:279-287) in f32.
+priv fn part_approach_f32(goal: f32, current: f32, rate: f32) -> f32 {
+    if goal < current { fmax32(current - rate, goal) }
+    else if goal > current { fmin32(current + rate, goal) }
+    else { current }
+}
+/// initializeAnimation (cpp:244-249): first call captures removeDirectives(string) as anim_path.
+priv fn part_initialize_animation(p0: PartM) -> PartM {
+    let p = p0.clone()
+    if p.anim_inited == false {
+        p.anim_inited = true
+        p.anim_path = apath_remove_directives(p.string.clone())
+    }
+    p.clone()
+}
+/// destructionUpdate (cpp:222-242).
+priv fn part_destruction_update(p0: PartM) -> PartM {
+    let p = p0.clone()
+    if p.destruction_time > 0.0f32 {
+        let factor = (p.time_to_live + p.destruction_time) / p.destruction_time
+        if p.destruction_action == 3i64 {
+            p.size = p.base_size * factor
+        } else if p.destruction_action == 2i64 {
+            p.color = color_set_alpha_f(p.color.clone(), factor)
+        } else if p.destruction_action == 1i64 {
+            if p.destruction_set == false {
+                p.size = 1.0f32
+                p.color = color_rgbf(1.0f32, 1.0f32, 1.0f32)
+                p.typ = 2i64
+                p.image = p.destruction_image.clone()
+                p.angular_velocity = 0.0f32
+                p.length = 0.0f32
+                p.rotation = 0.0f32
+                p.destruction_set = true
+            }
+        }
+    }
+    p.clone()
+}
+/// destroy (cpp:211-220): withDestruction -> ttl := 0 (+destructionUpdate if ttl >= 0);
+/// else ttl := -destructionTime - 1.
+priv fn part_destroy(p0: PartM, with_destruction: bool) -> PartM {
+    let p = p0.clone()
+    if with_destruction {
+        if p.time_to_live >= 0.0f32 {
+            p.time_to_live = 0.0f32
+            p = part_destruction_update(p.clone())
+        }
+    } else {
+        p.time_to_live = 0.0f32 - p.destruction_time - 1.0f32
+    }
+    p.clone()
+}
+/// collide (cpp:204-209): stop at collisionPosition, zero approach/velocity, destroy(true).
+priv fn part_collide(p0: PartM, collision_position: V2) -> PartM {
+    let p = p0.clone()
+    p.position = collision_position.clone()
+    p.approach = V2 { x: 0.0, y: 0.0 }
+    p.velocity = V2 { x: 0.0, y: 0.0 }
+    p.final_velocity = V2 { x: 0.0, y: 0.0 }
+    part_destroy(p.clone(), true)
+}
+/// update(dt, wind) (cpp:161-186); light fade only when light != Color::Clear; Animated re-runs
+/// initializeAnimation and animation->update(dt) is deferred (no-op).
+priv fn part_update(p0: PartM, dt: f32, wind: V2) -> PartM {
+    let p = p0.clone()
+    let prev_x = p.velocity.x.to_f32()
+    let prev_y = p.velocity.y.to_f32()
+    let rate_x = p.approach.x.to_f32() * dt
+    let rate_y = p.approach.y.to_f32() * dt
+    let fvx = p.final_velocity.x.to_f32()
+    let fvy = p.final_velocity.y.to_f32()
+    if p.ignore_wind {
+        p.velocity.x = part_approach_f32(fvx.clone(), prev_x.clone(), rate_x.clone()).to_f64()
+        p.velocity.y = part_approach_f32(fvy.clone(), prev_y.clone(), rate_y.clone()).to_f64()
+    } else {
+        p.velocity.x = part_approach_f32(fvx.clone() + wind.x.to_f32(), prev_x.clone(), rate_x.clone()).to_f64()
+        p.velocity.y = part_approach_f32(fvy.clone() + wind.y.to_f32(), prev_y.clone(), rate_y.clone()).to_f64()
+    }
+    let vx = p.velocity.x.to_f32()
+    let vy = p.velocity.y.to_f32()
+    p.position.x = (p.position.x.to_f32() + (prev_x + vx) * 0.5f32 * dt).to_f64()
+    p.position.y = (p.position.y.to_f32() + (prev_y + vy) * 0.5f32 * dt).to_f64()
+    p.rotation = p.rotation + p.angular_velocity * dt
+    if color_eq(p.light.clone(), color_default()) == false { p.light = color_fade(p.light.clone(), p.fade * dt) }
+    p.time_to_live = p.time_to_live - dt
+    if p.time_to_live < 0.0f32 { p = part_destruction_update(p.clone()) }
+    if p.typ == 3i64 { p = part_initialize_animation(p.clone()) }
+    p.clone()
+}
+/// dead (cpp:188-190): timeToLive < -destructionTime.
+priv fn part_dead(p: PartM) -> bool { p.time_to_live < 0.0f32 - p.destruction_time }
+priv fn part_roll(rolls: Vec<f32>, i: u64) -> f32 { if i < rolls.len() { rolls[i].clone() } else { 0.0f32 } }
+/// applyVariance (cpp:192-202): 11 Random::randf(-1,1) draws in fixed order, injected as:
+/// 0 size, 1-2 position, 3-4 velocity, 5-6 finalVelocity, 7 rotation, 8 angularVelocity,
+/// 9 length, 10 timeToLive. Missing rolls read as 0.
+priv fn part_apply_variance(p0: PartM, variance: PartM, rolls: Vec<f32>) -> PartM {
+    let p = p0.clone()
+    p.size = p.size + variance.size * part_roll(rolls.clone(), 0u64)
+    p.position.x = (p.position.x.to_f32() + variance.position.x.to_f32() * part_roll(rolls.clone(), 1u64)).to_f64()
+    p.position.y = (p.position.y.to_f32() + variance.position.y.to_f32() * part_roll(rolls.clone(), 2u64)).to_f64()
+    p.velocity.x = (p.velocity.x.to_f32() + variance.velocity.x.to_f32() * part_roll(rolls.clone(), 3u64)).to_f64()
+    p.velocity.y = (p.velocity.y.to_f32() + variance.velocity.y.to_f32() * part_roll(rolls.clone(), 4u64)).to_f64()
+    p.final_velocity.x = (p.final_velocity.x.to_f32() + variance.final_velocity.x.to_f32() * part_roll(rolls.clone(), 5u64)).to_f64()
+    p.final_velocity.y = (p.final_velocity.y.to_f32() + variance.final_velocity.y.to_f32() * part_roll(rolls.clone(), 6u64)).to_f64()
+    p.rotation = p.rotation + variance.rotation * part_roll(rolls.clone(), 7u64)
+    p.angular_velocity = p.angular_velocity + variance.angular_velocity * part_roll(rolls.clone(), 8u64)
+    p.length = p.length + variance.length * part_roll(rolls.clone(), 9u64)
+    p.time_to_live = p.time_to_live + variance.time_to_live * part_roll(rolls.clone(), 10u64)
+    p.clone()
+}
+/// makeParticleVariantCreator (cpp:309-315): closure copy + applyVariance, modelled as a function
+/// taking the injected rolls (capturing closures cannot be stored in Blood).
+priv fn part_make_variant(particle: PartM, variance: PartM, rolls: Vec<f32>) -> PartM {
+    part_apply_variance(particle.clone(), variance.clone(), rolls.clone())
+}
+/// DataStream operator<< (cpp:251-278). Order: viwrite(type), f32 size, string, color(Vec4F),
+/// light(Vec4F), f32 fade, position/velocity/finalVelocity/approach (Vec2F), f32 rotation,
+/// bool flippable, bool flip, f32 angularVelocity, f32 length, viwrite(destructionAction),
+/// destructionImage (AssetPath string), f32 destructionTime, f32 timeToLive, layer (enum->i32be),
+/// bool collidesForeground, collidesLiquid, underwaterOnly, ignoreWind.
+/// trail, destructionSet, baseSize are NOT serialized.
+priv fn part_to_ds(data0: Vec<u8>, p: PartM) -> Vec<u8> {
+    let d = data0.clone()
+    d = ds_w_vlq_i(d.clone(), p.typ.clone())
+    d = ds_w_f32be(d.clone(), p.size.clone())
+    d = ds_w_str_vlq(d.clone(), p.string.clone())
+    d = ds_w_f32be(d.clone(), p.color.r.clone()); d = ds_w_f32be(d.clone(), p.color.g.clone()); d = ds_w_f32be(d.clone(), p.color.b.clone()); d = ds_w_f32be(d.clone(), p.color.a.clone())
+    d = ds_w_f32be(d.clone(), p.light.r.clone()); d = ds_w_f32be(d.clone(), p.light.g.clone()); d = ds_w_f32be(d.clone(), p.light.b.clone()); d = ds_w_f32be(d.clone(), p.light.a.clone())
+    d = ds_w_f32be(d.clone(), p.fade.clone())
+    d = ds_w_vec2f(d.clone(), LV2 { x: p.position.x.to_f32(), y: p.position.y.to_f32() })
+    d = ds_w_vec2f(d.clone(), LV2 { x: p.velocity.x.to_f32(), y: p.velocity.y.to_f32() })
+    d = ds_w_vec2f(d.clone(), LV2 { x: p.final_velocity.x.to_f32(), y: p.final_velocity.y.to_f32() })
+    d = ds_w_vec2f(d.clone(), LV2 { x: p.approach.x.to_f32(), y: p.approach.y.to_f32() })
+    d = ds_w_f32be(d.clone(), p.rotation.clone())
+    d = ds_w_bool(d.clone(), p.flippable.clone())
+    d = ds_w_bool(d.clone(), p.flip.clone())
+    d = ds_w_f32be(d.clone(), p.angular_velocity.clone())
+    d = ds_w_f32be(d.clone(), p.length.clone())
+    d = ds_w_vlq_i(d.clone(), p.destruction_action.clone())
+    d = ds_w_str_vlq(d.clone(), p.destruction_image.clone())
+    d = ds_w_f32be(d.clone(), p.destruction_time.clone())
+    d = ds_w_f32be(d.clone(), p.time_to_live.clone())
+    d = ds_w_i32be(d.clone(), p.layer.clone())
+    d = ds_w_bool(d.clone(), p.collides_foreground.clone())
+    d = ds_w_bool(d.clone(), p.collides_liquid.clone())
+    d = ds_w_bool(d.clone(), p.underwater_only.clone())
+    d = ds_w_bool(d.clone(), p.ignore_wind.clone())
+    d.clone()
+}
+/// DataStream operator>> (cpp:280-307): reads into a default-constructed particle, so
+/// baseSize/destructionSet/trail stay at their ctor values (0/false/false).
+priv fn part_from_ds(mr0: DsR) -> (DsR, Option<PartM>) {
+    let p = part_default()
+    let mr = mr0.clone()
+    let r0 = dsr_vlq_i(mr.clone()); mr = r0.0.clone(); if r0.1 is .None { return (mr.clone(), .None) }; p.typ = r0.1 ?? 0i64
+    let r1 = dsr_f32be(mr.clone()); mr = r1.0.clone(); if r1.1 is .None { return (mr.clone(), .None) }; p.size = r1.1 ?? 0.0f32
+    let r2 = dsr_str_vlq(mr.clone()); mr = r2.0.clone(); if r2.1 is .None { return (mr.clone(), .None) }; p.string = r2.1 ?? "".clone(); p.image = p.string.clone()
+    let r3 = dsr_f32be(mr.clone()); mr = r3.0.clone(); if r3.1 is .None { return (mr.clone(), .None) }; let cr = r3.1 ?? 0.0f32
+    let r4 = dsr_f32be(mr.clone()); mr = r4.0.clone(); if r4.1 is .None { return (mr.clone(), .None) }; let cg = r4.1 ?? 0.0f32
+    let r5 = dsr_f32be(mr.clone()); mr = r5.0.clone(); if r5.1 is .None { return (mr.clone(), .None) }; let cb = r5.1 ?? 0.0f32
+    let r6 = dsr_f32be(mr.clone()); mr = r6.0.clone(); if r6.1 is .None { return (mr.clone(), .None) }; let ca = r6.1 ?? 0.0f32
+    p.color = color_rgbaf(cr.clone(), cg.clone(), cb.clone(), ca.clone())
+    let r7 = dsr_f32be(mr.clone()); mr = r7.0.clone(); if r7.1 is .None { return (mr.clone(), .None) }; let lr = r7.1 ?? 0.0f32
+    let r8 = dsr_f32be(mr.clone()); mr = r8.0.clone(); if r8.1 is .None { return (mr.clone(), .None) }; let lg = r8.1 ?? 0.0f32
+    let r9 = dsr_f32be(mr.clone()); mr = r9.0.clone(); if r9.1 is .None { return (mr.clone(), .None) }; let lb = r9.1 ?? 0.0f32
+    let r10 = dsr_f32be(mr.clone()); mr = r10.0.clone(); if r10.1 is .None { return (mr.clone(), .None) }; let la = r10.1 ?? 0.0f32
+    p.light = color_rgbaf(lr.clone(), lg.clone(), lb.clone(), la.clone())
+    let r11 = dsr_f32be(mr.clone()); mr = r11.0.clone(); if r11.1 is .None { return (mr.clone(), .None) }; p.fade = r11.1 ?? 0.0f32
+    let r12 = dsr_vec2f(mr.clone()); mr = r12.0.clone(); if r12.1 is .None { return (mr.clone(), .None) }; let vp = r12.1 ?? LV2 { x: 0.0f32, y: 0.0f32 }; p.position = V2 { x: vp.x.to_f64(), y: vp.y.to_f64() }
+    let r13 = dsr_vec2f(mr.clone()); mr = r13.0.clone(); if r13.1 is .None { return (mr.clone(), .None) }; let vv = r13.1 ?? LV2 { x: 0.0f32, y: 0.0f32 }; p.velocity = V2 { x: vv.x.to_f64(), y: vv.y.to_f64() }
+    let r14 = dsr_vec2f(mr.clone()); mr = r14.0.clone(); if r14.1 is .None { return (mr.clone(), .None) }; let vf = r14.1 ?? LV2 { x: 0.0f32, y: 0.0f32 }; p.final_velocity = V2 { x: vf.x.to_f64(), y: vf.y.to_f64() }
+    let r15 = dsr_vec2f(mr.clone()); mr = r15.0.clone(); if r15.1 is .None { return (mr.clone(), .None) }; let va = r15.1 ?? LV2 { x: 0.0f32, y: 0.0f32 }; p.approach = V2 { x: va.x.to_f64(), y: va.y.to_f64() }
+    let r16 = dsr_f32be(mr.clone()); mr = r16.0.clone(); if r16.1 is .None { return (mr.clone(), .None) }; p.rotation = r16.1 ?? 0.0f32
+    let r17 = dsr_bool(mr.clone()); mr = r17.0.clone(); if r17.1 is .None { return (mr.clone(), .None) }; p.flippable = r17.1 ?? false
+    let r18 = dsr_bool(mr.clone()); mr = r18.0.clone(); if r18.1 is .None { return (mr.clone(), .None) }; p.flip = r18.1 ?? false
+    let r19 = dsr_f32be(mr.clone()); mr = r19.0.clone(); if r19.1 is .None { return (mr.clone(), .None) }; p.angular_velocity = r19.1 ?? 0.0f32
+    let r20 = dsr_f32be(mr.clone()); mr = r20.0.clone(); if r20.1 is .None { return (mr.clone(), .None) }; p.length = r20.1 ?? 0.0f32
+    let r21 = dsr_vlq_i(mr.clone()); mr = r21.0.clone(); if r21.1 is .None { return (mr.clone(), .None) }; p.destruction_action = r21.1 ?? 0i64
+    let r22 = dsr_str_vlq(mr.clone()); mr = r22.0.clone(); if r22.1 is .None { return (mr.clone(), .None) }; p.destruction_image = r22.1 ?? "".clone()
+    let r23 = dsr_f32be(mr.clone()); mr = r23.0.clone(); if r23.1 is .None { return (mr.clone(), .None) }; p.destruction_time = r23.1 ?? 0.0f32
+    let r24 = dsr_f32be(mr.clone()); mr = r24.0.clone(); if r24.1 is .None { return (mr.clone(), .None) }; p.time_to_live = r24.1 ?? 0.0f32
+    let r25 = dsr_i32be(mr.clone()); mr = r25.0.clone(); if r25.1 is .None { return (mr.clone(), .None) }; p.layer = r25.1 ?? 1i64
+    let r26 = dsr_bool(mr.clone()); mr = r26.0.clone(); if r26.1 is .None { return (mr.clone(), .None) }; p.collides_foreground = r26.1 ?? true
+    let r27 = dsr_bool(mr.clone()); mr = r27.0.clone(); if r27.1 is .None { return (mr.clone(), .None) }; p.collides_liquid = r27.1 ?? true
+    let r28 = dsr_bool(mr.clone()); mr = r28.0.clone(); if r28.1 is .None { return (mr.clone(), .None) }; p.underwater_only = r28.1 ?? false
+    let r29 = dsr_bool(mr.clone()); mr = r29.0.clone(); if r29.1 is .None { return (mr.clone(), .None) }; p.ignore_wind = r29.1 ?? true
+    (mr.clone(), .Some(p.clone()))
+}
+/// ParticleConfig::ParticleConfig (StarParticleDatabase.cpp:8-12): m_particle = Particle(
+/// config.queryObject("definition")), m_variance = Particle(config.queryObject(
+/// "definition.variance", {})). E189 ParticleCfgM already stores those two query results
+/// (particle_json = definition, variance_json = definition.variance or {}), so the typed
+/// readers consume them directly. Missing/non-object definition -> queryObject("definition")
+/// errors (StarJsonPath.hpp:162,159; StarJson.cpp:234): "No such key 'definition' in
+/// pathGet(\"definition\")" / "Improper conversion to JsonObject from <type>".
+/// Non-object variance likewise -> "Improper conversion to JsonObject from <type>";
+/// Null variance (queryObject(..., {}) default on null) -> {}.
+priv fn partcfg_particle(c: ParticleCfgM) -> (PartM, str) {
+    if c.particle_json is .Object { .. } { return part_from_config(c.particle_json.clone(), "/".clone()) }
+    if c.particle_json is .Null { return (part_default(), "No such key 'definition' in pathGet(\"definition\")".clone()) }
+    let err = "Improper conversion to JsonObject from ".clone(); err.push(star_json_type_name(c.particle_json.clone()))
+    (part_default(), err.clone())
+}
+priv fn partcfg_variance(c: ParticleCfgM) -> (PartM, str) {
+    if c.variance_json is .Object { .. } { return part_from_config(c.variance_json.clone(), "/".clone()) }
+    if c.variance_json is .Null { return part_from_config(gtype_empty_obj(), "/".clone()) }
+    let err = "Improper conversion to JsonObject from ".clone(); err.push(star_json_type_name(c.variance_json.clone()))
+    (part_default(), err.clone())
+}
+/// ParticleConfig::instance (cpp:18-22): copy particle + applyVariance(variance); randomness injected.
+priv fn partcfg_instance_typed(c: ParticleCfgM, rolls: Vec<f32>) -> (PartM, str) {
+    let pp = partcfg_particle(c.clone())
+    if pp.1.clone() != "" { return (part_default(), pp.1.clone()) }
+    let vv = partcfg_variance(c.clone())
+    if vv.1.clone() != "" { return (part_default(), vv.1.clone()) }
+    (part_apply_variance(pp.0.clone(), vv.0.clone(), rolls.clone()), "".clone())
+}
+/// ParticleDatabase::particleCreator (cpp:43-52): String -> config(kind) -> instance();
+/// otherwise config object (relativePath honoured) + inline "variance" object -> variant creator.
+priv fn partdb_typed_creator(db: ParticleDbM, kind_or_config: std.json.Value, relative_path: str) -> (bool, PartM, PartM, str) {
+    if kind_or_config is .Str { .. } {
+        let k = star_json_opt_string(kind_or_config.clone()) ?? "".clone()
+        let found = partdb_find(db.clone(), k.clone())
+        if found is .None { return (false, part_default(), part_default(), partdb_config_error(k.clone())) }
+        let cfg = found ?? ParticleCfgM { kind: "".clone(), particle_json: std.json.Value.Null, variance_json: std.json.Value.Null }
+        let pp = partcfg_particle(cfg.clone())
+        if pp.1.clone() != "" { return (false, part_default(), part_default(), pp.1.clone()) }
+        let vv = partcfg_variance(cfg.clone())
+        if vv.1.clone() != "" { return (false, part_default(), part_default(), vv.1.clone()) }
+        return (true, pp.0.clone(), vv.0.clone(), "".clone())
+    }
+    if kind_or_config is .Object { .. } {
+        let pp = part_from_config(kind_or_config.clone(), relative_path.clone())
+        if pp.1.clone() != "" { return (false, part_default(), part_default(), pp.1.clone()) }
+        let vo = gtype_empty_obj()
+        let ve = star_json_get_key(kind_or_config.clone(), "variance".clone())
+        if ve is .Some(v) {
+            if v is .Object { .. } { vo = v.clone() } else {
+                let err = "Improper conversion to JsonObject from ".clone(); err.push(star_json_type_name(v.clone()))
+                return (false, part_default(), part_default(), err.clone())
+            }
+        }
+        let vv = part_from_config(vo.clone(), relative_path.clone())
+        if vv.1.clone() != "" { return (false, part_default(), part_default(), vv.1.clone()) }
+        return (true, pp.0.clone(), vv.0.clone(), "".clone())
+    }
+    let e = "Improper conversion to JsonObject from ".clone(); e.push(star_json_type_name(kind_or_config.clone()))
+    (false, part_default(), part_default(), e.clone())
+}
+/// ParticleDatabase::particle (cpp:54-56): particleCreator(...)() with injected variance rolls.
+priv fn partdb_typed_particle(db: ParticleDbM, kind_or_config: std.json.Value, relative_path: str, rolls: Vec<f32>) -> (PartM, str) {
+    let cr = partdb_typed_creator(db.clone(), kind_or_config.clone(), relative_path.clone())
+    if cr.0.clone() == false { return (part_default(), cr.3.clone()) }
+    (part_apply_variance(cr.1.clone(), cr.2.clone(), rolls.clone()), "".clone())
+}
+// ParticleManager (StarParticleManager.hpp:11-38, .cpp:7-113). WorldGeometry::splitRect/xwrap
+// and ClientTileSectorArray::tile are world-side and injected per particle index:
+//   has_tile_array  - m_tileSectorArray != nullptr (update returns unchanged when false)
+//   in_region[i]    - xwrap(position) lies in some cull rect from splitRect(cullRegion)
+//   tile_kind[i]    - 0 Colliding, 1 Water, 2 Empty (isSolidColliding -> Colliding;
+//                     liquid.level > 0.5f -> Water; else Empty)
+//   collision_pts[i]- colRect.edgeIntersection(colLine).point (the caller supplies the point;
+//                     when absent the particle position is used)
+// Missing vector entries: in_region -> false (particle dropped, as upstream continue skips
+// copying to m_nextParticles), tile_kind -> 2 (Empty), collision_pts -> position.
+priv struct PManM { particles: Vec<PartM>, underground_level: f32 }
+priv fn pman_new() -> PManM { PManM { particles: Vec.new<PartM>(), underground_level: 0.0f32 } }
+priv fn pman_add(m: PManM, p: PartM) -> PManM {
+    let out = m.particles.clone()
+    out.push(p.clone())
+    PManM { particles: out, underground_level: m.underground_level.clone() }
+}
+priv fn pman_add_particles(m: PManM, ps: Vec<PartM>) -> PManM {
+    let out = m.particles.clone()
+    let i = 0u64
+    while i < ps.len() { out.push(ps[i].clone()); i = i + 1u64 }
+    PManM { particles: out, underground_level: m.underground_level.clone() }
+}
+priv fn pman_count(m: PManM) -> u64 { m.particles.len() }
+priv fn pman_clear(m: PManM) -> PManM { PManM { particles: Vec.new<PartM>(), underground_level: m.underground_level.clone() } }
+priv fn pman_set_underground_level(m: PManM, level: f32) -> PManM { PManM { particles: m.particles.clone(), underground_level: level.clone() } }
+priv fn pman_update(m: PManM, dt: f32, wind: f32, has_tile_array: bool, in_region: Vec<bool>, tile_kind: Vec<i64>, collision_pts: Vec<V2>) -> PManM {
+    if has_tile_array == false { return m.clone() }
+    let next: Vec<PartM> = Vec.new<PartM>()
+    let windv = V2 { x: wind.to_f64(), y: 0.0 }
+    let i = 0u64
+    while i < m.particles.len() {
+        let orig = m.particles[i].clone()
+        let inr = if i < in_region.len() { in_region[i].clone() } else { false }
+        if inr {
+            let p = part_update(orig.clone(), dt.clone(), windv.clone())
+            let tk = if i < tile_kind.len() { tile_kind[i].clone() } else { 2i64 }
+            if p.collides_foreground && tk == 0i64 {
+                let cp = if i < collision_pts.len() { collision_pts[i].clone() } else { p.position.clone() }
+                let px = p.position.x.clone()
+                let py = p.position.y.clone()
+                let cx = (px.floor() + px.ceil()) / 2.0
+                let cy = (py.floor() + py.ceil()) / 2.0
+                if px > cx { cp.x = cp.x + 0.1 } else if px < cx { cp.x = cp.x - 0.1 }
+                if py > cy { cp.y = cp.y + 0.1 } else if py < cy { cp.y = cp.y - 0.1 }
+                p = part_collide(p.clone(), cp.clone())
+            }
+            if p.underwater_only && tk == 2i64 { p = part_destroy(p.clone(), false) }
+            if p.collides_liquid && tk == 1i64 { p = part_destroy(p.clone(), false) }
+            if p.trail && p.time_to_live >= 0.0f32 {
+                let tr = p.clone()
+                tr.trail = false
+                tr.time_to_live = 0.0f32
+                tr.velocity = V2 { x: 0.0, y: 0.0 }
+                next.push(tr.clone())
+            }
+            if part_dead(p.clone()) == false { next.push(p.clone()) }
+        }
+        i = i + 1u64
+    }
+    PManM { particles: next.clone(), underground_level: m.underground_level.clone() }
+}
+priv fn pman_particles(m: PManM) -> Vec<PartM> { m.particles.clone() }
+/// lightSources (cpp:106-113): every particle whose light != Color::Clear ->
+/// (position, light.toRgbF()) (3 components; Vec3F stored as V3 f64).
+priv fn pman_light_sources(m: PManM) -> Vec<(V2, V3)> {
+    let out: Vec<(V2, V3)> = Vec.new<(V2, V3)>()
+    let i = 0u64
+    while i < m.particles.len() {
+        let p = m.particles[i].clone()
+        if color_eq(p.light.clone(), color_default()) == false {
+            out.push((p.position.clone(), V3 { x: p.light.r.to_f64(), y: p.light.g.to_f64(), z: p.light.b.to_f64() }))
+        }
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+test "bloodbound.E197 particle" {
+    // ---- enum names / lookups ----
+    let tl0 = part_type_lookup("EMBER".clone())
+    assert tl0.0 == 1i64 && tl0.1 == ""
+    let tl1 = part_type_lookup("nope".clone())
+    assert tl1.0 == -1i64 && tl1.1 == "Key 'nope' not found in Map::get()"
+    let al0 = part_action_lookup("Shrink".clone())
+    assert al0.0 == 3i64 && al0.1 == ""
+    let al1 = part_action_lookup("explode".clone())
+    assert al1.0 == -1i64 && al1.1 == "Key 'explode' not found in Map::get()"
+    let ll0 = part_layer_lookup("front".clone())
+    assert ll0.0 == 2i64 && ll0.1 == ""
+    let ll1 = part_layer_lookup("side".clone())
+    assert ll1.0 == -1i64 && ll1.1 == "Key 'side' not found in Map::get()"
+    assert part_type_name(4i64) == "streak" && part_type_name(5i64) == "text" && part_type_name(9i64) == ""
+    assert part_action_name(1i64) == "image" && part_action_name(9i64) == ""
+    assert part_layer_name(0i64) == "back" && part_layer_name(9i64) == ""
+    // ---- defaults ----
+    let d = part_default()
+    assert d.typ == 0i64 && d.size == 0.0f32 && d.base_size == 0.0f32 && d.layer == 1i64
+    assert d.flippable && d.ignore_wind && d.collides_foreground && d.collides_liquid
+    assert d.underwater_only == false && d.trail == false && d.fullbright == false && d.flip == false
+    assert d.rotation == 0.0f32 && d.angular_velocity == 0.0f32 && d.length == 0.0f32
+    assert d.destruction_action == 0i64 && d.destruction_time == 0.0f32 && d.destruction_set == false
+    assert d.time_to_live == 0.0f32 && d.string == "" && d.image == ""
+    assert color_red(d.color.clone()) == 255u8 && color_green(d.color.clone()) == 255u8 && color_blue(d.color.clone()) == 255u8 && color_alpha(d.color.clone()) == 255u8
+    assert color_eq(d.light.clone(), color_default())
+    // ---- rich config ----
+    let rich_cfg = star_json_parse_value("{\"type\":\"textured\",\"size\":2.5,\"image\":\"img.png\",\"color\":[255,0,0,128],\"light\":[10,20,30],\"fade\":0.5,\"fullbright\":true,\"position\":[3,4],\"velocity\":[1,2],\"approach\":[0.5,0.25],\"flip\":true,\"rotation\":90,\"angularVelocity\":180,\"length\":7,\"destructionAction\":\"fade\",\"destructionImage\":\"boom.png\",\"destructionTime\":2,\"timeToLive\":5,\"layer\":\"front\",\"underwaterOnly\":true}") ?? std.json.Value.Null
+    let rich_r = part_from_config(rich_cfg.clone(), "/particles/x.yaml".clone())
+    assert rich_r.1 == ""
+    let rich = rich_r.0.clone()
+    assert rich.typ == 2i64 && rich.size == 2.5f32 && rich.base_size == 2.5f32
+    assert rich.string == apath_relative_to("/particles/x.yaml".clone(), "img.png".clone())
+    assert rich.string == "/particles/img.png" && rich.image == "/particles/img.png"
+    assert rich.color.r == 1.0f32 && rich.color.g == 0.0f32 && rich.color.b == 0.0f32
+    assert (rich.color.a - 128.0f32 / 255.0f32).abs() < 0.00001f32
+    assert color_red(rich.color.clone()) == 255u8 && color_alpha(rich.color.clone()) == 128u8
+    assert (rich.light.r - 10.0f32 / 255.0f32).abs() < 0.00001f32 && (rich.light.g - 20.0f32 / 255.0f32).abs() < 0.00001f32 && (rich.light.b - 30.0f32 / 255.0f32).abs() < 0.00001f32
+    assert rich.light.a == 1.0f32
+    assert rich.fade == 0.5f32 && rich.fullbright
+    assert rich.position.x == 3.0 && rich.position.y == 4.0
+    assert rich.velocity.x == 1.0 && rich.velocity.y == 2.0
+    assert rich.final_velocity.x == 1.0 && rich.final_velocity.y == 2.0
+    assert rich.approach.x == 0.5 && rich.approach.y == 0.25
+    assert rich.flip && rich.flippable == true
+    assert (rich.rotation - 1.5707964f32).abs() < 0.00001f32
+    assert (rich.angular_velocity - 3.1415927f32).abs() < 0.00001f32
+    assert rich.length == 7.0f32
+    assert rich.destruction_action == 2i64 && rich.destruction_image == "boom.png" && rich.destruction_time == 2.0f32
+    assert rich.time_to_live == 5.0f32 && rich.layer == 2i64
+    assert rich.underwater_only && rich.collides_foreground && rich.collides_liquid == false
+    assert rich.ignore_wind && rich.trail == false && rich.anim_inited == false
+    // ---- toJson round-trip ----
+    let j = part_to_json(rich.clone())
+    let jt = star_json_get_key(j.clone(), "type".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_string(jt.clone()) ?? "") == "textured"
+    let jsz = star_json_get_key(j.clone(), "size".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_double(jsz.clone()) ?? 0.0) == 2.5
+    let js = star_json_get_key(j.clone(), "string".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_string(js.clone()) ?? "") == "/particles/img.png"
+    let jc = star_json_get_key(j.clone(), "color".clone()) ?? std.json.Value.Null
+    assert (star_json_size(jc.clone()) ?? 0u64) == 4u64
+    assert (star_json_at_f64_or(jc.clone(), 0u64, 0.0) ?? 0.0) == 255.0 && (star_json_at_f64_or(jc.clone(), 3u64, 0.0) ?? 0.0) == 128.0
+    let jl = star_json_get_key(j.clone(), "light".clone()) ?? std.json.Value.Null
+    assert (star_json_size(jl.clone()) ?? 0u64) == 3u64
+    assert (star_json_at_f64_or(jl.clone(), 0u64, 0.0) ?? 0.0) == 10.0
+    let jrot = star_json_get_key(j.clone(), "rotation".clone()) ?? std.json.Value.Null
+    let jrotv = star_json_opt_double(jrot.clone()) ?? 0.0
+    assert (jrotv - 90.0).abs() < 0.001
+    let jang = star_json_get_key(j.clone(), "angularVelocity".clone()) ?? std.json.Value.Null
+    let jangv = star_json_opt_double(jang.clone()) ?? 0.0
+    assert (jangv - 180.0).abs() < 0.001
+    let jda = star_json_get_key(j.clone(), "destructionAction".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_string(jda.clone()) ?? "") == "fade"
+    let jdi = star_json_get_key(j.clone(), "destructionImage".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_string(jdi.clone()) ?? "") == "boom.png"
+    let jly = star_json_get_key(j.clone(), "layer".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_string(jly.clone()) ?? "") == "front"
+    let jcf = star_json_get_key(j.clone(), "collidesForeground".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_bool(jcf.clone()) ?? false) && (star_json_opt_bool(star_json_get_key(j.clone(), "collidesLiquid".clone()) ?? std.json.Value.Null) ?? true) == false
+    let jtl = star_json_get_key(j.clone(), "trail".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_bool(jtl.clone()) ?? true) == false
+    let jpos = star_json_get_key(j.clone(), "position".clone()) ?? std.json.Value.Null
+    assert (star_json_at_f64_or(jpos.clone(), 0u64, 0.0) ?? 0.0) == 3.0 && (star_json_at_f64_or(jpos.clone(), 1u64, 0.0) ?? 0.0) == 4.0
+    let jfv = star_json_get_key(j.clone(), "finalVelocity".clone()) ?? std.json.Value.Null
+    assert (star_json_at_f64_or(jfv.clone(), 0u64, 0.0) ?? 0.0) == 1.0 && (star_json_at_f64_or(jfv.clone(), 1u64, 0.0) ?? 0.0) == 2.0
+    let jlen = star_json_get_key(j.clone(), "length".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_double(jlen.clone()) ?? 0.0) == 7.0
+    let jttl = star_json_get_key(j.clone(), "timeToLive".clone()) ?? std.json.Value.Null
+    assert (star_json_opt_double(jttl.clone()) ?? 0.0) == 5.0
+    let jdj = part_json_from_color(color_rgbaf(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    assert (star_json_size(jdj.clone()) ?? 0u64) == 3u64
+    let jdj2 = part_json_from_vec2f(V2 { x: 1.5, y: -2.0 })
+    assert (star_json_at_f64_or(jdj2.clone(), 1u64, 0.0) ?? 0.0) == -2.0
+    // ---- empty config / ember / animated ----
+    let empty_cfg = star_json_parse_value("{}") ?? std.json.Value.Null
+    let er = part_from_config(empty_cfg.clone(), "/".clone())
+    assert er.1 == ""
+    assert er.0.typ == 0i64 && er.0.size == 0.0f32 && er.0.length == 10.0f32 && er.0.layer == 1i64
+    assert color_eq(er.0.color.clone(), color_default()) && color_eq(er.0.light.clone(), color_default())
+    assert er.0.collides_foreground && er.0.collides_liquid == false && er.0.ignore_wind && er.0.flippable && er.0.trail == false
+    assert er.0.final_velocity.x == 0.0 && er.0.final_velocity.y == 0.0
+    let ebr_cfg = star_json_parse_value("{\"type\":\"ember\",\"layer\":\"front\"}") ?? std.json.Value.Null
+    let ebr = part_from_config(ebr_cfg.clone(), "/".clone())
+    assert ebr.1 == "" && ebr.0.typ == 1i64 && ebr.0.size == 1.0f32 && ebr.0.layer == 2i64
+    assert color_eq(ebr.0.color.clone(), color_rgbaf(1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    assert ebr.0.collides_foreground == false && ebr.0.collides_liquid && ebr.0.length == 10.0f32
+    let mid_cfg = star_json_parse_value("{\"type\":\"ember\"}") ?? std.json.Value.Null
+    let midr = part_from_config(mid_cfg.clone(), "/".clone())
+    assert midr.0.collides_foreground && midr.0.collides_liquid
+    let an_cfg = star_json_parse_value("{\"type\":\"animated\",\"animation\":\"/anim/a.animation?brightness=0.5&foo\"}") ?? std.json.Value.Null
+    let anr = part_from_config(an_cfg.clone(), "/particles/x.yaml".clone())
+    assert anr.1 == "" && anr.0.typ == 3i64
+    assert anr.0.string == "/anim/a.animation?brightness=0.5&foo" && anr.0.image == anr.0.string
+    assert anr.0.directives == "?brightness=0.5&foo"
+    assert anr.0.anim_inited && anr.0.anim_path == "/anim/a.animation"
+    let im_cfg = star_json_parse_value("{\"destructionAction\":\"image\",\"destructionImage\":\"boom.png\",\"initialVelocity\":[4,5],\"text\":\"hello.txt\"}") ?? std.json.Value.Null
+    let imr = part_from_config(im_cfg.clone(), "/particles/x.yaml".clone())
+    assert imr.1 == "" && imr.0.destruction_action == 1i64 && imr.0.destruction_image == "/particles/boom.png"
+    assert imr.0.velocity.x == 4.0 && imr.0.velocity.y == 5.0
+    assert imr.0.typ == 0i64 && imr.0.final_velocity.x == 0.0 && imr.0.final_velocity.y == 0.0
+    assert imr.0.string == "hello.txt" && imr.0.image == "hello.txt"
+    // ---- config errors ----
+    let bc1 = star_json_parse_value("{\"type\":\"nope\"}") ?? std.json.Value.Null
+    let be1 = part_from_config(bc1.clone(), "/".clone())
+    assert be1.1 == "Key 'nope' not found in Map::get()"
+    let bc2 = star_json_parse_value("{\"type\":\"ember\",\"layer\":\"side\"}") ?? std.json.Value.Null
+    let be2 = part_from_config(bc2.clone(), "/".clone())
+    assert be2.1 == "Key 'side' not found in Map::get()"
+    let bc3 = star_json_parse_value("{\"type\":\"ember\",\"destructionAction\":\"boom\"}") ?? std.json.Value.Null
+    let be3 = part_from_config(bc3.clone(), "/".clone())
+    assert be3.1 == "Key 'boom' not found in Map::get()"
+    let bc4 = star_json_parse_value("{\"color\":[1,2]}") ?? std.json.Value.Null
+    let be4 = part_from_config(bc4.clone(), "/".clone())
+    assert be4.1 == "Json not an array of size 3 or 4 in jsonToColor"
+    let bc5 = star_json_parse_value("{\"color\":true}") ?? std.json.Value.Null
+    let be5 = part_from_config(bc5.clone(), "/".clone())
+    assert be5.1 == "Json of type bool cannot be converted to color"
+    let bc6 = star_json_parse_value("{\"color\":\"notacolor\"}") ?? std.json.Value.Null
+    let be6 = part_from_config(bc6.clone(), "/".clone())
+    assert be6.1 == "Named color notacolor not found"
+    let bc7 = star_json_parse_value("{\"position\":[1]}") ?? std.json.Value.Null
+    let be7 = part_from_config(bc7.clone(), "/".clone())
+    assert be7.1 == "Json not an array of size 2 in jsonToVec2F"
+    let bc8 = star_json_parse_value("{\"light\":[1,2,3,4,5]}") ?? std.json.Value.Null
+    let be8 = part_from_config(bc8.clone(), "/".clone())
+    assert be8.1 == "Json not an array of size 3 or 4 in jsonToColor"
+    let bc9 = star_json_parse_value("{\"velocity\":5}") ?? std.json.Value.Null
+    let be9 = part_from_config(bc9.clone(), "/".clone())
+    assert be9.1 == "Json not an array of size 2 in jsonToVec2F"
+    let bc10 = star_json_parse_value("{\"approach\":[1,2,3]}") ?? std.json.Value.Null
+    let be10 = part_from_config(bc10.clone(), "/".clone())
+    assert be10.1 == "Json not an array of size 2 in jsonToVec2F"
+    // named color: colorParse("red") -> (255, 73, 66, 255)
+    let rc_cfg = star_json_parse_value("{\"color\":\"red\"}") ?? std.json.Value.Null
+    let rcr = part_from_config(rc_cfg.clone(), "/".clone())
+    assert rcr.1 == ""
+    assert color_red(rcr.0.color.clone()) == 255u8 && color_green(rcr.0.color.clone()) == 73u8 && color_blue(rcr.0.color.clone()) == 66u8 && color_alpha(rcr.0.color.clone()) == 255u8
+    // ---- translate ----
+    let trp = part_translate(rich.clone(), V2 { x: 1.0, y: -1.0 })
+    assert trp.position.x == 4.0 && trp.position.y == 3.0 && rich.position.x == 3.0
+    // ---- update arithmetic ----
+    let u = part_default()
+    u.velocity = V2 { x: 1.0, y: 0.0 }
+    u.final_velocity = V2 { x: 2.0, y: 0.0 }
+    u.approach = V2 { x: 10.0, y: 0.0 }
+    u.ignore_wind = true
+    u.time_to_live = 5.0f32
+    let u1 = part_update(u.clone(), 0.5f32, V2 { x: 5.0, y: 0.0 })
+    assert u1.velocity.x == 2.0 && u1.position.x == 0.75 && u1.position.y == 0.0
+    assert u1.time_to_live == 4.5f32
+    let u3 = u.clone()
+    u3.ignore_wind = false
+    let u2 = part_update(u3.clone(), 0.5f32, V2 { x: 5.0, y: 0.0 })
+    assert u2.velocity.x == 6.0 && u2.position.x == 1.75 && u2.time_to_live == 4.5f32
+    // rotation advances by angularVelocity * dt
+    let ur = part_default()
+    ur.angular_velocity = 2.0f32
+    ur.time_to_live = 5.0f32
+    let ur1 = part_update(ur.clone(), 0.5f32, V2 { x: 0.0, y: 0.0 })
+    assert ur1.rotation == 1.0f32
+    // light fade: light [255,128,128,255], fade 0.5, dt 1 -> channels * (1 - 0.5)
+    let lf = part_default()
+    lf.light = color_rgbaf(1.0f32, 128.0f32 / 255.0f32, 128.0f32 / 255.0f32, 1.0f32)
+    lf.fade = 0.5f32
+    lf.time_to_live = 5.0f32
+    let lf1 = part_update(lf.clone(), 1.0f32, V2 { x: 0.0, y: 0.0 })
+    assert (lf1.light.r - 0.5f32).abs() < 0.00001f32
+    assert (lf1.light.g - 64.0f32 / 255.0f32).abs() < 0.00001f32
+    assert (lf1.light.b - 64.0f32 / 255.0f32).abs() < 0.00001f32
+    assert lf1.light.a == 0.5f32 && lf1.time_to_live == 4.0f32
+    // clear light is not faded
+    let nlf = part_default()
+    nlf.fade = 0.5f32
+    nlf.time_to_live = 5.0f32
+    let nlf1 = part_update(nlf.clone(), 1.0f32, V2 { x: 0.0, y: 0.0 })
+    assert color_eq(nlf1.light.clone(), color_default())
+    // ---- destroy / dead ----
+    let dr = part_default()
+    dr.destruction_time = 0.5f32
+    dr.time_to_live = 1.0f32
+    assert part_dead(dr.clone()) == false && part_dead(part_default()) == false
+    let dr1 = part_destroy(dr.clone(), false)
+    assert dr1.time_to_live == -1.5f32 && part_dead(dr1.clone())
+    let dr2 = part_destroy(dr.clone(), true)
+    assert dr2.time_to_live == 0.0f32 && part_dead(dr2.clone()) == false
+    // shrink destruction: size 4 base 4, destructionTime 2, ttl 0.5
+    let sh = part_default()
+    sh.size = 4.0f32
+    sh.base_size = 4.0f32
+    sh.destruction_action = 3i64
+    sh.destruction_time = 2.0f32
+    sh.time_to_live = 0.5f32
+    let sh1 = part_update(sh.clone(), 1.0f32, V2 { x: 0.0, y: 0.0 })
+    assert sh1.time_to_live == -0.5f32 && sh1.size == 3.0f32 && part_dead(sh1.clone()) == false
+    let sh2 = part_update(sh1.clone(), 1.0f32, V2 { x: 0.0, y: 0.0 })
+    assert sh2.time_to_live == -1.5f32 && sh2.size == 1.0f32 && part_dead(sh2.clone()) == false
+    let sh3 = part_update(sh2.clone(), 1.0f32, V2 { x: 0.0, y: 0.0 })
+    assert sh3.time_to_live == -2.5f32 && sh3.size == -1.0f32 && part_dead(sh3.clone())
+    // fade destruction: factor 0.5 -> alpha 0.5
+    let fd = part_default()
+    fd.destruction_action = 2i64
+    fd.destruction_time = 2.0f32
+    fd.time_to_live = -1.0f32
+    fd.color = color_rgbaf(1.0f32, 0.5f32, 0.25f32, 1.0f32)
+    let fd1 = part_destruction_update(fd.clone())
+    assert fd1.color.a == 0.5f32 && fd1.color.r == 1.0f32 && fd1.color.g == 0.5f32 && fd1.color.b == 0.25f32
+    let fd3 = part_destroy(fd1.clone(), true)
+    assert fd3.time_to_live == -1.0f32 && fd3.color.a == 0.5f32
+    let fd2in = fd.clone()
+    fd2in.time_to_live = 0.5f32
+    let fd2 = part_destroy(fd2in.clone(), true)
+    assert fd2.time_to_live == 0.0f32 && fd2.color.a == 1.0f32 && fd2.color.g == 0.5f32
+    // image destruction
+    let imd = part_default()
+    imd.typ = 1i64
+    imd.size = 5.0f32
+    imd.image = "/orig.png"
+    imd.rotation = 1.0f32
+    imd.angular_velocity = 2.0f32
+    imd.length = 3.0f32
+    imd.destruction_action = 1i64
+    imd.destruction_image = "/boom.png"
+    imd.destruction_time = 1.0f32
+    imd.time_to_live = -0.5f32
+    let imd1 = part_destruction_update(imd.clone())
+    assert imd1.size == 1.0f32 && imd1.typ == 2i64 && imd1.image == "/boom.png"
+    assert imd1.angular_velocity == 0.0f32 && imd1.length == 0.0f32 && imd1.rotation == 0.0f32 && imd1.destruction_set
+    assert color_eq(imd1.color.clone(), color_rgbaf(1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    let imd2 = part_destruction_update(imd1.clone())
+    assert imd2.size == 1.0f32
+    // destructionTime 0 -> no-op
+    let nzd = part_default()
+    nzd.time_to_live = -1.0f32
+    nzd.size = 4.0f32
+    let nzd1 = part_destruction_update(nzd.clone())
+    assert nzd1.size == 4.0f32
+    // ---- collide ----
+    let co = part_default()
+    co.velocity = V2 { x: 1.0, y: 0.0 }
+    co.final_velocity = V2 { x: 2.0, y: 0.0 }
+    co.approach = V2 { x: 3.0, y: 0.0 }
+    co.time_to_live = 5.0f32
+    co.destruction_time = 1.0f32
+    let co1 = part_collide(co.clone(), V2 { x: 4.5, y: 2.0 })
+    assert co1.position.x == 4.5 && co1.position.y == 2.0
+    assert co1.velocity.x == 0.0 && co1.velocity.y == 0.0 && co1.final_velocity.x == 0.0 && co1.approach.x == 0.0
+    assert co1.time_to_live == 0.0f32 && part_dead(co1.clone()) == false
+    // ---- applyVariance / makeParticleVariantCreator ----
+    let base = part_default()
+    base.size = 1.0f32
+    base.time_to_live = 10.0f32
+    let varp = part_default()
+    varp.size = 2.0f32
+    varp.position = V2 { x: 1.0, y: 2.0 }
+    varp.velocity = V2 { x: 3.0, y: 4.0 }
+    varp.final_velocity = V2 { x: 5.0, y: 6.0 }
+    varp.rotation = 0.5f32
+    varp.angular_velocity = 1.0f32
+    varp.length = 10.0f32
+    varp.time_to_live = 4.0f32
+    let rolls: Vec<f32> = Vec.new<f32>()
+    rolls.push(0.5f32); rolls.push(-0.5f32); rolls.push(0.25f32); rolls.push(1.0f32); rolls.push(-1.0f32); rolls.push(0.5f32); rolls.push(0.5f32); rolls.push(-1.0f32); rolls.push(0.5f32); rolls.push(0.5f32); rolls.push(-0.5f32)
+    let av = part_apply_variance(base.clone(), varp.clone(), rolls.clone())
+    assert av.size == 2.0f32
+    assert av.position.x == -0.5 && av.position.y == 0.5
+    assert av.velocity.x == 3.0 && av.velocity.y == -4.0
+    assert av.final_velocity.x == 2.5 && av.final_velocity.y == 3.0
+    assert av.rotation == -0.5f32 && av.angular_velocity == 0.5f32
+    assert av.length == 5.0f32 && av.time_to_live == 8.0f32
+    let mv = part_make_variant(base.clone(), varp.clone(), rolls.clone())
+    assert mv.size == 2.0f32 && mv.position.y == 0.5 && mv.time_to_live == 8.0f32 && mv.length == 5.0f32
+    // missing rolls read as 0
+    let no_rolls: Vec<f32> = Vec.new<f32>()
+    let av0 = part_apply_variance(base.clone(), varp.clone(), no_rolls.clone())
+    assert av0.size == 1.0f32 && av0.position.x == 0.0 && av0.time_to_live == 10.0f32
+    // ---- DataStream ----
+    let dd = part_default()
+    let bytes = part_to_ds(Vec.new<u8>(), dd.clone())
+    assert bytes.len() == 106u64
+    let rt = part_from_ds(dsr_new(bytes.clone()))
+    assert rt.1.is_some()
+    let vrt = part_default()
+    if rt.1 is .Some(x) { vrt = x.clone() }
+    assert vrt.typ == 0i64 && vrt.size == 0.0f32 && vrt.layer == 1i64
+    assert vrt.collides_foreground && vrt.collides_liquid && vrt.ignore_wind && vrt.flippable
+    assert vrt.trail == false && vrt.underwater_only == false && vrt.fullbright == false && vrt.flip == false
+    assert vrt.base_size == 0.0f32 && vrt.destruction_set == false
+    assert color_red(vrt.color.clone()) == 255u8 && color_alpha(vrt.color.clone()) == 255u8
+    assert color_eq(vrt.light.clone(), color_default())
+    let empty_rt = part_from_ds(dsr_new(Vec.new<u8>()))
+    assert empty_rt.1.is_none()
+    let short_ds = part_to_ds(Vec.new<u8>(), dd.clone())
+    let rbytes = part_to_ds(Vec.new<u8>(), rich.clone())
+    let rrt = part_from_ds(dsr_new(rbytes.clone()))
+    let rp = part_default()
+    if rrt.1 is .Some(x) { rp = x.clone() }
+    assert rp.typ == 2i64 && rp.size == 2.5f32 && rp.string == rich.string && rp.image == rich.string
+    assert rp.layer == 2i64 && rp.underwater_only && rp.flip && rp.collides_foreground
+    assert rp.fullbright == false
+    assert rp.velocity.x == 1.0 && rp.velocity.y == 2.0 && rp.final_velocity.x == 1.0 && rp.final_velocity.y == 2.0
+    assert rp.approach.x == 0.5 && rp.approach.y == 0.25 && rp.position.x == 3.0 && rp.position.y == 4.0
+    assert color_red(rp.color.clone()) == 255u8 && color_alpha(rp.color.clone()) == 128u8
+    assert (rp.light.r - 10.0f32 / 255.0f32).abs() < 0.00001f32 && rp.fade == 0.5f32
+    assert rp.destruction_action == 2i64 && rp.destruction_image == "boom.png" && rp.destruction_time == 2.0f32
+    assert rp.time_to_live == 5.0f32 && rp.length == 7.0f32
+    assert rp.rotation == rich.rotation && rp.angular_velocity == rich.angular_velocity
+    assert rp.base_size == 0.0f32 && rp.destruction_set == false && rp.trail == false
+    // ---- typed ParticleConfig ----
+    let t1 = star_json_parse_value("{\"kind\":\"Ember\",\"definition\":{\"type\":\"ember\",\"size\":2,\"variance\":{\"size\":1}}}") ?? std.json.Value.Null
+    let tc1 = partcfg_from_config(t1.clone())
+    assert tc1.kind == "Ember"
+    let r1: Vec<f32> = Vec.new<f32>()
+    r1.push(0.5f32)
+    let ti1 = partcfg_instance_typed(tc1.clone(), r1.clone())
+    assert ti1.1 == ""
+    let tp1 = ti1.0.clone()
+    assert tp1.typ == 1i64 && tp1.size == 2.5f32 && tp1.layer == 1i64 && tp1.collides_liquid
+    let t2 = star_json_parse_value("{\"kind\":\"Ember\"}") ?? std.json.Value.Null
+    let tc2 = partcfg_from_config(t2.clone())
+    let ti2 = partcfg_instance_typed(tc2.clone(), r1.clone())
+    assert ti2.1 == "No such key 'definition' in pathGet(\"definition\")"
+    let t3 = star_json_parse_value("{\"kind\":\"Ember\",\"definition\":5}") ?? std.json.Value.Null
+    let tc3 = partcfg_from_config(t3.clone())
+    let ti3 = partcfg_instance_typed(tc3.clone(), r1.clone())
+    assert ti3.1 == "Improper conversion to JsonObject from int"
+    let t4 = star_json_parse_value("{\"kind\":\"X\",\"definition\":{\"type\":\"ember\",\"variance\":7}}") ?? std.json.Value.Null
+    let tc4 = partcfg_from_config(t4.clone())
+    let ti4 = partcfg_instance_typed(tc4.clone(), r1.clone())
+    assert ti4.1 == "Improper conversion to JsonObject from int"
+    let t5 = star_json_parse_value("{\"kind\":\"V\",\"definition\":{\"type\":\"ember\",\"variance\":null}}") ?? std.json.Value.Null
+    let tc5 = partcfg_from_config(t5.clone())
+    let ti5 = partcfg_instance_typed(tc5.clone(), r1.clone())
+    assert ti5.1 == "" && ti5.0.size == 1.0f32
+    // ---- ParticleDatabase::particleCreator / particle ----
+    let db0 = partdb_new()
+    let reg = partdb_register(db0.clone(), tc1.clone(), "ember.particle".clone())
+    assert reg.1 && reg.2 == ""
+    let db = reg.0.clone()
+    let kstr = std.json.Value.Str { value: "ember".clone() }
+    let cr1 = partdb_typed_creator(db.clone(), kstr.clone(), "/particles/x.yaml".clone())
+    assert cr1.0 && cr1.3 == ""
+    let cp1 = cr1.1.clone()
+    let cv1 = cr1.2.clone()
+    assert cp1.typ == 1i64 && cp1.size == 2.0f32 && cv1.size == 1.0f32 && cv1.typ == 0i64
+    let pd1 = partdb_typed_particle(db.clone(), kstr.clone(), "/particles/x.yaml".clone(), r1.clone())
+    assert pd1.1 == "" && pd1.0.size == 2.5f32 && pd1.0.typ == 1i64
+    let kbad = std.json.Value.Str { value: "nope".clone() }
+    let cr2 = partdb_typed_creator(db.clone(), kbad.clone(), "".clone())
+    assert cr2.0 == false && cr2.3 == "Unknown particle definition with kind nope."
+    let od = star_json_parse_value("{\"type\":\"ember\",\"size\":3,\"variance\":{\"size\":2}}") ?? std.json.Value.Null
+    let cr3 = partdb_typed_creator(db.clone(), od.clone(), "/x/y.yaml".clone())
+    assert cr3.0 && cr3.1.size == 3.0f32 && cr3.2.size == 2.0f32
+    let pd3 = partdb_typed_particle(db.clone(), od.clone(), "/x/y.yaml".clone(), r1.clone())
+    assert pd3.1 == "" && pd3.0.size == 4.0f32
+    let nb = std.json.Value.from_i64(5i64)
+    let cr4 = partdb_typed_creator(db.clone(), nb.clone(), "".clone())
+    assert cr4.0 == false && cr4.3 == "Improper conversion to JsonObject from int"
+    let odbad = star_json_parse_value("{\"type\":\"ember\",\"variance\":5}") ?? std.json.Value.Null
+    let cr5 = partdb_typed_creator(db.clone(), odbad.clone(), "/x/y.yaml".clone())
+    assert cr5.0 == false && cr5.3 == "Improper conversion to JsonObject from int"
+    // ---- ParticleManager ----
+    let pa = part_default()
+    pa.time_to_live = 5.0f32
+    pa.position = V2 { x: 0.25, y: 0.25 }
+    pa.velocity = V2 { x: 0.0, y: 0.0 }
+    pa.final_velocity = V2 { x: 0.0, y: 0.0 }
+    pa.approach = V2 { x: 0.0, y: 0.0 }
+    pa.collides_liquid = false
+    let m0 = pman_new()
+    assert pman_count(m0.clone()) == 0u64
+    let m1 = pman_add(m0.clone(), pa.clone())
+    assert pman_count(m1.clone()) == 1u64
+    let more: Vec<PartM> = Vec.new<PartM>()
+    more.push(pa.clone())
+    more.push(pa.clone())
+    let m2 = pman_add_particles(m1.clone(), more.clone())
+    assert pman_count(m2.clone()) == 3u64
+    assert pman_particles(m2.clone()).len() == 3u64
+    let m2c = pman_clear(m2.clone())
+    assert pman_count(m2c.clone()) == 0u64 && m2c.underground_level == 0.0f32
+    let m2u = pman_set_underground_level(m2.clone(), 0.5f32)
+    assert m2u.underground_level == 0.5f32 && pman_count(m2u.clone()) == 3u64
+    // no tile sector array -> unchanged
+    let mf = pman_update(m1.clone(), 0.5f32, 0.0f32, false, Vec.new<bool>(), Vec.new<i64>(), Vec.new<V2>())
+    assert pman_count(mf.clone()) == 1u64
+    let mfp = pman_particles(mf.clone())[0].clone()
+    assert mfp.time_to_live == 5.0f32 && mfp.position.x == 0.25
+    // cull: outside region -> dropped
+    let ir_false: Vec<bool> = Vec.new<bool>()
+    ir_false.push(false)
+    let tk_empty: Vec<i64> = Vec.new<i64>()
+    tk_empty.push(2i64)
+    let cnop: Vec<V2> = Vec.new<V2>()
+    let mdrop = pman_update(m1.clone(), 0.1f32, 0.0f32, true, ir_false.clone(), tk_empty.clone(), cnop.clone())
+    assert pman_count(mdrop.clone()) == 0u64
+    // collision: position below rect center -> collision point shifted by -0.1
+    let ir_true: Vec<bool> = Vec.new<bool>()
+    ir_true.push(true)
+    let tk_col: Vec<i64> = Vec.new<i64>()
+    tk_col.push(0i64)
+    let cpts: Vec<V2> = Vec.new<V2>()
+    cpts.push(V2 { x: 0.3, y: 0.3 })
+    let mcol = pman_update(m1.clone(), 0.1f32, 0.0f32, true, ir_true.clone(), tk_col.clone(), cpts.clone())
+    assert pman_count(mcol.clone()) == 1u64
+    let pcol = pman_particles(mcol.clone())[0].clone()
+    assert (pcol.position.x - 0.2).abs() < 0.00001 && (pcol.position.y - 0.2).abs() < 0.00001
+    assert pcol.velocity.x == 0.0 && pcol.final_velocity.x == 0.0 && pcol.approach.x == 0.0
+    assert pcol.time_to_live == 0.0f32 && pcol.destruction_set == false
+    // collision: position above rect center -> +0.1
+    let pb = part_default()
+    pb.time_to_live = 5.0f32
+    pb.position = V2 { x: 0.75, y: 0.75 }
+    pb.collides_liquid = false
+    let mb = pman_add(pman_new(), pb.clone())
+    let mcol2 = pman_update(mb.clone(), 0.1f32, 0.0f32, true, ir_true.clone(), tk_col.clone(), cpts.clone())
+    let pcol2 = pman_particles(mcol2.clone())[0].clone()
+    assert pman_count(mcol2.clone()) == 1u64 && (pcol2.position.x - 0.4).abs() < 0.00001 && (pcol2.position.y - 0.4).abs() < 0.00001
+    // collision: position at rect center -> no shift
+    let pc = part_default()
+    pc.time_to_live = 5.0f32
+    pc.position = V2 { x: 0.5, y: 0.5 }
+    pc.collides_liquid = false
+    let mc = pman_add(pman_new(), pc.clone())
+    let mcol3 = pman_update(mc.clone(), 0.1f32, 0.0f32, true, ir_true.clone(), tk_col.clone(), cpts.clone())
+    let pcol3 = pman_particles(mcol3.clone())[0].clone()
+    assert (pcol3.position.x - 0.3).abs() < 0.00001 && (pcol3.position.y - 0.3).abs() < 0.00001
+    // underwaterOnly particle in Empty tile -> destroy(false) -> dead -> dropped
+    let uw = part_default()
+    uw.time_to_live = 5.0f32
+    uw.position = V2 { x: 0.5, y: 0.5 }
+    uw.underwater_only = true
+    uw.collides_liquid = false
+    let muw = pman_add(pman_new(), uw.clone())
+    let muw1 = pman_update(muw.clone(), 0.1f32, 0.0f32, true, ir_true.clone(), tk_empty.clone(), cnop.clone())
+    assert pman_count(muw1.clone()) == 0u64
+    // underwaterOnly particle in Water tile stays (if collides_liquid false)
+    let tk_water: Vec<i64> = Vec.new<i64>()
+    tk_water.push(1i64)
+    let muw2 = pman_update(muw.clone(), 0.1f32, 0.0f32, true, ir_true.clone(), tk_water.clone(), cnop.clone())
+    assert pman_count(muw2.clone()) == 1u64
+    // collidesLiquid particle touching Water -> destroy(false) -> dropped
+    let cw = part_default()
+    cw.time_to_live = 5.0f32
+    cw.position = V2 { x: 0.5, y: 0.5 }
+    cw.collides_liquid = true
+    let mcw = pman_add(pman_new(), cw.clone())
+    let mcw1 = pman_update(mcw.clone(), 0.1f32, 0.0f32, true, ir_true.clone(), tk_water.clone(), cnop.clone())
+    assert pman_count(mcw1.clone()) == 0u64
+    // trail: emits trail copy (trail false, ttl 0, velocity 0) before the original
+    let tl = part_default()
+    tl.time_to_live = 5.0f32
+    tl.position = V2 { x: 0.1, y: 0.1 }
+    tl.trail = true
+    tl.collides_liquid = false
+    let mtl = pman_add(pman_new(), tl.clone())
+    let mtl1 = pman_update(mtl.clone(), 0.1f32, 0.0f32, true, ir_true.clone(), tk_empty.clone(), cnop.clone())
+    assert pman_count(mtl1.clone()) == 2u64
+    let tps = pman_particles(mtl1.clone())
+    let t0 = tps[0].clone()
+    let t1p = tps[1].clone()
+    assert t0.trail == false && t0.time_to_live == 0.0f32 && t0.velocity.x == 0.0 && (t0.position.x - 0.1).abs() < 0.0000001
+    assert t1p.trail && (t1p.time_to_live - 4.9f32).abs() < 0.0001f32
+    // dead removal over two updates: ttl 0.5, destructionTime 1
+    let dm = part_default()
+    dm.time_to_live = 0.5f32
+    dm.destruction_time = 1.0f32
+    dm.position = V2 { x: 0.5, y: 0.5 }
+    dm.collides_liquid = false
+    let mdm0 = pman_add(pman_new(), dm.clone())
+    let mdm1 = pman_update(mdm0.clone(), 1.0f32, 0.0f32, true, ir_true.clone(), tk_empty.clone(), cnop.clone())
+    assert pman_count(mdm1.clone()) == 1u64 && (pman_particles(mdm1.clone())[0].clone().time_to_live + 0.5f32).abs() < 0.0001f32
+    let mdm2 = pman_update(mdm1.clone(), 1.0f32, 0.0f32, true, ir_true.clone(), tk_empty.clone(), cnop.clone())
+    assert pman_count(mdm2.clone()) == 0u64
+    // wind passed as (wind, 0) to update
+    let wd = part_default()
+    wd.time_to_live = 5.0f32
+    wd.position = V2 { x: 0.5, y: 0.5 }
+    wd.velocity = V2 { x: 1.0, y: 0.0 }
+    wd.final_velocity = V2 { x: 2.0, y: 0.0 }
+    wd.approach = V2 { x: 10.0, y: 0.0 }
+    wd.ignore_wind = false
+    wd.collides_liquid = false
+    let mwd = pman_add(pman_new(), wd.clone())
+    let mwd1 = pman_update(mwd.clone(), 0.5f32, 5.0f32, true, ir_true.clone(), tk_empty.clone(), cnop.clone())
+    let pw = pman_particles(mwd1.clone())[0].clone()
+    assert pw.velocity.x == 6.0 && (pw.position.x - 2.25).abs() < 0.00001
+    // lightSources: only non-Clear lights
+    let la = part_default()
+    la.position = V2 { x: 1.0, y: 2.0 }
+    la.light = color_rgbaf(1.0f32, 128.0f32 / 255.0f32, 128.0f32 / 255.0f32, 1.0f32)
+    let lb = part_default()
+    lb.position = V2 { x: 9.0, y: 9.0 }
+    let lc = part_default()
+    lc.position = V2 { x: 3.0, y: 4.0 }
+    lc.light = color_rgbaf(10.0f32 / 255.0f32, 20.0f32 / 255.0f32, 30.0f32 / 255.0f32, 1.0f32)
+    let ml = pman_add(pman_add(pman_add(pman_new(), la.clone()), lb.clone()), lc.clone())
+    let ls = pman_light_sources(ml.clone())
+    assert ls.len() == 2u64
+    assert ls[0].0.x == 1.0 && ls[0].0.y == 2.0
+    assert (ls[0].1.x - 1.0).abs() < 0.00001 && (ls[0].1.y - 128.0 / 255.0).abs() < 0.00001 && (ls[0].1.z - 128.0 / 255.0).abs() < 0.00001
+    assert ls[1].0.x == 3.0 && ls[1].0.y == 4.0
+    assert (ls[1].1.x - 10.0 / 255.0).abs() < 0.00001 && (ls[1].1.y - 20.0 / 255.0).abs() < 0.00001 && (ls[1].1.z - 30.0 / 255.0).abs() < 0.00001
+}
