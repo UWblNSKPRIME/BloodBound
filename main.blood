@@ -18468,14 +18468,21 @@ priv fn img_byte_trunc(v: f32) -> u8 { if v <= 0.0f32 { 0u8 } else if v >= 255.0
 priv fn img_pix_from_f(p: Pix4F) -> Pix4B {
     Pix4B { r: img_byte_trunc(p.r), g: img_byte_trunc(p.g), b: img_byte_trunc(p.b), a: img_byte_trunc(p.a) }
 }
+/// Vec4F(srcImage.clamp(x, y)): Image::clamp is the Vec4B accessor (Image.cpp:493-501), so float
+/// formats are quantized to bytes first (clamp(f*255,0,255) truncated, Image.cpp:410-422), RGB_F
+/// alpha = 255, empty -> {0,0,0,0}.
 priv fn img_clamp_f_of(img: StarImage, x: i64, y: i64) -> Pix4F {
-    if image_is_float(img.pf) { return image_clamp_f(img.clone(), x, y) }
     img_pix_to_f(image_clamp_pix(img.clone(), x, y))
 }
+/// lerp (StarInterpolation.hpp:32-35): f0 * (1 - t) + f1 * t (f32, literal operation order).
 priv fn img_lerp_f(t: f32, a: Pix4F, b: Pix4F) -> Pix4F {
-    Pix4F { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+    let o = 1.0f32 - t
+    Pix4F { r: a.r * o + b.r * t, g: a.g * o + b.g * t, b: a.b * o + b.b * t, a: a.a * o + b.a * t }
 }
-priv fn img_cubic4_scalar(x: f32, v0: f32, v1: f32, v2: f32, v3: f32) -> f32 { v1 + x * 0.5f32 * ((v2 - v0) + x * ((2.0f32 * v0 - 5.0f32 * v1 + 4.0f32 * v2 - v3) + x * (3.0f32 * (v1 - v2) + v3 - v0))) }
+/// cubic4 (StarInterpolation.hpp:61-67), literal expression order in f32.
+priv fn img_cubic4_scalar(x: f32, v0: f32, v1: f32, v2: f32, v3: f32) -> f32 {
+    v1 + (v2 - v0 + (v0 * 2.0f32 - v1 * 5.0f32 + v2 * 4.0f32 - v3 + ((v1 - v2) * 3.0f32 + v3 - v0) * x) * x) * x * 0.5f32
+}
 priv fn img_cubic4_f(x: f32, f0: Pix4F, f1: Pix4F, f2: Pix4F, f3: Pix4F) -> Pix4F {
     Pix4F { r: img_cubic4_scalar(x, f0.r, f1.r, f2.r, f3.r), g: img_cubic4_scalar(x, f0.g, f1.g, f2.g, f3.g), b: img_cubic4_scalar(x, f0.b, f1.b, f2.b, f3.b), a: img_cubic4_scalar(x, f0.a, f1.a, f2.a, f3.a) }
 }
@@ -18505,6 +18512,22 @@ priv fn img_scale_nearest_window(img: StarImage, sx: f32, sy: f32, x0: u64, y0: 
     let rows = Vec.new<i64>()
     let y = 0u64
     while y < h { rows.push(img_nearest_col(y0 + y, sy, max_y)); y = y + 1u64 }
+    // Raw byte copy (cpp:45-54, memcpy of bytesPerPixel bytes): for float formats the raw fdata
+    // values are copied unchanged (no byte clamp/quantization); byte formats go through vec4.
+    if image_is_float(img.pf) {
+        let fout = dest.clone()
+        let fy = 0u64
+        while fy < h {
+            let fx = 0u64
+            while fx < w {
+                let fv = image_opt_pix4f(image_get_f(img.clone(), cols[fx], rows[fy]), Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 })
+                fout = image_set_f(fout.clone(), fx.to_i64(), fy.to_i64(), fv.clone())
+                fx = fx + 1u64
+            }
+            fy = fy + 1u64
+        }
+        return fout.clone()
+    }
     let out = dest.clone()
     let yy = 0u64
     while yy < h {
@@ -18582,10 +18605,11 @@ priv fn img_bicubic_pixel(img: StarImage, sx: f32, sy: f32, x: u64, y: u64) -> P
     let fy = py - iy
     let ixi = ix.to_i64()
     let iyi = iy.to_i64()
-    let row_a = img_cubic4_f(fx, img_clamp_f_of(img, ixi - 1i64, iyi - 1i64), img_clamp_f_of(img, ixi, iyi - 1i64), img_clamp_f_of(img, ixi + 1i64, iyi - 1i64), img_clamp_f_of(img, ixi + 2i64, iyi - 1i64))
-    let row_b = img_cubic4_f(fx, img_clamp_f_of(img, ixi - 1i64, iyi), img_clamp_f_of(img, ixi, iyi), img_clamp_f_of(img, ixi + 1i64, iyi), img_clamp_f_of(img, ixi + 2i64, iyi))
-    let row_c = img_cubic4_f(fx, img_clamp_f_of(img, ixi - 1i64, iyi + 1i64), img_clamp_f_of(img, ixi, iyi + 1i64), img_clamp_f_of(img, ixi + 1i64, iyi + 1i64), img_clamp_f_of(img, ixi + 2i64, iyi + 1i64))
-    let row_d = img_cubic4_f(fx, img_clamp_f_of(img, ixi - 1i64, iyi + 2i64), img_clamp_f_of(img, ixi, iyi + 2i64), img_clamp_f_of(img, ixi + 1i64, iyi + 2i64), img_clamp_f_of(img, ixi + 2i64, iyi + 2i64))
+    // cpp:124-146: samples are ipart[0]+0..+3 and ipart[1]+0..+3 (not centred on ipart).
+    let row_a = img_cubic4_f(fx, img_clamp_f_of(img, ixi, iyi), img_clamp_f_of(img, ixi + 1i64, iyi), img_clamp_f_of(img, ixi + 2i64, iyi), img_clamp_f_of(img, ixi + 3i64, iyi))
+    let row_b = img_cubic4_f(fx, img_clamp_f_of(img, ixi, iyi + 1i64), img_clamp_f_of(img, ixi + 1i64, iyi + 1i64), img_clamp_f_of(img, ixi + 2i64, iyi + 1i64), img_clamp_f_of(img, ixi + 3i64, iyi + 1i64))
+    let row_c = img_cubic4_f(fx, img_clamp_f_of(img, ixi, iyi + 2i64), img_clamp_f_of(img, ixi + 1i64, iyi + 2i64), img_clamp_f_of(img, ixi + 2i64, iyi + 2i64), img_clamp_f_of(img, ixi + 3i64, iyi + 2i64))
+    let row_d = img_cubic4_f(fx, img_clamp_f_of(img, ixi, iyi + 3i64), img_clamp_f_of(img, ixi + 1i64, iyi + 3i64), img_clamp_f_of(img, ixi + 2i64, iyi + 3i64), img_clamp_f_of(img, ixi + 3i64, iyi + 3i64))
     let res = img_cubic4_f(fy, row_a.clone(), row_b.clone(), row_c.clone(), row_d.clone())
     img_pix_from_f(Pix4F { r: img_clamp255(res.r), g: img_clamp255(res.g), b: img_clamp255(res.b), a: img_clamp255(res.a) })
 }
@@ -18640,19 +18664,208 @@ test "M07h image scaling" {
     assert img_scaled_crop_fits(a.clone(), 2.0f32, 2.0f32, -1i64, 0i64, 2i64, 2i64) == false
     let c2 = img_scale_bicubic(a.clone(), 1.0f32, 1.0f32)
     assert c2.w == 2u64 && c2.h == 2u64
+    // cubic4(0,...) = f1 and samples start at ipart+1 -> scale 1 samples src(clamp(ipart+1)):
+    // every destination pixel of A is src(1,1) = (100,100,100,255).
     let cc00 = image_get_vec4(c2.clone(), 0, 0) ?? Pix4B { r: 9, g: 9, b: 9, a: 0 }
-    assert cc00.r <= 20u8 && cc00.g <= 20u8 && cc00.b <= 20u8 && cc00.a == 255u8
+    assert cc00 == Pix4B { r: 100, g: 100, b: 100, a: 255 }
+    assert image_get_vec4(c2.clone(), 1, 0) == .Some(Pix4B { r: 100, g: 100, b: 100, a: 255 })
     assert image_get_vec4(c2, 1, 1) == .Some(Pix4B { r: 100, g: 100, b: 100, a: 255 })
     let c3 = img_scale_bicubic(a.clone(), 2.0f32, 1.0f32)
     assert c3.w == 4u64 && c3.h == 2u64
     let mid = image_get_vec4(c3.clone(), 1, 0) ?? Pix4B { r: 0, g: 0, b: 0, a: 0 }
-    assert mid.r >= 40u8 && mid.r <= 60u8
+    assert mid == Pix4B { r: 106, g: 100, b: 106, a: 255 }
     let empty = image_default()
     let ne = img_scale_nearest(empty.clone(), 2.0f32, 2.0f32)
     assert ne.w == 1u64 && ne.h == 1u64
     assert image_get_vec4(ne, 0, 0) == .Some(Pix4B { r: 0, g: 0, b: 0, a: 0 })
     let tiny = img_scale_nearest(a.clone(), 0.1f32, 0.1f32)
     assert tiny.w == 1u64 && tiny.h == 1u64
+}
+
+// E199/M07h closeout: parity vectors derived from the originals (StarImageScaling.cpp,
+// StarInterpolation.hpp, StarImage.cpp get/clamp/bytesPerPixel).
+test "M07h image scaling parity" {
+    // bicubic overshoot + clamp on a 4x1 ramp
+    let r0 = image_new(4u64, 1u64, 1i64)
+    let ramp = image_set_vec4(image_set_vec4(image_set_vec4(image_set_vec4(r0.clone(), 0, 0, Pix4B { r: 0, g: 0, b: 0, a: 255 }), 1, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 }), 2, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 }), 3, 0, Pix4B { r: 0, g: 0, b: 0, a: 255 })
+    let bs = img_scale_bicubic(ramp.clone(), 2.0f32, 1.0f32)
+    assert bs.w == 8u64 && bs.h == 1u64
+    let exp_r = Vec.new<u8>()
+    exp_r.push(255u8); exp_r.push(255u8); exp_r.push(255u8); exp_r.push(127u8); exp_r.push(0u8); exp_r.push(0u8); exp_r.push(0u8); exp_r.push(0u8)
+    let xi = 0u64
+    while xi < 8u64 {
+        let px = image_get_vec4(bs.clone(), xi.to_i64(), 0) ?? Pix4B { r: 1, g: 2, b: 3, a: 4 }
+        assert px.r == exp_r[xi] && px.g == 0u8 && px.b == 0u8 && px.a == 255u8
+        xi = xi + 1u64
+    }
+    let r1 = image_new(4u64, 1u64, 1i64)
+    let ramp2 = image_set_vec4(image_set_vec4(image_set_vec4(image_set_vec4(r1.clone(), 0, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 }), 1, 0, Pix4B { r: 0, g: 0, b: 0, a: 255 }), 2, 0, Pix4B { r: 0, g: 0, b: 0, a: 255 }), 3, 0, Pix4B { r: 255, g: 0, b: 0, a: 255 })
+    let bs2 = img_scale_bicubic(ramp2.clone(), 2.0f32, 1.0f32)
+    let exp_r2 = Vec.new<u8>()
+    exp_r2.push(0u8); exp_r2.push(0u8); exp_r2.push(0u8); exp_r2.push(127u8); exp_r2.push(255u8); exp_r2.push(255u8); exp_r2.push(255u8); exp_r2.push(255u8)
+    let xj = 0u64
+    while xj < 8u64 {
+        let px = image_get_vec4(bs2.clone(), xj.to_i64(), 0) ?? Pix4B { r: 1, g: 2, b: 3, a: 4 }
+        assert px.r == exp_r2[xj] && px.a == 255u8
+        xj = xj + 1u64
+    }
+
+    // 3x2 bicubic: (140,150,160) etc.
+    let t0 = image_new(3u64, 2u64, 1i64)
+    let t1 = image_set_vec4(image_set_vec4(image_set_vec4(t0.clone(), 0, 0, Pix4B { r: 10, g: 20, b: 30, a: 255 }), 1, 0, Pix4B { r: 40, g: 50, b: 60, a: 255 }), 2, 0, Pix4B { r: 70, g: 80, b: 90, a: 255 })
+    let t2 = image_set_vec4(image_set_vec4(image_set_vec4(t1.clone(), 0, 1, Pix4B { r: 110, g: 120, b: 130, a: 255 }), 1, 1, Pix4B { r: 140, g: 150, b: 160, a: 255 }), 2, 1, Pix4B { r: 170, g: 180, b: 190, a: 255 })
+    let t3 = img_scale_bicubic(t2.clone(), 2.0f32, 2.0f32)
+    assert t3.w == 6u64 && t3.h == 4u64
+    assert image_get_vec4(t3.clone(), 0, 0) == .Some(Pix4B { r: 140, g: 150, b: 160, a: 255 })
+    assert image_get_vec4(t3.clone(), 1, 0) == .Some(Pix4B { r: 156, g: 166, b: 176, a: 255 })
+    assert image_get_vec4(t3.clone(), 3, 0) == .Some(Pix4B { r: 171, g: 181, b: 191, a: 255 })
+    assert image_get_vec4(t3.clone(), 1, 1) == .Some(Pix4B { r: 163, g: 173, b: 183, a: 255 })
+    // (5,3): ipart=(2,1), fpart=(0.5,0.5); samples x=2..5 clamp to 2, y=1..4 clamp to 1 -> all four samples are src(2,1)=(170,180,190)
+    assert image_get_vec4(t3.clone(), 5, 3) == .Some(Pix4B { r: 170, g: 180, b: 190, a: 255 })
+    let t4 = img_scale_bicubic(t2.clone(), 1.0f32, 1.0f32)
+    assert image_get_vec4(t4.clone(), 0, 0) == .Some(Pix4B { r: 140, g: 150, b: 160, a: 255 })
+    assert image_get_vec4(t4.clone(), 1, 0) == .Some(Pix4B { r: 170, g: 180, b: 190, a: 255 })
+
+    // bilinear lerp f32 form (f0*(1-t)+f1*t): A at (3,3)
+    let a = image_new(2u64, 2u64, 1i64)
+    let a2 = image_set_vec4(image_set_vec4(image_set_vec4(image_set_vec4(a.clone(), 0, 0, Pix4B { r: 0, g: 0, b: 0, a: 255 }), 1, 0, Pix4B { r: 100, g: 0, b: 0, a: 255 }), 0, 1, Pix4B { r: 0, g: 100, b: 0, a: 255 }), 1, 1, Pix4B { r: 100, g: 100, b: 100, a: 255 })
+    let b3 = img_scale_bilinear(a2.clone(), 3.0f32, 3.0f32)
+    assert b3.w == 6u64 && b3.h == 6u64
+    assert image_get_vec4(b3.clone(), 1, 0) == .Some(Pix4B { r: 33, g: 0, b: 0, a: 254 })
+    assert image_get_vec4(b3.clone(), 0, 1) == .Some(Pix4B { r: 0, g: 33, b: 0, a: 254 })
+    assert image_get_vec4(b3.clone(), 1, 1) == .Some(Pix4B { r: 33, g: 33, b: 11, a: 254 })
+    let q0 = image_new(2u64, 1u64, 1i64)
+    let q1 = image_set_vec4(image_set_vec4(q0.clone(), 0, 0, Pix4B { r: 3, g: 0, b: 0, a: 255 }), 1, 0, Pix4B { r: 0, g: 0, b: 0, a: 255 })
+    let q2 = img_scale_bilinear(q1.clone(), 3.0f32, 1.0f32)
+    assert q2.w == 6u64 && q2.h == 1u64
+    let exp_qr = Vec.new<u8>()
+    exp_qr.push(3u8); exp_qr.push(1u8); exp_qr.push(0u8); exp_qr.push(0u8); exp_qr.push(0u8); exp_qr.push(0u8)
+    let exp_qa = Vec.new<u8>()
+    exp_qa.push(255u8); exp_qa.push(254u8); exp_qa.push(255u8); exp_qa.push(255u8); exp_qa.push(255u8); exp_qa.push(255u8)
+    let xq = 0u64
+    while xq < 6u64 {
+        let px = image_get_vec4(q2.clone(), xq.to_i64(), 0) ?? Pix4B { r: 9, g: 9, b: 9, a: 9 }
+        assert px.r == exp_qr[xq] && px.a == exp_qa[xq]
+        xq = xq + 1u64
+    }
+
+    // nearest on float formats: raw fdata copy (memcpy), no clamp or quantization
+    let f0 = image_new(2u64, 1u64, 5i64)
+    let p0 = Pix4F { r: 0.123456f32, g: 1.5f32, b: -0.25f32, a: 0.75f32 }
+    let p1 = Pix4F { r: 0.2f32, g: 0.3f32, b: 0.4f32, a: 0.5f32 }
+    let f1 = image_set_f(image_set_f(f0.clone(), 0, 0, p0.clone()), 1, 0, p1.clone())
+    let nf = img_scale_nearest(f1.clone(), 2.0f32, 1.0f32)
+    assert nf.w == 4u64 && nf.h == 1u64 && nf.pf == 5i64
+    let g0 = image_get_f(nf.clone(), 0, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    let g1 = image_get_f(nf.clone(), 1, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    let g2 = image_get_f(nf.clone(), 2, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    let g3 = image_get_f(nf.clone(), 3, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    // nearest columns use round() (std::round, ties away from zero): round(0.5)=1, round(1.5)=2->clamp 1
+    // so the 4 destination columns map to source columns [0,1,1,1]
+    assert g0.r == p0.r && g0.g == p0.g && g0.b == p0.b && g0.a == p0.a
+    assert g1.r == p1.r && g1.g == p1.g && g1.b == p1.b && g1.a == p1.a
+    assert g2.r == p1.r && g2.g == p1.g && g2.b == p1.b && g2.a == p1.a
+    assert g3.r == p1.r && g3.g == p1.g && g3.b == p1.b && g3.a == p1.a
+    let nfc0 = img_scale_nearest_cropped(f1.clone(), 2.0f32, 1.0f32, 0i64, 0i64, 2u64, 1u64)
+    let k0 = image_get_f(nfc0.clone(), 0, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    let k1 = image_get_f(nfc0.clone(), 1, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    assert k0.r == p0.r && k0.a == p0.a && k1.r == p1.r && k1.a == p1.a
+    // cropped window starting at x0=1: columns round(1/2)=1, round(2/2)=1 -> both px1
+    let nfc = img_scale_nearest_cropped(f1.clone(), 2.0f32, 1.0f32, 1i64, 0i64, 2u64, 1u64)
+    let h0 = image_get_f(nfc.clone(), 0, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    let h1 = image_get_f(nfc.clone(), 1, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    assert h0.r == p1.r && h0.a == p1.a && h1.r == p1.r && h1.a == p1.a
+    let rf0 = image_new(1u64, 1u64, 4i64)
+    let rf1 = image_set_f(rf0.clone(), 0, 0, Pix4F { r: 2.5f32, g: -1.0f32, b: 0.001f32, a: 0.25f32 })
+    let nrf = img_scale_nearest(rf1.clone(), 1.0f32, 1.0f32)
+    let rfg = image_get_f(nrf.clone(), 0, 0) ?? Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    assert rfg.r == 2.5f32 && rfg.g == -1.0f32 && rfg.b == 0.001f32 && rfg.a == 1.0f32 && nrf.fdata.len() == 3u64
+
+    // bilinear on float formats: Image::clamp is the Vec4B accessor (quantize f*255 to byte first)
+    let bf0 = image_new(2u64, 1u64, 5i64)
+    let bf1 = image_set_f(image_set_f(bf0.clone(), 0, 0, Pix4F { r: 0.0f32, g: 1.0f32, b: 0.5f32, a: 1.0f32 }), 1, 0, Pix4F { r: 1.0f32, g: 1.0f32, b: 0.5f32, a: 1.0f32 })
+    let bf2 = img_scale_bilinear(bf1.clone(), 2.0f32, 2.0f32)
+    assert bf2.w == 4u64 && bf2.h == 2u64 && bf2.pf == 5i64
+    let bm0 = image_get_f(bf2.clone(), 0, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    let bm1 = image_get_f(bf2.clone(), 1, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    let bm2 = image_get_f(bf2.clone(), 2, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    assert bm0.r == 0.0f32 && bm0.g == 1.0f32 && bm0.b == byte_to_float(127u8) && bm0.a == 1.0f32
+    assert bm1.r == byte_to_float(127u8) && bm1.g == 1.0f32 && bm1.b == byte_to_float(127u8) && bm1.a == 1.0f32
+    assert bm2.r == 1.0f32 && bm2.g == 1.0f32 && bm2.b == byte_to_float(127u8) && bm2.a == 1.0f32
+
+    // bicubic on float formats: 2x1 (0,0,0,0) and (1,1,1,1) at scale 1 -> both pixels 1.0
+    let cf0 = image_new(2u64, 1u64, 5i64)
+    let cf1 = image_set_f(image_set_f(cf0.clone(), 0, 0, Pix4F { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }), 1, 0, Pix4F { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+    let cf2 = img_scale_bicubic(cf1.clone(), 1.0f32, 1.0f32)
+    let cm0 = image_get_f(cf2.clone(), 0, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    let cm1 = image_get_f(cf2.clone(), 1, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    assert cm0.r == 1.0f32 && cm0.g == 1.0f32 && cm0.b == 1.0f32 && cm0.a == 1.0f32
+    assert cm1.r == 1.0f32 && cm1.g == 1.0f32 && cm1.b == 1.0f32 && cm1.a == 1.0f32
+
+    // empty float source: all channels 0.0 (Image::clamp -> {0,0,0,0}, set(Vec4B) -> 0.0)
+    let ef = image_new(0u64, 0u64, 5i64)
+    let en = img_scale_nearest(ef.clone(), 2.0f32, 2.0f32)
+    let enp = image_get_f(en.clone(), 0, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    assert en.w == 1u64 && en.h == 1u64 && enp.r == 0.0f32 && enp.g == 0.0f32 && enp.b == 0.0f32 && enp.a == 0.0f32
+    let eb = img_scale_bilinear(ef.clone(), 2.0f32, 2.0f32)
+    let ebp = image_get_f(eb.clone(), 0, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    assert eb.w == 1u64 && eb.h == 1u64 && ebp.r == 0.0f32 && ebp.g == 0.0f32 && ebp.b == 0.0f32 && ebp.a == 0.0f32
+    let ec = img_scale_bicubic(ef.clone(), 2.0f32, 2.0f32)
+    let ecp = image_get_f(ec.clone(), 0, 0) ?? Pix4F { r: 9.0f32, g: 9.0f32, b: 9.0f32, a: 9.0f32 }
+    assert ec.w == 1u64 && ec.h == 1u64 && ecp.r == 0.0f32 && ecp.g == 0.0f32 && ecp.b == 0.0f32 && ecp.a == 0.0f32
+
+    // nearest real division near the .5 boundary: sx = 3/19.5 -> x=3 maps to 19.5 -> 20
+    let vr = image_new(40u64, 1u64, 1i64)
+    let vr1 = vr.clone()
+    let vi = 0u64
+    while vi < 40u64 {
+        vr1 = image_set_vec4(vr1.clone(), vi.to_i64(), 0, Pix4B { r: vi.to_u8(), g: 0, b: 0, a: 255 })
+        vi = vi + 1u64
+    }
+    let sxq = 3.0f32 / 19.5f32
+    let nr = img_scale_nearest(vr1.clone(), sxq, 1.0f32)
+    assert nr.w == 6u64 && nr.h == 1u64
+    let exp_nr = Vec.new<u8>()
+    exp_nr.push(0u8); exp_nr.push(6u8); exp_nr.push(13u8); exp_nr.push(20u8); exp_nr.push(26u8); exp_nr.push(33u8)
+    let vn = 0u64
+    while vn < 6u64 {
+        let px = image_get_vec4(nr.clone(), vn.to_i64(), 0) ?? Pix4B { r: 0, g: 0, b: 0, a: 0 }
+        assert px.r == exp_nr[vn]
+        vn = vn + 1u64
+    }
+    let nrc = img_scale_nearest_cropped(vr1.clone(), sxq, 1.0f32, 1i64, 0i64, 2u64, 1u64)
+    assert (image_get_vec4(nrc.clone(), 0, 0) ?? Pix4B { r: 0, g: 0, b: 0, a: 0 }).r == 6u8
+    assert (image_get_vec4(nrc.clone(), 1, 0) ?? Pix4B { r: 0, g: 0, b: 0, a: 0 }).r == 13u8
+
+    // cropped == window of the full scaled image (nearest and bilinear, 3x3 source)
+    let c0 = image_new(3u64, 3u64, 1i64)
+    let c1 = c0.clone()
+    let cy = 0i64
+    while cy < 3i64 {
+        let cx = 0i64
+        while cx < 3i64 {
+            c1 = image_set_vec4(c1.clone(), cx, cy, Pix4B { r: (cx * 40i64 + 10i64).to_u8(), g: (cy * 60i64 + 20i64).to_u8(), b: ((cx + cy) * 30i64).to_u8(), a: 255 })
+            cx = cx + 1i64
+        }
+        cy = cy + 1i64
+    }
+    let fn2 = img_scale_nearest(c1.clone(), 2.0f32, 2.0f32)
+    let cn2 = img_scale_nearest_cropped(c1.clone(), 2.0f32, 2.0f32, 1i64, 1i64, 2u64, 2u64)
+    let fb2 = img_scale_bilinear(c1.clone(), 2.0f32, 2.0f32)
+    let cb2 = img_scale_bilinear_cropped(c1.clone(), 2.0f32, 2.0f32, 1i64, 1i64, 2u64, 2u64)
+    let wy = 0u64
+    while wy < 2u64 {
+        let wx = 0u64
+        while wx < 2u64 {
+            assert image_get_vec4(cn2.clone(), wx.to_i64(), wy.to_i64()) == image_get_vec4(fn2.clone(), 1i64 + wx.to_i64(), 1i64 + wy.to_i64())
+            assert image_get_vec4(cb2.clone(), wx.to_i64(), wy.to_i64()) == image_get_vec4(fb2.clone(), 1i64 + wx.to_i64(), 1i64 + wy.to_i64())
+            wx = wx + 1u64
+        }
+        wy = wy + 1u64
+    }
+    let fn3 = img_scale_bilinear(c1.clone(), 3.0f32, 3.0f32)
+    let cn3 = img_scale_bilinear_cropped(c1.clone(), 3.0f32, 3.0f32, 1i64, 1i64, 2u64, 2u64)
+    assert image_get_vec4(cn3.clone(), 1, 1) == image_get_vec4(fn3.clone(), 2, 2)
 }
 
 // M07i image processing (E33): StarImageProcessing.hpp/.cpp port.

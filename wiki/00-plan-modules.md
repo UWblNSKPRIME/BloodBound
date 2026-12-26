@@ -162,7 +162,7 @@
 - E30 `M08e`: fixInsideOutPoly (orientation fix on JSON poly load, wired into M14d) — `wiki/m08e-fix-inside-out.md`.
 
 - E31 `M22h`: NetElement delayed basic fields (Int/UInt pending machine, Size NPos mapping, Event counters) — `wiki/m22h-delayed-fields.md`.
-- E32 M07h image scaling (scaledSize, scaleNearest incl. cropped window, bilinearPixel/scaleBilinear, bicubicPixel/scaleBicubic centred 4x4 cubic4 + [0,255] clamp, scaledCropFits; Vec4F-to-Vec4B truncation semantics) — done (wiki/m07h-image-scaling.md).
+- E32 M07h image scaling (scaledSize, scaleNearest incl. cropped window, bilinearPixel/scaleBilinear, bicubicPixel/scaleBicubic ipart+0..+3 4x4 cubic4 + [0,255] clamp, scaledCropFits; Vec4F-to-Vec4B truncation semantics; nearest raw byte/fdata copy) — done, closed out by E199 (wiki/m07h-image-scaling.md).
 - E33 M07i image processing (ImgOp tagged ops: hue/sat/brightness via M07g, fade/scanlines linear tables, setcolor, replace, alpha mask, blend mult/screen, multiply, border/outline, scale/crop/flip, string parse/print incl. fast replace, refs, palette-swap directives, optimized list fast paths) — done (wiki/m07i-image-processing.md).
 
 - E34 M14f: Actor fly/ambulation/facing/anchor branch (StarActorMovementController.cpp:698-993) — wiki/m14f-actor-fly-ambulate.md
