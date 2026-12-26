@@ -46200,3 +46200,221 @@ test "bloodbound.E181 hostaddress lexicalcast model" {
     let hparse = hal_parse("127.0.0.1".clone(), "dns".clone())
     assert hparse.1.clone() && hal_is_localhost(hparse.0.clone())
 }
+// ----- E182/M04bn: FlatHashMap + FlatHashSet surfaces -----
+// Sources: core/StarFlatHashMap.hpp:8-543 (read 1-543) and
+// core/StarFlatHashSet.hpp:8-495 (read 1-495). E141 already ported the
+// FlatHashTable core (fh_* at main.blood:36346) plus thin
+// fhm_insert/get/contains/erase/size/keys/values and fhs_insert/contains/
+// erase wrappers (main.blood:36496-36513). This block adds the remaining
+// standard-container surface exactly as the wrappers delegate: assign/copy
+// from another (clear + reserve + reinsert in iteration order), range
+// insert with reserve(size+distance), at() with the verbatim out_of_range
+// text, operator[] default-insert, count/erase-by-key returning 0/1,
+// equal_range = [find, next(find)) or [end,end), erase-by-iterator returning
+// fh_next after the erased slot, and iterators as bucket indices (-1 =
+// end, fh_* semantics). Hint parameters are ignored exactly as the
+// originals ignore them (insert(hint,...) forwards to plain insert).
+priv struct FhMapFull { table: FhTable }
+priv struct FhSetFull { table: FhTable }
+priv fn fhmap_new() -> FhMapFull { FhMapFull { table: fh_new() } }
+priv fn fhmap_with_buckets(n: u64) -> FhMapFull { FhMapFull { table: fh_reserve(fh_new(), n.clone()) } }
+priv fn fhmap_size(m: FhMapFull) -> u64 { fh_size(m.table.clone()) }
+priv fn fhmap_empty(m: FhMapFull) -> bool { fh_empty(m.table.clone()) }
+priv fn fhmap_clear(m0: FhMapFull) -> FhMapFull { FhMapFull { table: fh_clear(m0.table.clone()) } }
+priv fn fhmap_reserve(m0: FhMapFull, cap: u64) -> FhMapFull { FhMapFull { table: fh_reserve(m0.table.clone(), cap.clone()) } }
+priv fn fhmap_count(m: FhMapFull, key: str) -> u64 { if fh_contains(m.table.clone(), key.clone()) { 1u64 } else { 0u64 } }
+priv fn fhmap_find(m: FhMapFull, key: str) -> i64 { fh_find(m.table.clone(), key.clone()) }
+priv fn fhmap_insert(m0: FhMapFull, key: str, value: i64) -> (FhMapFull, i64, bool) { let r = fh_insert(m0.table.clone(), key.clone(), value.clone()); (FhMapFull { table: r.0.clone() }, r.1.clone(), r.2.clone()) }
+priv fn fhmap_insert_hint_ignored(m0: FhMapFull, key: str, value: i64) -> (FhMapFull, i64, bool) { fhmap_insert(m0.clone(), key.clone(), value.clone()) }
+priv fn fhmap_emplace(m0: FhMapFull, key: str, value: i64) -> (FhMapFull, i64, bool) { fhmap_insert(m0.clone(), key.clone(), value.clone()) }
+priv fn fhmap_insert_range(m0: FhMapFull, keys: Vec<str>, values: Vec<i64>) -> FhMapFull {
+    let t1 = fh_reserve(m0.table.clone(), fh_size(m0.table.clone()) + keys.len());
+    let cur = FhMapFull { table: t1.clone() }
+    let acc = cur.clone()
+    let i = 0u64
+    while i < keys.len() {
+        let v = 0i64
+        if i < values.len() { v = values[i] };
+        let r = fhmap_insert(acc.clone(), keys[i].clone(), v.clone());
+        acc = FhMapFull { table: r.0.table.clone() };
+        i = i + 1u64
+    };
+    acc.clone() }
+priv fn fhmap_assign_from(m0: FhMapFull, other: FhMapFull) -> FhMapFull {
+    let cleared = fhmap_clear(m0.clone());
+    let reserved = fhmap_reserve(cleared.clone(), fhmap_size(other.clone()));
+    fhmap_insert_range(reserved.clone(), fhm_keys(FhMapSI { table: other.table.clone() }), fh_values_fh(other.table.clone())) }
+priv fn fhmap_assign_init(m0: FhMapFull, keys: Vec<str>, values: Vec<i64>) -> FhMapFull {
+    let cleared = fhmap_clear(m0.clone());
+    fhmap_insert_range(cleared.clone(), keys.clone(), values.clone()) }
+priv fn fh_values_fh(t: FhTable) -> Vec<i64> { fh_values_in_order(t.clone()) }
+priv fn fhmap_keys_fh(m: FhMapFull) -> Vec<str> { fh_keys_in_order(m.table.clone()) }
+priv fn fhmap_at(m: FhMapFull, key: str) -> (i64, bool, str) {
+    let v = fh_get(m.table.clone(), key.clone());
+    if v is .Some(x) { (x.clone(), true, "".clone()) } else { (0i64, false, "no such key in FlatHashMap".clone()) } }
+priv fn fhmap_bracket(m0: FhMapFull, key: str) -> (FhMapFull, i64) {
+    let v = fh_get(m0.table.clone(), key.clone());
+    if v is .Some(x) { return (m0.clone(), x.clone()) };
+    let r = fh_insert(m0.table.clone(), key.clone(), 0i64);
+    (FhMapFull { table: r.0.clone() }, 0i64) }
+priv fn fhmap_erase_key(m0: FhMapFull, key: str) -> (FhMapFull, u64) {
+    let r = fh_erase_key(m0.table.clone(), key.clone());
+    (FhMapFull { table: r.0.clone() }, if r.1.clone() { 1u64 } else { 0u64 }) }
+priv fn fhmap_erase_iter(m0: FhMapFull, cur: i64) -> (FhMapFull, i64) {
+    if cur.clone() < 0i64 { return (m0.clone(), -1i64) };
+    let r = fh_erase_at(m0.table.clone(), cur.clone());
+    (FhMapFull { table: r.0.clone() }, fh_next(r.0.clone(), r.1.clone())) }
+priv fn fhmap_equal_range(m: FhMapFull, key: str) -> (i64, i64) {
+    let i = fhmap_find(m.clone(), key.clone());
+    if i.clone() < 0i64 { let e = fh_end(m.table.clone()); (e.clone(), e.clone()) } else { (i.clone(), fh_next(m.table.clone(), i.clone())) } }
+priv fn fhmap_begin(m: FhMapFull) -> i64 { fh_begin(m.table.clone()) }
+priv fn fhmap_end(m: FhMapFull) -> i64 { fh_end(m.table.clone()) }
+priv fn fhmap_iter_next(m: FhMapFull, it: i64) -> i64 { fh_next(m.table.clone(), it.clone()) }
+priv fn fhmap_iter_value(m: FhMapFull, it: i64) -> (str, i64, bool) {
+    if it.clone() < 0i64 { return ("".clone(), 0i64, false) };
+    let bs = m.table.buckets.clone()
+    if it.clone().to_u64() >= bs.len() { return ("".clone(), 0i64, false) };
+    let b = bs[it.clone().to_u64()].clone()
+    if fh_is_filled(b.clone()) { (b.key.clone(), b.value.clone(), true) } else { ("".clone(), 0i64, false) } }
+priv fn fhmap_eq(a: FhMapFull, b: FhMapFull) -> bool { fh_table_eq(a.table.clone(), b.table.clone()) }
+priv fn fhmap_ne(a: FhMapFull, b: FhMapFull) -> bool { fh_table_ne(a.table.clone(), b.table.clone()) }
+priv fn fhset_new() -> FhSetFull { FhSetFull { table: fh_new() } }
+priv fn fhset_with_buckets(n: u64) -> FhSetFull { FhSetFull { table: fh_reserve(fh_new(), n.clone()) } }
+priv fn fhset_size(s: FhSetFull) -> u64 { fh_size(s.table.clone()) }
+priv fn fhset_empty(s: FhSetFull) -> bool { fh_empty(s.table.clone()) }
+priv fn fhset_clear(s0: FhSetFull) -> FhSetFull { FhSetFull { table: fh_clear(s0.table.clone()) } }
+priv fn fhset_reserve(s0: FhSetFull, cap: u64) -> FhSetFull { FhSetFull { table: fh_reserve(s0.table.clone(), cap.clone()) } }
+priv fn fhset_count(s: FhSetFull, key: str) -> u64 { if fh_contains(s.table.clone(), key.clone()) { 1u64 } else { 0u64 } }
+priv fn fhset_find(s: FhSetFull, key: str) -> i64 { fh_find(s.table.clone(), key.clone()) }
+priv fn fhset_insert(s0: FhSetFull, key: str) -> (FhSetFull, i64, bool) { let r = fh_insert(s0.table.clone(), key.clone(), 0i64); (FhSetFull { table: r.0.clone() }, r.1.clone(), r.2.clone()) }
+priv fn fhset_insert_hint_ignored(s0: FhSetFull, key: str) -> (FhSetFull, i64, bool) { fhset_insert(s0.clone(), key.clone()) }
+priv fn fhset_emplace(s0: FhSetFull, key: str) -> (FhSetFull, i64, bool) { fhset_insert(s0.clone(), key.clone()) }
+priv fn fhset_insert_range(s0: FhSetFull, keys: Vec<str>) -> FhSetFull {
+    let t1 = fh_reserve(s0.table.clone(), fh_size(s0.table.clone()) + keys.len());
+    let acc = FhSetFull { table: t1.clone() }
+    let i = 0u64
+    while i < keys.len() {
+        let r = fhset_insert(acc.clone(), keys[i].clone());
+        acc = FhSetFull { table: r.0.table.clone() };
+        i = i + 1u64
+    };
+    acc.clone() }
+priv fn fhset_assign_from(s0: FhSetFull, other: FhSetFull) -> FhSetFull {
+    let cleared = fhset_clear(s0.clone());
+    let reserved = fhset_reserve(cleared.clone(), fhset_size(other.clone()));
+    fhset_insert_range(reserved.clone(), fh_keys_in_order(other.table.clone())) }
+priv fn fhset_assign_init(s0: FhSetFull, keys: Vec<str>) -> FhSetFull {
+    let cleared = fhset_clear(s0.clone());
+    fhset_insert_range(cleared.clone(), keys.clone()) }
+priv fn fhset_keys_fh(s: FhSetFull) -> Vec<str> { fh_keys_in_order(s.table.clone()) }
+priv fn fhset_erase_key(s0: FhSetFull, key: str) -> (FhSetFull, u64) {
+    let r = fh_erase_key(s0.table.clone(), key.clone());
+    (FhSetFull { table: r.0.clone() }, if r.1.clone() { 1u64 } else { 0u64 }) }
+priv fn fhset_erase_iter(s0: FhSetFull, cur: i64) -> (FhSetFull, i64) {
+    if cur.clone() < 0i64 { return (s0.clone(), -1i64) };
+    let r = fh_erase_at(s0.table.clone(), cur.clone());
+    (FhSetFull { table: r.0.clone() }, fh_next(r.0.clone(), r.1.clone())) }
+priv fn fhset_equal_range(s: FhSetFull, key: str) -> (i64, i64) {
+    let i = fhset_find(s.clone(), key.clone());
+    if i.clone() < 0i64 { let e = fh_end(s.table.clone()); (e.clone(), e.clone()) } else { (i.clone(), fh_next(s.table.clone(), i.clone())) } }
+priv fn fhset_begin(s: FhSetFull) -> i64 { fh_begin(s.table.clone()) }
+priv fn fhset_end(s: FhSetFull) -> i64 { fh_end(s.table.clone()) }
+priv fn fhset_iter_next(s: FhSetFull, it: i64) -> i64 { fh_next(s.table.clone(), it.clone()) }
+priv fn fhset_iter_value(s: FhSetFull, key_it: i64) -> (str, bool) {
+    let v = fhmap_iter_value(FhMapFull { table: s.table.clone() }, key_it.clone());
+    (v.0.clone(), v.2.clone()) }
+priv fn fhset_eq(a: FhSetFull, b: FhSetFull) -> bool { fh_table_eq(a.table.clone(), b.table.clone()) }
+priv fn fhset_ne(a: FhSetFull, b: FhSetFull) -> bool { fh_table_ne(a.table.clone(), b.table.clone()) }
+
+test "bloodbound.E182 flathash mapset surface model" {
+    let m0 = fhmap_new()
+    assert fhmap_empty(m0.clone()) && fhmap_size(m0.clone()) == 0u64
+    let i1 = fhmap_insert(m0.clone(), "alpha".clone(), 1i64)
+    assert i1.2 && fh_get(i1.0.table.clone(), "alpha".clone()) is .Some(1i64)
+    let i1b = fhmap_insert(i1.0.clone(), "alpha".clone(), 99i64)
+    assert i1b.2 == false && fh_get(i1b.0.table.clone(), "alpha".clone()) is .Some(1i64)
+    let at1 = fhmap_at(i1.0.clone(), "alpha".clone())
+    assert at1.1.clone() && at1.0.clone() == 1i64
+    let at2 = fhmap_at(i1.0.clone(), "missing".clone())
+    assert at2.1.clone() == false && at2.2 == "no such key in FlatHashMap"
+    let br1 = fhmap_bracket(i1.0.clone(), "alpha".clone())
+    assert br1.1.clone() == 1i64 && fhmap_size(br1.0.clone()) == 1u64
+    let br2 = fhmap_bracket(br1.0.clone(), "beta".clone())
+    assert br2.1.clone() == 0i64 && fhmap_size(br2.0.clone()) == 2u64
+    assert fhmap_count(br2.0.clone(), "beta".clone()) == 1u64
+    assert fhmap_count(br2.0.clone(), "nope".clone()) == 0u64
+    assert fhmap_find(br2.0.clone(), "beta".clone()) >= 0i64
+    assert fhmap_find(br2.0.clone(), "nope".clone()) < 0i64
+    let er = fhmap_equal_range(br2.0.clone(), "beta".clone())
+    assert er.0.clone() >= 0i64 && er.1.clone() == fhmap_iter_next(br2.0.clone(), er.0.clone())
+    let erm = fhmap_equal_range(br2.0.clone(), "nope".clone())
+    assert erm.0.clone() == erm.1.clone() && erm.0.clone() == fhmap_end(br2.0.clone())
+    let ei = fhmap_erase_iter(br2.0.clone(), er.0.clone())
+    assert fhmap_count(ei.0.clone(), "beta".clone()) == 0u64
+    let ek = fhmap_erase_key(br2.0.clone(), "alpha".clone())
+    assert ek.1.clone() == 1u64 && fhmap_size(ek.0.clone()) == 1u64
+    let ek2 = fhmap_erase_key(br2.0.clone(), "alpha".clone())
+    assert fhmap_erase_key(ek2.0.clone(), "alpha".clone()).1.clone() == 0u64
+    assert fhmap_eq(br2.0.clone(), br2.0.clone()) && fhmap_ne(br2.0.clone(), m0.clone())
+    let keys = Vec.new<str>()
+    keys.push("k1".clone()); keys.push("k2".clone()); keys.push("k1".clone()); keys.push("k3".clone())
+    let vals = Vec.new<i64>()
+    vals.push(10i64); vals.push(20i64); vals.push(30i64); vals.push(40i64)
+    let mr = fhmap_insert_range(m0.clone(), keys.clone(), vals.clone())
+    assert fhmap_size(mr.clone()) == 3u64 && fh_get(mr.table.clone(), "k1".clone()) is .Some(10i64)
+    let ma = fhmap_assign_from(m0.clone(), mr.clone())
+    assert fhmap_size(ma.clone()) == 3u64 && fh_get(ma.table.clone(), "k1".clone()) is .Some(10i64)
+    let mai = fhmap_assign_init(m0.clone(), keys.clone(), vals.clone())
+    assert fhmap_size(mai.clone()) == 3u64
+    let hint1 = fhmap_insert_hint_ignored(m0.clone(), "h".clone(), 5i64)
+    assert hint1.2 && fhmap_count(hint1.0.clone(), "h".clone()) == 1u64
+    let emp = fhmap_emplace(m0.clone(), "e".clone(), 6i64)
+    assert emp.2 && fhmap_count(emp.0.clone(), "e".clone()) == 1u64
+    let mb = fhmap_with_buckets(64u64)
+    assert fhmap_empty(mb.clone()) && fhmap_size(fhmap_reserve(mb.clone(), 200u64).clone()) == 0u64
+    let mc = fhmap_clear(mr.clone())
+    assert fhmap_empty(mc.clone()) && fhmap_size(mc.clone()) == 0u64
+    let beg = fhmap_begin(mr.clone())
+    assert beg >= 0i64
+    let iv = fhmap_iter_value(mr.clone(), beg.clone())
+    assert iv.2.clone() && (iv.0 == "k1" || iv.0 == "k2" || iv.0 == "k3")
+    let ivx = fhmap_iter_value(mr.clone(), fhmap_end(mr.clone()))
+    assert ivx.2.clone() == false
+    assert fhmap_keys_fh(mr.clone()).len() == 3u64
+    let s0 = fhset_new()
+    assert fhset_empty(s0.clone()) && fhset_size(s0.clone()) == 0u64
+    let si1 = fhset_insert(s0.clone(), "one".clone())
+    assert si1.2 && fhset_count(si1.0.clone(), "one".clone()) == 1u64
+    let si2 = fhset_insert(si1.0.clone(), "one".clone())
+    assert si2.2 == false
+    let ser = fhset_equal_range(si1.0.clone(), "one".clone())
+    assert ser.0.clone() >= 0i64 && ser.1.clone() == fhset_iter_next(si1.0.clone(), ser.0.clone())
+    let serm = fhset_equal_range(si1.0.clone(), "one".clone())
+    assert fhset_equal_range(si1.0.clone(), "nope".clone()).0.clone() == fhset_end(si1.0.clone())
+    let sk = fhset_erase_key(si1.0.clone(), "one".clone())
+    assert sk.1.clone() == 1u64 && fhset_count(sk.0.clone(), "one".clone()) == 0u64
+    let skeys = Vec.new<str>()
+    skeys.push("a".clone()); skeys.push("b".clone()); skeys.push("a".clone())
+    let sr = fhset_insert_range(s0.clone(), skeys.clone())
+    assert fhset_size(sr.clone()) == 2u64
+    let sa = fhset_assign_from(s0.clone(), sr.clone())
+    assert fhset_size(sa.clone()) == 2u64 && fhset_count(sa.clone(), "b".clone()) == 1u64
+    let sai = fhset_assign_init(s0.clone(), skeys.clone())
+    assert fhset_size(sai.clone()) == 2u64
+    let sh = fhset_insert_hint_ignored(s0.clone(), "h".clone())
+    assert sh.2
+    let se = fhset_emplace(s0.clone(), "e".clone())
+    assert se.2 && fhset_count(se.0.clone(), "e".clone()) == 1u64
+    let sb = fhset_with_buckets(32u64)
+    assert fhset_empty(sb.clone()) && fhset_size(fhset_reserve(sb.clone(), 128u64).clone()) == 0u64
+    let sc = fhset_clear(sr.clone())
+    assert fhset_empty(sc.clone())
+    let sbeg = fhset_begin(sr.clone())
+    assert sbeg >= 0i64
+    let siv = fhset_iter_value(sr.clone(), sbeg.clone())
+    assert siv.1.clone() && (siv.0 == "a" || siv.0 == "b")
+    assert fhset_keys_fh(sr.clone()).len() == 2u64
+    assert fhset_eq(sr.clone(), sr.clone()) && fhset_ne(sr.clone(), s0.clone())
+    let sei = fhset_erase_iter(sr.clone(), ser.0.clone())
+    assert fhset_size(sei.0.clone()) <= 2u64
+}
