@@ -328,3 +328,4 @@
 - E175/M04bg PeriodicFunction exact + StarHash + StarIterator models (pfx_* single-step update, hash_combine/PLHasher oracles closing E173 deferral, sit/smit/smapit/smitmap index cursors with verbatim texts): done, gate 238/238. See wiki/m04bg-periodicfunction-hash-iterator.md.
 - E176/M04bh StarText + StarBytes + MapMixin models (escape-code strip/processText, byte-order swap, sorted map_* surface with verbatim MapException texts): done, gate 239/239. See wiki/m04bh-text-bytes-map.md.
 - E177/M04bi ListMixin exact + StarArray models (lst_* ends/remove-all/upper-bound/random-access/front surface with verbatim OutOfRange texts, list hasher oracle; arr_* filled/copy/toSize/lexicographic): done, gate 240/240. See wiki/m04bi-list-array.md.
+- E178/M04bj Line2D exact model (ln2_* full StarLine.hpp surface incl. exact intersection/coincidental branch, rotation/flips, hash fold; M08 line_* retained): done, gate 241/241. See wiki/m04bj-line.md.
