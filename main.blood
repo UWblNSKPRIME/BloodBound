@@ -54085,3 +54085,1018 @@ test "bloodbound.E200 chatprocessor" {
     assert chatcp_find_nick(z5.clone(), "Alice".clone()).is_none()
     assert z5.handler_on && z5.rules.len() == 1u64 && z5.proms.len() == 1u64
 }
+
+// ----- E201/M04b4: SpawnTypeDatabase + SpawnParameters + SpawnType + SpawnProfile + WeightedPool<String> -----
+// Source: OpenStarbound/source/game/StarSpawnTypeDatabase.hpp:10-91, .cpp:8-144;
+// core/StarWeightedPool.hpp:60-191; core/StarJsonExtra.hpp:323-336, .cpp:30-46,310-322,454-456;
+// core/StarJson.cpp:30-45,181-236,426-524,568-580,1026-1036; core/StarMap.hpp:184-192,266-272;
+// core/StarSet.hpp:54,60-61,124,222-226; core/StarStaticRandom.hpp:53-55,95-98;
+// sample: starbound-no-packed-assets/assets/devel/spawntypes/test.spawntypes.
+// Enum codes: Area Surface=0 Ceiling=1 Air=2 Liquid=3 Solid=4; Region All=0 Enclosed=1 Exposed=2;
+// Time All=0 Day=1 Night=2. EnumMap lookups are case-insensitive (color_name_eq).
+// SpawnParameters.areas is std::set (ascending unique) -> Vec<u8>.
+// WeightedPool<String> modelled as wps_* (E129 WeightedPoolS values are i64 only).
+// StringSet spawnTypes modelled as StrSet (insertion order; upstream HashSet order unspecified).
+// SpawnTypeDatabase files injected as Vec<(file, Option<Json>)> (None = assets->json failure);
+// iteration order = the given order (upstream CaseInsensitiveStringSet order unspecified).
+// /spawning.config:spawnGroups injected as a Json argument.
+// Errors: last str is the message ("" = ok). Wrapping follows the house style of E194
+// namegen: "Error reading spawnType config file <file>" + ": " + inner for duplicate and
+// parse errors, outer only for a failed load (upstream what() nests "Caused by:").
+// Upstream quirks preserved: "area":"all" is case-sensitive while table lookups are not;
+// "areas":["all"] is rejected; an empty object SpawnParameters is invalid (region required)
+// while a Null config is all/all/all; Json-typed get(key, def) defaults only on a missing
+// key (present null flows through), typed getX(key, def) defaults on missing or null;
+// seedMix presence check (null counts as present) with auto counter ++seedMix; duplicate
+// name check after the full entry parse; wps_from_json evaluates weight before item
+// (C++ argument order unspecified); selectUniques emits ascending index order.
+
+priv struct SpawnParamM { areas: Vec<u8>, reg: i64, tm: i64 }
+priv struct WpsItem { w: f64, v: str }
+priv struct WpsPool { items: Vec<WpsItem>, total: f64 }
+priv struct SpawnTypeM { type_name: str, day_adj: (f32, f32), night_adj: (f32, f32), monster_is_pool: bool, monster_type_name: str, monster_pool: WpsPool, monster_params: std.json.Value, group_size: (i64, i64), spawn_chance: f32, spawn_params: SpawnParamM, seed_mix: u64 }
+priv struct SpawnProfileM { spawn_types: StrSet, monster_params: std.json.Value }
+priv struct SpawnTypeDbM { entries: Vec<(str, SpawnTypeM)> }
+
+// --- strict JSON helpers (StarJson.cpp contracts) ---
+priv fn spt_wrap(outer: str, inner: str) -> str {
+    let e = outer.clone()
+    e.push(": ".clone())
+    e.push(inner.clone())
+    e.clone()
+}
+priv fn spt_key_get(cfg: std.json.Value, key: str) -> (Option<std.json.Value>, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (.None, e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None {
+        let e = "No such key in Json::get(\"".clone()
+        e.push(key.clone())
+        e.push("\")".clone())
+        return (.None, e.clone())
+    }
+    (.Some(g ?? std.json.Value.Null), "".clone())
+}
+/// Json::get(key, def): default ONLY when the key is missing (StarJson.cpp:464-468).
+priv fn spt_key_get_or(cfg: std.json.Value, key: str, def: std.json.Value) -> (Option<std.json.Value>, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (.None, e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (.Some(def.clone()), "".clone()) }
+    (.Some(g ?? std.json.Value.Null), "".clone())
+}
+priv fn spt_to_double(v: std.json.Value) -> (f64, str) {
+    if v is .Number { .. } {
+        let d = star_json_opt_double(v.clone())
+        if d is .Some(x) { return (x.clone(), "".clone()) }
+    }
+    let e = "Improper conversion to double from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (0.0, e.clone())
+}
+priv fn spt_to_int(v: std.json.Value) -> (i64, str) {
+    if v is .Number { .. } {
+        let d = star_json_opt_int(v.clone())
+        if d is .Some(x) { return (x.clone(), "".clone()) }
+    }
+    let e = "Improper conversion to int from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (0i64, e.clone())
+}
+priv fn spt_to_uint(v: std.json.Value) -> (u64, str) {
+    let u = star_json_opt_uint(v.clone())
+    if u is .Some(x) { return (x.clone(), "".clone()) }
+    let e = "Improper conversion to unsigned int from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (0u64, e.clone())
+}
+priv fn spt_to_string(v: std.json.Value) -> (str, str) {
+    if v is .Str { .. } {
+        let s = star_json_opt_string(v.clone())
+        if s is .Some(x) { return (x.clone(), "".clone()) }
+    }
+    let e = "Cannot convert from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    e.push(" to string".clone())
+    ("".clone(), e.clone())
+}
+priv fn spt_to_array(v: std.json.Value) -> (Option<std.json.Value>, str) {
+    if v is .List { .. } { return (.Some(v.clone()), "".clone()) }
+    let e = "Improper conversion to JsonArray from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (.None, e.clone())
+}
+priv fn spt_to_object(v: std.json.Value) -> (Option<std.json.Value>, str) {
+    if v is .Object { .. } { return (.Some(v.clone()), "".clone()) }
+    let e = "Improper conversion to JsonObject from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (.None, e.clone())
+}
+/// typed getUInt(key, def): default on missing or null.
+priv fn spt_key_uint(cfg: std.json.Value, key: str, def: u64) -> (u64, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (0u64, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_uint(v.clone())
+}
+/// typed getObject(key, def): default on missing or null; present non-object throws.
+priv fn spt_key_object(cfg: std.json.Value, key: str, def: std.json.Value) -> (std.json.Value, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (std.json.Value.Null, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    let o = spt_to_object(v.clone())
+    if o.1 != "" { return (std.json.Value.Null, o.1.clone()) }
+    (o.0 ?? std.json.Value.Null, "".clone())
+}
+priv fn spt_arr2_f64(a: f64, b: f64) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_f64(a.clone()))
+    items.push(std.json.Value.from_f64(b.clone()))
+    .List { items: move items }
+}
+priv fn spt_empty_arr() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items: move items }
+}
+/// jsonToVec2F (StarJsonExtra.cpp:30-35): array of size exactly 2, elements getFloat.
+priv fn spt_vec2f(v: std.json.Value) -> ((f32, f32), str) {
+    let zero = (0.0f32, 0.0f32)
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (zero.clone(), "Json not an array of size 2 in jsonToVec2F".clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    if n != 2u64 { return (zero.clone(), "Json not an array of size 2 in jsonToVec2F".clone()) }
+    let x = spt_to_double(star_json_at(arr.clone(), 0u64) ?? std.json.Value.Null)
+    if x.1 != "" { return (zero.clone(), x.1.clone()) }
+    let y = spt_to_double(star_json_at(arr.clone(), 1u64) ?? std.json.Value.Null)
+    if y.1 != "" { return (zero.clone(), y.1.clone()) }
+    ((x.0.to_f32(), y.0.to_f32()), "".clone())
+}
+/// jsonToVec2I (StarJsonExtra.cpp:41-46): array of size exactly 2, elements getInt.
+priv fn spt_vec2i(v: std.json.Value) -> ((i64, i64), str) {
+    let zero = (0i64, 0i64)
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (zero.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    if n != 2u64 { return (zero.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let x = spt_to_int(star_json_at(arr.clone(), 0u64) ?? std.json.Value.Null)
+    if x.1 != "" { return (zero.clone(), x.1.clone()) }
+    let y = spt_to_int(star_json_at(arr.clone(), 1u64) ?? std.json.Value.Null)
+    if y.1 != "" { return (zero.clone(), y.1.clone()) }
+    ((x.0.clone(), y.0.clone()), "".clone())
+}
+
+// --- SpawnParameters (StarSpawnTypeDatabase.hpp:14-48, .cpp:8-55) ---
+priv fn sparam_all_areas() -> Vec<u8> {
+    let v = Vec.new<u8>()
+    v.push(0u8)
+    v.push(1u8)
+    v.push(2u8)
+    v.push(3u8)
+    v.push(4u8)
+    v.clone()
+}
+/// SpawnParameters(Set<Area>, Region, Time) (cpp:8): plain member init, no validation.
+priv fn sparam_new(areas: Vec<u8>, reg: i64, tm: i64) -> SpawnParamM {
+    SpawnParamM { areas: areas.clone(), reg: reg.clone(), tm: tm.clone() }
+}
+/// Null config result: all areas, All region, All time.
+priv fn sparam_default() -> SpawnParamM {
+    SpawnParamM { areas: sparam_all_areas(), reg: 0i64, tm: 0i64 }
+}
+priv fn sparam_enum_err(s: str) -> str {
+    let e = "Key '".clone()
+    e.push(s.clone())
+    e.push("' not found in Map::get()".clone())
+    e.clone()
+}
+priv fn sparam_area_from_name(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "surface") { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "ceiling") { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "air") { return (2i64, "".clone()) }
+    if color_name_eq(s.clone(), "liquid") { return (3i64, "".clone()) }
+    if color_name_eq(s.clone(), "solid") { return (4i64, "".clone()) }
+    (-1i64, sparam_enum_err(s.clone()))
+}
+priv fn sparam_region_from_name(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "all") { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "enclosed") { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "exposed") { return (2i64, "".clone()) }
+    (-1i64, sparam_enum_err(s.clone()))
+}
+priv fn sparam_time_from_name(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "all") { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "day") { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "night") { return (2i64, "".clone()) }
+    (-1i64, sparam_enum_err(s.clone()))
+}
+/// std::set<Area> insertion: ascending, unique.
+priv fn sparam_add_area(a0: Vec<u8>, x: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let placed = false
+    let i = 0u64
+    while i < a0.len() {
+        let cur = a0[i].clone()
+        if cur == x { return a0.clone() }
+        if placed == false && x < cur { out.push(x.clone()); placed = true }
+        out.push(cur.clone())
+        i = i + 1u64
+    }
+    if placed == false { out.push(x.clone()) }
+    out.clone()
+}
+priv fn sparam_from_json(cfg: std.json.Value) -> (SpawnParamM, str) {
+    let empty_areas = Vec.new<u8>()
+    let bad = SpawnParamM { areas: empty_areas.clone(), reg: 0i64, tm: 0i64 }
+    if cfg is .Null { return (sparam_default(), "".clone()) }
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (bad.clone(), e.clone())
+    }
+    let areas = Vec.new<u8>()
+    let has_area = false
+    // optString("area"): missing or null -> None; present non-string -> toString error (cpp:18-22)
+    let av = star_json_get_key(cfg.clone(), "area".clone())
+    if av is .Some(ax) {
+        let a = ax.clone()
+        if star_json_is_null(a.clone()) == false {
+            has_area = true
+            let s = spt_to_string(a.clone())
+            if s.1 != "" { return (bad.clone(), s.1.clone()) }
+            if s.0 == "all" {
+                areas = sparam_all_areas()
+            } else {
+                let c = sparam_area_from_name(s.0.clone())
+                if c.1 != "" { return (bad.clone(), c.1.clone()) }
+                areas = sparam_add_area(areas.clone(), c.0.to_u8())
+            }
+        }
+    }
+    // optArray("areas"): only when "area" is absent or null (cpp:23-26); "all" is not accepted
+    if has_area == false {
+        let bv = star_json_get_key(cfg.clone(), "areas".clone())
+        if bv is .Some(bx) {
+            let b = bx.clone()
+            if star_json_is_null(b.clone()) == false {
+                let ar = spt_to_array(b.clone())
+                if ar.1 != "" { return (bad.clone(), ar.1.clone()) }
+                let arr = ar.0 ?? std.json.Value.Null
+                let n = star_json_size(arr.clone()) ?? 0u64
+                let i = 0u64
+                while i < n {
+                    let el = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+                    let es = spt_to_string(el.clone())
+                    if es.1 != "" { return (bad.clone(), es.1.clone()) }
+                    let ec = sparam_area_from_name(es.0.clone())
+                    if ec.1 != "" { return (bad.clone(), ec.1.clone()) }
+                    areas = sparam_add_area(areas.clone(), ec.0.to_u8())
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+    // region then time: required getString (cpp:27-28)
+    let rr = spt_key_get(cfg.clone(), "region".clone())
+    if rr.1 != "" { return (bad.clone(), rr.1.clone()) }
+    let rs = spt_to_string(rr.0 ?? std.json.Value.Null)
+    if rs.1 != "" { return (bad.clone(), rs.1.clone()) }
+    let rc = sparam_region_from_name(rs.0.clone())
+    if rc.1 != "" { return (bad.clone(), rc.1.clone()) }
+    let tr = spt_key_get(cfg.clone(), "time".clone())
+    if tr.1 != "" { return (bad.clone(), tr.1.clone()) }
+    let ts = spt_to_string(tr.0 ?? std.json.Value.Null)
+    if ts.1 != "" { return (bad.clone(), ts.1.clone()) }
+    let tc = sparam_time_from_name(ts.0.clone())
+    if tc.1 != "" { return (bad.clone(), tc.1.clone()) }
+    (SpawnParamM { areas: areas.clone(), reg: rc.0.clone(), tm: tc.0.clone() }, "".clone())
+}
+priv fn sparam_areas_have(areas: Vec<u8>, x: u8) -> bool {
+    let i = 0u64
+    while i < areas.len() {
+        if areas[i].clone() == x { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// compatible (cpp:31-35): area intersection and All-or-equal region/time.
+priv fn sparam_compatible(a: SpawnParamM, b: SpawnParamM) -> bool {
+    let inter = false
+    let i = 0u64
+    while i < a.areas.len() {
+        if sparam_areas_have(b.areas.clone(), a.areas[i].clone()) { inter = true }
+        i = i + 1u64
+    }
+    if inter == false { return false }
+    let r_ok = a.reg == 0i64 || b.reg == 0i64 || a.reg == b.reg
+    let t_ok = a.tm == 0i64 || b.tm == 0i64 || a.tm == b.tm
+    r_ok && t_ok
+}
+
+// --- WeightedPool<String> (StarWeightedPool.hpp:60-191, StarJsonExtra.hpp:323-336) ---
+priv fn wps_new() -> WpsPool { WpsPool { items: Vec.new<WpsItem>(), total: 0.0 } }
+/// WeightedPool::add (hpp:66-73): weight <= 0.0 ignored (NaN passes as in IEEE).
+priv fn wps_add(p0: WpsPool, weight: f64, v: str) -> WpsPool {
+    let p = p0.clone()
+    if weight <= 0.0 { return p.clone() }
+    p.items.push(WpsItem { w: weight.clone(), v: v.clone() })
+    p.total = p.total.clone() + weight.clone()
+    p.clone()
+}
+/// jsonToWeightedPool<String> (StarJsonExtra.hpp:328-333): Null -> empty; each array entry
+/// [weight, item] (get(0)/get(1)) else object {weight, item}; weight evaluated before item.
+priv fn wps_from_json(source: std.json.Value) -> (WpsPool, str) {
+    let p = wps_new()
+    if source is .Null { return (p.clone(), "".clone()) }
+    let a = spt_to_array(source.clone())
+    if a.1 != "" { return (p.clone(), a.1.clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let i = 0u64
+    while i < n {
+        let entry = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+        if entry is .List { .. } {
+            let en = star_json_size(entry.clone()) ?? 0u64
+            if en < 1u64 { return (p.clone(), "Json::get(0) out of range".clone()) }
+            let e0 = star_json_at(entry.clone(), 0u64) ?? std.json.Value.Null
+            let w = spt_to_double(e0.clone())
+            if w.1 != "" { return (p.clone(), w.1.clone()) }
+            if en < 2u64 { return (p.clone(), "Json::get(1) out of range".clone()) }
+            let e1 = star_json_at(entry.clone(), 1u64) ?? std.json.Value.Null
+            let it = spt_to_string(e1.clone())
+            if it.1 != "" { return (p.clone(), it.1.clone()) }
+            p = wps_add(p.clone(), w.0.clone(), it.0.clone())
+        } else {
+            let wv = spt_key_get(entry.clone(), "weight".clone())
+            if wv.1 != "" { return (p.clone(), wv.1.clone()) }
+            let w = spt_to_double(wv.0 ?? std.json.Value.Null)
+            if w.1 != "" { return (p.clone(), w.1.clone()) }
+            let iv = spt_key_get(entry.clone(), "item".clone())
+            if iv.1 != "" { return (p.clone(), iv.1.clone()) }
+            let it = spt_to_string(iv.0 ?? std.json.Value.Null)
+            if it.1 != "" { return (p.clone(), it.1.clone()) }
+            p = wps_add(p.clone(), w.0.clone(), it.0.clone())
+        }
+        i = i + 1u64
+    }
+    (p.clone(), "".clone())
+}
+/// selectIndex(double) (hpp:167-191): -1 models NPos on an empty pool; fallthrough = last.
+priv fn wps_select_index_target(p: WpsPool, target: f64) -> i64 {
+    if p.items.len() == 0u64 { return -1i64 }
+    let acc = 0.0
+    let i = 0u64
+    while i < p.items.len() {
+        acc = acc + p.items[i].clone().w.clone() / p.total.clone()
+        if target.clone() <= acc { return i.to_i64() }
+        i = i + 1u64
+    }
+    (p.items.len() - 1u64).to_i64()
+}
+priv fn wps_select_index_seed(p: WpsPool, seed: u64) -> i64 {
+    wps_select_index_target(p.clone(), srand_d(seed.clone()))
+}
+priv fn wps_select_seed(p: WpsPool, seed: u64) -> str {
+    if p.items.len() == 0u64 { return "".clone() }
+    let ix = wps_select_index_seed(p.clone(), seed.clone())
+    if ix < 0i64 { return "".clone() }
+    p.items[ix.to_u64()].clone().v.clone()
+}
+priv fn wps_index_contains(xs: Vec<i64>, x: i64) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i].clone() == x { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// Insert keeping ascending index order (std::set<size_t> iteration).
+priv fn wps_index_insert(xs: Vec<i64>, x: i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let placed = false
+    let i = 0u64
+    while i < xs.len() {
+        let cur = xs[i].clone()
+        if placed == false && x < cur { out.push(x.clone()); placed = true }
+        out.push(cur.clone())
+        i = i + 1u64
+    }
+    if placed == false { out.push(x.clone()) }
+    out.clone()
+}
+/// selectUniques (hpp:140-150): target = min(want, size); draw selectIndex(++seed) with
+/// collision retries; emit values in ascending index order.
+priv fn wps_select_uniques(p: WpsPool, want0: u64, seed0: u64) -> Vec<str> {
+    let want = if want0 < p.items.len() { want0 } else { p.items.len() }
+    let chosen = Vec.new<i64>()
+    let seed = seed0.clone()
+    while chosen.len() < want.clone() {
+        seed = seed + 1u64
+        let ix = wps_select_index_seed(p.clone(), seed.clone())
+        if ix >= 0i64 {
+            if wps_index_contains(chosen.clone(), ix.clone()) == false {
+                chosen = wps_index_insert(chosen.clone(), ix.clone())
+            }
+        }
+    }
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < chosen.len() {
+        out.push(p.items[chosen[i].clone().to_u64()].clone().v.clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+// --- SpawnType (StarSpawnTypeDatabase.hpp:50-66, .cpp:57-76) ---
+priv fn spt_spawntype_empty() -> SpawnTypeM {
+    SpawnTypeM { type_name: "".clone(), day_adj: (0.0f32, 0.0f32), night_adj: (0.0f32, 0.0f32), monster_is_pool: false, monster_type_name: "".clone(), monster_pool: wps_new(), monster_params: std.json.Value.Null, group_size: (0i64, 0i64), spawn_chance: 0.0f32, spawn_params: sparam_default(), seed_mix: 0u64 }
+}
+/// spawnTypeFromJson (cpp:57-76); field order: name, dayLevelAdjustment, nightLevelAdjustment,
+/// monsterType, monsterParameters, groupSize, spawnChance, spawnParameters, seedMix.
+priv fn spt_spawntype_from_json(entry: std.json.Value) -> (SpawnTypeM, str) {
+    let out = spt_spawntype_empty()
+    let nr = spt_key_get(entry.clone(), "name".clone())
+    if nr.1 != "" { return (out.clone(), nr.1.clone()) }
+    let ns = spt_to_string(nr.0 ?? std.json.Value.Null)
+    if ns.1 != "" { return (out.clone(), ns.1.clone()) }
+    let dr = spt_key_get_or(entry.clone(), "dayLevelAdjustment".clone(), spt_arr2_f64(0.0, 0.0))
+    if dr.1 != "" { return (out.clone(), dr.1.clone()) }
+    let da = spt_vec2f(dr.0 ?? std.json.Value.Null)
+    if da.1 != "" { return (out.clone(), da.1.clone()) }
+    let dav = da.0.clone()
+    let nir = spt_key_get_or(entry.clone(), "nightLevelAdjustment".clone(), spt_arr2_f64(0.0, 0.0))
+    if nir.1 != "" { return (out.clone(), nir.1.clone()) }
+    let na = spt_vec2f(nir.0 ?? std.json.Value.Null)
+    if na.1 != "" { return (out.clone(), na.1.clone()) }
+    let nav = na.0.clone()
+    let mr = spt_key_get(entry.clone(), "monsterType".clone())
+    if mr.1 != "" { return (out.clone(), mr.1.clone()) }
+    let mv = mr.0 ?? std.json.Value.Null
+    let m_is_pool = false
+    let m_name = "".clone()
+    let m_pool = wps_new()
+    if mv is .List { .. } {
+        m_is_pool = true
+        let pw = wps_from_json(mv.clone())
+        if pw.1 != "" { return (out.clone(), pw.1.clone()) }
+        m_pool = pw.0.clone()
+    } else {
+        let ms = spt_to_string(mv.clone())
+        if ms.1 != "" { return (out.clone(), ms.1.clone()) }
+        m_name = ms.0.clone()
+    }
+    let mp = spt_key_get_or(entry.clone(), "monsterParameters".clone(), gtype_empty_obj())
+    if mp.1 != "" { return (out.clone(), mp.1.clone()) }
+    let gr = spt_key_get_or(entry.clone(), "groupSize".clone(), spt_arr2_f64(1.0, 1.0))
+    if gr.1 != "" { return (out.clone(), gr.1.clone()) }
+    let gs = spt_vec2i(gr.0 ?? std.json.Value.Null)
+    if gs.1 != "" { return (out.clone(), gs.1.clone()) }
+    let gsv = gs.0.clone()
+    let scr = spt_key_get(entry.clone(), "spawnChance".clone())
+    if scr.1 != "" { return (out.clone(), scr.1.clone()) }
+    let sc = spt_to_double(scr.0 ?? std.json.Value.Null)
+    if sc.1 != "" { return (out.clone(), sc.1.clone()) }
+    let spr = spt_key_get_or(entry.clone(), "spawnParameters".clone(), std.json.Value.Null)
+    if spr.1 != "" { return (out.clone(), spr.1.clone()) }
+    let sp = sparam_from_json(spr.0 ?? std.json.Value.Null)
+    if sp.1 != "" { return (out.clone(), sp.1.clone()) }
+    // seedMix = config.getUInt("seedMix", 0): typed getter, default on missing or null
+    let smr = spt_key_uint(entry.clone(), "seedMix".clone(), 0u64)
+    if smr.1 != "" { return (out.clone(), smr.1.clone()) }
+    let smix = smr.0.clone()
+    let res = SpawnTypeM { type_name: ns.0.clone(), day_adj: (dav.0.clone(), dav.1.clone()), night_adj: (nav.0.clone(), nav.1.clone()), monster_is_pool: m_is_pool.clone(), monster_type_name: m_name.clone(), monster_pool: m_pool.clone(), monster_params: mp.0 ?? std.json.Value.Null, group_size: (gsv.0.clone(), gsv.1.clone()), spawn_chance: sc.0.to_f32(), spawn_params: sp.0.clone(), seed_mix: smix.clone() }
+    (res.clone(), "".clone())
+}
+
+// --- SpawnProfile (StarSpawnTypeDatabase.hpp:68-79, .cpp:78-112) ---
+priv fn sprofile_default() -> SpawnProfileM { SpawnProfileM { spawn_types: strset_new(), monster_params: std.json.Value.Null } }
+priv fn sprofile_new(types: StrSet, monster_params: std.json.Value) -> SpawnProfileM {
+    SpawnProfileM { spawn_types: types.clone(), monster_params: monster_params.clone() }
+}
+priv fn sprofile_from_json(cfg: std.json.Value) -> (SpawnProfileM, str) {
+    let out = sprofile_default()
+    // jsonToStringSet(config.get("spawnTypes", JsonArray())): Json-typed get, present null throws
+    let sr = spt_key_get_or(cfg.clone(), "spawnTypes".clone(), spt_empty_arr())
+    if sr.1 != "" { return (out.clone(), sr.1.clone()) }
+    let sa = spt_to_array(sr.0 ?? std.json.Value.Null)
+    if sa.1 != "" { return (out.clone(), sa.1.clone()) }
+    let arr = sa.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let types = strset_new()
+    let i = 0u64
+    while i < n {
+        let el = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+        let es = spt_to_string(el.clone())
+        if es.1 != "" { return (out.clone(), es.1.clone()) }
+        types = strset_add(types.clone(), es.0.clone())
+        i = i + 1u64
+    }
+    // monsterParameters = config.get("monsterParameters", {}): default only on missing
+    let pr = spt_key_get_or(cfg.clone(), "monsterParameters".clone(), std.json.Value.Null)
+    if pr.1 != "" { return (out.clone(), pr.1.clone()) }
+    (SpawnProfileM { spawn_types: types.clone(), monster_params: pr.0 ?? std.json.Value.Null }, "".clone())
+}
+/// toJson (cpp:88-93): {"spawnTypes": [...], "monsterParameters": ...}; both keys always present.
+priv fn sprofile_to_json(p: SpawnProfileM) -> std.json.Value {
+    let obj = gtype_empty_obj()
+    obj = jp_obj_set(obj, "spawnTypes".clone(), gtype_str_list(p.spawn_types.items.clone()))
+    obj = jp_obj_set(obj, "monsterParameters".clone(), p.monster_params.clone())
+    obj.clone()
+}
+/// constructSpawnProfile(config, seed, spawnGroups) (cpp:95-112): groups default []; each group
+/// pool required (string = named pool in spawnGroups via get(name), else inline jsonToWeightedPool);
+/// select required getUInt; seed pre-incremented once per group before selectUniques;
+/// monsterParameters = getObject("monsterParameters", {}) (typed: missing or null -> {}).
+priv fn sprofile_construct(cfg: std.json.Value, seed0: u64, spawn_groups: std.json.Value) -> (SpawnProfileM, str) {
+    let out = sprofile_default()
+    // config.get("groups", JsonArray()): Json-typed get -> default only on missing; present null throws
+    let gr = spt_key_get_or(cfg.clone(), "groups".clone(), spt_empty_arr())
+    if gr.1 != "" { return (out.clone(), gr.1.clone()) }
+    let ga = spt_to_array(gr.0 ?? std.json.Value.Null)
+    if ga.1 != "" { return (out.clone(), ga.1.clone()) }
+    let arr = ga.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let seed = seed0.clone()
+    let types = strset_new()
+    let i = 0u64
+    while i < n {
+        let group = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+        let pr = spt_key_get(group.clone(), "pool".clone())
+        if pr.1 != "" { return (out.clone(), pr.1.clone()) }
+        let pv = pr.0 ?? std.json.Value.Null
+        let pool = wps_new()
+        if pv is .Str { .. } {
+            let nm = spt_to_string(pv.clone())
+            let g = spt_key_get(spawn_groups.clone(), nm.0.clone())
+            if g.1 != "" { return (out.clone(), g.1.clone()) }
+            let pw = wps_from_json(g.0 ?? std.json.Value.Null)
+            if pw.1 != "" { return (out.clone(), pw.1.clone()) }
+            pool = pw.0.clone()
+        } else {
+            let pw = wps_from_json(pv.clone())
+            if pw.1 != "" { return (out.clone(), pw.1.clone()) }
+            pool = pw.0.clone()
+        }
+        let sr = spt_key_get(group.clone(), "select".clone())
+        if sr.1 != "" { return (out.clone(), sr.1.clone()) }
+        let sel = spt_to_uint(sr.0 ?? std.json.Value.Null)
+        if sel.1 != "" { return (out.clone(), sel.1.clone()) }
+        seed = seed + 1u64
+        let picked = wps_select_uniques(pool.clone(), sel.0.clone(), seed.clone())
+        types = strset_add_all(types.clone(), picked.clone())
+        i = i + 1u64
+    }
+    let mp = spt_key_object(cfg.clone(), "monsterParameters".clone(), gtype_empty_obj())
+    if mp.1 != "" { return (out.clone(), mp.1.clone()) }
+    (SpawnProfileM { spawn_types: types.clone(), monster_params: mp.0.clone() }, "".clone())
+}
+
+// --- SpawnTypeDatabase (StarSpawnTypeDatabase.hpp:81-89, .cpp:114-144) ---
+priv fn spt_db_empty() -> SpawnTypeDbM { SpawnTypeDbM { entries: Vec.new<(str, SpawnTypeM)>() } }
+priv fn spt_db_contains(db: SpawnTypeDbM, name: str) -> bool {
+    let i = 0u64
+    while i < db.entries.len() {
+        let e = db.entries[i].clone()
+        if e.0.clone() == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// SpawnTypeDatabase() (cpp:114-138). files: injected scanExtension("spawntypes") in load
+/// order; None = assets->json failure. seedMix auto counter starts 0, ++ only when the entry
+/// has no "seedMix" key (null counts as present, StarJson.cpp:327-332). Error wraps:
+/// "Error reading spawnType config file <file>" (+ ": " + inner for parse/duplicate errors).
+/// Partial entries parsed before the failure stay in the returned db state.
+priv fn spt_db_new(files: Vec<(str, Option<std.json.Value>)>) -> (SpawnTypeDbM, str) {
+    let db = spt_db_empty()
+    let entries: Vec<(str, SpawnTypeM)> = Vec.new<(str, SpawnTypeM)>()
+    let seed_mix = 0u64
+    let f = 0u64
+    while f < files.len() {
+        let ft = files[f].clone()
+        let file = ft.0.clone()
+        let oj = ft.1.clone()
+        let outer = "Error reading spawnType config file ".clone()
+        outer.push(file.clone())
+        let db_fail = false
+        let db_err = "".clone()
+        if oj is .Some(root) {
+            let rt = spt_to_array(root.clone())
+            if rt.1 != "" {
+                db_fail = true
+                db_err = spt_wrap(outer.clone(), rt.1.clone())
+            } else {
+                let arr = rt.0 ?? std.json.Value.Null
+                let n = star_json_size(arr.clone()) ?? 0u64
+                let k = 0u64
+                while k < n && db_fail == false {
+                    let entry = star_json_at(arr.clone(), k) ?? std.json.Value.Null
+                    let r = spt_spawntype_from_json(entry.clone())
+                    if r.1 != "" {
+                        db_fail = true
+                        db_err = spt_wrap(outer.clone(), r.1.clone())
+                    } else {
+                        let st = r.0.clone()
+                        if spt_db_contains(SpawnTypeDbM { entries: entries.clone() }, st.type_name.clone()) {
+                            let dup = "Duplicate spawnType named '".clone()
+                            dup.push(st.type_name.clone())
+                            dup.push("' in config file '".clone())
+                            dup.push(file.clone())
+                            dup.push("'".clone())
+                            db_fail = true
+                            db_err = spt_wrap(outer.clone(), dup.clone())
+                        } else {
+                            let st2 = st.clone()
+                            // contains("seedMix"): key presence (null counts present)
+                            if star_json_contains_key(entry.clone(), "seedMix".clone()) == false {
+                                seed_mix = seed_mix + 1u64
+                                st2.seed_mix = seed_mix.clone()
+                            }
+                            entries.push((st2.type_name.clone(), st2.clone()))
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+        } else {
+            db_fail = true
+            db_err = outer.clone()
+        }
+        if db_fail { return (SpawnTypeDbM { entries: entries.clone() }, db_err.clone()) }
+        f = f + 1u64
+    }
+    (SpawnTypeDbM { entries: entries.clone() }, "".clone())
+}
+/// spawnType(name) (cpp:140-144): exact case-sensitive lookup; miss -> "No such spawnType '<name>'".
+priv fn spt_db_spawntype(db: SpawnTypeDbM, name: str) -> (SpawnTypeM, str) {
+    let i = 0u64
+    while i < db.entries.len() {
+        let e = db.entries[i].clone()
+        if e.0.clone() == name { return (e.1.clone(), "".clone()) }
+        i = i + 1u64
+    }
+    let e = "No such spawnType '".clone()
+    e.push(name.clone())
+    e.push("'".clone())
+    (spt_spawntype_empty(), e.clone())
+}
+priv fn spt_db_size(db: SpawnTypeDbM) -> u64 { db.entries.len().clone() }
+
+// ----- E201/M04b4: test (SpawnTypeDatabase + SpawnParameters + SpawnType + SpawnProfile) -----
+test "bloodbound.E201 spawntypedatabase" {
+    // ---- 5.1 SpawnParameters ----
+    let a = sparam_from_json(std.json.Value.parse("null")?)
+    assert a.1 == ""
+    let am = a.0.clone()
+    assert am.areas.len() == 5u64 && am.areas[0] == 0u8 && am.areas[1] == 1u8 && am.areas[2] == 2u8 && am.areas[3] == 3u8 && am.areas[4] == 4u8 && am.reg == 0i64 && am.tm == 0i64
+    let b = sparam_from_json(std.json.Value.parse("{\"area\":\"ceiling\",\"region\":\"enclosed\",\"time\":\"all\"}")?)
+    assert b.1 == ""
+    let bm = b.0.clone()
+    assert bm.areas.len() == 1u64 && bm.areas[0] == 1u8 && bm.reg == 1i64 && bm.tm == 0i64
+    let c = sparam_from_json(std.json.Value.parse("{\"area\":\"all\",\"region\":\"All\",\"time\":\"Day\"}")?)
+    assert c.1 == ""
+    let cm = c.0.clone()
+    assert cm.areas.len() == 5u64 && cm.reg == 0i64 && cm.tm == 1i64
+    let d = sparam_from_json(std.json.Value.parse("{\"areas\":[\"surface\",\"liquid\"],\"region\":\"exposed\",\"time\":\"night\"}")?)
+    assert d.1 == ""
+    let dm = d.0.clone()
+    assert dm.areas.len() == 2u64 && dm.areas[0] == 0u8 && dm.areas[1] == 3u8 && dm.reg == 2i64 && dm.tm == 2i64
+    let e = sparam_from_json(std.json.Value.parse("{\"areas\":[\"solid\",\"air\",\"air\",\"ceiling\"],\"region\":\"all\",\"time\":\"all\"}")?)
+    assert e.1 == ""
+    let em = e.0.clone()
+    assert em.areas.len() == 3u64 && em.areas[0] == 1u8 && em.areas[1] == 2u8 && em.areas[2] == 4u8
+    let f = sparam_from_json(std.json.Value.parse("{\"areas\":[\"SOLID\"],\"region\":\"all\",\"time\":\"all\"}")?)
+    assert f.1 == "" && f.0.areas.len() == 1u64 && f.0.areas[0] == 4u8
+    let g = sparam_from_json(std.json.Value.parse("{\"region\":\"all\",\"time\":\"all\"}")?)
+    assert g.1 == "" && g.0.areas.len() == 0u64 && g.0.reg == 0i64
+    let h = sparam_from_json(std.json.Value.parse("{\"area\":null,\"areas\":[\"solid\"],\"region\":\"all\",\"time\":\"all\"}")?)
+    assert h.1 == "" && h.0.areas.len() == 1u64 && h.0.areas[0] == 4u8
+    let i1 = sparam_from_json(std.json.Value.parse("{\"area\":null,\"areas\":null,\"region\":\"all\",\"time\":\"all\"}")?)
+    assert i1.1 == "" && i1.0.areas.len() == 0u64
+    assert sparam_from_json(std.json.Value.parse("{}")?).1 == "No such key in Json::get(\"region\")"
+    assert sparam_from_json(std.json.Value.parse("{\"area\":\"air\",\"region\":\"all\"}")?).1 == "No such key in Json::get(\"time\")"
+    assert sparam_from_json(std.json.Value.parse("{\"area\":\"All\",\"region\":\"all\",\"time\":\"all\"}")?).1 == "Key 'All' not found in Map::get()"
+    assert sparam_from_json(std.json.Value.parse("{\"areas\":[\"all\"],\"region\":\"all\",\"time\":\"all\"}")?).1 == "Key 'all' not found in Map::get()"
+    assert sparam_from_json(std.json.Value.parse("{\"area\":\"bogus\",\"region\":\"all\",\"time\":\"all\"}")?).1 == "Key 'bogus' not found in Map::get()"
+    assert sparam_from_json(std.json.Value.parse("{\"area\":5,\"region\":\"all\",\"time\":\"all\"}")?).1 == "Cannot convert from int to string"
+    assert sparam_from_json(std.json.Value.parse("{\"areas\":\"surface\",\"region\":\"all\",\"time\":\"all\"}")?).1 == "Improper conversion to JsonArray from string"
+    assert sparam_from_json(std.json.Value.parse("{\"areas\":[1,\"air\"],\"region\":\"all\",\"time\":\"all\"}")?).1 == "Cannot convert from int to string"
+    assert sparam_from_json(std.json.Value.parse("{\"areas\":[\"air\",null],\"region\":\"all\",\"time\":\"all\"}")?).1 == "Cannot convert from null to string"
+    assert sparam_from_json(std.json.Value.parse("{\"area\":null,\"areas\":\"x\",\"region\":\"all\",\"time\":\"all\"}")?).1 == "Improper conversion to JsonArray from string"
+    assert sparam_from_json(std.json.Value.parse("{\"region\":null,\"time\":\"all\"}")?).1 == "Cannot convert from null to string"
+    assert sparam_from_json(std.json.Value.parse("{\"area\":\"air\",\"region\":\"all\",\"time\":\"dusk\"}")?).1 == "Key 'dusk' not found in Map::get()"
+    assert sparam_from_json(std.json.Value.parse("5")?).1 == "Cannot call get with key on Json type int, must be Object type"
+    assert sparam_from_json(std.json.Value.parse("\"x\"")?).1 == "Cannot call get with key on Json type string, must be Object type"
+    assert sparam_from_json(std.json.Value.parse("[]")?).1 == "Cannot call get with key on Json type array, must be Object type"
+    // compatible (cpp:31-35)
+    let cg = sparam_new(sparam_all_areas(), 0i64, 0i64)
+    let a0 = Vec.new<u8>()
+    a0.push(0u8)
+    let a3 = Vec.new<u8>()
+    a3.push(3u8)
+    let no_areas = Vec.new<u8>()
+    assert sparam_compatible(cg.clone(), sparam_new(a3.clone(), 1i64, 2i64)) == true
+    assert sparam_compatible(sparam_new(a3.clone(), 1i64, 2i64), cg.clone()) == true
+    assert sparam_compatible(sparam_new(a0.clone(), 0i64, 0i64), sparam_new(a3.clone(), 0i64, 0i64)) == false
+    assert sparam_compatible(sparam_new(a0.clone(), 1i64, 0i64), sparam_new(a0.clone(), 2i64, 0i64)) == false
+    assert sparam_compatible(sparam_new(a0.clone(), 1i64, 0i64), sparam_new(a0.clone(), 0i64, 2i64)) == true
+    assert sparam_compatible(sparam_new(a0.clone(), 1i64, 0i64), sparam_new(a0.clone(), 1i64, 2i64)) == true
+    assert sparam_compatible(sparam_new(a0.clone(), 0i64, 1i64), sparam_new(a0.clone(), 0i64, 2i64)) == false
+    assert sparam_compatible(sparam_new(a0.clone(), 0i64, 1i64), sparam_new(a0.clone(), 0i64, 0i64)) == true
+    assert sparam_compatible(sparam_new(no_areas.clone(), 0i64, 0i64), cg.clone()) == false
+
+    // ---- 5.2 SpawnType / spawnTypeFromJson ----
+    let ta = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"testcrustoise\",\"spawnParameters\":{\"area\":\"ceiling\",\"region\":\"enclosed\",\"time\":\"all\"},\"groupSize\":[2,4],\"spawnChance\":0.2,\"monsterType\":\"crustoise\",\"monsterParameters\":{\"aggressive\":false}}")?)
+    assert ta.1 == ""
+    let tb = ta.0.clone()
+    assert tb.type_name == "testcrustoise" && tb.monster_is_pool == false && tb.monster_type_name == "crustoise"
+    let td = tb.day_adj.clone()
+    assert td.0 == 0.0f32 && td.1 == 0.0f32
+    let tn = tb.night_adj.clone()
+    assert tn.0 == 0.0f32 && tn.1 == 0.0f32
+    let tg = tb.group_size.clone()
+    assert tg.0 == 2i64 && tg.1 == 4i64
+    assert tb.spawn_chance == 0.2f32
+    let tsp = tb.spawn_params.clone()
+    assert tsp.areas.len() == 1u64 && tsp.areas[0] == 1u8 && tsp.reg == 1i64 && tsp.tm == 0i64
+    assert tb.seed_mix == 0u64
+    let ag = star_json_get_key(tb.monster_params.clone(), "aggressive".clone()) ?? std.json.Value.Null
+    assert sj_opt_bool_or(star_json_opt_bool(ag.clone()), true) == false
+    // B: minimal defaults
+    let tb2 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1}")?)
+    assert tb2.1 == ""
+    let v2 = tb2.0.clone()
+    assert v2.day_adj.0 == 0.0f32 && v2.group_size.0 == 1i64 && v2.group_size.1 == 1i64 && v2.spawn_chance == 1.0f32 && v2.seed_mix == 0u64
+    assert star_json_type_name(v2.monster_params.clone()) == "object" && (star_json_size(v2.monster_params.clone()) ?? 9u64) == 0u64
+    assert v2.spawn_params.areas.len() == 5u64 && v2.spawn_params.reg == 0i64 && v2.spawn_params.tm == 0i64
+    // C: present null for Json-typed get flows through
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"dayLevelAdjustment\":null}")?).1 == "Json not an array of size 2 in jsonToVec2F"
+    // D: monsterParameters null stays Null, spawnParameters null -> all/all/all
+    let d2 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"monsterParameters\":null,\"spawnParameters\":null}")?)
+    assert d2.1 == ""
+    let vd2 = d2.0.clone()
+    assert vd2.monster_params is .Null && vd2.spawn_params.areas.len() == 5u64
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"monsterParameters\":5,\"groupSize\":null}")?).1 == "Json not an array of size 2 in jsonToVec2I"
+    let f2 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"monsterParameters\":5,\"groupSize\":[2.9,-1.7]}")?)
+    assert f2.1 == ""
+    let vf2 = f2.0.clone()
+    assert vf2.group_size.0 == 2i64 && vf2.group_size.1 == -1i64 && sj_opt_i64_or(star_json_opt_int(vf2.monster_params.clone()), 0i64) == 5i64
+    // G: weighted pool entries (array and object forms; weight <= 0 dropped)
+    let g2 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":[[1,\"a\"],{\"weight\":2.5,\"item\":\"b\"},[0,\"c\"],[0,\"d\"],[-1,\"e\"]],\"spawnChance\":1}")?)
+    assert g2.1 == ""
+    let vg2 = g2.0.clone()
+    assert vg2.monster_is_pool == true && vg2.monster_pool.items.len() == 2u64 && vg2.monster_pool.total == 3.5
+    let gi0 = vg2.monster_pool.items[0].clone()
+    let gi1 = vg2.monster_pool.items[1].clone()
+    assert gi0.v == "a" && gi0.w == 1.0 && gi1.v == "b" && gi1.w == 2.5
+    // H: empty pool variant
+    let h2 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":[],\"spawnChance\":1}")?)
+    assert h2.1 == ""
+    let vh2 = h2.0.clone()
+    assert vh2.monster_is_pool == true && vh2.monster_pool.items.len() == 0u64 && vh2.monster_pool.total == 0.0
+    assert wps_select_seed(vh2.monster_pool.clone(), 3u64) == "" && wps_select_index_seed(vh2.monster_pool.clone(), 3u64) == -1i64 && wps_select_uniques(vh2.monster_pool.clone(), 2u64, 0u64).len() == 0u64
+    // monsterType errors
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":[[\"2\",\"c\"]],\"spawnChance\":1}")?).1 == "Improper conversion to double from string"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":[[1]],\"spawnChance\":1}")?).1 == "Json::get(1) out of range"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":[[2,5]],\"spawnChance\":1}")?).1 == "Cannot convert from int to string"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":[{\"weight\":1}],\"spawnChance\":1}")?).1 == "No such key in Json::get(\"item\")"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":[{\"item\":\"a\"}],\"spawnChance\":1}")?).1 == "No such key in Json::get(\"weight\")"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":{\"weight\":1,\"item\":\"a\"},\"spawnChance\":1}")?).1 == "Cannot convert from object to string"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":5,\"spawnChance\":1}")?).1 == "Cannot convert from int to string"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":null,\"spawnChance\":1}")?).1 == "Cannot convert from null to string"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":{},\"spawnChance\":1}")?).1 == "Cannot convert from object to string"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"monsterType\":\"m\",\"spawnChance\":1}")?).1 == "No such key in Json::get(\"name\")"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"spawnChance\":1}")?).1 == "No such key in Json::get(\"monsterType\")"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":\"x\"}")?).1 == "Improper conversion to double from string"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\"}")?).1 == "No such key in Json::get(\"spawnChance\")"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"seedMix\":\"s\"}")?).1 == "Improper conversion to unsigned int from string"
+    let u2 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"seedMix\":null}")?)
+    assert u2.1 == "" && u2.0.seed_mix == 0u64
+    let u3 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"seedMix\":-1}")?)
+    assert u3.1 == "" && u3.0.seed_mix == 18446744073709551615u64
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":{\"area\":\"all\"}}")?).1 == "No such key in Json::get(\"region\")"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":5}")?).1 == "Cannot call get with key on Json type int, must be Object type"
+    let w1 = spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"dayLevelAdjustment\":[1,2],\"nightLevelAdjustment\":[-1.5,0.25]}")?)
+    assert w1.1 == ""
+    assert w1.0.day_adj.0 == 1.0f32 && w1.0.day_adj.1 == 2.0f32 && w1.0.night_adj.0 == -1.5f32 && w1.0.night_adj.1 == 0.25f32
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"dayLevelAdjustment\":[1]}")?).1 == "Json not an array of size 2 in jsonToVec2F"
+    assert spt_spawntype_from_json(std.json.Value.parse("{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"dayLevelAdjustment\":[1,\"a\"]}")?).1 == "Improper conversion to double from string"
+    assert spt_spawntype_from_json(std.json.Value.parse("5")?).1 == "Cannot call get with key on Json type int, must be Object type"
+
+    // ---- WeightedPool<String> selection ----
+    let pool12 = wps_add(wps_add(wps_new(), 1.0, "a".clone()), 2.0, "b".clone())
+    assert pool12.items.len() == 2u64 && pool12.total == 3.0
+    assert wps_select_index_target(pool12.clone(), 0.0) == 0i64
+    assert wps_select_index_target(pool12.clone(), 0.3333) == 0i64
+    assert wps_select_index_target(pool12.clone(), 0.33333334) == 1i64
+    assert wps_select_index_target(pool12.clone(), 0.6666) == 1i64
+    assert wps_select_index_target(pool12.clone(), 0.6666667) == 1i64
+    assert wps_select_index_target(pool12.clone(), 1.0) == 1i64
+    assert wps_select_index_target(pool12.clone(), 2.0) == 1i64
+    assert wps_select_index_target(wps_new(), 0.5) == -1i64
+    assert wps_select_seed(wps_new(), 7u64) == "" && wps_select_uniques(wps_new(), 3u64, 0u64).len() == 0u64
+    let pz = wps_add(wps_add(pool12.clone(), 0.0, "z".clone()), -1.0, "y".clone())
+    assert pz.items.len() == 2u64 && pz.total == 3.0
+    let p_only = wps_add(wps_new(), 5.0, "only".clone())
+    assert wps_select_seed(p_only.clone(), 99u64) == "only"
+    // cross-check index selection against E129 WeightedPoolS (same weights, same seeds)
+    let wp = wp_add(wp_add(wp_new(), 1.0, 0i64), 2.0, 1i64)
+    assert wps_select_index_seed(pool12.clone(), 0u64) == wp_select_index_seed(wp.clone(), 0u64)
+    assert wps_select_index_seed(pool12.clone(), 1u64) == wp_select_index_seed(wp.clone(), 1u64)
+    assert wps_select_index_seed(pool12.clone(), 2u64) == wp_select_index_seed(wp.clone(), 2u64)
+    assert wps_select_index_seed(pool12.clone(), 101u64) == wp_select_index_seed(wp.clone(), 101u64)
+    assert wps_select_index_seed(pool12.clone(), 12345u64) == wp_select_index_seed(wp.clone(), 12345u64)
+    let sel_seed = wps_select_seed(pool12.clone(), 42u64)
+    assert sel_seed == "a" || sel_seed == "b"
+    let uniq = wps_select_uniques(pool12.clone(), 5u64, 9u64)
+    assert uniq.len() == 2u64 && uniq[0] == "a" && uniq[1] == "b"
+    let uniq1 = wps_select_uniques(pool12.clone(), 1u64, 9u64)
+    let uniq1w = wps_select_seed(pool12.clone(), 10u64)
+    assert uniq1.len() == 1u64 && uniq1[0] == uniq1w
+
+    // ---- 5.3 SpawnProfile ----
+    let sa = sprofile_from_json(std.json.Value.parse("{\"spawnTypes\":[\"b\",\"a\",\"b\"],\"monsterParameters\":{\"k\":1}}")?)
+    assert sa.1 == ""
+    assert sa.0.spawn_types.items.len() == 2u64 && sa.0.spawn_types.items[0] == "b" && sa.0.spawn_types.items[1] == "a"
+    let sk = star_json_get_key(sa.0.monster_params.clone(), "k".clone()) ?? std.json.Value.Null
+    assert sj_opt_i64_or(star_json_opt_int(sk.clone()), 0i64) == 1i64
+    let sj = sprofile_to_json(sa.0.clone())
+    let stl = gtype_json_str_list(star_json_get_key(sj.clone(), "spawnTypes".clone()) ?? std.json.Value.Null)
+    assert stl.len() == 2u64 && stl[0] == "b" && stl[1] == "a"
+    assert star_json_contains_key(sj.clone(), "monsterParameters".clone()) == true
+    let smp = star_json_get_key(sj.clone(), "monsterParameters".clone()) ?? std.json.Value.Null
+    assert sj_opt_i64_or(star_json_opt_int(star_json_get_key(smp.clone(), "k".clone()) ?? std.json.Value.Null), 0i64) == 1i64
+    let sb = sprofile_from_json(std.json.Value.parse("{}")?)
+    assert sb.1 == "" && sb.0.spawn_types.items.len() == 0u64 && sb.0.monster_params is .Null
+    let sjb = sprofile_to_json(sb.0.clone())
+    assert gtype_json_str_list(star_json_get_key(sjb.clone(), "spawnTypes".clone()) ?? std.json.Value.Null).len() == 0u64
+    assert star_json_contains_key(sjb.clone(), "monsterParameters".clone()) == true
+    assert (star_json_get_key(sjb.clone(), "monsterParameters".clone()) ?? std.json.Value.from_i64(1)) is .Null
+    assert sprofile_from_json(std.json.Value.parse("{\"spawnTypes\":null}")?).1 == "Improper conversion to JsonArray from null"
+    assert sprofile_from_json(std.json.Value.parse("{\"spawnTypes\":\"a\"}")?).1 == "Improper conversion to JsonArray from string"
+    assert sprofile_from_json(std.json.Value.parse("{\"spawnTypes\":[\"a\",1]}")?).1 == "Cannot convert from int to string"
+    assert sprofile_from_json(std.json.Value.parse("{\"spawnTypes\":[\"a\",null]}")?).1 == "Cannot convert from null to string"
+    let sg7 = sprofile_from_json(std.json.Value.parse("{\"monsterParameters\":null}")?)
+    assert sg7.1 == "" && sg7.0.spawn_types.items.len() == 0u64 && sg7.0.monster_params is .Null
+    let sh8 = sprofile_from_json(std.json.Value.parse("{\"monsterParameters\":5}")?)
+    assert sh8.1 == "" && sj_opt_i64_or(star_json_opt_int(sh8.0.monster_params.clone()), 0i64) == 5i64
+    assert sprofile_from_json(std.json.Value.parse("null")?).1 == "Cannot call get with key on Json type null, must be Object type"
+    assert sprofile_from_json(std.json.Value.parse("5")?).1 == "Cannot call get with key on Json type int, must be Object type"
+    let sd = sprofile_default()
+    assert sd.spawn_types.items.len() == 0u64 && sd.monster_params is .Null
+    let sn = sprofile_new(strset_add(strset_new(), "q".clone()), std.json.Value.from_i64(2))
+    assert sn.spawn_types.items.len() == 1u64 && sn.spawn_types.items[0] == "q" && sj_opt_i64_or(star_json_opt_int(sn.monster_params.clone()), 0i64) == 2i64
+
+    // ---- 5.4 constructSpawnProfile ----
+    let sg = std.json.Value.parse("{\"common\":[[1,\"a\"],[2,\"b\"]],\"two\":[[1,\"a\"],[1,\"b\"]],\"empty\":null,\"bad\":{\"weight\":1,\"item\":\"x\"},\"three\":[[1,\"x\"],[1,\"y\"],[1,\"z\"]]}")?
+    let pool_two = wps_add(wps_add(wps_new(), 1.0, "a".clone()), 1.0, "b".clone())
+    let pool_three = wps_add(wps_add(wps_add(wps_new(), 1.0, "x".clone()), 1.0, "y".clone()), 1.0, "z".clone())
+    // A: seed 100 -> group 0 first draw seed0+2 = 102; group 1 draws c and d ascending
+    let ca = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"common\",\"select\":1},{\"pool\":[[1,\"c\"],[1,\"d\"]],\"select\":2}],\"monsterParameters\":{\"m\":true}}")?, 100u64, sg.clone())
+    assert ca.1 == ""
+    assert ca.0.spawn_types.items.len() == 3u64
+    let exp_first = "a".clone()
+    if wps_select_index_seed(pool12.clone(), 102u64) == 1i64 { exp_first = "b".clone() }
+    assert ca.0.spawn_types.items[0] == exp_first && ca.0.spawn_types.items[1] == "c" && ca.0.spawn_types.items[2] == "d"
+    let cam = star_json_get_key(ca.0.monster_params.clone(), "m".clone()) ?? std.json.Value.Null
+    assert sj_opt_bool_or(star_json_opt_bool(cam.clone()), false) == true
+    // B: select 5 clamps to pool size; ascending index order
+    let cb = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"two\",\"select\":5}]}")?, 3u64, sg.clone())
+    assert cb.1 == "" && cb.0.spawn_types.items.len() == 2u64 && cb.0.spawn_types.items[0] == "a" && cb.0.spawn_types.items[1] == "b"
+    // C: select 2
+    let cc = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"two\",\"select\":2}]}")?, 3u64, sg.clone())
+    assert cc.1 == "" && cc.0.spawn_types.items.len() == 2u64 && cc.0.spawn_types.items[0] == "a" && cc.0.spawn_types.items[1] == "b"
+    // D: select 1 -> seed0+2
+    let cd = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"two\",\"select\":1}]}")?, 7u64, sg.clone())
+    assert cd.1 == "" && cd.0.spawn_types.items.len() == 1u64 && cd.0.spawn_types.items[0] == wps_select_seed(pool_two.clone(), 9u64)
+    // E: zero weight dropped
+    let ce = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":[[0,\"z\"],[1,\"y\"]],\"select\":1}]}")?, 3u64, sg.clone())
+    assert ce.1 == "" && ce.0.spawn_types.items.len() == 1u64 && ce.0.spawn_types.items[0] == "y"
+    // F: duplicate strings collapse in the StringSet
+    let cf = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":[[1,\"a\"],[1,\"a\"]],\"select\":2}]}")?, 3u64, sg.clone())
+    assert cf.1 == "" && cf.0.spawn_types.items.len() == 1u64 && cf.0.spawn_types.items[0] == "a"
+    // G: null named pool -> empty; monsterParameters default {}
+    let cg2 = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"empty\",\"select\":1}]}")?, 3u64, sg.clone())
+    assert cg2.1 == "" && cg2.0.spawn_types.items.len() == 0u64 && star_json_type_name(cg2.0.monster_params.clone()) == "object"
+    let ch = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"common\",\"select\":0}]}")?, 3u64, sg.clone())
+    assert ch.1 == "" && ch.0.spawn_types.items.len() == 0u64 && star_json_type_name(ch.0.monster_params.clone()) == "object"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"missing\",\"select\":1}]}")?, 3u64, sg.clone()).1 == "No such key in Json::get(\"missing\")"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"bad\",\"select\":1}]}")?, 3u64, sg.clone()).1 == "Improper conversion to JsonArray from object"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":[{\"select\":1}]}")?, 3u64, sg.clone()).1 == "No such key in Json::get(\"pool\")"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":\"common\"}]}")?, 3u64, sg.clone()).1 == "No such key in Json::get(\"select\")"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":null}")?, 3u64, sg.clone()).1 == "Improper conversion to JsonArray from null"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":{}}")?, 3u64, sg.clone()).1 == "Improper conversion to JsonArray from object"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":[5]}")?, 3u64, sg.clone()).1 == "Cannot call get with key on Json type int, must be Object type"
+    assert sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":{\"weight\":1,\"item\":\"x\"},\"select\":1}]}")?, 3u64, sg.clone()).1 == "Improper conversion to JsonArray from object"
+    let cq = sprofile_construct(std.json.Value.parse("{\"groups\":[],\"monsterParameters\":null}")?, 3u64, sg.clone())
+    assert cq.1 == "" && star_json_type_name(cq.0.monster_params.clone()) == "object"
+    assert sprofile_construct(std.json.Value.parse("{\"monsterParameters\":5}")?, 3u64, sg.clone()).1 == "Improper conversion to JsonObject from int"
+    let cs = sprofile_construct(std.json.Value.parse("{}")?, 3u64, sg.clone())
+    assert cs.1 == "" && cs.0.spawn_types.items.len() == 0u64 && star_json_type_name(cs.0.monster_params.clone()) == "object"
+    assert sprofile_construct(std.json.Value.parse("null")?, 3u64, sg.clone()).1 == "Cannot call get with key on Json type null, must be Object type"
+    // U: seed pre-incremented once per group (not per draw): group 1 first draw = seed0+3
+    let cu = sprofile_construct(std.json.Value.parse("{\"groups\":[{\"pool\":[[1,\"a\"],[1,\"b\"]],\"select\":2},{\"pool\":\"three\",\"select\":1}]}")?, 5u64, sg.clone())
+    assert cu.1 == "" && cu.0.spawn_types.items.len() == 3u64
+    let exp3 = wps_select_seed(pool_three.clone(), 8u64)
+    assert strset_contains(cu.0.spawn_types.clone(), exp3.clone())
+    assert strset_contains(cu.0.spawn_types.clone(), "a".clone()) && strset_contains(cu.0.spawn_types.clone(), "b".clone())
+
+    // ---- 5.5 SpawnTypeDatabase ----
+    let fe = Vec.new<(str, Option<std.json.Value>)>()
+    let ra0 = spt_db_new(fe.clone())
+    assert ra0.1 == "" && spt_db_size(ra0.0.clone()) == 0u64
+    assert spt_db_spawntype(ra0.0.clone(), "x".clone()).1 == "No such spawnType 'x'"
+    // B: real test.spawntypes sample
+    let fsb = Vec.new<(str, Option<std.json.Value>)>()
+    fsb.push(("t.spawntypes".clone(), .Some(std.json.Value.parse("[{\"name\":\"testcrustoise\",\"spawnParameters\":{\"area\":\"ceiling\",\"region\":\"enclosed\",\"time\":\"all\"},\"groupSize\":[2,4],\"spawnChance\":0.2,\"monsterType\":\"crustoise\",\"monsterParameters\":{\"aggressive\":false}}]")?)))
+    let rb = spt_db_new(fsb.clone())
+    assert rb.1 == "" && spt_db_size(rb.0.clone()) == 1u64
+    let gb = spt_db_spawntype(rb.0.clone(), "testcrustoise".clone())
+    assert gb.1 == "" && gb.0.type_name == "testcrustoise" && gb.0.seed_mix == 1u64 && gb.0.spawn_chance == 0.2f32 && gb.0.monster_type_name == "crustoise"
+    assert spt_db_spawntype(rb.0.clone(), "TESTCRUSTOISE".clone()).1 == "No such spawnType 'TESTCRUSTOISE'"
+    // C: auto seedMix across files
+    let fsc = Vec.new<(str, Option<std.json.Value>)>()
+    fsc.push(("A.spawntypes".clone(), .Some(std.json.Value.parse("[{\"name\":\"a\",\"monsterType\":\"m\",\"spawnChance\":1},{\"name\":\"b\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    fsc.push(("B.spawntypes".clone(), .Some(std.json.Value.parse("[{\"name\":\"c\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    let rc = spt_db_new(fsc.clone())
+    assert rc.1 == "" && spt_db_size(rc.0.clone()) == 3u64
+    let qa = spt_db_spawntype(rc.0.clone(), "a".clone())
+    let qb = spt_db_spawntype(rc.0.clone(), "b".clone())
+    let qc = spt_db_spawntype(rc.0.clone(), "c".clone())
+    assert qa.0.seed_mix == 1u64 && qb.0.seed_mix == 2u64 && qc.0.seed_mix == 3u64
+    // D: explicit seedMix does not advance the counter
+    let fsd = Vec.new<(str, Option<std.json.Value>)>()
+    fsd.push(("A.spawntypes".clone(), .Some(std.json.Value.parse("[{\"name\":\"a\",\"monsterType\":\"m\",\"spawnChance\":1,\"seedMix\":10},{\"name\":\"b\",\"monsterType\":\"m\",\"spawnChance\":1},{\"name\":\"c\",\"monsterType\":\"m\",\"spawnChance\":1,\"seedMix\":0}]")?)))
+    fsd.push(("B.spawntypes".clone(), .Some(std.json.Value.parse("[{\"name\":\"d\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    let rd = spt_db_new(fsd.clone())
+    assert rd.1 == "" && spt_db_size(rd.0.clone()) == 4u64
+    assert spt_db_spawntype(rd.0.clone(), "a".clone()).0.seed_mix == 10u64 && spt_db_spawntype(rd.0.clone(), "b".clone()).0.seed_mix == 1u64 && spt_db_spawntype(rd.0.clone(), "c".clone()).0.seed_mix == 0u64 && spt_db_spawntype(rd.0.clone(), "d".clone()).0.seed_mix == 2u64
+    // E: "seedMix": null counts as present (keeps 0, counter not advanced)
+    let fse = Vec.new<(str, Option<std.json.Value>)>()
+    fse.push(("A.spawntypes".clone(), .Some(std.json.Value.parse("[{\"name\":\"a\",\"monsterType\":\"m\",\"spawnChance\":1,\"seedMix\":null},{\"name\":\"b\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    let re = spt_db_new(fse.clone())
+    assert re.1 == "" && spt_db_spawntype(re.0.clone(), "a".clone()).0.seed_mix == 0u64 && spt_db_spawntype(re.0.clone(), "b".clone()).0.seed_mix == 1u64
+    // F: duplicate across files
+    let fsf = Vec.new<(str, Option<std.json.Value>)>()
+    fsf.push(("A".clone(), .Some(std.json.Value.parse("[{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    fsf.push(("B".clone(), .Some(std.json.Value.parse("[{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    let rf = spt_db_new(fsf.clone())
+    assert rf.1 == "Error reading spawnType config file B: Duplicate spawnType named 'x' in config file 'B'"
+    assert spt_db_size(rf.0.clone()) == 1u64 && spt_db_spawntype(rf.0.clone(), "x".clone()).0.type_name == "x"
+    // G: duplicate within one file
+    let fsg = Vec.new<(str, Option<std.json.Value>)>()
+    fsg.push(("F".clone(), .Some(std.json.Value.parse("[{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1},{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    let rg = spt_db_new(fsg.clone())
+    assert rg.1 == "Error reading spawnType config file F: Duplicate spawnType named 'x' in config file 'F'" && spt_db_size(rg.0.clone()) == 1u64
+    // H: parse error after a valid entry
+    let fsh = Vec.new<(str, Option<std.json.Value>)>()
+    fsh.push(("F".clone(), .Some(std.json.Value.parse("[{\"name\":\"ok1\",\"monsterType\":\"m\",\"spawnChance\":1},{\"name\":\"bad\",\"spawnChance\":0.5}]")?)))
+    let rh = spt_db_new(fsh.clone())
+    assert rh.1 == "Error reading spawnType config file F: No such key in Json::get(\"monsterType\")" && spt_db_size(rh.0.clone()) == 1u64
+    assert spt_db_contains(rh.0.clone(), "ok1".clone()) == true && spt_db_contains(rh.0.clone(), "bad".clone()) == false
+    // I: top-level not an array
+    let fsi = Vec.new<(str, Option<std.json.Value>)>()
+    fsi.push(("F".clone(), .Some(std.json.Value.parse("{\"name\":\"x\"}")?)))
+    assert spt_db_new(fsi.clone()).1 == "Error reading spawnType config file F: Improper conversion to JsonArray from object"
+    // J: failed load -> outer only
+    let fsj = Vec.new<(str, Option<std.json.Value>)>()
+    fsj.push(("F".clone(), .None))
+    assert spt_db_new(fsj.clone()).1 == "Error reading spawnType config file F"
+    // K: case-sensitive duplicate check and lookup
+    let fsk = Vec.new<(str, Option<std.json.Value>)>()
+    fsk.push(("F".clone(), .Some(std.json.Value.parse("[{\"name\":\"Alpha\",\"monsterType\":\"m\",\"spawnChance\":1},{\"name\":\"alpha\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    let rk = spt_db_new(fsk.clone())
+    assert rk.1 == "" && spt_db_size(rk.0.clone()) == 2u64 && spt_db_spawntype(rk.0.clone(), "ALPHA".clone()).1 == "No such spawnType 'ALPHA'"
+    // L: seedMix type error wrapped
+    let fsl = Vec.new<(str, Option<std.json.Value>)>()
+    fsl.push(("F".clone(), .Some(std.json.Value.parse("[{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"seedMix\":\"s\"}]")?)))
+    assert spt_db_new(fsl.clone()).1 == "Error reading spawnType config file F: Improper conversion to unsigned int from string"
+    // M: spawnParameters error wrapped
+    let fsm = Vec.new<(str, Option<std.json.Value>)>()
+    fsm.push(("F".clone(), .Some(std.json.Value.parse("[{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":{\"area\":\"liquid\"}}]")?)))
+    assert spt_db_new(fsm.clone()).1 == "Error reading spawnType config file F: No such key in Json::get(\"region\")"
+    // N: failed load first vs last
+    let fsn = Vec.new<(str, Option<std.json.Value>)>()
+    fsn.push(("G".clone(), .None))
+    fsn.push(("H".clone(), .Some(std.json.Value.parse("[{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    let rn = spt_db_new(fsn.clone())
+    assert rn.1 == "Error reading spawnType config file G" && spt_db_size(rn.0.clone()) == 0u64
+    let fsn2 = Vec.new<(str, Option<std.json.Value>)>()
+    fsn2.push(("H".clone(), .Some(std.json.Value.parse("[{\"name\":\"x\",\"monsterType\":\"m\",\"spawnChance\":1}]")?)))
+    fsn2.push(("G".clone(), .None))
+    let rn2 = spt_db_new(fsn2.clone())
+    assert rn2.1 == "Error reading spawnType config file G" && spt_db_size(rn2.0.clone()) == 1u64
+}
