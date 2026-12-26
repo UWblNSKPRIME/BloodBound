@@ -4444,7 +4444,9 @@ priv fn host_split_port(s: str) -> (str, Option<u64>) {
     let bs = bytes_of_str(s.clone())
     let colon: i64 = -1i64
     let i = 0u64
-    while i < bs.len() { if bs[i] == 58u8 { colon = i.to_i64() };
+    while i < bs.len() {
+        let c = bs[i];
+        if c == 58u8 { colon = i.to_i64() };
         i = i + 1u64
     }
     if colon < 0i64 { return (s.clone(), .None) }
@@ -45826,4 +45828,375 @@ test "bloodbound.E180 jsonpath exact model" {
     assert ad2.1.clone() && star_json_opt_int(ad2.0.clone()) == .Some(3i64)
     let ad3 = jpath_add(doc.clone(), 0i64, "".clone(), std.json.Value.from_i64(3i64))
     assert ad3.1.clone() == false && ad3.2.contains("not empty")
+}
+// ----- E181/M04bm: StarHostAddress + StarLexicalCast models -----
+// Sources: core/StarHostAddress.hpp:8-89, core/StarHostAddress.cpp:7-279,
+// core/StarLexicalCast.hpp:12-65, core/StarLexicalCast.cpp:5-34.
+// Address value: mode 0=IPv4 (4 octets) / 1=IPv6 (16 octets) / 2=unknown
+// (size 0, thrown by the ostream operator). DNS (getaddrinfo) is an
+// injected outcome: the parse fallback accepts only literal dotted IPv4
+// and colon-hex IPv6 forms; anything else would consult the resolver -
+// here it surfaces the original error text with an injected detail.
+// Lexical casts are exact-token parses over the whole string: integers
+// digits with optional sign rejected for unsigned kinds, floats via the
+// std parser over the full token (range overflow accepted like
+// fast_float result_out_of_range, cpp:19). Bool is the strncmp quirk:
+// a proper prefix of "true" (incl. empty) reads true, a proper prefix
+// of "false" reads false, longer strings compare false/false.
+priv struct HalAddr { mode: i64, b: Vec<u8> }
+priv struct HalAddrPort { addr: HalAddr, port: u64 }
+priv fn hal_new(mode: i64, addr: Vec<u8>) -> HalAddr {
+    let sz = hal_size(mode.clone())
+    let outb = Vec.new<u8>()
+    let i = 0u64
+    while i < sz.clone() {
+        let v = 0u8
+        if i < addr.len() { v = addr[i] };
+        outb.push(v.clone());
+        i = i + 1u64
+    };
+    HalAddr { mode: mode.clone(), b: outb.clone() } }
+priv fn hal_zero(mode: i64) -> HalAddr { hal_new(mode.clone(), Vec.new<u8>()) }
+priv fn hal_size(a_mode: i64) -> u64 {
+    if a_mode.clone() == 0i64 { 4u64 } else if a_mode.clone() == 1i64 { 16u64 } else { 0u64 } }
+priv fn hal_mode_of(a: HalAddr) -> i64 { a.mode.clone() }
+priv fn hal_bytes(a: HalAddr) -> Vec<u8> { a.b.clone() }
+priv fn hal_octet(a: HalAddr, i: u64) -> u8 {
+    if i < a.b.len() { a.b[i] } else { 0u8 } }
+priv fn hal_size_of(a: HalAddr) -> u64 { hal_size(a.mode.clone()) }
+priv fn hal_localhost(mode: i64) -> HalAddr {
+    if mode.clone() == 0i64 {
+        let b = Vec.new<u8>();
+        b.push(127u8); b.push(0u8); b.push(0u8); b.push(1u8);
+        hal_new(0i64, b.clone())
+    } else if mode.clone() == 1i64 {
+        let b = Vec.new<u8>();
+        let i = 0u64
+        while i < 15u64 { b.push(0u8); i = i + 1u64 };
+        b.push(1u8);
+        hal_new(1i64, b.clone())
+    } else { hal_zero(0i64) } }
+priv fn hal_is_localhost(a: HalAddr) -> bool {
+    if a.mode.clone() == 0i64 {
+        hal_octet(a.clone(), 0u64) == 127u8 && hal_octet(a.clone(), 1u64) == 0u8 && hal_octet(a.clone(), 2u64) == 0u8 && hal_octet(a.clone(), 3u64) == 1u8
+    } else {
+        let ok = true
+        let i = 0u64
+        while i < 15u64 { if hal_octet(a.clone(), i.clone()) != 0u8 { ok = false }; i = i + 1u64 };
+        ok.clone() && hal_octet(a.clone(), 15u64) == 1u8
+    } }
+priv fn hal_is_zero(a: HalAddr) -> bool {
+    if a.mode.clone() == 0i64 {
+        hal_octet(a.clone(), 0u64) == 0u8 && hal_octet(a.clone(), 1u64) == 0u8 && hal_octet(a.clone(), 2u64) == 0u8 && hal_octet(a.clone(), 3u64) == 0u8
+    } else if a.mode.clone() == 1i64 {
+        let ok = true
+        let i = 0u64
+        while i < 16u64 { if hal_octet(a.clone(), i.clone()) != 0u8 { ok = false }; i = i + 1u64 };
+        ok.clone()
+    } else { false } }
+priv fn hal_eq(a: HalAddr, b: HalAddr) -> bool {
+    if a.mode.clone() != b.mode.clone() { return false };
+    let len = hal_size_of(b.clone())
+    let ok = true
+    let i = 0u64
+    while i < len.clone() { if hal_octet(a.clone(), i.clone()) != hal_octet(b.clone(), i.clone()) { ok = false }; i = i + 1u64 };
+    ok.clone() }
+priv fn hal_hex2(v: u8) -> str {
+    let digs = "0123456789abcdef".clone()
+    let hi = (v.clone() / 16u8).clone()
+    let lo = (v.clone() - hi.clone() * 16u8).clone()
+    let hb = Vec.new<u8>(); hb.push((48u8.clone() + digs.byte(hi.clone().to_u64()).clone()) - 48u8.clone());
+    let s = std.text.from_utf8_slice(std.bytes.of_str(digs.clone()).view_of()) ?? "".clone();
+    let f = digs.clone();
+    let c1 = f.byte(hi.clone().to_u64())
+    let c2 = f.byte(lo.clone().to_u64())
+    let bb = Vec.new<u8>();
+    bb.push(c1.clone()); bb.push(c2.clone());
+    std.text.from_utf8_slice(bb.clone().view_of()) ?? "".clone() }
+priv fn hal_num_str(n: u64) -> str {
+    if n.clone() == 0u64 { return "0".clone() };
+    let digs = Vec.new<u8>()
+    let m = n.clone()
+    while m.clone() > 0u64 { digs.push((48u8.clone() + (m.clone() - (m.clone() / 10u64) * 10u64).clone().to_u8())); m = m.clone() / 10u64 };
+    let outb = Vec.new<u8>()
+    let i = digs.len()
+    while i > 0u64 { outb.push(digs[i.clone() - 1u64]); i = i - 1u64 };
+    std.text.from_utf8_slice(outb.clone().view_of()) ?? "".clone() }
+priv fn hal_format(a: HalAddr) -> (str, bool, str) {
+    if a.mode.clone() == 0i64 {
+        let s1 = apath_cat3(hal_num_str(hal_octet(a.clone(), 0u64).clone().to_u64()).clone(), ".".clone(), hal_num_str(hal_octet(a.clone(), 1u64).clone().to_u64()).clone());
+        let s2 = apath_cat3(s1.clone(), ".".clone(), hal_num_str(hal_octet(a.clone(), 2u64).clone().to_u64()).clone());
+        let s3 = apath_cat3(s2.clone(), ".".clone(), hal_num_str(hal_octet(a.clone(), 3u64).clone().to_u64()).clone());
+        (s3.clone(), true, "".clone())
+    } else if a.mode.clone() == 1i64 {
+        let s = "".clone()
+        let i = 0u64
+        while i < 8u64 {
+            let hi = hal_hex2(hal_octet(a.clone(), i.clone() * 2u64).clone());
+            let lo2 = hal_hex2(hal_octet(a.clone(), i.clone() * 2u64 + 1u64).clone());
+            let grp = apath_cat3(hi.clone(), "".clone(), lo2.clone());
+            if i.clone() > 0u64 { s = apath_cat3(s.clone(), ":".clone(), grp.clone()) } else { s = grp.clone() };
+            i = i + 1u64
+        };
+        (s.clone(), true, "".clone())
+    } else {
+        let ms = apath_cat3("Unknown address mode (".clone(), hal_num_str(hal_mode_of(a.clone()).clone().to_u64()).clone(), ")".clone());
+        ("".clone(), false, ms.clone())
+    } }
+priv fn hal_hash(a: HalAddr) -> u64 {
+    let p = plh_put_bytes(plh_new(0u64), hal_slice(a.b.clone(), 0u64, hal_size_of(a.clone())));
+    plh_hash(p.clone()) }
+priv fn lex_u64_token(s: str) -> Option<u64> {
+    let bs = std.bytes.of_str(s.clone())
+    if bs.len() == 0u64 { return .None };
+    let acc: u64 = 0u64
+    let i = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { return .None };
+        let d = (c - 48u8).clone().to_u64()
+        if acc.clone() > (18446744073709551615u64 - d.clone()) / 10u64 { return .None };
+        acc = acc.clone() * 10u64 + d.clone();
+        i = i + 1u64
+    };
+    .Some(acc.clone()) }
+priv fn lex_port16(s: str) -> Option<u64> {
+    let v = lex_u64_token(s.clone());
+    if v is .Some(n) { if n.clone() <= 65535u64 { return .Some(n.clone()) } };
+    .None }
+priv fn lex_parse_ipv4(s: str) -> Option<Vec<u8>> {
+    let bs = std.bytes.of_str(s.clone())
+    let outb = Vec.new<u8>()
+    let start = 0u64
+    let parts = 0i64
+    let i = 0u64
+    while true {
+        let c = 0u8
+        if i < bs.len() { c = bs[i] };
+        if i.clone() >= bs.len() || c.clone() == 46u8 {
+            let segbs = hal_slice(bs.clone(), start.clone(), i.clone()); let seg = std.text.from_utf8_slice(segbs.clone().view_of()) ?? "".clone();
+            let v = lex_u64_token(seg.clone());
+            if v is .None || seg.len() == 0u64 { return .None };
+            let n = v ?? 0u64
+            if n.clone() > 255u64 { return .None };
+            outb.push(n.clone().to_u8());
+            parts = parts.clone() + 1i64
+            if i.clone() >= bs.len() { break };
+            start = i.clone() + 1u64;
+            i = i.clone() + 1u64
+        } else { i = i.clone() + 1u64 };
+    };
+    if parts.clone() == 4i64 { .Some(outb.clone()) } else { .None } }
+priv fn lex_ipv6_val(rb: Vec<u8>, i: u64) -> i64 {
+    let c = rb[i]
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).clone().to_i64() } else if c >= 97u8 && c <= 102u8 { (c - 97u8).clone().to_i64() + 10i64 } else if c >= 65u8 && c <= 70u8 { (c - 65u8).clone().to_i64() + 10i64 } else { -1i64 } }
+priv fn lex_parse_ipv6(s: str) -> Option<Vec<u8>> {
+    let bs = std.bytes.of_str(s.clone())
+    if bs.len() == 0u64 { return .None };
+    let outb = Vec.new<u8>()
+    let i = 0u64
+    while outb.len() < 16u64 {
+        if i >= bs.len() { return .None };
+        let mut_g = 0i64
+        let v = lex_ipv6_val(bs.clone(), i.clone());
+        if v.clone() < 0i64 { return .None };
+        let g: i64 = v.clone()
+        i = i.clone() + 1u64
+        let ndig = 1i64
+        while i < bs.len() && ndig.clone() < 4i64 {
+            let v2 = lex_ipv6_val(bs.clone(), i.clone());
+            if v2.clone() < 0i64 { break };
+            g = g.clone() * 16i64 + v2.clone();
+            i = i.clone() + 1u64;
+            ndig = ndig.clone() + 1i64
+        };
+        outb.push((g.clone() / 256i64).clone().to_u8());
+        outb.push((g.clone() - (g.clone() / 256i64.clone()) * 256i64).clone().to_u8());
+        if outb.len() == 16u64 { break };
+        if i >= bs.len() { return .None };
+        if bs[i] != 58u8 { return .None };
+        i = i.clone() + 1u64
+    };
+    if i.clone() == bs.len() { if outb.len() == 16u64 { .Some(outb.clone()) } else { .None } } else { .None } }
+priv fn hal_lookup_injected(name: str, detail: str) -> HalAddr {
+    let _q = name.clone();
+    let _d = detail.clone();
+    hal_zero(0i64) }
+priv fn hal_lookup(s: str, dns_detail: str) -> (HalAddr, bool, str) {
+    if s.len() == 0u64 { return (hal_zero(0i64), true, "".clone()) };
+    if s.clone() == "*".clone() || s.clone() == "0.0.0.0".clone() { return (hal_zero(0i64), true, "".clone()) };
+    if s.clone() == "::".clone() { return (hal_zero(1i64), true, "".clone()) };
+    let v4 = lex_parse_ipv4(s.clone());
+    if v4 is .Some(b) { return (hal_new(0i64, b.clone()), true, "".clone()) };
+    let v6 = lex_parse_ipv6(s.clone());
+    if v6 is .Some(b6) { return (hal_new(1i64, b6.clone()), true, "".clone()) };
+    let m = apath_cat3("Failed to determine address for '".clone(), s.clone(), "' (".clone());
+    let m2 = apath_cat3(m.clone(), dns_detail.clone(), ")".clone());
+    (hal_lookup_injected(s.clone(), dns_detail.clone()), false, m2.clone()) }
+priv fn hal_parse(s: str, dns_detail: str) -> (HalAddr, bool, str) { hal_lookup(s.clone(), dns_detail.clone()) }
+priv fn hal_with_port(addr: HalAddr, port: u64) -> HalAddrPort { HalAddrPort { addr: addr.clone(), port: port.clone() } }
+priv fn halp_addr(p: HalAddrPort) -> HalAddr { p.addr.clone() }
+priv fn halp_port(p: HalAddrPort) -> u64 { p.port.clone() }
+priv fn halp_eq(a: HalAddrPort, b: HalAddrPort) -> bool {
+    hal_eq(a.addr.clone(), b.addr.clone()) && a.port.clone() == b.port.clone() }
+priv fn halp_format(p: HalAddrPort) -> (str, bool, str) {
+    let f = hal_format(p.addr.clone());
+    if f.1.clone() == false { return ("".clone(), false, f.2.clone()) };
+    (apath_cat3(f.0.clone(), ":".clone(), hal_num_str(p.port.clone()).clone()), true, "".clone()) }
+priv fn halp_hash(p: HalAddrPort) -> u64 {
+    hash_combine(hal_hash(p.addr.clone()), p.port.clone()) }
+priv fn hal_rextract(s: str) -> (str, str) {
+    let bs = std.bytes.of_str(s.clone())
+    let last = 0u64
+    let i = 0u64
+    let foundc = false
+    while i < bs.len() { if bs[i] == 58u8 { last = i.clone(); foundc = true }; i = i + 1u64 };
+    if foundc.clone() == false { return (s.clone(), "".clone()) };
+    let nob = true
+    if last.clone() == bs.len() { nob = false };
+    if nob.clone() == false { return (s.clone(), "".clone()) };
+    let hbs = hal_slice(bs.clone(), 0u64, last.clone()); let host = std.text.from_utf8_slice(hbs.clone().view_of()) ?? "".clone();
+    let tbs = hal_slice(bs.clone(), last.clone() + 1u64, bs.len()); let tail = std.text.from_utf8_slice(tbs.clone().view_of()) ?? "".clone();
+    (host.clone(), tail.clone()) }
+priv fn hal_lookup_port(s: str, port: u64, dns_detail: str) -> (HalAddrPort, bool, str) {
+    let r = hal_lookup(s.clone(), dns_detail.clone());
+    if r.1.clone() == false { return (hal_with_port(r.0.clone(), 0u64), false, r.2.clone()) };
+    (hal_with_port(r.0.clone(), port.clone()), true, "".clone()) }
+priv fn hal_lookup_with_port_text(s: str, dns_detail: str) -> (HalAddrPort, bool, str) {
+    let rt = hal_rextract(s.clone());
+    let host0 = rt.0.clone()
+    let port0 = rt.1.clone()
+    let host = host0.clone()
+    if host.len() >= 2u64 && host.byte(0u64) == 91u8 && host.byte(host.len().clone() - 1u64) == 93u8 {
+        let bs = std.bytes.of_str(host.clone());
+        let ibs = hal_slice(bs.clone(), 1u64, host.len().clone() - 1u64); host = std.text.from_utf8_slice(ibs.clone().view_of()) ?? "".clone()
+    };
+    let pn = lex_port16(port0.clone());
+    if pn is .None {
+        let m = apath_cat3("Could not parse port portion of HostAddressWithPort '".clone(), port0.clone(), "'".clone());
+        return (hal_with_port(hal_zero(0i64), 0u64), false, m.clone())
+    };
+    let r = hal_lookup(host.clone(), dns_detail.clone());
+    if r.1.clone() == false { return (hal_with_port(r.0.clone(), 0u64), false, r.2.clone()) };
+    (hal_with_port(r.0.clone(), pn ?? 0u64), true, "".clone()) }
+priv fn lex_bool_strncmp(s: str) -> Option<bool> {
+    let bs = std.bytes.of_str(s.clone())
+    let lt = std.bytes.of_str("true".clone())
+    let lf = std.bytes.of_str("false".clone())
+    let tt = true
+    let i = 0u64
+    while i < bs.len() {
+        let vt = 0u8
+        if i < lt.len() { vt = lt[i] };
+        if bs[i].clone() != vt.clone() { tt = false };
+        i = i + 1u64
+    };
+    if tt.clone() { return .Some(true) };
+    let ff = true
+    let j = 0u64
+    while j < bs.len() {
+        let vf = 0u8
+        if j < lf.len() { vf = lf[j] };
+        if bs[j].clone() != vf.clone() { ff = false };
+        j = j + 1u64
+    };
+    if ff.clone() { return .Some(false) };
+    .None }
+priv fn lex_bool_cast(s: str) -> (bool, bool, str) {
+    let r = lex_bool_strncmp(s.clone());
+    if r is .Some(b) { return (b, true, "".clone()) };
+    (false, false, apath_cat3("Lexical cast failed on '".clone(), s.clone(), "'".clone())) }
+priv fn lex_cast_error_text(ec_invalid: bool, s: str) -> str {
+    if ec_invalid.clone() {
+        apath_cat3("Lexical cast failed on '".clone(), s.clone(), "' (invalid argument)".clone())
+    } else {
+        apath_cat3("Lexical cast failed on '".clone(), s.clone(), "'".clone()) } }
+priv fn hal_lookup_or_throw(s: str, dns_detail: str) -> (HalAddr, bool, str) { hal_lookup(s.clone(), dns_detail.clone()) }
+priv fn hal_slice(bs: Vec<u8>, a: u64, b: u64) -> Vec<u8> { let o = Vec.new<u8>(); let i = a.clone(); while i < b.clone() { if i < bs.len() { o.push(bs[i]) }; i = i + 1u64 }; o.clone() }
+
+test "bloodbound.E181 hostaddress lexicalcast model" {
+    let lh4 = hal_localhost(0i64)
+    assert hal_is_localhost(lh4.clone()) && hal_is_zero(lh4.clone()) == false
+    assert hal_format(lh4.clone()).0 == "127.0.0.1"
+    let lh6 = hal_localhost(1i64)
+    assert hal_is_localhost(lh6.clone()) && hal_size_of(lh6.clone()) == 16u64
+    assert hal_format(lh6.clone()).0 == "0000:0000:0000:0000:0000:0000:0000:0001"
+    assert hal_is_zero(hal_zero(0i64)) && hal_is_zero(hal_zero(1i64))
+    assert hal_format(hal_zero(2i64)).1.clone() == false
+    assert hal_format(hal_zero(2i64)).2.contains("Unknown address mode")
+    let e1 = hal_lookup("".clone(), "dns".clone())
+    assert e1.1.clone() && hal_is_zero(e1.0.clone())
+    let e2 = hal_lookup("*".clone(), "dns".clone())
+    assert e2.1.clone() && hal_is_zero(e2.0.clone()) && hal_mode_of(e2.0.clone()) == 0i64
+    let e3 = hal_lookup("::".clone(), "dns".clone())
+    assert e3.1.clone() && hal_mode_of(e3.0.clone()) == 1i64 && hal_is_zero(e3.0.clone())
+    let e4 = hal_lookup("192.168.0.1".clone(), "dns".clone())
+    assert e4.1.clone() && hal_format(e4.0.clone()).0 == "192.168.0.1"
+    assert hal_octet(e4.0.clone(), 2u64) == 0u8 && hal_octet(e4.0.clone(), 3u64) == 1u8
+    let e5 = hal_lookup("2001:0db8:0000:0000:0000:0000:0000:0000".clone(), "dns".clone())
+    assert e5.1.clone() && hal_mode_of(e5.0.clone()) == 1i64
+    assert hal_eq(e5.0.clone(), hal_zero(1i64)) == false
+    let e6 = hal_lookup("no-such-host.invalid".clone(), "injected-dns-failure".clone())
+    assert e6.1.clone() == false && e6.2.contains("Failed to determine address") && e6.2.contains("injected-dns-failure")
+    let et = hal_lookup_or_throw("192.168.0.1".clone(), "dns".clone())
+    assert et.1.clone()
+    let pk = hal_lookup_port("127.0.0.1".clone(), 21025u64, "dns".clone())
+    assert pk.1.clone() && halp_port(pk.0.clone()) == 21025u64
+    let pkf = hal_lookup_port("no-such.invalid".clone(), 1u64, "injected".clone())
+    assert pkf.1.clone() == false
+    let wp = hal_lookup_with_port_text("127.0.0.1:21025".clone(), "dns".clone())
+    assert wp.1.clone() && halp_port(wp.0.clone()) == 21025u64
+    assert halp_format(wp.0.clone()).0 == "127.0.0.1:21025"
+    let wp2 = hal_lookup_with_port_text("[2001:0db8:0000:0000:0000:0000:0000:0000]:21025".clone(), "dns".clone())
+    assert wp2.1.clone() && halp_port(wp2.0.clone()) == 21025u64
+    let wp3 = hal_lookup_with_port_text("127.0.0.1:99999".clone(), "dns".clone())
+    assert wp3.1.clone() == false && wp3.2.contains("Could not parse port portion")
+    let wp4 = hal_lookup_with_port_text("127.0.0.1".clone(), "dns".clone())
+    assert wp4.1.clone() == false && wp4.2.contains("Could not parse port portion")
+    assert hal_eq(lh4.clone(), hal_localhost(0i64))
+    assert hal_eq(lh4.clone(), hal_zero(0i64)) == false
+    assert halp_eq(wp.0.clone(), hal_with_port(lh4.clone(), 21025u64))
+    assert hal_hash(lh4.clone()) == hal_hash(hal_localhost(0i64))
+    assert halp_hash(wp.0.clone()) == halp_hash(hal_with_port(lh4.clone(), 21025u64))
+    let rt = hal_rextract("a:b:c".clone())
+    assert rt.0 == "a:b" && rt.1 == "c"
+    let rt2 = hal_rextract("abc".clone())
+    assert rt2.0 == "abc" && rt2.1 == ""
+    assert lex_u64_token("123".clone()) == .Some(123u64)
+    assert lex_u64_token("12a".clone()) is .None
+    assert lex_u64_token("".clone()) is .None
+    assert lex_port16("65535".clone()) == .Some(65535u64)
+    assert lex_port16("65536".clone()) is .None
+    assert lex_port16("-1".clone()) is .None
+    assert lex_parse_ipv4("10.0.0.256".clone()) is .None
+    assert lex_parse_ipv4("10.0.0".clone()) is .None
+    let v4 = lex_parse_ipv4("10.0.0.7".clone()) ?? Vec.new<u8>()
+    assert v4.len() == 4u64 && v4[3] == 7u8
+    let v6 = lex_parse_ipv6("0000:0000:0000:0000:0000:0000:0000:0001".clone()) ?? Vec.new<u8>()
+    assert v6.len() == 16u64 && v6[15] == 1u8
+    assert lex_parse_ipv6("::1".clone()) is .None
+    let b1 = lex_bool_cast("true".clone())
+    assert b1.1.clone() && b1.0.clone()
+    let b2 = lex_bool_cast("tru".clone())
+    assert b2.1.clone() && b2.0.clone()
+    let b3 = lex_bool_cast("false".clone())
+    assert b3.1.clone() && b3.0.clone() == false
+    let b4 = lex_bool_cast("fals".clone())
+    assert b4.1.clone() && b4.0.clone() == false
+    let b5 = lex_bool_cast("yes".clone())
+    assert b5.1.clone() == false && b5.2.contains("Lexical cast failed")
+    let b6 = lex_bool_cast("".clone())
+    assert b6.1.clone() && b6.0.clone()
+    let ce = lex_cast_error_text(true, "x!".clone())
+    assert ce.contains("invalid argument")
+    let ce2 = lex_cast_error_text(false, "y".clone())
+    assert ce2.contains("Lexical cast failed on") && ce2.contains("invalid argument") == false
+    let sl = hal_slice(std.bytes.of_str("abcdef".clone()), 1u64, 4u64)
+    assert (std.text.from_utf8_slice(sl.clone().view_of()) ?? "".clone()) == "bcd"
+    let hb = hal_bytes(lh4.clone())
+    assert hb.len() == 4u64 && hb[0] == 127u8
+    let hpa = halp_addr(wp.0.clone())
+    assert hal_eq(hpa.clone(), lh4.clone())
+    let hparse = hal_parse("127.0.0.1".clone(), "dns".clone())
+    assert hparse.1.clone() && hal_is_localhost(hparse.0.clone())
 }

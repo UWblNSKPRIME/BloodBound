@@ -331,3 +331,4 @@
 - E178/M04bj Line2D exact model (ln2_* full StarLine.hpp surface incl. exact intersection/coincidental branch, rotation/flips, hash fold; M08 line_* retained): done, gate 241/241. See wiki/m04bj-line.md.
 - E179/M04bk StarAStar Search generic model (ast_* transcription of Start/explore/reconstructPath incl. first-visit skip, earlyExploration and returnBestIfFailed; M15c pf_find_path retained): done, gate 242/242. See wiki/m04bk-astar-search.md.
 - E180/M04bl StarJsonPath exact model (jpath_* stepper parsePointer/parseQueryPath with verbatim texts, pathGet/pathFind, pathApply leaf/recursion, set/remove/add; M06e jp_* retained): done, gate 243/243. See wiki/m04bl-jsonpath.md.
+- E181/M04bm StarHostAddress + StarLexicalCast models (hal_* address/lookup-with-port/format/hash with injected DNS outcome, lex_* exact token casts incl. bool strncmp prefix quirk): done, gate 244/244. See wiki/m04bm-hostaddress.md.

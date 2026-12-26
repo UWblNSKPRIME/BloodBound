@@ -1,0 +1,17 @@
+# E181 / M04bm — StarHostAddress + StarLexicalCast models
+
+Originals read in full (headers + .cpp): core/StarHostAddress.hpp (90), core/StarHostAddress.cpp (282), core/StarLexicalCast.hpp (68), core/StarLexicalCast.cpp (36).
+
+## New model (hal_*, lex_*)
+
+- HalAddr value: mode 0 = IPv4 (4 octets), 1 = IPv6 (16 octets), 2 = unknown (size 0). hal_new zero-pads/truncates to size(mode) - ctor semantics of cpp:163-169 (nullptr addr zeroes); hal_zero; hal_size/hal_size_of; hal_octet returns 0 out of range (original reads m_address[i] unconditionally, cpp:49-51); hal_bytes; hal_localhost (127.0.0.1 / ::1, any other mode -> default IPv4 zero, cpp:7-17); hal_is_localhost (cpp:53-65, non-IPv4 branch scans all non-IPv4 modes over 16 bytes); hal_is_zero (cpp:67-80, unknown mode -> false); hal_eq (cpp:93-104: mode must match, bytes compared over size()).
+- hal_format (cpp:171-202): IPv4 dotted decimal; IPv6 eight lowercase zero-padded hex groups (no :: compression); unknown mode -> ("", false, "Unknown address mode (n)").
+- hal_hash / halp_hash (cpp:204-209, 277-279): PLHasher fold over the size() bytes from initial 0; WithPort = hash_combine(address hash, port).
+- Lookup (cpp:19-27, 106-161): DNS via getaddrinfo is NOT available in Blood, so it is an injected outcome: hal_lookup(s, dns_detail) handles "" (early return, stays default IPv4 zero), "*" and "0.0.0.0" (IPv4 zero), "::" (IPv6 zero), literal dotted IPv4 (lex_parse_ipv4), literal colon-hex IPv6 (lex_parse_ipv6, all 8 groups; "::1" compressed forms fall through to DNS like the original would to getaddrinfo), and everything else -> ("Failed to determine address for '{s}' ({dns_detail})", false). hal_parse is an alias shape; hal_lookup_or_throw mirrors the throwing ctor surface.
+- Ports (cpp:211-258): hal_lookup_port(s, port, detail); hal_lookup_with_port_text = lookupWithPort - rextract on the LAST ":" (hal_rextract), strip one surrounding [] pair from the host part, port parsed as uint16 token else "Could not parse port portion of HostAddressWithPort '{port}'", then host lookup. halp_eq ties address+port; halp_format appends ":port", propagating format errors.
+- LexicalCast (hpp:16-65, cpp): whole-token exact parses. lex_u64_token: digits only, empty fails, overflow fails (the maybeLexicalCast<size_t> semantics used by JsonPath hints and ports). lex_port16 adds the <= 65535 bound. lex_cast_error_text = throwLexicalCastError texts: invalid_argument -> "Lexical cast failed on '{s}' (invalid argument)", else "Lexical cast failed on '{s}'".
+- Bool quirk (cpp:13-34): strncmp(first, "true", len) == 0 makes any proper prefix of "true" (length <= 4, including empty) parse as true; a proper prefix of "false" parses as false; longer strings compare against the zero-padded C literal, fail both, and throw - lex_bool_strncmp / lex_bool_cast(xs approx).
+
+Deviation: DNS resolution and non-literal IPv6 forms are injected outcomes, not real resolution; the port-then-host order and verbatim Western error texts are preserved.
+
+Gate: blood test 244/244 (E181 single test covers localhost/zero/format/unknown mode, lookup empty/star/::/literal v4/literal v6/DNS-failure text, port lookup success+failure, with-port text plain/bracketed/overflow-port/no-port, equality and hash stability, hal_bytes/halp_addr/hal_parse exercise, rextract last-colon and no-colon, u64/port tokens, IPv4/IPv6 literal parsers incl. rejects, bool strncmp prefixes true/tru/false/fals/yes/empty, cast error texts, hal_slice). blood check/build ok.
