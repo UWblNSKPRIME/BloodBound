@@ -55100,3 +55100,1168 @@ test "bloodbound.E201 spawntypedatabase" {
     let rn2 = spt_db_new(fsn2.clone())
     assert rn2.1 == "Error reading spawnType config file G" && spt_db_size(rn2.0.clone()) == 1u64
 }
+// ----- E202/M04b5: LiquidsDatabase + LiquidSettings + LiquidInteractionResult -----
+// Source: OpenStarbound/source/game/StarLiquidsDatabase.hpp:9-101, .cpp:11-157;
+// game/StarItemDescriptor.cpp:18-42; game/StarMaterialDatabase.cpp (materialId: meta index first);
+// core/StarJsonExtra.cpp:107-120 (jsonToVec3B/4B); core/StarColor.cpp:74-85,132-134,326-328;
+// base/StarCellularLiquid.hpp:57-69; core/StarJson.cpp:181-236,426-590,1016-1036; core/StarMap.hpp add/get.
+// LiquidId = u8, EmptyLiquidId = 0 (LiquidTypes; E184 block has LiquidLevel/liq_level_new/liq_level_empty).
+// LiquidInteractionResult = Either<MaterialId, LiquidId> -> EitherIS (E132: is_right=false Left material,
+// is_right=true Right liquid). interactions HashMap<LiquidId, Maybe<...>> (stored values always engaged)
+// -> Vec<(i64, EitherIS)> in insertion order, last write wins.
+// m_settings List<shared_ptr> -> Vec<Option<LiqSettingsM>> indexed by liquid id (None = gap/null slot).
+// m_liquidNames StringMap<LiquidId> -> Vec<(str, i64)> with ("empty", 0) first.
+// Files injected as Vec<(file, Option<Json>)> (None = assets->json load failure -> outer error only).
+// materialDatabase->materialId injected as mat_ids: Vec<(name, id)> (first match wins; upstream checks
+// the meta-material index before the material index).
+// Wrapping follows the house style of E194/E201: "Error loading liquid file <file>" + ": " + inner
+// (upstream LiquidException(file, e) nests "Caused by:" in what()); outer only for a failed load.
+// Quirks preserved: liquidId u64 -> unsigned (u32) -> LiquidId (u8) truncation with the range check on
+// the u32 value vs its u8 cast; tickDelta u64 -> u32 truncation; interaction "liquid" key and
+// "liquidResult" silently truncate u64 -> u8 (no range check); LiquidSettings() leaves tickDelta,
+// liquidColor and radiantLightLevel indeterminate -> model default 0; liquidSettings(0) has no
+// EmptyLiquidId special case (an id-0 file occupies slot 0) while liquidName(0) == "empty",
+// liquidPath(0)/liquidConfig(0) == None, liquidDescription(0) == ""; "radiantLight" presence via
+// contains() (present null throws); itemDrop is a Json-typed get(key, {}) whose C++ default {};
+// is a default-constructed Json() = Null (missing -> null ItemDescriptor, explicit {} -> "Item name missing.");
+// statusEffects/interactions are typed getArray(key, {}) (default on missing or null);
+// ItemDescriptor(Json) evaluates spec.getObject("data", {}) before "parameters" (default argument).
+// Model-only partial states on error: liqdb_init error -> empty db; a failing file keeps earlier
+// files, a duplicate name keeps the settings slot written just before m_liquidNames.add throws.
+
+priv struct LiqEngineParamsM {
+    lateral_move_factor: f32, spread_overfill_up_factor: f32, spread_overfill_lateral_factor: f32,
+    spread_overfill_down_factor: f32, pressure_equalize_factor: f32, pressure_move_factor: f32,
+    maximum_pressure_level_imbalance: f32, minimum_liven_pressure_change: f32,
+    minimum_liven_level_change: f32, minimum_liquid_level: f32, interact_transformation_level: f32
+}
+priv struct LiqSettingsM {
+    name: str, id: i64, path: str, config: std.json.Value, descriptions: std.json.Value,
+    tick_delta: u64, liquid_color: (u8, u8, u8, u8), radiant_light_level: (f32, f32, f32),
+    item_drop: SDesc, status_effects: std.json.Value, interactions: Vec<(i64, EitherIS)>
+}
+priv struct LiqDbM {
+    engine: LiqEngineParamsM, background_drain: f32,
+    settings: Vec<Option<LiqSettingsM>>, names: Vec<(str, i64)>
+}
+
+priv fn liq_u64_str(n: u64) -> str { std.json.Value.encode(std.json.Value.from_u64(n)) }
+/// (unsigned)u64 truncation, then to LiquidId (u8): value in 0..255.
+priv fn liq_mod256_i64(u: u64) -> i64 { (u % 256u64).to_i64() }
+/// C++ (uint8_t)i64 truncation: modulo 256, negative values wrap into 0..255.
+priv fn liq_byte(n: i64) -> u8 {
+    let m = n % 256i64
+    if m < 0i64 { m = m + 256i64 }
+    m.to_u8()
+}
+/// toFloat() = (float)toDouble(): error text keeps "double" (StarJson.cpp:184-190).
+priv fn liq_to_f32(v: std.json.Value) -> (f32, str) {
+    let d = spt_to_double(v.clone())
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+/// Json::get(key) required, then toFloat() for getFloat(key).
+priv fn liq_key_f32_req(cfg: std.json.Value, key: str) -> (f32, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0.0f32, g.1.clone()) }
+    liq_to_f32(g.0 ?? std.json.Value.Null)
+}
+/// Json::get(key) required, then toString() for getString(key).
+priv fn liq_key_str_req(cfg: std.json.Value, key: str) -> (str, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    spt_to_string(g.0 ?? std.json.Value.Null)
+}
+/// typed getString(key, def): default on missing or null (StarJson.cpp:505-510).
+priv fn liq_key_str(cfg: std.json.Value, key: str, def: str) -> (str, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_string(v.clone())
+}
+/// Json::get(key) required, then toUInt() for getUInt(key).
+priv fn liq_key_uint_req(cfg: std.json.Value, key: str) -> (u64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0u64, g.1.clone()) }
+    spt_to_uint(g.0 ?? std.json.Value.Null)
+}
+/// typed getInt(key, def): default on missing or null; present non-number throws.
+priv fn liq_key_int(cfg: std.json.Value, key: str, def: i64) -> (i64, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (0i64, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_int(v.clone())
+}
+/// typed getArray(key, def): default on missing or null; present non-array throws.
+priv fn liq_key_array(cfg: std.json.Value, key: str, def: std.json.Value) -> (std.json.Value, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (std.json.Value.Null, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (std.json.Value.Null, a.1.clone()) }
+    (a.0 ?? std.json.Value.Null, "".clone())
+}
+/// Index variant getX(index, def): present element (even null) converts, out of range -> def.
+priv fn liq_idx_int(arr: std.json.Value, i: u64, def: i64) -> (i64, str) {
+    let e = star_json_at(arr.clone(), i)
+    if e is .None { return (def.clone(), "".clone()) }
+    spt_to_int(e ?? std.json.Value.Null)
+}
+priv fn liq_idx_obj(arr: std.json.Value, i: u64, def: std.json.Value) -> (std.json.Value, str) {
+    let e = star_json_at(arr.clone(), i)
+    if e is .None { return (def.clone(), "".clone()) }
+    let o = spt_to_object(e ?? std.json.Value.Null)
+    if o.1 != "" { return (std.json.Value.Null, o.1.clone()) }
+    (o.0 ?? std.json.Value.Null, "".clone())
+}
+/// jsonToVec4B (StarJsonExtra.cpp:113-119): array of size 4, elements getInt -> Vec4B u8 truncation.
+priv fn liq_json_to_vec4b(v: std.json.Value) -> ((u8, u8, u8, u8), str) {
+    let zero = (0u8, 0u8, 0u8, 0u8)
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (zero.clone(), "Json not an array of size 4 in jsonToVec4B".clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    if n != 4u64 { return (zero.clone(), "Json not an array of size 4 in jsonToVec4B".clone()) }
+    let c0 = spt_to_int(star_json_at(arr.clone(), 0u64) ?? std.json.Value.Null)
+    if c0.1 != "" { return (zero.clone(), c0.1.clone()) }
+    let c1 = spt_to_int(star_json_at(arr.clone(), 1u64) ?? std.json.Value.Null)
+    if c1.1 != "" { return (zero.clone(), c1.1.clone()) }
+    let c2 = spt_to_int(star_json_at(arr.clone(), 2u64) ?? std.json.Value.Null)
+    if c2.1 != "" { return (zero.clone(), c2.1.clone()) }
+    let c3 = spt_to_int(star_json_at(arr.clone(), 3u64) ?? std.json.Value.Null)
+    if c3.1 != "" { return (zero.clone(), c3.1.clone()) }
+    ((liq_byte(c0.0.clone()), liq_byte(c1.0.clone()), liq_byte(c2.0.clone()), liq_byte(c3.0.clone())), "".clone())
+}
+/// jsonToVec3B (StarJsonExtra.cpp:107-111): array of size 3, elements getInt -> Vec3B u8 truncation.
+priv fn liq_json_to_vec3b(v: std.json.Value) -> ((u8, u8, u8), str) {
+    let zero = (0u8, 0u8, 0u8)
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (zero.clone(), "Json not an array of size 3 in jsonToVec3B".clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    if n != 3u64 { return (zero.clone(), "Json not an array of size 3 in jsonToVec3B".clone()) }
+    let c0 = spt_to_int(star_json_at(arr.clone(), 0u64) ?? std.json.Value.Null)
+    if c0.1 != "" { return (zero.clone(), c0.1.clone()) }
+    let c1 = spt_to_int(star_json_at(arr.clone(), 1u64) ?? std.json.Value.Null)
+    if c1.1 != "" { return (zero.clone(), c1.1.clone()) }
+    let c2 = spt_to_int(star_json_at(arr.clone(), 2u64) ?? std.json.Value.Null)
+    if c2.1 != "" { return (zero.clone(), c2.1.clone()) }
+    ((liq_byte(c0.0.clone()), liq_byte(c1.0.clone()), liq_byte(c2.0.clone())), "".clone())
+}
+/// ItemDescriptor(Json const& spec) (StarItemDescriptor.cpp:18-42). Null -> null descriptor
+/// (name "", count 0, parameters {}). Stored as SDesc (parameters as canonical JSON text).
+priv fn liq_itemdrop_from_json(spec: std.json.Value) -> (SDesc, str) {
+    let none_desc = SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    if spec is .List { .. } {
+        let n0 = spt_to_string(star_json_at(spec.clone(), 0u64) ?? std.json.Value.Null)
+        if n0.1 != "" { return (none_desc.clone(), n0.1.clone()) }
+        let c1 = liq_idx_int(spec.clone(), 1u64, 1i64)
+        if c1.1 != "" { return (none_desc.clone(), c1.1.clone()) }
+        let p2 = liq_idx_obj(spec.clone(), 2u64, empty_json_obj())
+        if p2.1 != "" { return (none_desc.clone(), p2.1.clone()) }
+        return (SDesc { name: n0.0.clone(), params: std.json.Value.encode(p2.0.clone()), count: c1.0.to_u64() }, "".clone())
+    }
+    if spec is .Object { .. } {
+        let has_name = star_json_contains_key(spec.clone(), "name".clone())
+        let has_item = star_json_contains_key(spec.clone(), "item".clone())
+        let nm = ("".clone(), "Item name missing.".clone())
+        if has_name {
+            nm = liq_key_str_req(spec.clone(), "name".clone())
+        } else if has_item {
+            nm = liq_key_str_req(spec.clone(), "item".clone())
+        }
+        if nm.1 != "" { return (none_desc.clone(), nm.1.clone()) }
+        let cnt = liq_key_int(spec.clone(), "count".clone(), 1i64)
+        if cnt.1 != "" { return (none_desc.clone(), cnt.1.clone()) }
+        // Json-typed getObject("parameters", spec.getObject("data", {})): the C++ default
+        // argument is evaluated first, so a present non-null non-object "data" throws even
+        // when "parameters" is present (StarJson.cpp:519-524).
+        let dr = spt_key_object(spec.clone(), "data".clone(), empty_json_obj())
+        if dr.1 != "" { return (none_desc.clone(), dr.1.clone()) }
+        let pr = spt_key_object(spec.clone(), "parameters".clone(), dr.0.clone())
+        if pr.1 != "" { return (none_desc.clone(), pr.1.clone()) }
+        return (SDesc { name: nm.0.clone(), params: std.json.Value.encode(pr.0.clone()), count: cnt.0.to_u64() }, "".clone())
+    }
+    if spec is .Str { .. } {
+        let sname = star_json_opt_string(spec.clone()) ?? "".clone()
+        return (SDesc { name: sname.clone(), params: std.json.Value.encode(empty_json_obj()), count: 1u64 }, "".clone())
+    }
+    if spec is .Null { return (none_desc.clone(), "".clone()) }
+    (none_desc.clone(), "ItemDescriptor spec variant not list, map, string, or null".clone())
+}
+/// materialDatabase->materialId(name) (StarMaterialDatabase.cpp): meta index first, then material
+/// index; miss -> Map::get message. Both indices injected as one (name, id) list, first match wins.
+priv fn liq_mat_id_lookup(mat_ids: Vec<(str, i64)>, name: str) -> (i64, str) {
+    let i = 0u64
+    while i < mat_ids.len() {
+        let e = mat_ids[i].clone()
+        if e.0.clone() == name.clone() { return (e.1.clone(), "".clone()) }
+        i = i + 1u64
+    }
+    let err = "Key '".clone()
+    err.push(name.clone())
+    err.push("' not found in Map::get()".clone())
+    (0i64, err.clone())
+}
+/// HashMap<LiquidId, ...> operator[] assignment: existing key keeps its slot, else appended.
+priv fn liq_interactions_set(items0: Vec<(i64, EitherIS)>, key: i64, res: EitherIS) -> Vec<(i64, EitherIS)> {
+    let out: Vec<(i64, EitherIS)> = Vec.new<(i64, EitherIS)>()
+    let replaced = false
+    let i = 0u64
+    while i < items0.len() {
+        let e = items0[i].clone()
+        if replaced == false && e.0.clone() == key.clone() {
+            out.push((key.clone(), res.clone()))
+            replaced = true
+        } else {
+            out.push(e.clone())
+        }
+        i = i + 1u64
+    }
+    if replaced == false { out.push((key.clone(), res.clone())) }
+    out.clone()
+}
+/// entry->interactions loop (StarLiquidsDatabase.cpp:82-96): key "liquid" and "liquidResult"
+/// truncate u64 -> u8 silently; materialResult wins when present and non-null.
+priv fn liq_interactions_from_json(arr: std.json.Value, entry_id: i64, mat_ids: Vec<(str, i64)>) -> (Vec<(i64, EitherIS)>, str) {
+    let out: Vec<(i64, EitherIS)> = Vec.new<(i64, EitherIS)>()
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let i = 0u64
+    while i < n {
+        let it = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+        let lq = liq_key_uint_req(it.clone(), "liquid".clone())
+        if lq.1 != "" { return (out.clone(), lq.1.clone()) }
+        let key = liq_mod256_i64(lq.0.clone())
+        // optString("materialResult"): missing or null -> None, present non-null converts.
+        let mr = spt_key_get_or(it.clone(), "materialResult".clone(), std.json.Value.Null)
+        if mr.1 != "" { return (out.clone(), mr.1.clone()) }
+        let mv = mr.0 ?? std.json.Value.Null
+        let result = eth_default()
+        if star_json_is_null(mv.clone()) == false {
+            let ms = spt_to_string(mv.clone())
+            if ms.1 != "" { return (out.clone(), ms.1.clone()) }
+            let mid = liq_mat_id_lookup(mat_ids.clone(), ms.0.clone())
+            if mid.1 != "" { return (out.clone(), mid.1.clone()) }
+            result = eth_new_left(mid.0.clone())
+        } else {
+            // optUInt("liquidResult"): missing or null -> None, present non-null converts.
+            let lr = spt_key_get_or(it.clone(), "liquidResult".clone(), std.json.Value.Null)
+            if lr.1 != "" { return (out.clone(), lr.1.clone()) }
+            let lv = lr.0 ?? std.json.Value.Null
+            if star_json_is_null(lv.clone()) {
+                let e = "Neither resultMaterial or liquidResult specified in liquid interaction of liquid ".clone()
+                e.push(num_i64_str(entry_id.clone()))
+                return (out.clone(), e.clone())
+            }
+            let lu = spt_to_uint(lv.clone())
+            if lu.1 != "" { return (out.clone(), lu.1.clone()) }
+            result = eth_new_right(liq_mod256_i64(lu.0.clone()))
+        }
+        out = liq_interactions_set(out.clone(), key.clone(), result.clone())
+        i = i + 1u64
+    }
+    (out.clone(), "".clone())
+}
+/// LiquidCellEngineParameters is a plain POD struct (StarCellularLiquid.hpp:57-69); default 0.
+priv fn liq_engine_default() -> LiqEngineParamsM {
+    LiqEngineParamsM {
+        lateral_move_factor: 0.0f32, spread_overfill_up_factor: 0.0f32, spread_overfill_lateral_factor: 0.0f32,
+        spread_overfill_down_factor: 0.0f32, pressure_equalize_factor: 0.0f32, pressure_move_factor: 0.0f32,
+        maximum_pressure_level_imbalance: 0.0f32, minimum_liven_pressure_change: 0.0f32,
+        minimum_liven_level_change: 0.0f32, minimum_liquid_level: 0.0f32, interact_transformation_level: 0.0f32
+    }
+}
+/// /liquids.config:liquidEngineParameters (cpp:22-33), field order as read in cpp: getFloat(key).
+priv fn liq_engine_from_json(cfg: std.json.Value) -> (LiqEngineParamsM, str) {
+    let out = liq_engine_default()
+    let g = spt_key_get(cfg.clone(), "liquidEngineParameters".clone())
+    if g.1 != "" { return (out.clone(), g.1.clone()) }
+    let o = spt_to_object(g.0 ?? std.json.Value.Null)
+    if o.1 != "" { return (out.clone(), o.1.clone()) }
+    let lp = o.0 ?? std.json.Value.Null
+    let f0 = liq_key_f32_req(lp.clone(), "lateralMoveFactor".clone())
+    if f0.1 != "" { return (out.clone(), f0.1.clone()) }
+    let f1 = liq_key_f32_req(lp.clone(), "spreadOverfillUpFactor".clone())
+    if f1.1 != "" { return (out.clone(), f1.1.clone()) }
+    let f2 = liq_key_f32_req(lp.clone(), "spreadOverfillLateralFactor".clone())
+    if f2.1 != "" { return (out.clone(), f2.1.clone()) }
+    let f3 = liq_key_f32_req(lp.clone(), "spreadOverfillDownFactor".clone())
+    if f3.1 != "" { return (out.clone(), f3.1.clone()) }
+    let f4 = liq_key_f32_req(lp.clone(), "pressureEqualizeFactor".clone())
+    if f4.1 != "" { return (out.clone(), f4.1.clone()) }
+    let f5 = liq_key_f32_req(lp.clone(), "pressureMoveFactor".clone())
+    if f5.1 != "" { return (out.clone(), f5.1.clone()) }
+    let f6 = liq_key_f32_req(lp.clone(), "maximumPressureLevelImbalance".clone())
+    if f6.1 != "" { return (out.clone(), f6.1.clone()) }
+    let f7 = liq_key_f32_req(lp.clone(), "minimumLivenPressureChange".clone())
+    if f7.1 != "" { return (out.clone(), f7.1.clone()) }
+    let f8 = liq_key_f32_req(lp.clone(), "minimumLivenLevelChange".clone())
+    if f8.1 != "" { return (out.clone(), f8.1.clone()) }
+    let f9 = liq_key_f32_req(lp.clone(), "minimumLiquidLevel".clone())
+    if f9.1 != "" { return (out.clone(), f9.1.clone()) }
+    let f10 = liq_key_f32_req(lp.clone(), "interactTransformationLevel".clone())
+    if f10.1 != "" { return (out.clone(), f10.1.clone()) }
+    let s = LiqEngineParamsM {
+        lateral_move_factor: f0.0.clone(), spread_overfill_up_factor: f1.0.clone(), spread_overfill_lateral_factor: f2.0.clone(),
+        spread_overfill_down_factor: f3.0.clone(), pressure_equalize_factor: f4.0.clone(), pressure_move_factor: f5.0.clone(),
+        maximum_pressure_level_imbalance: f6.0.clone(), minimum_liven_pressure_change: f7.0.clone(),
+        minimum_liven_level_change: f8.0.clone(), minimum_liquid_level: f9.0.clone(), interact_transformation_level: f10.0.clone()
+    }
+    (s.clone(), "".clone())
+}
+/// LiquidSettings() (cpp:11): id = EmptyLiquidId; name/path empty, config/descriptions Null,
+/// itemDrop null descriptor (ItemDescriptor() cpp:8), statusEffects empty array, interactions
+/// empty; tickDelta/liquidColor/radiantLightLevel are indeterminate upstream -> model 0.
+priv fn liq_settings_default() -> LiqSettingsM {
+    LiqSettingsM {
+        name: "".clone(), id: 0i64, path: "".clone(), config: std.json.Value.Null, descriptions: std.json.Value.Null,
+        tick_delta: 0u64, liquid_color: (0u8, 0u8, 0u8, 0u8), radiant_light_level: (0.0f32, 0.0f32, 0.0f32),
+        item_drop: SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 },
+        status_effects: spt_empty_arr(), interactions: Vec.new<(i64, EitherIS)>()
+    }
+}
+/// descriptions.getString(key, def) typed behavior: default on missing or null.
+priv fn liq_desc_get(descriptions: std.json.Value, key: str, def: str) -> (str, str) {
+    let g = spt_key_get_or(descriptions.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_string(v.clone())
+}
+/// LiquidSettings construction from one liquid file config (StarLiquidsDatabase.cpp:44-100),
+/// exact field read order: liquidId (+ u32/u8 range check), name, descriptions, tickDelta,
+/// color, radiantLight (contains), itemDrop, statusEffects, interactions.
+priv fn liq_settings_from_json(file: str, cfg: std.json.Value, mat_ids: Vec<(str, i64)>) -> (LiqSettingsM, str) {
+    let out = liq_settings_default()
+    let lq = liq_key_uint_req(cfg.clone(), "liquidId".clone())
+    if lq.1 != "" { return (out.clone(), lq.1.clone()) }
+    let id32 = lq.0 % 4294967296u64
+    let wrapped = id32 % 256u64
+    if id32 != wrapped {
+        let e = "Liquid id ".clone()
+        e.push(liq_u64_str(id32.clone()))
+        e.push(" does not fall in the valid range, wrapped to ".clone())
+        e.push(liq_u64_str(wrapped.clone()))
+        e.push("\n".clone())
+        return (out.clone(), e.clone())
+    }
+    let id = wrapped.to_i64()
+    let nm = liq_key_str_req(cfg.clone(), "name".clone())
+    if nm.1 != "" { return (out.clone(), nm.1.clone()) }
+    // descriptions: copy every top-level key ending with "Description" (case-sensitive), then
+    // descriptions["description"] = getString("description", "").
+    let descs: buf<str> = std.buf.new<str>()
+    let descv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if cfg is .Object { keys, values } {
+        let k = 0u64
+        while k < keys.len() {
+            let key = keys.get(k)
+            if ends_with_str(key.clone(), "Description".clone()) {
+                descs.push(key.clone())
+                descv.push(values.get(k).clone())
+            }
+            k = k + 1u64
+        }
+    }
+    let descr = liq_key_str(cfg.clone(), "description".clone(), "".clone())
+    if descr.1 != "" { return (out.clone(), descr.1.clone()) }
+    let dobj = std.json.Value.Object { keys: move descs, values: move descv }
+    let dset = jp_obj_set(dobj, "description".clone(), std.json.Value.Str { value: descr.0.clone() })
+    let td = liq_key_uint_req(cfg.clone(), "tickDelta".clone())
+    if td.1 != "" { return (out.clone(), td.1.clone()) }
+    let cr = spt_key_get(cfg.clone(), "color".clone())
+    if cr.1 != "" { return (out.clone(), cr.1.clone()) }
+    let col = liq_json_to_vec4b(cr.0 ?? std.json.Value.Null)
+    if col.1 != "" { return (out.clone(), col.1.clone()) }
+    let rl = (0.0f32, 0.0f32, 0.0f32)
+    if star_json_contains_key(cfg.clone(), "radiantLight".clone()) {
+        let lg = spt_key_get(cfg.clone(), "radiantLight".clone())
+        if lg.1 != "" { return (out.clone(), lg.1.clone()) }
+        let v3 = liq_json_to_vec3b(lg.0 ?? std.json.Value.Null)
+        if v3.1 != "" { return (out.clone(), v3.1.clone()) }
+        // Color::rgb(Vec3B).toRgbF(): byte / 255 as float.
+        let v3t = v3.0.clone()
+        rl = (byte_to_float(v3t.0.clone()), byte_to_float(v3t.1.clone()), byte_to_float(v3t.2.clone()))
+    }
+    // ItemDescriptor(get("itemDrop", {})): Json-typed get -> default only when missing; the
+    // C++ default argument {} is a default-constructed Json() = Null (Empty variant), so a
+    // missing itemDrop yields a null ItemDescriptor (an object without name/item still throws
+    // "Item name missing.").
+    let idg = spt_key_get_or(cfg.clone(), "itemDrop".clone(), std.json.Value.Null)
+    if idg.1 != "" { return (out.clone(), idg.1.clone()) }
+    let idp = liq_itemdrop_from_json(idg.0 ?? std.json.Value.Null)
+    if idp.1 != "" { return (out.clone(), idp.1.clone()) }
+    let se = liq_key_array(cfg.clone(), "statusEffects".clone(), spt_empty_arr())
+    if se.1 != "" { return (out.clone(), se.1.clone()) }
+    let inr = liq_key_array(cfg.clone(), "interactions".clone(), spt_empty_arr())
+    if inr.1 != "" { return (out.clone(), inr.1.clone()) }
+    let inter = liq_interactions_from_json(inr.0.clone(), id.clone(), mat_ids.clone())
+    if inter.1 != "" { return (out.clone(), inter.1.clone()) }
+    let s0 = LiqSettingsM {
+        name: nm.0.clone(), id: id.clone(), path: file.clone(), config: cfg.clone(), descriptions: dset.clone(),
+        tick_delta: td.0 % 4294967296u64, liquid_color: col.0.clone(), radiant_light_level: rl.clone(),
+        item_drop: idp.0.clone(), status_effects: se.0.clone(), interactions: inter.0.clone()
+    }
+    (s0.clone(), "".clone())
+}
+/// List<LiquidSettingsConstPtr>::set(index, value): grows with nulls, replaces existing slot.
+priv fn liq_settings_vec_set(items0: Vec<Option<LiqSettingsM>>, idx: i64, entry: LiqSettingsM) -> Vec<Option<LiqSettingsM>> {
+    let out: Vec<Option<LiqSettingsM>> = Vec.new<Option<LiqSettingsM>>()
+    let n = items0.len()
+    let need = idx.to_u64() + 1u64
+    let total = if n > need { n } else { need }
+    let i = 0u64
+    while i < total {
+        if i.to_i64() == idx {
+            let sv: Option<LiqSettingsM> = .Some(entry.clone())
+            out.push(sv.clone())
+        } else if i < n {
+            out.push(items0[i].clone())
+        } else {
+            let nv: Option<LiqSettingsM> = .None
+            out.push(nv.clone())
+        }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn liq_names_contains(names: Vec<(str, i64)>, name: str) -> bool {
+    let i = 0u64
+    while i < names.len() {
+        let p = names[i].clone()
+        if p.0.clone() == name.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn liqdb_empty() -> LiqDbM {
+    LiqDbM { engine: liq_engine_default(), background_drain: 0.0f32, settings: Vec.new<Option<LiqSettingsM>>(), names: Vec.new<(str, i64)>() }
+}
+/// LiquidsDatabase ctor config part (cpp:14-41): liquidEngineParameters, backgroundDrain,
+/// m_liquidNames["empty"] = EmptyLiquidId. Any config error -> empty db + message.
+priv fn liqdb_init(config: std.json.Value) -> (LiqDbM, str) {
+    let db = liqdb_empty()
+    let ep = liq_engine_from_json(config.clone())
+    if ep.1 != "" { return (db.clone(), ep.1.clone()) }
+    let bg = liq_key_f32_req(config.clone(), "backgroundDrain".clone())
+    if bg.1 != "" { return (db.clone(), bg.1.clone()) }
+    let names: Vec<(str, i64)> = Vec.new<(str, i64)>()
+    names.push(("empty".clone(), 0i64))
+    let db_out = LiqDbM { engine: ep.0.clone(), background_drain: bg.0.clone(), settings: Vec.new<Option<LiqSettingsM>>(), names: names.clone() }
+    (db_out.clone(), "".clone())
+}
+/// One iteration of the ctor loop (cpp:43-102): parse, m_settings.set, m_liquidNames.add.
+/// On a duplicate name the settings slot is already written before add throws (model-only
+/// partial state; upstream the constructor throws and the object never exists).
+priv fn liqdb_add_file(db0: LiqDbM, file: str, liquid_cfg: Option<std.json.Value>, mat_ids: Vec<(str, i64)>) -> (LiqDbM, str) {
+    let outer = "Error loading liquid file ".clone()
+    outer.push(file.clone())
+    if liquid_cfg is .None { return (db0.clone(), outer.clone()) }
+    let cfg = liquid_cfg ?? std.json.Value.Null
+    let st = liq_settings_from_json(file.clone(), cfg.clone(), mat_ids.clone())
+    if st.1 != "" { return (db0.clone(), spt_wrap(outer.clone(), st.1.clone())) }
+    let e = st.0.clone()
+    let settings = liq_settings_vec_set(db0.settings.clone(), e.id.clone(), e.clone())
+    if liq_names_contains(db0.names.clone(), e.name.clone()) {
+        let msg = "Entry with key '".clone()
+        msg.push(e.name.clone())
+        msg.push("' already present.".clone())
+        let db1 = LiqDbM { engine: db0.engine.clone(), background_drain: db0.background_drain.clone(), settings: settings.clone(), names: db0.names.clone() }
+        return (db1.clone(), spt_wrap(outer.clone(), msg.clone()))
+    }
+    let names: Vec<(str, i64)> = Vec.new<(str, i64)>()
+    let i = 0u64
+    while i < db0.names.len() {
+        names.push(db0.names[i].clone())
+        i = i + 1u64
+    }
+    names.push((e.name.clone(), e.id.clone()))
+    let db1 = LiqDbM { engine: db0.engine.clone(), background_drain: db0.background_drain.clone(), settings: settings.clone(), names: names.clone() }
+    (db1.clone(), "".clone())
+}
+/// LiquidsDatabase ctor: config init then one liqdb_add_file per scanned liquid file, stopping
+/// at the first error (returned state keeps everything applied before/within the failing file).
+priv fn liqdb_new(config: std.json.Value, files: Vec<(str, Option<std.json.Value>)>, mat_ids: Vec<(str, i64)>) -> (LiqDbM, str) {
+    let r = liqdb_init(config.clone())
+    if r.1 != "" { return r.clone() }
+    let cur = r.0.clone()
+    let err = "".clone()
+    let f = 0u64
+    while f < files.len() && err == "" {
+        let ft = files[f].clone()
+        let res = liqdb_add_file(cur.clone(), ft.0.clone(), ft.1.clone(), mat_ids.clone())
+        cur = res.0.clone()
+        if res.1 != "" { err = res.1.clone() }
+        f = f + 1u64
+    }
+    (cur.clone(), err.clone())
+}
+priv fn liqdb_engine(db: LiqDbM) -> LiqEngineParamsM { db.engine.clone() }
+priv fn liqdb_background_drain(db: LiqDbM) -> f32 { db.background_drain.clone() }
+priv fn liqdb_liquid_names(db: LiqDbM) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < db.names.len() {
+        let p = db.names[i].clone()
+        out.push(p.0.clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+/// allLiquidSettings(): filtered(m_settings) -> ascending id, gaps skipped.
+priv fn liqdb_all_settings(db: LiqDbM) -> Vec<LiqSettingsM> {
+    let out: Vec<LiqSettingsM> = Vec.new<LiqSettingsM>()
+    let i = 0u64
+    while i < db.settings.len() {
+        let s = db.settings[i].clone()
+        if s is .Some(x) { out.push(x.clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn liqdb_is_liquid_name(db: LiqDbM, name: str) -> bool { liq_names_contains(db.names.clone(), name.clone()) }
+/// isValidLiquidId: EmptyLiquidId always valid; otherwise id < size && settings[id] present.
+priv fn liqdb_is_valid_id(db: LiqDbM, liquid_id: i64) -> bool {
+    if liquid_id == 0i64 { return true }
+    if liquid_id < 0i64 { return false }
+    if liquid_id.to_u64() >= db.settings.len() { return false }
+    let s = db.settings[liquid_id.to_u64()].clone()
+    s is .Some(_)
+}
+/// liquidId(String): m_liquidNames.get(str) -> miss: "Key '<s>' not found in Map::get()".
+priv fn liqdb_liquid_id(db: LiqDbM, name: str) -> (i64, str) {
+    let i = 0u64
+    while i < db.names.len() {
+        let p = db.names[i].clone()
+        if p.0.clone() == name.clone() { return (p.1.clone(), "".clone()) }
+        i = i + 1u64
+    }
+    let e = "Key '".clone()
+    e.push(name.clone())
+    e.push("' not found in Map::get()".clone())
+    (0i64, e.clone())
+}
+/// liquidSettings(LiquidId): none for id >= size; no EmptyLiquidId special case.
+priv fn liqdb_liquid_settings(db: LiqDbM, liquid_id: i64) -> Option<LiqSettingsM> {
+    if liquid_id < 0i64 { return .None }
+    let u = liquid_id.to_u64()
+    if u >= db.settings.len() { return .None }
+    db.settings[u].clone()
+}
+/// liquidName: EmptyLiquidId -> "empty"; else settings name; else "invalid liquid id {}".
+priv fn liqdb_liquid_name(db: LiqDbM, liquid_id: i64) -> (str, str) {
+    if liquid_id == 0i64 { return ("empty".clone(), "".clone()) }
+    let s = liqdb_liquid_settings(db.clone(), liquid_id.clone())
+    if s is .Some(x) { return (x.name.clone(), "".clone()) }
+    let e = "invalid liquid id ".clone()
+    e.push(num_i64_str(liquid_id.clone()))
+    ("".clone(), e.clone())
+}
+/// liquidDescription(id): EmptyLiquidId -> ""; settings.descriptions.getString("description").
+priv fn liqdb_liquid_description(db: LiqDbM, liquid_id: i64) -> (str, str) {
+    if liquid_id == 0i64 { return ("".clone(), "".clone()) }
+    let s = liqdb_liquid_settings(db.clone(), liquid_id.clone())
+    if s is .Some(x) { return liq_desc_get(x.descriptions.clone(), "description".clone(), "".clone()) }
+    let e = "invalid liquid id ".clone()
+    e.push(num_i64_str(liquid_id.clone()))
+    ("".clone(), e.clone())
+}
+/// liquidDescription(id, species): getString("<species>Description", getString("description")).
+priv fn liqdb_liquid_description_for(db: LiqDbM, liquid_id: i64, species: str) -> (str, str) {
+    if liquid_id == 0i64 { return ("".clone(), "".clone()) }
+    let s = liqdb_liquid_settings(db.clone(), liquid_id.clone())
+    if s is .Some(x) {
+        let def = liq_desc_get(x.descriptions.clone(), "description".clone(), "".clone())
+        if def.1 != "" { return ("".clone(), def.1.clone()) }
+        let k = species.clone()
+        k.push("Description".clone())
+        return liq_desc_get(x.descriptions.clone(), k.clone(), def.0.clone())
+    }
+    let e = "invalid liquid id ".clone()
+    e.push(num_i64_str(liquid_id.clone()))
+    ("".clone(), e.clone())
+}
+/// liquidPath: EmptyLiquidId or invalid -> None; else Some(path).
+priv fn liqdb_liquid_path(db: LiqDbM, liquid_id: i64) -> Option<str> {
+    if liquid_id == 0i64 { return .None }
+    let s = liqdb_liquid_settings(db.clone(), liquid_id.clone())
+    if s is .Some(x) { return .Some(x.path.clone()) }
+    .None
+}
+/// liquidConfig: EmptyLiquidId or invalid -> None; else Some(config).
+priv fn liqdb_liquid_config(db: LiqDbM, liquid_id: i64) -> Option<std.json.Value> {
+    if liquid_id == 0i64 { return .None }
+    let s = liqdb_liquid_settings(db.clone(), liquid_id.clone())
+    if s is .Some(x) { return .Some(x.config.clone()) }
+    .None
+}
+/// radiantLight(LiquidLevel): settings[level.liquid].radiantLightLevel * level.level or (0,0,0);
+/// no EmptyLiquidId special case (an id-0 file contributes when level.liquid == 0).
+priv fn liqdb_radiant_light(db: LiqDbM, level: LiquidLevel) -> (f32, f32, f32) {
+    let zero = (0.0f32, 0.0f32, 0.0f32)
+    if level.liquid < 0i64 { return zero.clone() }
+    if level.liquid.to_u64() >= db.settings.len() { return zero.clone() }
+    let s = db.settings[level.liquid.to_u64()].clone()
+    if s is .Some(x) {
+        let rl = x.radiant_light_level.clone()
+        return (rl.0 * level.level, rl.1 * level.level, rl.2 * level.level)
+    }
+    zero.clone()
+}
+/// interact(target, other): None when target has no settings or no interaction for other.
+priv fn liqdb_interact(db: LiqDbM, target: i64, other: i64) -> Option<EitherIS> {
+    let s = liqdb_liquid_settings(db.clone(), target.clone())
+    if s is .Some(x) {
+        let items = x.interactions.clone()
+        let i = 0u64
+        while i < items.len() {
+            let p = items[i].clone()
+            if p.0.clone() == other.clone() { return .Some(p.1.clone()) }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+/// E202 test helper: minimal valid liquid config (id 1, name "q", tickDelta 0, color 0s)
+/// with optional extra object fields appended before the closing brace.
+priv fn e202_base(extra: str) -> std.json.Value {
+    let s = "{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]".clone()
+    if extra != "" {
+        s.push(",".clone())
+        s.push(extra.clone())
+    }
+    s.push("}".clone())
+    star_json_parse_value(s.clone()) ?? std.json.Value.Null
+}
+test "bloodbound.E202 liquidsdatabase" {
+    // ---- 1. engine parameters / backgroundDrain / init ----
+    let eng_only = "{\"liquidEngineParameters\":{\"lateralMoveFactor\":0.5,\"spreadOverfillUpFactor\":0.25,\"spreadOverfillLateralFactor\":0.125,\"spreadOverfillDownFactor\":1.5,\"pressureEqualizeFactor\":-0.75,\"pressureMoveFactor\":3.25,\"maximumPressureLevelImbalance\":0.0625,\"minimumLivenPressureChange\":2,\"minimumLivenLevelChange\":4.0,\"minimumLiquidLevel\":0.5,\"interactTransformationLevel\":0.25}}"
+    let cfg_s = "{\"liquidEngineParameters\":{\"lateralMoveFactor\":0.5,\"spreadOverfillUpFactor\":0.25,\"spreadOverfillLateralFactor\":0.125,\"spreadOverfillDownFactor\":1.5,\"pressureEqualizeFactor\":-0.75,\"pressureMoveFactor\":3.25,\"maximumPressureLevelImbalance\":0.0625,\"minimumLivenPressureChange\":2,\"minimumLivenLevelChange\":4.0,\"minimumLiquidLevel\":0.5,\"interactTransformationLevel\":0.25},\"backgroundDrain\":0.75}"
+    let r0 = liqdb_init(std.json.Value.parse(cfg_s.clone())?)
+    assert r0.1 == ""
+    let db0 = r0.0.clone()
+    let eng = liqdb_engine(db0.clone())
+    assert eng.lateral_move_factor == 0.5f32
+    assert eng.spread_overfill_up_factor == 0.25f32
+    assert eng.spread_overfill_lateral_factor == 0.125f32
+    assert eng.spread_overfill_down_factor == 1.5f32
+    assert eng.pressure_equalize_factor == -0.75f32
+    assert eng.pressure_move_factor == 3.25f32
+    assert eng.maximum_pressure_level_imbalance == 0.0625f32
+    assert eng.minimum_liven_pressure_change == 2.0f32
+    assert eng.minimum_liven_level_change == 4.0f32
+    assert eng.minimum_liquid_level == 0.5f32
+    assert eng.interact_transformation_level == 0.25f32
+    assert liqdb_background_drain(db0.clone()) == 0.75f32
+    let n0 = liqdb_liquid_names(db0.clone())
+    assert n0.len() == 1u64 && n0[0u64].clone() == "empty"
+    let e0id = liqdb_liquid_id(db0.clone(), "empty".clone())
+    assert e0id.1 == "" && e0id.0 == 0i64
+    assert liqdb_is_liquid_name(db0.clone(), "empty".clone()) == true
+    assert liqdb_is_liquid_name(db0.clone(), "empty2".clone()) == false
+    assert liqdb_is_valid_id(db0.clone(), 0i64) == true
+    assert liqdb_is_valid_id(db0.clone(), 1i64) == false
+    assert liqdb_liquid_settings(db0.clone(), 0i64) is .None
+
+    // init errors (config stage; error -> empty db, no names)
+    let ie1 = liqdb_init(std.json.Value.parse("{}")?)
+    assert ie1.1 == "No such key in Json::get(\"liquidEngineParameters\")"
+    assert liqdb_liquid_names(ie1.0.clone()).len() == 0u64
+    let ie2 = liqdb_init(std.json.Value.parse("{\"liquidEngineParameters\":5}")?)
+    assert ie2.1 == "Improper conversion to JsonObject from int"
+    let ie3 = liqdb_init(std.json.Value.parse("{\"liquidEngineParameters\":{\"lateralMoveFactor\":0.5}}")?)
+    assert ie3.1 == "No such key in Json::get(\"spreadOverfillUpFactor\")"
+    let ie4 = liqdb_init(std.json.Value.parse("{\"liquidEngineParameters\":{\"lateralMoveFactor\":\"x\"}}")?)
+    assert ie4.1 == "Improper conversion to double from string"
+    let ie5 = liqdb_init(std.json.Value.parse(eng_only.clone())?)
+    assert ie5.1 == "No such key in Json::get(\"backgroundDrain\")"
+    let bad_drain = "{\"liquidEngineParameters\":{\"lateralMoveFactor\":0.5,\"spreadOverfillUpFactor\":0.25,\"spreadOverfillLateralFactor\":0.125,\"spreadOverfillDownFactor\":1.5,\"pressureEqualizeFactor\":-0.75,\"pressureMoveFactor\":3.25,\"maximumPressureLevelImbalance\":0.0625,\"minimumLivenPressureChange\":2,\"minimumLivenLevelChange\":4.0,\"minimumLiquidLevel\":0.5,\"interactTransformationLevel\":0.25},\"backgroundDrain\":true}"
+    let ie6 = liqdb_init(std.json.Value.parse(bad_drain.clone())?)
+    assert ie6.1 == "Improper conversion to double from bool"
+    let ie7 = liqdb_init(std.json.Value.parse("5")?)
+    assert ie7.1 == "Cannot call get with key on Json type int, must be Object type"
+    let ie8 = liqdb_init(std.json.Value.parse("{\"liquidEngineParameters\":{\"lateralMoveFactor\":true}}")?)
+    assert ie8.1 == "Improper conversion to double from bool"
+
+    // ---- 2. LiquidSettings default + full parse ----
+    let dflt = liq_settings_default()
+    assert dflt.id == 0i64 && dflt.name == "" && dflt.path == ""
+    assert star_json_is_null(dflt.config.clone()) && star_json_is_null(dflt.descriptions.clone())
+    assert dflt.tick_delta == 0u64
+    let dflt_lc = dflt.liquid_color.clone()
+    assert dflt_lc.0 == 0u8 && dflt_lc.1 == 0u8 && dflt_lc.2 == 0u8 && dflt_lc.3 == 0u8
+    let dflt_rl = dflt.radiant_light_level.clone()
+    assert dflt_rl.0 == 0.0f32 && dflt_rl.1 == 0.0f32 && dflt_rl.2 == 0.0f32
+    assert desc_is_null(dflt.item_drop.clone()) && dflt.item_drop.name == "" && dflt.item_drop.count == 0u64 && dflt.item_drop.params == "{}"
+    assert (star_json_size(dflt.status_effects.clone()) ?? 9u64) == 0u64
+    assert dflt.interactions.len() == 0u64
+
+    let mats: Vec<(str, i64)> = Vec.new<(str, i64)>()
+    mats.push(("sand".clone(), 1i64))
+    mats.push(("mud".clone(), 20i64))
+    mats.push(("mud".clone(), 21i64))
+    let water = std.json.Value.parse("{\"liquidId\":12,\"name\":\"water\",\"description\":\"Water\",\"humanDescription\":\"Water (human)\",\"tier1Description\":\"Tier one\",\"customKey\":\"ignored\",\"tickDelta\":5,\"color\":[10,20,30,40],\"radiantLight\":[200,100,50],\"itemDrop\":\"wateritem\",\"statusEffects\":[\"wet\",\"slippery\"],\"interactions\":[{\"liquid\":1,\"liquidResult\":2},{\"liquid\":3,\"materialResult\":\"mud\"},{\"liquid\":4,\"materialResult\":\"sand\",\"liquidResult\":9}]}")?
+    let wr = liq_settings_from_json("/liquids/water.liquid".clone(), water.clone(), mats.clone())
+    assert wr.1 == ""
+    let ws = wr.0.clone()
+    assert ws.name == "water" && ws.id == 12i64 && ws.path == "/liquids/water.liquid"
+    assert ws.tick_delta == 5u64
+    let wlc = ws.liquid_color.clone()
+    assert wlc.0 == 10u8 && wlc.1 == 20u8 && wlc.2 == 30u8 && wlc.3 == 40u8
+    let wrl = ws.radiant_light_level.clone()
+    assert wrl.0 == byte_to_float(200u8) && wrl.1 == byte_to_float(100u8) && wrl.2 == byte_to_float(50u8)
+    assert ws.item_drop.name == "wateritem" && ws.item_drop.count == 1u64 && ws.item_drop.params == "{}"
+    assert (star_json_size(ws.status_effects.clone()) ?? 0u64) == 2u64
+    let se0 = star_json_at(ws.status_effects.clone(), 0u64) ?? std.json.Value.Null
+    let se1 = star_json_at(ws.status_effects.clone(), 1u64) ?? std.json.Value.Null
+    assert sj_opt_str_or(star_json_opt_string(se0), "?") == "wet"
+    assert sj_opt_str_or(star_json_opt_string(se1), "?") == "slippery"
+    assert std.json.Value.encode(ws.config.clone()) == std.json.Value.encode(water.clone())
+    // descriptions: copied *Description keys (case-sensitive) + description (typed default "")
+    assert (star_json_size(ws.descriptions.clone()) ?? 0u64) == 3u64
+    let dd = star_json_get_key(ws.descriptions.clone(), "description".clone()) ?? std.json.Value.Null
+    assert sj_opt_str_or(star_json_opt_string(dd), "?") == "Water"
+    let dh = star_json_get_key(ws.descriptions.clone(), "humanDescription".clone()) ?? std.json.Value.Null
+    assert sj_opt_str_or(star_json_opt_string(dh), "?") == "Water (human)"
+    assert star_json_contains_key(ws.descriptions.clone(), "tier1Description".clone()) == true
+    assert star_json_contains_key(ws.descriptions.clone(), "customKey".clone()) == false
+    // interactions: order kept; materialResult wins; Right for liquidResult
+    assert ws.interactions.len() == 3u64
+    let wi0 = ws.interactions[0u64].clone()
+    assert wi0.0 == 1i64 && eth_is_right(wi0.1.clone()) && (eth_right_val(wi0.1.clone()) ?? -1i64) == 2i64
+    let wi1 = ws.interactions[1u64].clone()
+    assert wi1.0 == 3i64 && eth_is_left(wi1.1.clone()) && (eth_left_val(wi1.1.clone()) ?? -1i64) == 20i64
+    let wi2 = ws.interactions[2u64].clone()
+    assert wi2.0 == 4i64 && eth_is_left(wi2.1.clone()) && (eth_left_val(wi2.1.clone()) ?? -1i64) == 1i64
+
+    // ---- 3. liquidId truncation and range check ----
+    let bad1 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":256,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert bad1.1 == "Liquid id 256 does not fall in the valid range, wrapped to 0\n"
+    let bad2 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":257,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert bad2.1 == "Liquid id 257 does not fall in the valid range, wrapped to 1\n"
+    let bad3 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":-1,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert bad3.1 == "Liquid id 4294967295 does not fall in the valid range, wrapped to 255\n"
+    let bad4 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":4294967295,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert bad4.1 == "Liquid id 4294967295 does not fall in the valid range, wrapped to 255\n"
+    // 2^32 wraps to 0 in the unsigned (u32) truncation and passes as id 0
+    let ok0 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":4294967296,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert ok0.1 == "" && ok0.0.id == 0i64
+    let ok255 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":255,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert ok255.1 == "" && ok255.0.id == 255i64
+    let bad5 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":\"x\",\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert bad5.1 == "Improper conversion to unsigned int from string"
+    let bad6 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert bad6.1 == "No such key in Json::get(\"liquidId\")"
+    let bad7 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1.9,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert bad7.0.id == 1i64
+
+    // ---- 4. field order + name/tickDelta/color/description errors ----
+    let o1 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"color\":5}")?, mats.clone())
+    assert o1.1 == "No such key in Json::get(\"name\")"
+    let o2 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"color\":5}")?, mats.clone())
+    assert o2.1 == "No such key in Json::get(\"tickDelta\")"
+    let o3 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"description\":5}")?, mats.clone())
+    assert o3.1 == "Cannot convert from int to string"
+    let o4 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":0}")?, mats.clone())
+    assert o4.1 == "No such key in Json::get(\"color\")"
+    let o5 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":5,\"tickDelta\":0,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert o5.1 == "Cannot convert from int to string"
+    let nd = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("".clone()), mats.clone())
+    assert nd.1 == ""
+    let ndd = star_json_get_key(nd.0.descriptions.clone(), "description".clone()) ?? std.json.Value.Null
+    assert sj_opt_str_or(star_json_opt_string(ndd), "?") == ""
+    let nd_null = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"description\":null".clone()), mats.clone())
+    assert nd_null.1 == ""
+    let nnd = star_json_get_key(nd_null.0.descriptions.clone(), "description".clone()) ?? std.json.Value.Null
+    assert sj_opt_str_or(star_json_opt_string(nnd), "?") == ""
+    let descd = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"description\":\"D\",\"fishDescription\":\"F\"".clone()), mats.clone())
+    assert descd.1 == ""
+    let descd_g = star_json_get_key(descd.0.descriptions.clone(), "description".clone()) ?? std.json.Value.Null
+    assert sj_opt_str_or(star_json_opt_string(descd_g), "?") == "D"
+    // tickDelta: required getUInt, unsigned (u32) truncation
+    let td1 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":7.9,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert td1.1 == "" && td1.0.tick_delta == 7u64
+    let td2 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":4294967296,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert td2.1 == "" && td2.0.tick_delta == 0u64
+    let td3 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":-1,\"color\":[0,0,0,0]}")?, mats.clone())
+    assert td3.1 == "" && td3.0.tick_delta == 4294967295u64
+    let td4 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":\"x\",\"color\":[0,0,0,0]}")?, mats.clone())
+    assert td4.1 == "Improper conversion to unsigned int from string"
+    // color / jsonToVec4B
+    let c1 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":0,\"color\":[1,2,3]}")?, mats.clone())
+    assert c1.1 == "Json not an array of size 4 in jsonToVec4B"
+    let c2 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":0,\"color\":5}")?, mats.clone())
+    assert c2.1 == "Json not an array of size 4 in jsonToVec4B"
+    let c3 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":0,\"color\":[1,2,3,\"x\"]}")?, mats.clone())
+    assert c3.1 == "Improper conversion to int from string"
+    let c4 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":0,\"color\":[1,2,3,null]}")?, mats.clone())
+    assert c4.1 == "Improper conversion to int from null"
+    let c5 = liq_settings_from_json("/liquids/q.liquid".clone(), std.json.Value.parse("{\"liquidId\":1,\"name\":\"q\",\"tickDelta\":0,\"color\":[-1,256,2.9,300]}")?, mats.clone())
+    assert c5.1 == ""
+    let c5c = c5.0.liquid_color.clone()
+    assert c5c.0 == 255u8 && c5c.1 == 0u8 && c5c.2 == 2u8 && c5c.3 == 44u8
+
+    // ---- 5. radiantLight (contains: present null throws; absent -> 0) ----
+    let rl0 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("".clone()), mats.clone())
+    let rl0v = rl0.0.radiant_light_level.clone()
+    assert rl0v.0 == 0.0f32 && rl0v.1 == 0.0f32 && rl0v.2 == 0.0f32
+    let rln = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"radiantLight\":null".clone()), mats.clone())
+    assert rln.1 == "Json not an array of size 3 in jsonToVec3B"
+    let rls = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"radiantLight\":[1,2]".clone()), mats.clone())
+    assert rls.1 == "Json not an array of size 3 in jsonToVec3B"
+    let rlw = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"radiantLight\":[1,\"x\",3]".clone()), mats.clone())
+    assert rlw.1 == "Improper conversion to int from string"
+    let rlg = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"radiantLight\":[10,20,30]".clone()), mats.clone())
+    assert rlg.1 == ""
+    let rlgv = rlg.0.radiant_light_level.clone()
+    assert rlgv.0 == byte_to_float(10u8) && rlgv.1 == byte_to_float(20u8) && rlgv.2 == byte_to_float(30u8)
+    let rlt = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"radiantLight\":[-1,1.9,256]".clone()), mats.clone())
+    let rltv = rlt.0.radiant_light_level.clone()
+    assert rltv.0 == byte_to_float(255u8) && rltv.1 == byte_to_float(1u8) && rltv.2 == 0.0f32
+
+    // ---- 6. itemDrop = ItemDescriptor(Json) ----
+    let id_abs = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("".clone()), mats.clone())
+    assert desc_is_null(id_abs.0.item_drop.clone()) && id_abs.0.item_drop.count == 0u64
+    let id_null = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":null".clone()), mats.clone())
+    assert id_null.1 == "" && desc_is_null(id_null.0.item_drop.clone()) && id_null.0.item_drop.count == 0u64
+    let id_str = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":\"foo\"".clone()), mats.clone())
+    assert id_str.0.item_drop.name == "foo" && id_str.0.item_drop.count == 1u64 && id_str.0.item_drop.params == "{}"
+    let id_bad = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":5".clone()), mats.clone())
+    assert id_bad.1 == "ItemDescriptor spec variant not list, map, string, or null"
+    let id_arr0 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":[5]".clone()), mats.clone())
+    assert id_arr0.1 == "Cannot convert from int to string"
+    let id_arr1 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":[\"a\",\"b\"]".clone()), mats.clone())
+    assert id_arr1.1 == "Improper conversion to int from string"
+    let id_arr2 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":[\"a\",1,5]".clone()), mats.clone())
+    assert id_arr2.1 == "Improper conversion to JsonObject from int"
+    let id_arr3 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":[\"a\",null,{}]".clone()), mats.clone())
+    assert id_arr3.1 == "Improper conversion to int from null"
+    let id_arr4 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":[\"bar\",3,{\"a\":1}]".clone()), mats.clone())
+    assert id_arr4.1 == ""
+    assert id_arr4.0.item_drop.name == "bar" && id_arr4.0.item_drop.count == 3u64
+    assert std.json.Value.encode(std.json.Value.parse(id_arr4.0.item_drop.params.clone())?) == std.json.Value.encode(std.json.Value.parse("{\"a\":1}")?)
+    let id_obj0 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"count\":2}".clone()), mats.clone())
+    assert id_obj0.1 == "Item name missing."
+    let id_obj1 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"item\":\"y\"}".clone()), mats.clone())
+    assert id_obj1.1 == "" && id_obj1.0.item_drop.name == "y" && id_obj1.0.item_drop.count == 1u64
+    let id_obj2 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"x\",\"count\":2}".clone()), mats.clone())
+    assert id_obj2.1 == "" && id_obj2.0.item_drop.name == "x" && id_obj2.0.item_drop.count == 2u64
+    let id_obj3 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"z\",\"data\":{\"k\":1}}".clone()), mats.clone())
+    assert id_obj3.1 == ""
+    assert std.json.Value.encode(std.json.Value.parse(id_obj3.0.item_drop.params.clone())?) == std.json.Value.encode(std.json.Value.parse("{\"k\":1}")?)
+    let id_obj4 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"z\",\"parameters\":{\"p\":1},\"data\":{\"k\":1}}".clone()), mats.clone())
+    assert id_obj4.1 == ""
+    assert std.json.Value.encode(std.json.Value.parse(id_obj4.0.item_drop.params.clone())?) == std.json.Value.encode(std.json.Value.parse("{\"p\":1}")?)
+    // eager default argument: getObject("data", {}) evaluated before "parameters"
+    let id_obj5 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"a\",\"data\":5}".clone()), mats.clone())
+    assert id_obj5.1 == "Improper conversion to JsonObject from int"
+    let id_obj6 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"a\",\"parameters\":{\"p\":1},\"data\":5}".clone()), mats.clone())
+    assert id_obj6.1 == "Improper conversion to JsonObject from int"
+    let id_obj7 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"a\",\"parameters\":null,\"data\":{\"k\":1}}".clone()), mats.clone())
+    assert id_obj7.1 == ""
+    assert std.json.Value.encode(std.json.Value.parse(id_obj7.0.item_drop.params.clone())?) == std.json.Value.encode(std.json.Value.parse("{\"k\":1}")?)
+    let id_obj8 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":null,\"item\":\"x\"}".clone()), mats.clone())
+    assert id_obj8.1 == "Cannot convert from null to string"
+    let id_obj9 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"a\",\"count\":-1}".clone()), mats.clone())
+    assert id_obj9.1 == "" && id_obj9.0.item_drop.count == 18446744073709551615u64
+    let id_obj10 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"itemDrop\":{\"name\":\"a\",\"count\":2.9}".clone()), mats.clone())
+    assert id_obj10.1 == "" && id_obj10.0.item_drop.count == 2u64
+
+    // ---- 7. statusEffects / interactions shape + interaction entries ----
+    let se_abs = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("".clone()), mats.clone())
+    assert (star_json_size(se_abs.0.status_effects.clone()) ?? 9u64) == 0u64
+    let se_null = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"statusEffects\":null,\"interactions\":null".clone()), mats.clone())
+    assert se_null.1 == "" && (star_json_size(se_null.0.status_effects.clone()) ?? 9u64) == 0u64 && se_null.0.interactions.len() == 0u64
+    let se_bad = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"statusEffects\":5".clone()), mats.clone())
+    assert se_bad.1 == "Improper conversion to JsonArray from int"
+    let se_raw = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"statusEffects\":[1,\"a\",null]".clone()), mats.clone())
+    assert se_raw.1 == "" && (star_json_size(se_raw.0.status_effects.clone()) ?? 0u64) == 3u64
+    let in_bad = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":{}".clone()), mats.clone())
+    assert in_bad.1 == "Improper conversion to JsonArray from object"
+    let in_el0 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[5]".clone()), mats.clone())
+    assert in_el0.1 == "Cannot call get with key on Json type int, must be Object type"
+    let in_el1 = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquidResult\":1}]".clone()), mats.clone())
+    assert in_el1.1 == "No such key in Json::get(\"liquid\")"
+    let in_tr = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":300,\"liquidResult\":258}]".clone()), mats.clone())
+    assert in_tr.1 == ""
+    let in_tr0 = in_tr.0.interactions[0u64].clone()
+    assert in_tr0.0 == 44i64 && eth_is_right(in_tr0.1.clone()) && (eth_right_val(in_tr0.1.clone()) ?? -1i64) == 2i64
+    let in_coll = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":300,\"liquidResult\":1},{\"liquid\":44,\"liquidResult\":2}]".clone()), mats.clone())
+    assert in_coll.1 == "" && in_coll.0.interactions.len() == 1u64
+    let in_coll0 = in_coll.0.interactions[0u64].clone()
+    assert in_coll0.0 == 44i64 && (eth_right_val(in_coll0.1.clone()) ?? -1i64) == 2i64
+    let in_dup = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":1,\"liquidResult\":2},{\"liquid\":1,\"liquidResult\":7}]".clone()), mats.clone())
+    assert in_dup.1 == "" && in_dup.0.interactions.len() == 1u64
+    let in_dup0 = in_dup.0.interactions[0u64].clone()
+    assert in_dup0.0 == 1i64 && (eth_right_val(in_dup0.1.clone()) ?? -1i64) == 7i64
+    let in_mat_miss = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":1,\"materialResult\":\"zzz\"}]".clone()), mats.clone())
+    assert in_mat_miss.1 == "Key 'zzz' not found in Map::get()"
+    let in_mat_type = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":1,\"materialResult\":5}]".clone()), mats.clone())
+    assert in_mat_type.1 == "Cannot convert from int to string"
+    let in_neither = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":1,\"materialResult\":null}]".clone()), mats.clone())
+    assert in_neither.1 == "Neither resultMaterial or liquidResult specified in liquid interaction of liquid 1"
+    let in_null_lr = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":1,\"materialResult\":null,\"liquidResult\":5}]".clone()), mats.clone())
+    assert in_null_lr.1 == ""
+    let in_null_lr0 = in_null_lr.0.interactions[0u64].clone()
+    assert eth_is_right(in_null_lr0.1.clone()) && (eth_right_val(in_null_lr0.1.clone()) ?? -1i64) == 5i64
+    let in_lr_bad = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":1,\"liquidResult\":\"x\"}]".clone()), mats.clone())
+    assert in_lr_bad.1 == "Improper conversion to unsigned int from string"
+    let in_lr_neg = liq_settings_from_json("/liquids/q.liquid".clone(), e202_base("\"interactions\":[{\"liquid\":1,\"liquidResult\":-1}]".clone()), mats.clone())
+    assert in_lr_neg.1 == ""
+    let in_lr_neg0 = in_lr_neg.0.interactions[0u64].clone()
+    assert eth_is_right(in_lr_neg0.1.clone()) && (eth_right_val(in_lr_neg0.1.clone()) ?? -1i64) == 255i64
+
+    // ---- 8. database assembly ----
+    let lava = std.json.Value.parse("{\"liquidId\":3,\"name\":\"lava\",\"description\":\"Lava\",\"tickDelta\":10,\"color\":[255,100,0,255],\"radiantLight\":[255,128,0],\"interactions\":[{\"liquid\":12,\"materialResult\":\"sand\"}]}")?
+    let acid = std.json.Value.parse("{\"liquidId\":5,\"name\":\"acid\",\"description\":\"Acid\",\"humanDescription\":null,\"tickDelta\":1,\"color\":[0,255,0,255]}")?
+    let slime = std.json.Value.parse("{\"liquidId\":6,\"name\":\"slime\",\"description\":\"Slime\",\"fishDescription\":5,\"tickDelta\":1,\"color\":[0,255,0,255]}")?
+    let oil = std.json.Value.parse("{\"liquidId\":8,\"name\":\"oil\",\"description\":\"Oil\",\"tickDelta\":1,\"color\":[0,0,0,255]}")?
+    let files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let o_lava: Option<std.json.Value> = .Some(lava.clone())
+    let o_water: Option<std.json.Value> = .Some(water.clone())
+    let o_acid: Option<std.json.Value> = .Some(acid.clone())
+    let o_slime: Option<std.json.Value> = .Some(slime.clone())
+    let o_oil: Option<std.json.Value> = .Some(oil.clone())
+    files.push(("/liquids/lava.liquid".clone(), o_lava.clone()))
+    files.push(("/liquids/water.liquid".clone(), o_water.clone()))
+    files.push(("/liquids/acid.liquid".clone(), o_acid.clone()))
+    files.push(("/liquids/slime.liquid".clone(), o_slime.clone()))
+    files.push(("/liquids/oil.liquid".clone(), o_oil.clone()))
+    let db_r = liqdb_new(std.json.Value.parse(cfg_s.clone())?, files.clone(), mats.clone())
+    assert db_r.1 == ""
+    let db = db_r.0.clone()
+    let names = liqdb_liquid_names(db.clone())
+    assert names.len() == 6u64
+    assert names[0u64].clone() == "empty" && names[1u64].clone() == "lava" && names[2u64].clone() == "water"
+    assert names[3u64].clone() == "acid" && names[4u64].clone() == "slime" && names[5u64].clone() == "oil"
+    assert db.settings.len() == 13u64
+    let alls = liqdb_all_settings(db.clone())
+    assert alls.len() == 5u64
+    let as0 = alls[0u64].clone()
+    let as1 = alls[1u64].clone()
+    let as2 = alls[2u64].clone()
+    let as3 = alls[3u64].clone()
+    let as4 = alls[4u64].clone()
+    assert as0.id == 3i64 && as1.id == 5i64 && as2.id == 6i64 && as3.id == 8i64 && as4.id == 12i64
+    assert liqdb_is_liquid_name(db.clone(), "water".clone()) == true
+    assert liqdb_is_liquid_name(db.clone(), "Water".clone()) == false
+    assert liqdb_is_valid_id(db.clone(), 0i64) == true
+    assert liqdb_is_valid_id(db.clone(), 3i64) == true
+    assert liqdb_is_valid_id(db.clone(), 12i64) == true
+    assert liqdb_is_valid_id(db.clone(), 1i64) == false
+    assert liqdb_is_valid_id(db.clone(), 13i64) == false
+    assert liqdb_is_valid_id(db.clone(), -1i64) == false
+    let lid_w = liqdb_liquid_id(db.clone(), "water".clone())
+    assert lid_w.0 == 12i64 && lid_w.1 == ""
+    let lid_l = liqdb_liquid_id(db.clone(), "lava".clone())
+    assert lid_l.0 == 3i64 && lid_l.1 == ""
+    let lid_e = liqdb_liquid_id(db.clone(), "empty".clone())
+    assert lid_e.0 == 0i64 && lid_e.1 == ""
+    let lid_x = liqdb_liquid_id(db.clone(), "nope".clone())
+    assert lid_x.0 == 0i64 && lid_x.1 == "Key 'nope' not found in Map::get()"
+    // liquidName
+    let ln0 = liqdb_liquid_name(db.clone(), 0i64)
+    assert ln0.0 == "empty" && ln0.1 == ""
+    let ln3 = liqdb_liquid_name(db.clone(), 3i64)
+    assert ln3.0 == "lava" && ln3.1 == ""
+    let ln1 = liqdb_liquid_name(db.clone(), 1i64)
+    assert ln1.0 == "" && ln1.1 == "invalid liquid id 1"
+    let ln13 = liqdb_liquid_name(db.clone(), 13i64)
+    assert ln13.0 == "" && ln13.1 == "invalid liquid id 13"
+    // liquidDescription
+    let ld0 = liqdb_liquid_description(db.clone(), 0i64)
+    assert ld0.0 == "" && ld0.1 == ""
+    let ld3 = liqdb_liquid_description(db.clone(), 3i64)
+    assert ld3.0 == "Lava" && ld3.1 == ""
+    let ld1 = liqdb_liquid_description(db.clone(), 1i64)
+    assert ld1.0 == "" && ld1.1 == "invalid liquid id 1"
+    let ld13 = liqdb_liquid_description(db.clone(), 13i64)
+    assert ld13.0 == "" && ld13.1 == "invalid liquid id 13"
+    // liquidDescription(id, species)
+    let lf_wh = liqdb_liquid_description_for(db.clone(), 12i64, "human".clone())
+    assert lf_wh.0 == "Water (human)" && lf_wh.1 == ""
+    let lf_wr = liqdb_liquid_description_for(db.clone(), 12i64, "robot".clone())
+    assert lf_wr.0 == "Water" && lf_wr.1 == ""
+    let lf_lh = liqdb_liquid_description_for(db.clone(), 3i64, "human".clone())
+    assert lf_lh.0 == "Lava" && lf_lh.1 == ""
+    let lf_0 = liqdb_liquid_description_for(db.clone(), 0i64, "human".clone())
+    assert lf_0.0 == "" && lf_0.1 == ""
+    let lf_1 = liqdb_liquid_description_for(db.clone(), 1i64, "human".clone())
+    assert lf_1.0 == "" && lf_1.1 == "invalid liquid id 1"
+    // present-null species description falls back to description; non-string throws only when queried
+    let lf_ah = liqdb_liquid_description_for(db.clone(), 5i64, "human".clone())
+    assert lf_ah.0 == "Acid" && lf_ah.1 == ""
+    let lf_ad = liqdb_liquid_description(db.clone(), 5i64)
+    assert lf_ad.0 == "Acid" && lf_ad.1 == ""
+    let lf_sf = liqdb_liquid_description_for(db.clone(), 6i64, "fish".clone())
+    assert lf_sf.0 == "" && lf_sf.1 == "Cannot convert from int to string"
+    let lf_sd = liqdb_liquid_description(db.clone(), 6i64)
+    assert lf_sd.0 == "Slime" && lf_sd.1 == ""
+    // liquidPath / liquidConfig / liquidSettings
+    assert liqdb_liquid_path(db.clone(), 0i64) is .None
+    assert liqdb_liquid_path(db.clone(), 1i64) is .None
+    assert liqdb_liquid_path(db.clone(), 13i64) is .None
+    let lp3 = liqdb_liquid_path(db.clone(), 3i64)
+    assert (lp3 ?? "?".clone()) == "/liquids/lava.liquid"
+    assert liqdb_liquid_config(db.clone(), 0i64) is .None
+    assert liqdb_liquid_config(db.clone(), 1i64) is .None
+    let lc3 = liqdb_liquid_config(db.clone(), 3i64)
+    if lc3 is .Some(cv) { assert std.json.Value.encode(cv.clone()) == std.json.Value.encode(lava.clone()) } else { assert false }
+    assert liqdb_liquid_settings(db.clone(), 0i64) is .None
+    assert liqdb_liquid_settings(db.clone(), 1i64) is .None
+    assert liqdb_liquid_settings(db.clone(), 13i64) is .None
+    let st3 = liqdb_liquid_settings(db.clone(), 3i64)
+    if st3 is .Some(sv) { assert sv.name == "lava" } else { assert false }
+    // radiantLight
+    let rl_l = liqdb_radiant_light(db.clone(), liq_level_new(3i64, 0.5f32))
+    assert rl_l.0 == byte_to_float(255u8) * 0.5f32 && rl_l.1 == byte_to_float(128u8) * 0.5f32 && rl_l.2 == 0.0f32
+    let rl_w = liqdb_radiant_light(db.clone(), liq_level_new(12i64, 0.25f32))
+    assert rl_w.0 == byte_to_float(200u8) * 0.25f32 && rl_w.1 == byte_to_float(100u8) * 0.25f32 && rl_w.2 == byte_to_float(50u8) * 0.25f32
+    let rl_0 = liqdb_radiant_light(db.clone(), liq_level_new(0i64, 0.5f32))
+    assert rl_0.0 == 0.0f32 && rl_0.1 == 0.0f32 && rl_0.2 == 0.0f32
+    let rl_gap = liqdb_radiant_light(db.clone(), liq_level_new(1i64, 0.5f32))
+    assert rl_gap.0 == 0.0f32 && rl_gap.1 == 0.0f32 && rl_gap.2 == 0.0f32
+    let rl_oob = liqdb_radiant_light(db.clone(), liq_level_new(13i64, 0.5f32))
+    assert rl_oob.0 == 0.0f32 && rl_oob.1 == 0.0f32 && rl_oob.2 == 0.0f32
+    let rl_oil = liqdb_radiant_light(db.clone(), liq_level_new(8i64, 0.5f32))
+    assert rl_oil.0 == 0.0f32 && rl_oil.1 == 0.0f32 && rl_oil.2 == 0.0f32
+    // interact
+    let it_w3 = liqdb_interact(db.clone(), 12i64, 3i64)
+    if it_w3 is .Some(e) { assert eth_is_left(e.clone()) && (eth_left_val(e.clone()) ?? -1i64) == 20i64 } else { assert false }
+    let it_31 = liqdb_interact(db.clone(), 3i64, 12i64)
+    if it_31 is .Some(e) { assert eth_is_left(e.clone()) && (eth_left_val(e.clone()) ?? -1i64) == 1i64 } else { assert false }
+    let it_w1 = liqdb_interact(db.clone(), 12i64, 1i64)
+    if it_w1 is .Some(e) { assert eth_is_right(e.clone()) && (eth_right_val(e.clone()) ?? -1i64) == 2i64 } else { assert false }
+    assert liqdb_interact(db.clone(), 12i64, 99i64) is .None
+    assert liqdb_interact(db.clone(), 1i64, 12i64) is .None
+    assert liqdb_interact(db.clone(), 0i64, 12i64) is .None
+    assert liqdb_interact(db.clone(), 5i64, 12i64) is .None
+    // engine getters on assembled db
+    let eng2 = liqdb_engine(db.clone())
+    assert eng2.lateral_move_factor == 0.5f32 && eng2.interact_transformation_level == 0.25f32
+    assert liqdb_background_drain(db.clone()) == 0.75f32
+
+    // ---- 9. duplicate liquidId (last wins) and duplicate name (error, partial state) ----
+    let dup_id_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let a1 = std.json.Value.parse("{\"liquidId\":7,\"name\":\"alpha\",\"description\":\"A\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?
+    let a2 = std.json.Value.parse("{\"liquidId\":7,\"name\":\"beta\",\"description\":\"B\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?
+    let o_a1: Option<std.json.Value> = .Some(a1.clone())
+    let o_a2: Option<std.json.Value> = .Some(a2.clone())
+    dup_id_files.push(("/liquids/a1.liquid".clone(), o_a1.clone()))
+    dup_id_files.push(("/liquids/a2.liquid".clone(), o_a2.clone()))
+    let did = liqdb_new(std.json.Value.parse(cfg_s.clone())?, dup_id_files.clone(), mats.clone())
+    assert did.1 == ""
+    let ddb = did.0.clone()
+    let dnames = liqdb_liquid_names(ddb.clone())
+    assert dnames.len() == 3u64 && dnames[1u64].clone() == "alpha" && dnames[2u64].clone() == "beta"
+    let dname7 = liqdb_liquid_name(ddb.clone(), 7i64)
+    assert dname7.0 == "beta"
+    let da_id = liqdb_liquid_id(ddb.clone(), "alpha".clone())
+    let db_id = liqdb_liquid_id(ddb.clone(), "beta".clone())
+    assert da_id.0 == 7i64 && db_id.0 == 7i64
+    assert liqdb_all_settings(ddb.clone()).len() == 1u64
+    assert ddb.settings.len() == 8u64
+
+    let dupn_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let n1 = std.json.Value.parse("{\"liquidId\":1,\"name\":\"dup\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?
+    let n2 = std.json.Value.parse("{\"liquidId\":2,\"name\":\"dup\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?
+    let o_n1: Option<std.json.Value> = .Some(n1.clone())
+    let o_n2: Option<std.json.Value> = .Some(n2.clone())
+    dupn_files.push(("/liquids/d1.liquid".clone(), o_n1.clone()))
+    dupn_files.push(("/liquids/d2.liquid".clone(), o_n2.clone()))
+    let dn = liqdb_new(std.json.Value.parse(cfg_s.clone())?, dupn_files.clone(), mats.clone())
+    assert dn.1 == "Error loading liquid file /liquids/d2.liquid: Entry with key 'dup' already present."
+    let dndb = dn.0.clone()
+    let dn_names = liqdb_liquid_names(dndb.clone())
+    assert dn_names.len() == 2u64 && dn_names[1u64].clone() == "dup"
+    // settings.set happened before names.add threw (model-only partial state)
+    assert dndb.settings.len() == 3u64 && liqdb_all_settings(dndb.clone()).len() == 2u64
+    assert liqdb_is_valid_id(dndb.clone(), 2i64) == true
+    let dn2 = liqdb_liquid_settings(dndb.clone(), 2i64)
+    if dn2 is .Some(sv) { assert sv.name == "dup" && sv.id == 2i64 } else { assert false }
+
+    // duplicate of the reserved "empty" name
+    let empty_named: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let en = std.json.Value.parse("{\"liquidId\":4,\"name\":\"empty\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?
+    let o_en: Option<std.json.Value> = .Some(en.clone())
+    empty_named.push(("/liquids/e.liquid".clone(), o_en.clone()))
+    let enr = liqdb_new(std.json.Value.parse(cfg_s.clone())?, empty_named.clone(), mats.clone())
+    assert enr.1 == "Error loading liquid file /liquids/e.liquid: Entry with key 'empty' already present."
+
+    // ---- 10. load failure, wrapped errors, stop at first error ----
+    let fail_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let o_none: Option<std.json.Value> = .None
+    fail_files.push(("/liquids/missing.liquid".clone(), o_none.clone()))
+    let ff = liqdb_new(std.json.Value.parse(cfg_s.clone())?, fail_files.clone(), mats.clone())
+    assert ff.1 == "Error loading liquid file /liquids/missing.liquid"
+    assert liqdb_liquid_names(ff.0.clone()).len() == 1u64
+
+    let bad_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let badcfg = std.json.Value.parse("{\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?
+    let o_bad: Option<std.json.Value> = .Some(badcfg.clone())
+    bad_files.push(("/liquids/bad.liquid".clone(), o_bad.clone()))
+    let bf = liqdb_new(std.json.Value.parse(cfg_s.clone())?, bad_files.clone(), mats.clone())
+    assert bf.1 == "Error loading liquid file /liquids/bad.liquid: No such key in Json::get(\"liquidId\")"
+
+    let big_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let bigcfg = std.json.Value.parse("{\"liquidId\":256,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0]}")?
+    let o_big: Option<std.json.Value> = .Some(bigcfg.clone())
+    big_files.push(("/liquids/big.liquid".clone(), o_big.clone()))
+    let bigr = liqdb_new(std.json.Value.parse(cfg_s.clone())?, big_files.clone(), mats.clone())
+    assert bigr.1 == "Error loading liquid file /liquids/big.liquid: Liquid id 256 does not fall in the valid range, wrapped to 0\n"
+
+    let nr_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let nrcfg = std.json.Value.parse("{\"liquidId\":5,\"name\":\"q\",\"tickDelta\":0,\"color\":[0,0,0,0],\"interactions\":[{\"liquid\":1}]}")?
+    let o_nr: Option<std.json.Value> = .Some(nrcfg.clone())
+    nr_files.push(("/liquids/nr.liquid".clone(), o_nr.clone()))
+    let nrr = liqdb_new(std.json.Value.parse(cfg_s.clone())?, nr_files.clone(), mats.clone())
+    assert nrr.1 == "Error loading liquid file /liquids/nr.liquid: Neither resultMaterial or liquidResult specified in liquid interaction of liquid 5"
+
+    // stop at first error: lava after water not loaded
+    let stop_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    stop_files.push(("/liquids/water.liquid".clone(), o_water.clone()))
+    stop_files.push(("/liquids/bad.liquid".clone(), o_bad.clone()))
+    stop_files.push(("/liquids/lava.liquid".clone(), o_lava.clone()))
+    let sr = liqdb_new(std.json.Value.parse(cfg_s.clone())?, stop_files.clone(), mats.clone())
+    assert sr.1 == "Error loading liquid file /liquids/bad.liquid: No such key in Json::get(\"liquidId\")"
+    let srdb = sr.0.clone()
+    let sn = liqdb_liquid_names(srdb.clone())
+    assert sn.len() == 2u64 && sn[1u64].clone() == "water"
+    assert srdb.settings.len() == 13u64
+
+    // ---- 11. id-0 liquid file quirks ----
+    let zero_files: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let weird = std.json.Value.parse("{\"liquidId\":0,\"name\":\"weird\",\"description\":\"Weird\",\"humanDescription\":\"Weird (human)\",\"tickDelta\":1,\"color\":[1,2,3,4],\"radiantLight\":[100,150,200],\"interactions\":[{\"liquid\":0,\"liquidResult\":0}]}")?
+    let o_weird: Option<std.json.Value> = .Some(weird.clone())
+    zero_files.push(("/liquids/weird.liquid".clone(), o_weird.clone()))
+    let zr = liqdb_new(std.json.Value.parse(cfg_s.clone())?, zero_files.clone(), mats.clone())
+    assert zr.1 == ""
+    let zdb = zr.0.clone()
+    let zn = liqdb_liquid_names(zdb.clone())
+    assert zn.len() == 2u64 && zn[1u64].clone() == "weird"
+    let zw_id = liqdb_liquid_id(zdb.clone(), "weird".clone())
+    let ze_id = liqdb_liquid_id(zdb.clone(), "empty".clone())
+    let zn0 = liqdb_liquid_name(zdb.clone(), 0i64)
+    assert zw_id.0 == 0i64 && ze_id.0 == 0i64 && zn0.0 == "empty"
+    assert liqdb_is_valid_id(zdb.clone(), 0i64) == true
+    let zs = liqdb_liquid_settings(zdb.clone(), 0i64)
+    if zs is .Some(sv) { assert sv.name == "weird" && sv.id == 0i64 } else { assert false }
+    let zall = liqdb_all_settings(zdb.clone())
+    assert zall.len() == 1u64
+    let za0 = zall[0u64].clone()
+    assert za0.name == "weird"
+    assert liqdb_liquid_path(zdb.clone(), 0i64) is .None
+    assert liqdb_liquid_config(zdb.clone(), 0i64) is .None
+    let zd0 = liqdb_liquid_description(zdb.clone(), 0i64)
+    let zdf0 = liqdb_liquid_description_for(zdb.clone(), 0i64, "human".clone())
+    assert zd0.0 == "" && zdf0.0 == ""
+    let zrl = liqdb_radiant_light(zdb.clone(), liq_level_new(0i64, 0.5f32))
+    assert zrl.0 == byte_to_float(100u8) * 0.5f32 && zrl.1 == byte_to_float(150u8) * 0.5f32 && zrl.2 == byte_to_float(200u8) * 0.5f32
+    let zit = liqdb_interact(zdb.clone(), 0i64, 0i64)
+    if zit is .Some(e) { assert eth_is_right(e.clone()) && (eth_right_val(e.clone()) ?? -1i64) == 0i64 } else { assert false }
+    assert liqdb_liquid_settings(zdb.clone(), 1i64) is .None
+}
