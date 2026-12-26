@@ -46745,3 +46745,392 @@ test "bloodbound.E183 socket tcp udp model" {
     let sd1 = sk_shutdown(con.0.clone())
     assert sk_mode(sd1.clone()) == 1i64 && sk_is_active(sd1.clone()) == false
 }
+
+// ----- E184/M04bp: game types (StarAiTypes + StarChatAction + StarLiquidTypes + StarInventoryTypes) -----
+// AiTypes (StarAiTypes.hpp:12-41, .cpp:8-16): AiSpeech plain fields; AiState holds two
+// OrderedHashSet<String> (insertion-ordered dedup) modelled as Vec<str> StrSet; Json ctor
+// reads availableMissions/completedMissions via jsonToStringList, toJson via jsonFromStringList.
+// AiMission speciesText StringMap modelled as insertion-ordered Vec of pairs.
+priv struct AiSpeech { animation: str, text: str, speed: f32 }
+priv struct StrSet { items: Vec<str> }
+priv struct AiState { available: StrSet, completed: StrSet }
+priv struct AiSpeciesMissionText { button: str, repeat_button: str, select_speech: AiSpeech }
+priv struct AiMissionEntry { name: str, unique_world: str, warp_animation: Option<str>, warp_deploy: Option<bool>, icon: str, species: Vec<(str, AiSpeciesMissionText)> }
+priv fn gtype_empty_obj() -> std.json.Value { std.json.ObjectBuilder.finish(std.json.object()) }
+priv fn gtype_str_list(xs: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < xs.len() { items.push(std.json.Value.Str { value: xs[i].clone() }); i = i + 1u64 }
+    .List { items: move items }
+}
+priv fn gtype_json_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if v is .List { .. } {
+        let n = star_json_size(v.clone()) ?? 0u64
+        let i = 0u64
+        while i < n {
+            let e = star_json_at(v.clone(), i) ?? std.json.Value.Null
+            if e is .Str { .. } { let s = star_json_opt_string(e.clone()); if s is .Some(x) { out.push(x.clone()) } }
+            i = i + 1u64
+        }
+    }
+    out
+}
+priv fn gtype_key_str(v: std.json.Value, key: str) -> str {
+    let e = star_json_get_key(v.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .Null { return "".clone() }
+    star_json_opt_string(e.clone()) ?? "".clone()
+}
+priv fn gtype_key_uint(v: std.json.Value, key: str) -> i64 {
+    let e = star_json_get_key(v.clone(), key.clone()) ?? std.json.Value.Null
+    if e is .Null { return 0i64 }
+    let u = star_json_opt_uint(e.clone());
+    if u is .Some(x) { x.to_i64() } else { 0i64 }
+}
+priv fn strset_new() -> StrSet { StrSet { items: Vec.new<str>() } }
+priv fn strset_contains(s: StrSet, v: str) -> bool {
+    let i = 0u64
+    while i < s.items.len() { if s.items[i].clone() == v { return true }; i = i + 1u64 }
+    false
+}
+priv fn strset_add(s0: StrSet, v: str) -> StrSet {
+    if strset_contains(s0.clone(), v.clone()) { return s0.clone() }
+    let out: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < s0.items.len() { out.push(s0.items[i].clone()); i = i + 1u64 }
+    out.push(v.clone());
+    StrSet { items: out }
+}
+priv fn strset_add_all(s0: StrSet, xs: Vec<str>) -> StrSet {
+    let s = s0.clone();
+    let i = 0u64
+    while i < xs.len() { s = strset_add(s.clone(), xs[i].clone()); i = i + 1u64 }
+    s
+}
+priv fn strset_size(s: StrSet) -> u64 { s.items.len().clone() }
+priv fn ai_state_new() -> AiState { AiState { available: strset_new(), completed: strset_new() } }
+priv fn ai_state_from_json(v: std.json.Value) -> AiState {
+    let av = star_json_get_key(v.clone(), "availableMissions".clone()) ?? std.json.Value.Null
+    let co = star_json_get_key(v.clone(), "completedMissions".clone()) ?? std.json.Value.Null
+    AiState { available: strset_add_all(strset_new(), gtype_json_str_list(av.clone())), completed: strset_add_all(strset_new(), gtype_json_str_list(co.clone())) }
+}
+priv fn ai_state_to_json(s: AiState) -> std.json.Value {
+    let o1 = jp_obj_set(gtype_empty_obj(), "availableMissions".clone(), gtype_str_list(s.available.items.clone()));
+    jp_obj_set(o1.clone(), "completedMissions".clone(), gtype_str_list(s.completed.items.clone()))
+}
+priv fn ai_speech_new(animation: str, text: str, speed: f32) -> AiSpeech { AiSpeech { animation: animation.clone(), text: text.clone(), speed: speed } }
+priv fn ai_species_text_new(button: str, repeat_button: str, speech: AiSpeech) -> AiSpeciesMissionText { AiSpeciesMissionText { button: button.clone(), repeat_button: repeat_button.clone(), select_speech: speech.clone() } }
+priv fn ai_mission_new(name: str, unique_world: str, warp_animation: Option<str>, warp_deploy: Option<bool>, icon: str) -> AiMissionEntry {
+    AiMissionEntry { name: name.clone(), unique_world: unique_world.clone(), warp_animation: warp_animation.clone(), warp_deploy: warp_deploy.clone(), icon: icon.clone(), species: Vec.new<(str, AiSpeciesMissionText)>() }
+}
+priv fn ai_mission_species_add(m0: AiMissionEntry, key: str, val: AiSpeciesMissionText) -> AiMissionEntry {
+    let out: Vec<(str, AiSpeciesMissionText)> = Vec.new<(str, AiSpeciesMissionText)>()
+    let i = 0u64
+    let replaced: bool = false
+    while i < m0.species.len() {
+        let e = m0.species[i].clone();
+        if e.0.clone() == key { out.push((e.0.clone(), val.clone())); replaced = true } else { out.push(e.clone()) };
+        i = i + 1u64
+    }
+    if replaced == false { out.push((key.clone(), val.clone())) };
+    AiMissionEntry { name: m0.name.clone(), unique_world: m0.unique_world.clone(), warp_animation: m0.warp_animation.clone(), warp_deploy: m0.warp_deploy.clone(), icon: m0.icon.clone(), species: out }
+}
+priv fn ai_mission_species_get(m: AiMissionEntry, key: str) -> Option<AiSpeciesMissionText> {
+    let i = 0u64
+    while i < m.species.len() { let e = m.species[i].clone(); if e.0.clone() == key { return .Some(e.1.clone()) }; i = i + 1u64 }
+    .None
+}
+// ChatAction (StarChatAction.hpp:8-35, .cpp:5-33): default ctors set entity = NullEntityId (0,
+// StarGameTypes.hpp:120-121, typedef int32_t); operator bool = !text.empty() with text default
+// empty. ChatAction MVariant modelled as tagged struct: kind 0 = Say, 1 = Portrait.
+priv struct SayChat { entity: i64, text: str, pos_x: f64, pos_y: f64, config: std.json.Value }
+priv struct PortraitChat { entity: i64, portrait: str, text: str, pos_x: f64, pos_y: f64, config: std.json.Value }
+priv struct ChatAct { kind: i64, say: SayChat, portrait: PortraitChat }
+priv fn say_new_default() -> SayChat { SayChat { entity: 0i64, text: "".clone(), pos_x: 0.0, pos_y: 0.0, config: std.json.Value.Null } }
+priv fn say_new(entity: i64, text: str, pos_x: f64, pos_y: f64) -> SayChat { SayChat { entity: entity.clone(), text: text.clone(), pos_x: pos_x, pos_y: pos_y, config: std.json.Value.Null } }
+priv fn say_new_config(entity: i64, text: str, pos_x: f64, pos_y: f64, config: std.json.Value) -> SayChat { SayChat { entity: entity.clone(), text: text.clone(), pos_x: pos_x, pos_y: pos_y, config: config.clone() } }
+priv fn say_bool(s: SayChat) -> bool { s.text.clone().len() != 0u64 }
+priv fn portrait_new_default() -> PortraitChat { PortraitChat { entity: 0i64, portrait: "".clone(), text: "".clone(), pos_x: 0.0, pos_y: 0.0, config: std.json.Value.Null } }
+priv fn portrait_new(entity: i64, portrait: str, text: str, pos_x: f64, pos_y: f64) -> PortraitChat { PortraitChat { entity: entity.clone(), portrait: portrait.clone(), text: text.clone(), pos_x: pos_x, pos_y: pos_y, config: std.json.Value.Null } }
+priv fn portrait_new_config(entity: i64, portrait: str, text: str, pos_x: f64, pos_y: f64, config: std.json.Value) -> PortraitChat { PortraitChat { entity: entity.clone(), portrait: portrait.clone(), text: text.clone(), pos_x: pos_x, pos_y: pos_y, config: config.clone() } }
+priv fn portrait_bool(p: PortraitChat) -> bool { p.text.clone().len() != 0u64 }
+priv fn chat_act_say(s: SayChat) -> ChatAct { ChatAct { kind: 0i64, say: s.clone(), portrait: portrait_new_default() } }
+priv fn chat_act_portrait(p: PortraitChat) -> ChatAct { ChatAct { kind: 1i64, say: say_new_default(), portrait: p.clone() } }
+priv fn chat_act_kind(c: ChatAct) -> i64 { c.kind.clone() }
+priv fn chat_act_bool(c: ChatAct) -> bool { if c.kind.clone() == 0i64 { say_bool(c.say.clone()) } else { portrait_bool(c.portrait.clone()) } }
+priv fn chat_act_get_say(c: ChatAct) -> SayChat { c.say.clone() }
+priv fn chat_act_get_portrait(c: ChatAct) -> PortraitChat { c.portrait.clone() }
+// LiquidTypes (StarLiquidTypes.hpp:7-44, .cpp:5-73): EmptyLiquidId = 0. Level stored as f32,
+// liquid id as i64 holding 0..255. take/update/netUpdate transcribed incl. the return-path
+// floatToByte(level) WITHOUT clamp (cpp:60) vs the clamped comparison path (cpp:36,53).
+priv struct LiquidLevel { liquid: i64, level: f32 }
+priv struct LiquidNetUpdate { liquid: i64, level: u8 }
+priv struct LiquidStore { liquid: i64, level: f32, pressure: f32, source: bool }
+priv fn liq_level_new(liquid: i64, level: f32) -> LiquidLevel { LiquidLevel { liquid: liquid.clone(), level: level } }
+priv fn liq_level_empty() -> LiquidLevel { LiquidLevel { liquid: 0i64, level: 0.0f32 } }
+priv fn liq_level_take(l0: LiquidLevel, amount_in: f32) -> (LiquidLevel, LiquidLevel) {
+    if l0.liquid.clone() == 0i64 { return (liq_level_empty(), l0.clone()) }
+    let amount = fmin32(amount_in.clone(), l0.level.clone());
+    let taken = LiquidLevel { liquid: l0.liquid.clone(), level: amount };
+    let l = l0.clone();
+    l.level = l.level.clone() - amount.clone();
+    if l.level.clone() <= 0.0f32 { l.liquid = 0i64 };
+    (taken.clone(), l.clone())
+}
+priv fn liq_net_level(n: LiquidNetUpdate) -> LiquidLevel { LiquidLevel { liquid: n.liquid.clone(), level: byte_to_float(n.level.clone()) } }
+priv fn liq_store_new(liquid: i64, level: f32, pressure: f32, source: bool) -> LiquidStore { LiquidStore { liquid: liquid.clone(), level: level, pressure: pressure, source: source.clone() } }
+priv fn liq_store_empty() -> LiquidStore { LiquidStore { liquid: 0i64, level: 0.0f32, pressure: 0.0f32, source: false } }
+priv fn liq_store_filled(liquid: i64, level: f32, pressure: Option<f32>) -> LiquidStore {
+    if liquid.clone() == 0i64 { return liq_store_empty() }
+    let p = pressure ?? level.clone();
+    LiquidStore { liquid: liquid.clone(), level: level, pressure: p.clone(), source: false }
+}
+priv fn liq_store_endless(liquid: i64, pressure: f32) -> LiquidStore {
+    if liquid.clone() == 0i64 { return liq_store_empty() }
+    LiquidStore { liquid: liquid.clone(), level: 1.0f32, pressure: pressure, source: true }
+}
+priv fn liq_net_update(s: LiquidStore) -> LiquidNetUpdate { LiquidNetUpdate { liquid: s.liquid.clone(), level: float_to_byte_f32(s.level.clone(), true) } }
+priv fn liq_store_update(s0: LiquidStore, liquid_in: i64, level_in: f32, pressure_in: f32) -> (LiquidStore, Option<LiquidNetUpdate>) {
+    let liquid = liquid_in.clone();
+    let level = level_in.clone();
+    let pressure = pressure_in.clone();
+    if s0.source.clone() {
+        if s0.liquid.clone() != liquid { return (s0.clone(), .None) };
+        let level2 = fmax32(level.clone(), s0.level.clone());
+        let pressure2 = fmax32(pressure.clone(), s0.pressure.clone());
+        let net = s0.liquid.clone() != liquid || float_to_byte_f32(s0.level.clone(), true) != float_to_byte_f32(level2.clone(), true);
+        let s = LiquidStore { liquid: liquid.clone(), level: level2, pressure: pressure2, source: s0.source.clone() };
+        if net { return (s.clone(), .Some(LiquidNetUpdate { liquid: liquid.clone(), level: float_to_byte_f32(level2.clone(), false) })) };
+        return (s.clone(), .None)
+    };
+    let liquid2 = liquid.clone(); let level2 = level.clone(); let pressure2 = pressure.clone();
+    if level2.clone() <= 0.0f32 { liquid2 = 0i64; pressure2 = 0.0f32 };
+    let net = s0.liquid.clone() != liquid2 || float_to_byte_f32(s0.level.clone(), true) != float_to_byte_f32(level2.clone(), true);
+    let s = LiquidStore { liquid: liquid2.clone(), level: level2.clone(), pressure: pressure2.clone(), source: false };
+    if net { return (s.clone(), .Some(LiquidNetUpdate { liquid: liquid2.clone(), level: float_to_byte_f32(level2.clone(), false) })) };
+    (s.clone(), .None)
+}
+priv fn liq_store_take(s0: LiquidStore, amount: f32) -> (LiquidLevel, LiquidStore) {
+    if s0.source.clone() { return (LiquidLevel { liquid: s0.liquid.clone(), level: amount }, s0.clone()) }
+    let r = liq_level_take(LiquidLevel { liquid: s0.liquid.clone(), level: s0.level.clone() }, amount.clone());
+    let s = LiquidStore { liquid: r.1.clone().liquid.clone(), level: r.1.clone().level.clone(), pressure: s0.pressure.clone(), source: false };
+    if s.level.clone() == 0.0f32 { s.pressure = 0.0f32 };
+    (r.0.clone(), s.clone())
+}
+// InventoryTypes (StarInventoryTypes.hpp:9-67, .cpp:7-101): EquipmentSlot/EssentialItem enum
+// values as i64 indices; name maps as lookup fns. InventorySlot Variant modelled tagged
+// (kind 0 equipment / 1 bag / 2 swap / 3 trash); SelectedActionBarLocation MVariant tagged
+// struct (kind 0 custom / 1 essential / 2 empty-index-0). operator<< missing-else fallthrough
+// preserved: null-location writes BOTH fragments (cpp:68-73).
+priv fn invt_equipment_name(slot: i64) -> str {
+    if slot.clone() == 0i64 { return "head".clone() };
+    if slot.clone() == 1i64 { return "chest".clone() };
+    if slot.clone() == 2i64 { return "legs".clone() };
+    if slot.clone() == 3i64 { return "back".clone() };
+    if slot.clone() == 4i64 { return "headCosmetic".clone() };
+    if slot.clone() == 5i64 { return "chestCosmetic".clone() };
+    if slot.clone() == 6i64 { return "legsCosmetic".clone() };
+    if slot.clone() == 7i64 { return "backCosmetic".clone() };
+    let n = slot.clone() - 7i64;
+    apath_cat3("cosmetic".clone(), num_i64_str(n), "".clone())
+}
+priv fn invt_equipment_from_name(name: str) -> i64 {
+    if name.clone() == "head" { return 0i64 };
+    if name.clone() == "chest" { return 1i64 };
+    if name.clone() == "legs" { return 2i64 };
+    if name.clone() == "back" { return 3i64 };
+    if name.clone() == "headCosmetic" { return 4i64 };
+    if name.clone() == "chestCosmetic" { return 5i64 };
+    if name.clone() == "legsCosmetic" { return 6i64 };
+    if name.clone() == "backCosmetic" { return 7i64 };
+    8i64
+}
+priv fn invt_essential_name(item: i64) -> str {
+    if item.clone() == 0i64 { return "beamaxe".clone() };
+    if item.clone() == 1i64 { return "wiretool".clone() };
+    if item.clone() == 2i64 { return "painttool".clone() };
+    if item.clone() == 3i64 { return "inspectiontool".clone() };
+    "".clone()
+}
+priv fn invt_essential_from_name(name: str) -> i64 {
+    if name.clone() == "beamaxe" { return 0i64 };
+    if name.clone() == "wiretool" { return 1i64 };
+    if name.clone() == "painttool" { return 2i64 };
+    if name.clone() == "inspectiontool" { return 3i64 };
+    -1i64
+}
+priv struct InvSlot { kind: i64, equipment: i64, bag_type: str, bag_location: i64 }
+priv fn invt_slot_equipment(slot: i64) -> InvSlot { InvSlot { kind: 0i64, equipment: slot.clone(), bag_type: "".clone(), bag_location: 0i64 } }
+priv fn invt_slot_bag(bag_type: str, location: i64) -> InvSlot { InvSlot { kind: 1i64, equipment: 0i64, bag_type: bag_type.clone(), bag_location: location.clone() } }
+priv fn invt_slot_swap() -> InvSlot { InvSlot { kind: 2i64, equipment: 0i64, bag_type: "".clone(), bag_location: 0i64 } }
+priv fn invt_slot_trash() -> InvSlot { InvSlot { kind: 3i64, equipment: 0i64, bag_type: "".clone(), bag_location: 0i64 } }
+priv fn invt_slot_kind(s: InvSlot) -> i64 { s.kind.clone() }
+priv fn invt_slot_to_json(s: InvSlot) -> std.json.Value {
+    if s.kind.clone() == 0i64 {
+        let o1 = jp_obj_set(gtype_empty_obj(), "type".clone(), std.json.Value.Str { value: "equipment".clone() });
+        return jp_obj_set(o1.clone(), "location".clone(), std.json.Value.Str { value: invt_equipment_name(s.equipment.clone()) });
+    };
+    if s.kind.clone() == 2i64 { return jp_obj_set(gtype_empty_obj(), "type".clone(), std.json.Value.Str { value: "swap".clone() }) };
+    if s.kind.clone() == 3i64 { return jp_obj_set(gtype_empty_obj(), "type".clone(), std.json.Value.Str { value: "trash".clone() }) };
+    let o1 = jp_obj_set(gtype_empty_obj(), "type".clone(), std.json.Value.Str { value: s.bag_type.clone() });
+    jp_obj_set(o1.clone(), "location".clone(), std.json.Value.from_i64(s.bag_location.clone()))
+}
+priv fn invt_slot_from_json(v: std.json.Value) -> InvSlot {
+    let t = gtype_key_str(v.clone(), "type".clone());
+    let loc = star_json_get_key(v.clone(), "location".clone()) ?? std.json.Value.Null;
+    if t.clone() == "equipment" {
+        let ls = gtype_key_str(v.clone(), "location".clone());
+        return invt_slot_equipment(invt_equipment_from_name(ls.clone()));
+    };
+    if t.clone() == "swap" { return invt_slot_swap() };
+    if t.clone() == "trash" { return invt_slot_trash() };
+    let n = gtype_key_uint(v.clone(), "location".clone());
+    invt_slot_bag(t.clone(), n.clone())
+}
+priv fn invt_slot_format(s: InvSlot) -> str {
+    let j = invt_slot_to_json(s.clone());
+    let t = gtype_key_str(j.clone(), "type".clone());
+    let loc = star_json_get_key(j.clone(), "location".clone()) ?? std.json.Value.Null;
+    let mut_out = apath_cat3("InventorySlot{type: ".clone(), t.clone(), "".clone())
+    if star_json_is_null(loc.clone()) {
+        mut_out.push("}");
+    };
+    if loc is .Str { .. } {
+        let ls = gtype_key_str(j.clone(), "location".clone());
+        mut_out.push(", location: ".clone()); mut_out.push(ls.clone()); mut_out.push("}".clone());
+    } else {
+        let n = gtype_key_uint(j.clone(), "location".clone());
+        mut_out.push(", location: ".clone()); mut_out.push(num_i64_str(n.clone())); mut_out.push("}".clone());
+    };
+    mut_out
+}
+priv struct ActionBarLoc { kind: i64, custom: i64, essential: i64 }
+priv fn invt_bar_custom(idx: i64) -> ActionBarLoc { ActionBarLoc { kind: 0i64, custom: idx.clone(), essential: 0i64 } }
+priv fn invt_bar_essential(item: i64) -> ActionBarLoc { ActionBarLoc { kind: 1i64, essential: item.clone(), custom: 0i64 } }
+priv fn invt_bar_empty() -> ActionBarLoc { ActionBarLoc { kind: 2i64, essential: 0i64, custom: 0i64 } }
+priv fn invt_bar_kind(b: ActionBarLoc) -> i64 { b.kind.clone() }
+priv fn invt_bar_from_json(v: std.json.Value) -> ActionBarLoc {
+    if v is .Str { .. } {
+        let s = star_json_opt_string(v.clone()) ?? "".clone();
+        return invt_bar_essential(invt_essential_from_name(s.clone()));
+    };
+    if star_json_is_null(v.clone()) { return invt_bar_empty() };
+    let u = star_json_opt_uint(v.clone()); if u is .Some(x) { return invt_bar_custom(x.to_i64()) }; invt_bar_custom(0i64)
+}
+priv fn invt_bar_to_json(b: ActionBarLoc) -> std.json.Value {
+    if b.kind.clone() == 0i64 { return std.json.Value.from_i64(b.custom.clone()) };
+    if b.kind.clone() == 1i64 { return std.json.Value.Str { value: invt_essential_name(b.essential.clone()) } };
+    std.json.Value.Null
+}
+
+test "bloodbound.E184 game types model" {
+    let st = ai_state_new()
+    assert strset_size(st.available.clone()) == 0u64
+    let st2 = strset_add_all(strset_new(), gtype_json_str_list(std.json.Value.parse("[\"a\", \"b\", \"a\"]")?))
+    assert strset_size(st2.clone()) == 2u64 && strset_contains(st2.clone(), "a") && st2.items[0].clone() == "a" && st2.items[1].clone() == "b"
+    let st3 = strset_add(st2.clone(), "a".clone())
+    assert strset_size(st3.clone()) == 2u64
+    let js = std.json.Value.parse("{\"availableMissions\": [\"m1\", \"m2\", \"m1\"], \"completedMissions\": [\"m0\"]}")?
+    let aist = ai_state_from_json(js.clone())
+    assert strset_size(aist.available.clone()) == 2u64 && strset_size(aist.completed.clone()) == 1u64
+    let aistj = ai_state_to_json(aist.clone())
+    assert gtype_key_str(aistj.clone(), "availableMissions".clone()) == ""
+    let av2 = ai_state_from_json(aistj.clone())
+    assert strset_size(av2.available.clone()) == 2u64 && av2.available.items[1].clone() == "m2"
+    let sp = ai_speech_new("talk".clone(), "hi there".clone(), 1.5f32)
+    assert sp.animation.clone() == "talk" && sp.text.clone() == "hi there" && sp.speed.clone() == 1.5f32
+    let smt = ai_species_text_new("Go".clone(), "Again".clone(), sp.clone())
+    assert smt.button.clone() == "Go" && smt.repeat_button.clone() == "Again" && smt.select_speech.clone().text.clone() == "hi there"
+    let mission = ai_mission_new("M".clone(), "world1".clone(), .Some("anim".clone()), .None, "icon.png".clone())
+    let mission2 = ai_mission_species_add(mission.clone(), "apex".clone(), smt.clone())
+    let got = ai_mission_species_get(mission2.clone(), "apex".clone())
+    assert got.is_some()
+    let got2 = ai_mission_species_get(mission2.clone(), "missing".clone())
+    assert got2 is .None
+    let mission3 = ai_mission_species_add(mission2.clone(), "apex".clone(), ai_species_text_new("Go2".clone(), "Again2".clone(), sp.clone()))
+    assert mission3.species.len() == 1u64
+    let d = say_new_default()
+    assert d.entity.clone() == 0i64 && say_bool(d.clone()) == false
+    let s1 = say_new(7i64, "hello".clone(), 1.0, 2.0)
+    assert say_bool(s1.clone()) && s1.entity.clone() == 7i64
+    let cfg = std.json.Value.parse("{\"k\": 1}")?
+    let s2 = say_new_config(9i64, "x".clone(), 0.0, 0.0, cfg.clone())
+    assert s2.config.clone() is .Object { .. }
+    let pd = portrait_new_default()
+    assert portrait_bool(pd.clone()) == false && pd.entity.clone() == 0i64
+    let p1 = portrait_new(3i64, "port.png".clone(), "words".clone(), 4.0, 5.0)
+    assert portrait_bool(p1.clone()) && p1.portrait.clone() == "port.png"
+    let p2 = portrait_new_config(4i64, "q.png".clone(), "t".clone(), 0.0, 0.0, cfg.clone())
+    assert p2.config.clone() is .Object { .. }
+    let ca1 = chat_act_say(s1.clone())
+    assert chat_act_kind(ca1.clone()) == 0i64 && chat_act_bool(ca1.clone()) && chat_act_get_say(ca1.clone()).text.clone() == "hello"
+    let ca2 = chat_act_portrait(pd.clone())
+    assert chat_act_kind(ca2.clone()) == 1i64 && chat_act_bool(ca2.clone()) == false && chat_act_get_portrait(ca2.clone()).entity.clone() == 0i64
+    let lv0 = liq_level_empty()
+    let tk0 = liq_level_take(lv0.clone(), 1.0f32)
+    assert tk0.0.clone().liquid.clone() == 0i64 && tk0.1.clone().liquid.clone() == 0i64
+    let lv1 = liq_level_new(5i64, 0.5f32)
+    let tk1 = liq_level_take(lv1.clone(), 0.2f32)
+    assert tk1.0.clone().liquid.clone() == 5i64 && tk1.0.clone().level.clone() > 0.19f32 && tk1.0.clone().level.clone() < 0.21f32
+    assert tk1.1.clone().level.clone() > 0.29f32 && tk1.1.clone().level.clone() < 0.31f32 && tk1.1.clone().liquid.clone() == 5i64
+    let tk2 = liq_level_take(lv1.clone(), 2.0f32)
+    assert tk2.0.clone().level.clone() > 0.49f32 && tk2.1.clone().liquid.clone() == 0i64
+    let nu = LiquidNetUpdate { liquid: 5i64, level: 128u8 }
+    let nlv = liq_net_level(nu.clone())
+    assert nlv.liquid.clone() == 5i64 && nlv.level.clone() > 0.49f32 && nlv.level.clone() < 0.51f32
+    let e0 = liq_store_empty()
+    assert e0.source.clone() == false && e0.pressure.clone() == 0.0f32
+    let f0 = liq_store_filled(0i64, 0.5f32, .None)
+    assert f0.liquid.clone() == 0i64
+    let f1 = liq_store_filled(5i64, 0.5f32, .None)
+    assert f1.liquid.clone() == 5i64 && f1.pressure.clone() == 0.5f32 && f1.source.clone() == false
+    let f2 = liq_store_filled(5i64, 0.5f32, .Some(0.9f32))
+    assert f2.pressure.clone() > 0.89f32 && f2.pressure.clone() < 0.91f32
+    let en0 = liq_store_endless(0i64, 1.0f32)
+    assert en0.liquid.clone() == 0i64
+    let en1 = liq_store_endless(6i64, 0.8f32)
+    assert en1.level.clone() == 1.0f32 && en1.source.clone() && en1.pressure.clone() > 0.79f32
+    let st_new = liq_store_new(5i64, 0.5f32, 0.5f32, false)
+    let nu2 = liq_net_update(st_new.clone())
+    assert nu2.liquid.clone() == 5i64 && nu2.level.clone() > 120u8 && nu2.level.clone() < 135u8
+    let u1 = liq_store_update(st_new.clone(), 9i64, 0.5f32, 0.5f32)
+    assert u1.1.clone().is_some() && u1.0.clone().liquid.clone() == 9i64
+    let u2 = liq_store_update(st_new.clone(), 5i64, 0.5f32, 0.7f32)
+    assert (u2.1.clone() is .None) && u2.0.clone().pressure.clone() > 0.69f32
+    let u3 = liq_store_update(st_new.clone(), 5i64, 0.0f32, 0.5f32)
+    assert u3.0.clone().liquid.clone() == 0i64 && u3.0.clone().pressure.clone() == 0.0f32
+    let u4 = liq_store_update(en1.clone(), 99i64, 1.0f32, 0.8f32)
+    assert (u4.1.clone() is .None) && u4.0.clone().liquid.clone() == 6i64
+    let u5 = liq_store_update(en1.clone(), 6i64, 0.4f32, 0.1f32)
+    assert u5.0.clone().level.clone() == 1.0f32
+    let tks = liq_store_take(en1.clone(), 0.3f32)
+    assert tks.0.clone().liquid.clone() == 6i64 && tks.0.clone().level.clone() > 0.29f32 && tks.1.clone().level.clone() == 1.0f32
+    let tkn = liq_store_take(f1.clone(), 0.5f32)
+    assert tkn.1.clone().liquid.clone() == 0i64 && tkn.1.clone().pressure.clone() == 0.0f32
+    assert invt_equipment_name(0i64) == "head" && invt_equipment_name(19i64) == "cosmetic12" && invt_equipment_name(8i64) == "cosmetic1"
+    assert invt_equipment_from_name("head".clone()) == 0i64 && invt_equipment_from_name("legsCosmetic".clone()) == 6i64 && invt_equipment_from_name("cosmetic12".clone()) == 8i64
+    assert invt_essential_name(0i64) == "beamaxe" && invt_essential_name(3i64) == "inspectiontool" && invt_essential_from_name("wiretool".clone()) == 1i64
+    let eq = invt_slot_equipment(0i64)
+    assert invt_slot_kind(eq.clone()) == 0i64 && invt_slot_format(eq.clone()).contains("head")
+    let eqj = invt_slot_from_json(invt_slot_to_json(eq.clone()))
+    assert invt_slot_kind(eqj.clone()) == 0i64 && eqj.equipment.clone() == 0i64
+    let bag = invt_slot_bag("main".clone(), 2i64)
+    assert invt_slot_kind(bag.clone()) == 1i64 && invt_slot_format(bag.clone()).contains("main")
+    let bagj = invt_slot_from_json(invt_slot_to_json(bag.clone()))
+    assert bagj.bag_type.clone() == "main" && bagj.bag_location.clone() == 2i64
+    let sw = invt_slot_swap()
+    let swf = invt_slot_format(sw.clone())
+    assert invt_slot_kind(sw.clone()) == 2i64 && swf.contains("swap") && swf.contains(", location: 0}")
+    let swj = invt_slot_from_json(invt_slot_to_json(sw.clone()))
+    assert invt_slot_kind(swj.clone()) == 2i64
+    let tr = invt_slot_trash()
+    assert invt_slot_kind(tr.clone()) == 3i64 && invt_slot_format(tr.clone()).contains("trash")
+    let bc = invt_bar_custom(3i64)
+    assert invt_bar_kind(bc.clone()) == 0i64 && invt_bar_from_json(invt_bar_to_json(bc.clone())).custom.clone() == 3i64
+    let be = invt_bar_essential(1i64)
+    assert invt_bar_kind(be.clone()) == 1i64 && invt_bar_from_json(invt_bar_to_json(be.clone())).essential.clone() == 1i64
+    let bn = invt_bar_empty()
+    assert invt_bar_kind(bn.clone()) == 2i64 && invt_bar_kind(invt_bar_from_json(invt_bar_to_json(bn.clone()))) == 2i64
+    let bj = invt_bar_from_json(std.json.Value.parse("2")?)
+    assert bj.kind.clone() == 0i64 && bj.custom.clone() == 2i64
+}
