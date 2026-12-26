@@ -1,6 +1,6 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-26T18:25:08Z
+Обновлено (UTC): 2026-12-26T18:25:47Z
 Ветка: `main` · HEAD: `c97e89e` (E198/M13e follow-up З-2) поверх `a237c3c` (coord), `5759cb1` (E200/M04b3), `6f1a024` (E198/M13e), `85bf457`, `a27fe73`, `7bd0d53`.
 Канонический реестр: `coord/tasks.json` (39 задач E198–E232). Этот файл — проекция.
 
@@ -11,6 +11,7 @@
 | E199-T1 | claimed (running) | opencode-imp-01 (IMP) | opencode / opencode/deepseek-v4.1-flash-free | E199-T1-opencode-imp-01-r1 | patch proposal + отчёт по ImageScaling closeout → `coord/reports/E199-T1--opencode-imp-01--r1.md`; по получении — ревью ORC, применение, wiki m07h, коммит E199 |
 | E201-T1 | claimed (recon) | orchestrator-01 (RCN → native explore) | freecode / free | — | recon `ses_d4c6af33dffeh4TCZcOolKizJw`: StarSpawnTypeDatabase.hpp/.cpp → отчёт → реализация ORC |
 | E202-T1 | claimed (recon) | orchestrator-01 (RCN → native explore) | freecode / free | — | recon `ses_d4c6aee9affeEMjZQjF2Qs09rn`: StarLiquidsDatabase.hpp/.cpp → отчёт → реализация ORC |
+| E200-T3 | claimed (running) | claude-ver-01 (VER) | claude / opus (effort high) | E200-T3-claude-ver-01-r1 | независимая перепроверка E200/M04b3 ChatProcessor (read-only) → вердикт; затем закрыть или фикс-коммит |
 
 ## Done
 
