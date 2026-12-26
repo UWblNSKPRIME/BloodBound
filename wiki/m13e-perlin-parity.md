@@ -47,6 +47,13 @@ Type names in these messages come from `star_json_type_name`: null, bool, string
 - Unknown `perlin_type_name_lower` code returns `""` (no upstream equivalent; upstream enum has no unknown value).
 - `perlinf_from_json_full` reads optionals as f64 then narrows with `to_f32` (matches upstream double→Float narrowing at store time).
 
+## Independent verification follow-up (E198-T3)
+
+- Native explore verifier verdict: ACCEPT WITH NOTES (З-1…З-8). З-1 (lenient optional numbers / error order), З-5 (key order = initializer order, not a JsonObject contract) and З-3 (unknown internal codes → `""`) are the documented choices above; З-4 lists test gaps, not wrong expectations.
+- З-2 fixed in a follow-up commit: `star_json_opt_uint` (main.blood:7644) tried `as_i64`, then fell through to `as_f64` (53-bit) for numbers above INT64_MAX, losing precision for seeds ≥ 2^63 in `perlin_from_json_seed` and in `toJson → from_json` round-trips. It now tries `as_u64()` before `as_f64()`.
+- Test additions at the end of `bloodbound.E198 perlin parity`: seed `9223372036854775809` through seeded ctor → `perlin_to_json` → `perlin_from_json_full`, seeded override 5 on that JSON, f32 variant round-trip, `star_json_opt_uint(from_u64(18446744073709551615u64))` and plain `123`.
+- Gate after the follow-up: 262/262 native (incl. E200), check ok, build ok.
+
 ## Deferred
 
 - None new. True f32 intermediate rounding in the f32 noise path stays as documented in M13c (≤1-2 ulp).
