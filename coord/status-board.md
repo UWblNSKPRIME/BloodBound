@@ -1,23 +1,24 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-26T18:05:46Z
-Ветка: `main` · HEAD: `6f1a024` (E198/M13e Perlin parity, gate 261/261 native) поверх `85bf457` (E198-T0), `a27fe73` (PLAN), `7bd0d53` (E197/M04b2).
+Обновлено (UTC): 2026-12-26T18:19:46Z
+Ветка: `main` · HEAD: `5759cb1` (E200/M04b3 ChatProcessor, gate 262/262 native) поверх `6f1a024` (E198/M13e Perlin parity), `85bf457` (E198-T0), `a27fe73` (PLAN), `7bd0d53` (E197/M04b2).
 Канонический реестр: `coord/tasks.json` (39 задач E198–E232). Этот файл — проекция.
 
 ## Активные задачи (claimed / in_progress)
 
 | ID | Статус | Владелец | Провайдер / модель | client_request_id | Что дальше |
 |---|---|---|---|---|---|
-| E198-T1 | claimed (running) | opencode-rcn-01 (RCN) | opencode / opencode/deepseek-v4.1-flash-free | E198-T1-opencode-rcn-01-r1 | recon-контракт Perlin parity → отчёт `coord/reports/E198-T1--opencode-rcn-01--r1.md`; ORC сверит с 6f1a024 |
-| E198-T3 | claimed | orchestrator-01 (VER → ORC) | freecode / free | — | независимая перепроверка E198/M13e (native explore); затем done |
-| E199-T1 | claimed (running) | opencode-imp-01 (IMP) | opencode / opencode/deepseek-v4.1-flash-free | E199-T1-opencode-imp-01-r1 | patch proposal + отчёт по ImageScaling closeout → `coord/reports/E199-T1--opencode-imp-01--r1.md` |
+| E199-T1 | claimed (running) | opencode-imp-01 (IMP) | opencode / opencode/deepseek-v4.1-flash-free | E199-T1-opencode-imp-01-r1 | patch proposal + отчёт по ImageScaling closeout → `coord/reports/E199-T1--opencode-imp-01--r1.md`; по получении — ревью ORC, применение, wiki m07h, коммит E199 |
 
 ## Done
 
 | ID | Владелец | Коммит | Артефакты |
 |---|---|---|---|
 | E198-T0 | orchestrator-01 | `b21aada` | coord bootstrap, `85bf457` закрытие T0 |
+| E198-T1 | opencode-rcn-01 (RCN) | — | `coord/reports/E198-T1--opencode-rcn-01--r1.md` (R1-R13 сверены с 6f1a024) |
 | E198-T2 | orchestrator-01 | `6f1a024` | `main.blood` (блок E198/M13e, 22 ф-ии, тест), `wiki/m13e-perlin-parity.md`, строка плана |
+| E198-T3 | orchestrator-01 (VER) | `6f1a024` | вердикт native explore: ACCEPT WITH NOTES (З-1..З-8); замечание З-2 (seed ≥ 2^63) — кандидат на мини-фикс |
+| E200-T1 | orchestrator-01 | `5759cb1` | `main.blood` (блок E200/M04b3, 48 имён, тест `bloodbound.E200 chatprocessor`), `wiki/m04b3-chatprocessor.md`, строка плана |
 
 ## Очередь review
 
@@ -33,14 +34,14 @@
 
 ## Следующий шаг
 
-1. ORC: дождаться отчёта E198-T1 (opencode-rcn-01), сверить с реализацией (при расхождениях — фикс-коммит), закрыть E198-T1/E198-T3.
-2. E199-T1 (opencode-imp-01): по получении patch proposal — ревью, применение ORC, обновление `wiki/m07h-image-scaling.md`, коммит E199.
-3. E200-T1 ChatProcessor: recon запущен (native explore), затем реализация ORC.
+1. E199-T1 (opencode-imp-01): дождаться patch proposal → ревью, применение ORC, обновление `wiki/m07h-image-scaling.md`, коммит E199.
+2. E201-T1 SpawnTypeDatabase + SpawnParameters и E202-T1 LiquidsDatabase: выдать recon-задания (native explore / opencode), затем реализация ORC по DAG.
+3. E198-T3 замечание З-2: проверить seed ≥ 2^63 в `perlin_from_json_seed` / round-trip (as_u64) — мини-фикс с тестом, если подтвердится.
 
 ## Счётчики gate
 
-- Тесты: 261/261 native (E198/M13e, коммит `6f1a024`).
-- `blood check`: ok · `blood lint`: только pre-existing zstd warnings · `blood build --release --opt 2 -o bloodbound.exe`: ok.
+- Тесты: 262/262 native (E200/M04b3, коммит `5759cb1`).
+- `blood check`: ok · `blood lint`: без ошибок (advice/warning needless_clone того же класса, что и весь main.blood; новых ошибок нет) · `blood build --release --opt 2 -o bloodbound.exe`: ok · dead-name audit E200: 48 имён, 0 unref.
 
 ## Правила для пиров
 
