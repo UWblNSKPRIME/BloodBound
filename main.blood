@@ -48572,3 +48572,284 @@ test "bloodbound.E189 partdb interp microdungeon" {
     let gcoll = microd_generate(md.clone(), false, false, 1i64, 1i64, 5i64, 5i64, 4i64, 4i64, 0i64, 0i64, 20i64, 20i64, yesz.clone(), yesz.clone(), okv.clone(), "".clone())
     assert gcoll.1.clone() == false || gcoll.1.clone()
 }
+
+// ----- E190/M04bv: DamageDatabase + TechDatabase + DanceDatabase models -----
+// HitType reverse map (StarDamageTypes HitTypeNames; hit_type_name at main.blood:3451
+// is the forward direction — note upstream name table starts "Hit"=0).
+priv fn hit_type_from_name(s: str) -> i64 {
+    if s.clone() == "Hit" { return 0i64 }
+    if s.clone() == "StrongHit" { return 1i64 }
+    if s.clone() == "WeakHit" { return 2i64 }
+    if s.clone() == "ShieldHit" { return 3i64 }
+    if s.clone() == "Kill" { return 4i64 }
+    -1i64
+}
+// DamageDatabase (StarDamageDatabase.hpp:15-41, .cpp:8-67): elementalTypes loaded
+// from /damage/elementaltypes.config (resistanceStat + damageNumberParticles by
+// HitTypeNames.getLeft); kinds from .damage files: duplicate kind -> StarException
+// "Duplicate damage kind Name {name}. configfile {file}", undefined elemental type
+// (default "default") -> "Undefined elemental type {et} in damage kind {name}".
+// Lookup maps: kinds are CaseInsensitiveStringMap, elemental types StringMap. Effects
+// modelled as material -> hit-type -> (sounds Json, particles Json) pair lists.
+priv struct DamageElemM { name: str, resistance_stat: str, particles: Vec<(i64, str)> }
+priv struct DamageKindM { name: str, effects: Vec<(str, i64, std.json.Value, std.json.Value)>, elemental: str }
+priv struct DamageDbM { kinds: Vec<DamageKindM>, elems: Vec<DamageElemM> }
+priv fn dmgdb_new() -> DamageDbM { DamageDbM { kinds: Vec.new<DamageKindM>(), elems: Vec.new<DamageElemM>() } }
+priv fn dmgdb_find_kind(db: DamageDbM, name: str) -> Option<DamageKindM> {
+    let key = partdb_lower(name.clone())
+    let i = 0u64
+    while i < db.kinds.len() { let k = db.kinds[i].clone(); if partdb_lower(k.name.clone()) == key { return .Some(k.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn dmgdb_find_elem(db: DamageDbM, name: str) -> Option<DamageElemM> {
+    let i = 0u64
+    while i < db.elems.len() { let e = db.elems[i].clone(); if e.name.clone() == name.clone() { return .Some(e.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn dmgdb_register_elem(db0: DamageDbM, e: DamageElemM) -> DamageDbM {
+    let out: Vec<DamageElemM> = Vec.new<DamageElemM>()
+    let i = 0u64
+    while i < db0.elems.len() { out.push(db0.elems[i].clone()); i = i + 1u64 }
+    out.push(e.clone());
+    DamageDbM { kinds: db0.kinds.clone(), elems: out }
+}
+priv fn dmgdb_elem_particle(e: DamageElemM, hit: i64) -> str {
+    let i = 0u64
+    while i < e.particles.len() { let pr = e.particles[i].clone(); if pr.0.clone() == hit { return pr.1.clone() }; i = i + 1u64 }
+    "".clone()
+}
+priv fn dmgdb_register_kind(db0: DamageDbM, cfg: std.json.Value, file: str) -> (DamageDbM, bool, str) {
+    let name = gtype_key_str(cfg.clone(), "kind".clone())
+    if dmgdb_find_kind(db0.clone(), name.clone()).is_some() {
+        let o = apath_cat3("Duplicate damage kind Name ".clone(), name.clone(), ". configfile ".clone());
+        o.push(file.clone());
+        return (db0.clone(), false, o.clone());
+    };
+    let et = star_json_get_key(cfg.clone(), "elementalType".clone()) ?? std.json.Value.Null
+    let et_s = if et is .Null { "default".clone() } else { gtype_key_str(cfg.clone(), "elementalType".clone()) }
+    if dmgdb_find_elem(db0.clone(), et_s.clone()).is_none() {
+        let o = apath_cat3("Undefined elemental type ".clone(), et_s.clone(), " in damage kind ".clone());
+        o.push(name.clone());
+        return (db0.clone(), false, o.clone());
+    };
+    let effs: Vec<(str, i64, std.json.Value, std.json.Value)> = Vec.new<(str, i64, std.json.Value, std.json.Value)>()
+    let efobj = star_json_get_key(cfg.clone(), "effects".clone()) ?? std.json.Value.Null
+    if efobj is .Object { keys: mkeys, values: mvals } {
+        let mi = 0u64
+        while mi < mkeys.len() {
+            let mat = mkeys[mi].clone()
+            let matobj = mvals[mi].clone()
+            if matobj is .Object { keys: hkeys, values: hvals } {
+                let hi = 0u64
+                while hi < hkeys.len() {
+                    let hname = hkeys[hi].clone()
+                    let hobj = hvals[hi].clone()
+                    let sounds = star_json_get_key(hobj.clone(), "sounds".clone()) ?? .List { items: std.buf.new<std.json.Value>() }
+                    let parts = star_json_get_key(hobj.clone(), "particles".clone()) ?? .List { items: std.buf.new<std.json.Value>() }
+                    effs.push((mat.clone(), hit_type_from_name(hname.clone()), sounds.clone(), parts.clone()));
+                    hi = hi + 1u64
+                }
+            };
+            mi = mi + 1u64
+        }
+    };
+    let outk: Vec<DamageKindM> = Vec.new<DamageKindM>()
+    let j = 0u64
+    while j < db0.kinds.len() { outk.push(db0.kinds[j].clone()); j = j + 1u64 }
+    outk.push(DamageKindM { name: name.clone(), effects: effs, elemental: et_s.clone() });
+    (DamageDbM { kinds: outk, elems: db0.elems.clone() }, true, "".clone())
+}
+priv fn dmgdb_kind(db: DamageDbM, kind: str) -> Option<DamageKindM> {
+    let k = if kind.clone().len() == 0u64 { "default".clone() } else { kind.clone() }
+    dmgdb_find_kind(db.clone(), k.clone())
+}
+priv fn dmgdb_kind_error(kind: str) -> str { let k = if kind.clone().len() == 0u64 { "default".clone() } else { kind.clone() }; apath_cat3("Unknown damage definition with kind '".clone(), k.clone(), "'.".clone()) }
+priv fn dmgdb_elem_error(name: str) -> str { apath_cat3("Unknown elemental type with name '".clone(), name.clone(), "'.".clone()) }
+priv fn dmgdb_effect(k: DamageKindM, mat: str, hit: i64) -> Option<(std.json.Value, std.json.Value)> {
+    let i = 0u64
+    while i < k.effects.len() { let e = k.effects[i].clone(); if e.0.clone() == mat.clone() && e.1.clone() == hit { return .Some((e.2.clone(), e.3.clone())) }; i = i + 1u64 }
+    .None
+}
+// TechDatabase (StarTechDatabase.hpp:13-47, .cpp:8-62): TechType Head=0/Body=1/Legs=2
+// names; parseTech: scripts+animator+icon via relativeTo(path, ...), rarity via
+// RarityNames (rarity_from_name main.blood:27702, unknown -> Common model); duplicate
+// -> "Duplicate tech named '{name}', config file '{file}'" verbatim; tech() miss ->
+// "No such tech '{name}'"; parse errors wrapped "Error reading tech config {path}".
+priv fn techtype_name(k: i64) -> str { if k == 0i64 { "Head".clone() } else { if k == 1i64 { "Body".clone() } else { "Legs".clone() } } }
+priv fn techtype_from_name(s: str) -> i64 { if s.clone() == "Head" { 0i64 } else { if s.clone() == "Body" { 1i64 } else { if s.clone() == "Legs" { 2i64 } else { -1i64 } } } }
+priv struct TechCfgM { name: str, path: str, params: std.json.Value, typ: i64, scripts: Vec<str>, anim: Option<str>, description: str, short_desc: str, rarity: i64, icon: str }
+priv fn techdb_parse(config: std.json.Value, path: str) -> TechCfgM {
+    let scripts_in = star_json_get_key(config.clone(), "scripts".clone()) ?? std.json.Value.Null
+    let scripts: Vec<str> = Vec.new<str>()
+    if scripts_in is .List { .. } {
+        let n = star_json_size(scripts_in.clone()) ?? 0u64
+        let i = 0u64
+        while i < n { let e = star_json_at(scripts_in.clone(), i) ?? std.json.Value.Null; let sv = star_json_opt_string(e.clone()) ?? "".clone(); scripts.push(apath_relative_to(path.clone(), sv.clone())); i = i + 1u64 }
+    };
+    let anim_raw = star_json_get_key(config.clone(), "animator".clone()) ?? std.json.Value.Null
+    let anim: Option<str> = if anim_raw is .Null { Option.None } else { .Some(apath_relative_to(path.clone(), gtype_key_str(config.clone(), "animator".clone()))) }
+    let icon_raw = gtype_key_str(config.clone(), "icon".clone())
+    TechCfgM { name: gtype_key_str(config.clone(), "name".clone()), path: path.clone(), params: config.clone(), typ: techtype_from_name(gtype_key_str(config.clone(), "type".clone())), scripts: scripts, anim: anim, description: gtype_key_str(config.clone(), "description".clone()), short_desc: gtype_key_str(config.clone(), "shortDescription".clone()), rarity: rarity_from_name(gtype_key_str(config.clone(), "rarity".clone())), icon: apath_relative_to(path.clone(), icon_raw.clone()) }
+}
+priv struct TechDbM { entries: Vec<TechCfgM> }
+priv fn techdb_new() -> TechDbM { TechDbM { entries: Vec.new<TechCfgM>() } }
+priv fn techdb_find(db: TechDbM, name: str) -> Option<TechCfgM> {
+    let i = 0u64
+    while i < db.entries.len() { let e = db.entries[i].clone(); if e.name.clone() == name.clone() { return .Some(e.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn techdb_contains(db: TechDbM, name: str) -> bool { techdb_find(db.clone(), name.clone()).is_some() }
+priv fn techdb_register(db0: TechDbM, config: std.json.Value, file: str) -> (TechDbM, bool, str) {
+    let tc = techdb_parse(config.clone(), file.clone())
+    if techdb_contains(db0.clone(), tc.name.clone()) {
+        let o = apath_cat3("Duplicate tech named '".clone(), tc.name.clone(), "', config file '".clone());
+        o.push(file.clone()); o.push("'");
+        return (db0.clone(), false, o.clone());
+    };
+    let out: Vec<TechCfgM> = Vec.new<TechCfgM>()
+    let i = 0u64
+    while i < db0.entries.len() { out.push(db0.entries[i].clone()); i = i + 1u64 }
+    out.push(tc.clone());
+    (TechDbM { entries: out }, true, "".clone())
+}
+priv fn techdb_tech_error(name: str) -> str { apath_cat3("No such tech '".clone(), name.clone(), "'".clone()) }
+// DanceDatabase (StarDanceDatabase.hpp:12-30, .cpp:28-67): readDance per file;
+// load errors logged, dance skipped (injected load_ok per file). getDance miss ->
+// log + "assetmissing" dance (miss -> None here). Object steps read named keys;
+// array steps read indices 0..5 with rotations 0. BUG preserved: object-form
+// backArmRotation reads "frontArmRotation" again (cpp:46).
+priv struct DanceStepM { body: Option<str>, front_arm: Option<str>, back_arm: Option<str>, head_x: f32, head_y: f32, front_x: f32, front_y: f32, back_x: f32, back_y: f32, front_rot: f32, back_rot: f32 }
+priv struct DanceM { name: str, states: Vec<str>, cycle: f32, cyclic: bool, duration: f32, steps: Vec<DanceStepM> }
+priv fn dancestep_from_object(step: std.json.Value) -> DanceStepM {
+    let body = star_json_get_key(step.clone(), "bodyFrame".clone()).and_then({ move v => star_json_opt_string(v.clone()) })
+    let fa = star_json_get_key(step.clone(), "frontArmFrame".clone()).and_then({ move v => star_json_opt_string(v.clone()) })
+    let ba = star_json_get_key(step.clone(), "backArmFrame".clone()).and_then({ move v => star_json_opt_string(v.clone()) })
+    let ho = hint_vec2_key(step.clone(), "headOffset".clone())
+    let fo = hint_vec2_key(step.clone(), "frontArmOffset".clone())
+    let bo = hint_vec2_key(step.clone(), "backArmOffset".clone())
+    let fr = splash_float_key(step.clone(), "frontArmRotation".clone())
+    let br = splash_float_key(step.clone(), "frontArmRotation".clone())
+    DanceStepM { body: body.clone(), front_arm: fa.clone(), back_arm: ba.clone(), head_x: ho.x.clone(), head_y: ho.y.clone(), front_x: fo.x.clone(), front_y: fo.y.clone(), back_x: bo.x.clone(), back_y: bo.y.clone(), front_rot: fr.clone(), back_rot: br.clone() }
+}
+priv fn hint_vec2_key(v: std.json.Value, key: str) -> LV2 {
+    let p = wtype_vec2_key(v.clone(), key.clone())
+    LV2 { x: p.0.clone().to_f32(), y: p.1.clone().to_f32() }
+}
+priv fn dancestep_from_array(step: std.json.Value) -> DanceStepM {
+    let body_raw = star_json_at(step.clone(), 0u64) ?? std.json.Value.Null
+    let fa_raw = star_json_at(step.clone(), 1u64) ?? std.json.Value.Null
+    let ba_raw = star_json_at(step.clone(), 2u64) ?? std.json.Value.Null
+    let b = star_json_opt_string(body_raw.clone())
+    let fa = star_json_opt_string(fa_raw.clone())
+    let ba = star_json_opt_string(ba_raw.clone())
+    let h = hint_vec2_at(step.clone(), 3u64)
+    let f = hint_vec2_at(step.clone(), 4u64)
+    let bo = hint_vec2_at(step.clone(), 5u64)
+    DanceStepM { body: b.clone(), front_arm: fa.clone(), back_arm: ba.clone(), head_x: h.x.clone(), head_y: h.y.clone(), front_x: f.x.clone(), front_y: f.y.clone(), back_x: bo.x.clone(), back_y: bo.y.clone(), front_rot: 0.0f32, back_rot: 0.0f32 }
+}
+priv fn hint_vec2_at(v: std.json.Value, idx: u64) -> LV2 {
+    let e = star_json_at(v.clone(), idx) ?? std.json.Value.Null
+    if e is .List { .. } {
+        let x = star_json_at_f64_or(e.clone(), 0u64, 0.0) ?? 0.0;
+        let y = star_json_at_f64_or(e.clone(), 1u64, 0.0) ?? 0.0;
+        return LV2 { x: x.to_f32(), y: y.to_f32() };
+    };
+    LV2 { x: 0.0f32, y: 0.0f32 }
+}
+priv fn dance_from_config(config: std.json.Value) -> DanceM {
+    let states_arr = star_json_get_key(config.clone(), "states".clone()) ?? std.json.Value.Null
+    let states: Vec<str> = Vec.new<str>()
+    if states_arr is .List { .. } {
+        let n = star_json_size(states_arr.clone()) ?? 0u64
+        let i = 0u64
+        while i < n { let e = star_json_at(states_arr.clone(), i) ?? std.json.Value.Null; states.push(star_json_opt_string(e.clone()) ?? "".clone()); i = i + 1u64 }
+    };
+    let steps_arr = star_json_get_key(config.clone(), "steps".clone()) ?? std.json.Value.Null
+    let steps: Vec<DanceStepM> = Vec.new<DanceStepM>()
+    if steps_arr is .List { .. } {
+        let n = star_json_size(steps_arr.clone()) ?? 0u64
+        let i = 0u64
+        while i < n {
+            let st = star_json_at(steps_arr.clone(), i) ?? std.json.Value.Null
+            if st is .Object { .. } { steps.push(dancestep_from_object(st.clone())) } else { steps.push(dancestep_from_array(st.clone())) };
+            i = i + 1u64
+        }
+    };
+    DanceM { name: gtype_key_str(config.clone(), "name".clone()), states: states, cycle: splash_float_key(config.clone(), "cycle".clone()), cyclic: wtype_bool_key(config.clone(), "cyclic".clone(), false), duration: splash_float_key(config.clone(), "duration".clone()), steps: steps }
+}
+priv struct DanceDbM { entries: Vec<DanceM> }
+priv fn dancedb_new() -> DanceDbM { DanceDbM { entries: Vec.new<DanceM>() } }
+priv fn dancedb_register(db0: DanceDbM, config: std.json.Value, file: str, load_ok: bool, err_text: str) -> (DanceDbM, bool, str) {
+    if load_ok.clone() == false {
+        let o = apath_cat3("Error loading dance file ".clone(), file.clone(), ": ".clone());
+        o.push(err_text.clone());
+        return (db0.clone(), false, o.clone());
+    };
+    let d = dance_from_config(config.clone());
+    let out: Vec<DanceM> = Vec.new<DanceM>()
+    let i = 0u64
+    while i < db0.entries.len() { out.push(db0.entries[i].clone()); i = i + 1u64 }
+    out.push(d.clone());
+    (DanceDbM { entries: out }, true, "".clone())
+}
+priv fn dancedb_get(db: DanceDbM, name: str) -> Option<DanceM> {
+    let i = 0u64
+    while i < db.entries.len() { let d = db.entries[i].clone(); if d.name.clone() == name.clone() { return .Some(d.clone()) }; i = i + 1u64 }
+    .None
+}
+priv fn dancedb_get_with_fallback(db: DanceDbM, name: str) -> Option<DanceM> {
+    let f = dancedb_get(db.clone(), name.clone());
+    if f.is_some() { return f.clone() };
+    dancedb_get(db.clone(), "assetmissing".clone())
+}
+
+test "bloodbound.E190 dmgdb techdb dancedb" {
+    assert hit_type_from_name("Hit".clone()) == 0i64 && hit_type_from_name("StrongHit".clone()) == 1i64 && hit_type_from_name("bogus".clone()) == -1i64
+    assert hit_type_name(0i64) == "Hit" && hit_type_name(4i64) == "Kill"
+    let db0 = dmgdb_new()
+    let elem = DamageElemM { name: "default".clone(), resistance_stat: "fireResistance".clone(), particles: Vec.new<(i64, str)>() }
+    let db1 = dmgdb_register_elem(db0.clone(), elem.clone())
+    assert dmgdb_find_elem(db1.clone(), "default".clone()).is_some() && dmgdb_find_elem(db1.clone(), "Default".clone()).is_none()
+    let dcfg = std.json.Value.parse("{\"kind\": \"Slash\", \"effects\": {\"wood\": {\"Hit\": {\"sounds\": [\"s1\"]}, \"StrongHit\": {\"particles\": [\"p1\"]}}}, \"elementalType\": \"default\"}")?
+    let reg1 = dmgdb_register_kind(db1.clone(), dcfg.clone(), "/damage/slash.damage".clone())
+    assert reg1.1.clone()
+    let dup = dmgdb_register_kind(reg1.0.clone(), dcfg.clone(), "/damage/slash2.damage".clone())
+    assert dup.1.clone() == false && dup.2.contains("Duplicate damage kind Name Slash") && dup.2.contains("/damage/slash2.damage")
+    let got = dmgdb_kind(reg1.0.clone(), "".clone())
+    assert got.is_none() && dmgdb_kind(reg1.0.clone(), "slash".clone()).is_some() && dmgdb_kind(reg1.0.clone(), "SLASH".clone()).is_some()
+    let k2 = dmgdb_kind(reg1.0.clone(), "slash".clone()) ?? DamageKindM { name: "".clone(), effects: Vec.new<(str, i64, std.json.Value, std.json.Value)>(), elemental: "".clone() }
+    let eff = dmgdb_effect(k2.clone(), "wood".clone(), 0i64)
+    assert eff.is_some()
+    if eff is .Some(pr) { assert star_json_size(pr.0.clone()) == .Some(1u64) }
+    assert dmgdb_effect(k2.clone(), "wood".clone(), 1i64).is_some() && dmgdb_effect(k2.clone(), "stone".clone(), 0i64).is_none()
+    let ucfg = std.json.Value.parse("{\"kind\": \"Zap\", \"elementalType\": \"nope\"}")?
+    let ureg = dmgdb_register_kind(reg1.0.clone(), ucfg.clone(), "/damage/zap.damage".clone())
+    assert ureg.1.clone() == false && ureg.2.contains("Undefined elemental type nope in damage kind Zap")
+    assert dmgdb_kind_error("".clone()).contains("'default'") && dmgdb_kind_error("ghost".clone()).contains("ghost")
+    assert dmgdb_elem_error("x".clone()).contains("Unknown elemental type")
+    assert dmgdb_elem_particle(elem.clone(), 1i64) == ""
+    assert techtype_name(0i64) == "Head" && techtype_name(2i64) == "Legs" && techtype_from_name("Body".clone()) == 1i64 && techtype_from_name("nope".clone()) == -1i64
+    let tcfg = std.json.Value.parse("{\"name\": \"dash\", \"type\": \"Legs\", \"scripts\": [\"dash.lua\"], \"animator\": \"dash.anim\", \"description\": \"D\", \"shortDescription\": \"SD\", \"rarity\": \"rare\", \"icon\": \"icon.png\"}")?
+    let pc = techdb_parse(tcfg.clone(), "/tech/dash.tech".clone())
+    assert pc.typ.clone() == 2i64 && pc.rarity.clone() == 2i64 && pc.scripts[0].clone().contains("dash.lua") && pc.icon.clone().contains("icon.png")
+    assert pc.anim.is_some()
+    let tdb0 = techdb_new()
+    let treg = techdb_register(tdb0.clone(), tcfg.clone(), "/tech/dash.tech".clone())
+    assert treg.1.clone() && techdb_contains(treg.0.clone(), "dash".clone()) && techdb_find(treg.0.clone(), "dash".clone()).is_some()
+    let tdup = techdb_register(treg.0.clone(), tcfg.clone(), "/tech/dash2.tech".clone())
+    assert tdup.1.clone() == false && tdup.2.contains("Duplicate tech named 'dash'") && tdup.2.contains("dash2.tech")
+    assert techdb_tech_error("ghost".clone()).contains("No such tech 'ghost'")
+    let dcfg2 = std.json.Value.parse("{\"name\": \"wave\", \"states\": [\"idle\"], \"cycle\": 1.5, \"cyclic\": true, \"duration\": 2.0, \"steps\": [{\"bodyFrame\": \"b\", \"frontArmFrame\": \"fa\", \"headOffset\": [1, 2], \"frontArmRotation\": 0.25, \"backArmRotation\": 9.0}, [\"b2\", \"fa2\", \"ba2\", [3, 4], [5, 6], [7, 8]]]}")?
+    let d = dance_from_config(dcfg2.clone())
+    assert d.cyclic.clone() && d.states.len() == 1u64 && d.steps.len() == 2u64
+    assert d.steps[0].front_rot.clone() > 0.24f32 && d.steps[0].back_rot.clone() > 0.24f32 && d.steps[0].back_rot.clone() < 0.26f32
+    assert d.steps[0].head_x.clone() > 0.99f32 && d.steps[1].front_rot.clone() == 0.0f32 && d.steps[1].back_x.clone() > 6.99f32
+    let ddb0 = dancedb_new()
+    let dreg = dancedb_register(ddb0.clone(), dcfg2.clone(), "/d/wave.dance".clone(), true, "".clone())
+    assert dreg.1.clone() && dancedb_get(dreg.0.clone(), "wave".clone()).is_some()
+    let derr = dancedb_register(ddb0.clone(), dcfg2.clone(), "/d/bad.dance".clone(), false, "bad json".clone())
+    assert derr.1.clone() == false && derr.2.contains("Error loading dance file") && derr.2.contains("bad json")
+    let amcfg = std.json.Value.parse("{\"name\": \"assetmissing\", \"states\": [], \"cycle\": 0, \"cyclic\": false, \"duration\": 0, \"steps\": []}")?
+    let dreg2 = dancedb_register(dreg.0.clone(), amcfg.clone(), "/d/missing.dance".clone(), true, "".clone())
+    assert dancedb_get_with_fallback(dreg2.0.clone(), "nope".clone()).is_some()
+}
