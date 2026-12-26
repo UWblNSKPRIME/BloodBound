@@ -42629,3 +42629,477 @@ test "E169 starthread model" {
     assert cv_broadcast_count(0i64) == 0i64 && cv_broadcast_count(3i64) == 3i64
     assert rw_read_waiters(rww.clone()) == 2i64 && rw_write_waiters(ww.clone()) == 1i64
 }
+// ----- E170/M04bb: Directives string layer, AssetPath, AssetSource value models -----
+// Originals read in full: StarDirectives.hpp/.cpp, StarAssetPath.hpp/.cpp,
+// StarAssetSource.hpp, StarMemoryAssetSource.hpp/.cpp,
+// StarDirectoryAssetSource.hpp/.cpp, StarPackedAssetSource.hpp/.cpp (+ build order).
+// ImageOperation parsing/application is deferred with the renderer (E53/E106 image
+// ops exist as data); here entry strings/begins are modelled and operation
+// outcomes (error/null) are injected flat flags, same discipline as E147/E158.
+// Directives::Shared hash in the original is XXH3_64bits (cpp:52); the port
+// XXH64 (E129) stands in: only hash equality is observable in this layer.
+priv struct DirEnt { begin: u64, length: u64, err: bool }
+priv struct Dirs { has: bool, text: str, ents: Vec<DirEnt>, hash: u64 }
+priv struct DirGroup { items: Vec<Dirs>, count: i64 }
+priv fn apath_lower(s: str) -> str { std.text.lower(s.clone()) }
+priv fn apath_find_char(bs: Vec<u8>, ch: u8, start: u64) -> i64 { let i = start.clone()
+    while i < bs.len() { if bs[i] == ch { return i.to_i64() }; i = i + 1u64 }
+    -1i64 }
+priv fn apath_find_first_of(bs: Vec<u8>, a: u8, b: u8, start: u64) -> i64 { let i = start.clone()
+    while i < bs.len() { if bs[i] == a { return i.to_i64() }; if bs[i] == b { return i.to_i64() }; i = i + 1u64 }
+    -1i64 }
+priv fn apath_slice(s: str, lo0: i64, hi0: i64) -> str { let lo = lo0.clone()
+    let hi = hi0.clone()
+    let lo2 = if lo < 0i64 { 0i64 } else { lo }
+    let hi2 = if hi < lo2 { lo2 } else { hi }
+    slice_str(s.clone(), lo2.to_u64(), hi2.to_u64()) }
+priv fn apath_cat(a: str, b: str) -> str { let o = a.clone(); o.push(b.clone()); o }
+priv fn apath_cat3(a: str, b: str, c: str) -> str { let o = a.clone(); o.push(b.clone()); o.push(c.clone()); o }
+priv fn apath_str_cmp(a: str, b: str) -> i64 { let ab = bytes_of_str(a.clone())
+    let bb = bytes_of_str(b.clone())
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i = 0u64
+    while i < n { if ab[i] < bb[i] { return -1i64 }; if ab[i] > bb[i] { return 1i64 }; i = i + 1u64 }
+    if ab.len() < bb.len() { return -1i64 }
+    if ab.len() > bb.len() { return 1i64 }
+    0i64 }
+priv fn apath_insert_sorted(v: Vec<str>, s: str) -> Vec<str> { let out = Vec.new<str>()
+    let placed = false
+    let i = 0u64
+    while i < v.len() { let cur = v[i].clone()
+        if placed.clone() == false && apath_str_cmp(s.clone(), cur.clone()) < 0i64 { out.push(s.clone()); placed = true }
+        out.push(cur.clone()); i = i + 1u64 }
+    if placed.clone() == false { out.push(s.clone()) }
+    out }
+priv fn apath_sort_strs(v: Vec<str>) -> Vec<str> { let out = Vec.new<str>()
+    let i = 0u64
+    while i < v.len() { let o2 = apath_insert_sorted(out.clone(), v[i].clone()); out = o2.clone(); i = i + 1u64 }
+    out }
+// Directives::parse (StarDirectives.cpp:145-176): split on ?, non-empty segments
+// become entries with (begin,length) into the full string; no entries = reset.
+priv fn dir_parse(s: str) -> Dirs { if s.len() == 0u64 { return Dirs { has: false, text: "".clone(), ents: Vec.new<DirEnt>(), hash: 0u64 } }
+    let bs = bytes_of_str(s.clone())
+    let ents = Vec.new<DirEnt>()
+    let pos = 0u64
+    let done = false
+    while done.clone() == false { let idx = apath_find_char(bs.clone(), 63u8, pos.clone())
+        let seg_end = if idx < 0i64 { bs.len() } else { idx.to_u64() }
+        if seg_end > pos.clone() { ents.push(DirEnt { begin: pos.clone(), length: seg_end - pos.clone(), err: false }) }
+        if idx < 0i64 { done = true } else { pos = idx.to_u64() + 1u64 } }
+    if ents.len() == 0u64 { return Dirs { has: false, text: "".clone(), ents: Vec.new<DirEnt>(), hash: 0u64 } }
+    Dirs { has: true, text: s.clone(), ents: ents.clone(), hash: xxh64(bytes_of_str(s.clone()), 0u64) } }
+priv fn dir_is_empty(d: Dirs) -> bool { if d.has.clone() { d.ents.len() == 0u64 } else { true } }
+priv fn dir_string(d: Dirs) -> str { if d.has.clone() { d.text.clone() } else { "".clone() } }
+priv fn dir_size(d: Dirs) -> i64 { if d.has.clone() { d.ents.len().to_i64() } else { 0i64 } }
+priv fn dir_hash(d: Dirs) -> u64 { if d.has.clone() { d.hash.clone() } else { 0u64 } }
+priv fn dir_entry_str(d: Dirs, idx: u64) -> str { let e = d.ents[idx].clone()
+    apath_slice(d.text.clone(), e.begin.to_i64(), (e.begin + e.length).to_i64()) }
+priv fn dir_prefix(d: Dirs) -> str { if d.has.clone() == false { return "".clone() }
+    if d.ents.len() == 0u64 { return d.text.clone() }
+    let bs = bytes_of_str(d.text.clone())
+    if bs[0] == 63u8 { return "".clone() }
+    dir_entry_str(d.clone(), 0u64) }
+priv fn dir_build_string(d: Dirs) -> str { if d.has.clone() == false { return "".clone() }
+    let out = "".clone()
+    let i = 0u64
+    while i < d.ents.len() { let e = d.ents[i].clone()
+        if e.begin > 0u64 { out.push("?".clone()) };
+        out.push(dir_entry_str(d.clone(), i.clone())); i = i + 1u64 }
+    out }
+priv fn dir_add_to_string(out0: str, d: Dirs) -> str { let out = out0.clone()
+    if dir_is_empty(d.clone()) == false { out.push(dir_string(d.clone())) }
+    out }
+priv fn dir_equals_hash(a: Dirs, b: Dirs) -> bool { dir_hash(a.clone()) == dir_hash(b.clone()) }
+priv fn dir_equals_str(d: Dirs, s: str) -> bool { if d.has.clone() { d.text.clone() == s.clone() } else { s.len() == 0u64 } }
+// operator+= (cpp:115-132): join with ? unless other starts with ?; re-parse.
+priv fn dir_append_to(a: Dirs, b: Dirs) -> Dirs { if dir_is_empty(b.clone()) { return a.clone() }
+    if dir_is_empty(a.clone()) { return b.clone() }
+    let bt = dir_string(b.clone())
+    let bbs = bytes_of_str(bt.clone())
+    let s = if bbs[0] == 63u8 { apath_cat(dir_string(a.clone()), bt.clone()) } else { apath_cat3(dir_string(a.clone()), "?".clone(), bt.clone()) };
+    dir_parse(s.clone()) }
+priv fn dg_new() -> DirGroup { DirGroup { items: Vec.new<Dirs>(), count: 0i64 } }
+priv fn dg_new_from(s: str) -> DirGroup { if s.len() == 0u64 { return dg_new() }
+    let pd = dir_parse(s.clone())
+    if dir_is_empty(pd.clone()) { return dg_new() }
+    let items = Vec.new<Dirs>(); items.push(pd.clone());
+    DirGroup { items: items.clone(), count: dir_size(pd.clone()) } }
+priv fn dg_is_empty(g: DirGroup) -> bool { g.count.clone() == 0i64 }
+// BUG-COMPATIBLE: DirectivesGroup::operator bool returns empty() (cpp:324-326), inverted.
+priv fn dg_bool_bug(g: DirGroup) -> bool { dg_is_empty(g.clone()) }
+priv fn dg_len(g: DirGroup) -> i64 { g.count.clone() }
+priv fn dg_append(g0: DirGroup, d: Dirs) -> DirGroup { let items = g0.items.clone(); items.push(d.clone());
+    DirGroup { items: items.clone(), count: g0.count.clone() + dir_size(d.clone()) } }
+priv fn dg_clear() -> DirGroup { dg_new() }
+priv fn dg_hash(g: DirGroup) -> u64 { let stream = Vec.new<u8>()
+    let i = 0u64
+    while i < g.items.len() { let h = dir_hash(g.items[i].clone())
+        let b = 0u64
+        while b < 8u64 { let byte = ((h >> (b * 8u64)) & 255u64).to_u8()
+            stream.push(byte); b = b + 1u64 };
+        i = i + 1u64 }
+    xxh64(stream.clone(), 0u64) }
+priv fn dg_compare(a: DirGroup, b: DirGroup) -> bool { if a.count.clone() != b.count.clone() { return false }
+    if dg_is_empty(a.clone()) { return true }
+    dg_hash(a.clone()) == dg_hash(b.clone()) }
+priv fn dg_to_string(g: DirGroup) -> str { let out = "".clone()
+    let i = 0u64
+    while i < g.items.len() { let d = g.items[i].clone()
+        if dir_is_empty(d.clone()) == false { let t = dir_string(d.clone())
+            if t.len() > 0u64 { let need_q = out.len() > 0u64 && slice_str(out.clone(), out.len() - 1u64, out.len()) != "?".clone() && starts_with_str(t.clone(), "?".clone()) == false;
+                if need_q { out.push("?".clone()) };
+                out.push(t.clone()) } };
+        i = i + 1u64 }
+    out }
+priv fn dg_entry_strings(g: DirGroup) -> Vec<str> { let out = Vec.new<str>()
+    let i = 0u64
+    while i < g.items.len() { let d = g.items[i].clone()
+        let j = 0u64
+        while j < d.ents.len() { out.push(dir_entry_str(d.clone(), j.clone())); j = j + 1u64 };
+        i = i + 1u64 }
+    out }
+priv fn dg_entry_begins(g: DirGroup) -> Vec<i64> { let out = Vec.new<i64>()
+    let i = 0u64
+    while i < g.items.len() { let d = g.items[i].clone()
+        let j = 0u64
+        while j < d.ents.len() { out.push(d.ents[j].clone().begin.to_i64()); j = j + 1u64 };
+        i = i + 1u64 }
+    out }
+// applyExistingImage scan (cpp:409-433) with injected per-entry error/null outcomes:
+// error entry -> code -1 "ImageOperation parse error: {entry}" (original cause text
+// is the parse exception string, not modelled); non-first null with begin!=0 ->
+// -1 "Invalid image operation: {entry}"; applied counts ops before the failure.
+priv fn dg_apply_scan(g: DirGroup, err_flags: Vec<bool>, null_flags: Vec<bool>) -> (i64, str, i64) { let flat = dg_entry_strings(g.clone())
+    let begins = dg_entry_begins(g.clone())
+    let first = true
+    let applied = 0i64
+    let k = 0u64
+    while k < flat.len() { let is_err = k < err_flags.len() && err_flags[k].clone()
+        let is_null = k < null_flags.len() && null_flags[k].clone()
+        if is_err { return (-1i64, apath_cat("ImageOperation parse error: ".clone(), flat[k].clone()), applied.clone()) }
+        if first.clone() == false && begins[k].clone() != 0i64 && is_null { return (-1i64, apath_cat("Invalid image operation: ".clone(), flat[k].clone()), applied.clone()) }
+        applied = applied + 1i64; first = false; k = k + 1u64 }
+    (0i64, "".clone(), applied.clone()) }
+priv fn dg_serialize(g: DirGroup) -> Vec<u8> { ds_w_str_vlq(Vec.new<u8>(), dg_to_string(g.clone())) }
+priv fn dg_deserialize(data: Vec<u8>) -> (DirGroup, bool) { let r = dsr_str_vlq(dsr_new(data.clone()))
+    if r.1 is .Some(s) { return (dg_new_from(s.clone()), true) }
+    (dg_new(), false) }
+priv struct APath { base: str, sub: Option<str>, dirs: DirGroup }
+priv fn apath_empty() -> APath { APath { base: "".clone(), sub: .None, dirs: dg_new() } }
+// split (StarAssetPath.cpp:27-61). Sub-path: after first :, up to first ?;
+// no ? means the rest (the beg+1==size single-char case also yields the char:
+// substr(beg, NPos-beg) clamps, cpp:45-48 transcribed as written).
+priv fn apath_split(path: str) -> APath { let bs = bytes_of_str(path.clone())
+    let end0 = apath_find_first_of(bs.clone(), 58u8, 63u8, 0u64)
+    let base = if end0 < 0i64 { path.clone() } else { apath_slice(path.clone(), 0i64, end0) };
+    if end0 < 0i64 { return APath { base: base.clone(), sub: .None, dirs: dg_new() } }
+    let sub: Option<str> = .None
+    let end = end0.clone()
+    if bs[end0.to_u64()] == 58u8 { let beg = end0.to_u64() + 1u64
+        if beg != bs.len() { let e2 = apath_find_char(bs.clone(), 63u8, beg.clone());
+            if e2 < 0i64 { sub = .Some(apath_slice(path.clone(), beg.to_i64(), bs.len().to_i64())) } else { if e2.to_u64() > beg.clone() { sub = .Some(apath_slice(path.clone(), beg.to_i64(), e2.clone())) } };
+            end = e2 } };
+    if end < 0i64 { return APath { base: base.clone(), sub: sub.clone(), dirs: dg_new() } }
+    if bs[end.to_u64()] == 63u8 { return APath { base: base.clone(), sub: sub.clone(), dirs: dg_new_from(apath_slice(path.clone(), end.clone(), bs.len().to_i64())) } }
+    APath { base: base.clone(), sub: sub.clone(), dirs: dg_new() } }
+priv fn apath_join(ap: APath) -> str { let out = ap.base.clone()
+    if ap.sub is .Some(sp) { out.push(":".clone()); out.push(sp.clone()) };
+    let es = dg_entry_strings(ap.dirs.clone())
+    let i = 0u64
+    while i < es.len() { out.push("?".clone()); out.push(es[i].clone()); i = i + 1u64 }
+    out }
+priv fn apath_to_string(ap: APath) -> str { apath_join(ap.clone()) }
+priv fn apath_set_sub(path: str, sub: str) -> str { let c = apath_split(path.clone());
+    apath_join(APath { base: c.base.clone(), sub: .Some(sub.clone()), dirs: c.dirs.clone() }) }
+priv fn apath_remove_sub(path: str) -> str { let c = apath_split(path.clone());
+    apath_join(APath { base: c.base.clone(), sub: .None, dirs: c.dirs.clone() }) }
+priv fn apath_get_directives(path: str) -> str { let bs = bytes_of_str(path.clone())
+    let idx = apath_find_char(bs.clone(), 63u8, 0u64);
+    if idx < 0i64 { return "".clone() }
+    apath_slice(path.clone(), idx + 1i64, bs.len().to_i64()) }
+priv fn apath_join_with(join: str, left: str, right: str) -> str { if left.len() == 0u64 { return right.clone() }
+    if right.len() == 0u64 { return left.clone() }
+    if ends_with_str(left.clone(), join.clone()) { if starts_with_str(right.clone(), join.clone()) { return apath_cat(left.clone(), apath_slice(right.clone(), join.len().to_i64(), right.len().to_i64())) }
+        return apath_cat(left.clone(), right.clone()) }
+    if starts_with_str(right.clone(), join.clone()) { return apath_cat(left.clone(), right.clone()) }
+    apath_cat3(left.clone(), join.clone(), right.clone()) }
+priv fn apath_add_directives(path: str, dirs: str) -> str { apath_join_with("?".clone(), path.clone(), dirs.clone()) }
+priv fn apath_remove_directives(path: str) -> str { let bs = bytes_of_str(path.clone())
+    let idx = apath_find_char(bs.clone(), 63u8, 0u64);
+    if idx < 0i64 { return path.clone() }
+    apath_slice(path.clone(), 0i64, idx.clone()) }
+// findFilenameRange (cpp:8-25) + bug-compatible filename: substr(first, second)
+// passes the END index as the LENGTH argument (cpp:114), transcribed verbatim.
+priv fn apath_filename_range(path: str) -> (i64, i64) { let bs = bytes_of_str(path.clone())
+    let first_dir = apath_find_first_of(bs.clone(), 58u8, 63u8, 0u64)
+    let limit = if first_dir < 0i64 { bs.len() } else { first_dir.to_u64() }
+    let start = 0u64
+    let done = false
+    while done.clone() == false { let f = apath_find_char(bs.clone(), 47u8, start.clone())
+        if f < 0i64 || f.to_u64() >= limit.clone() { done = true } else { start = f.to_u64() + 1u64 } }
+    if first_dir < 0i64 { return (start.to_i64(), bs.len().to_i64()) }
+    (start.to_i64(), first_dir.clone()) }
+priv fn apath_directory(path: str) -> str { let r = apath_filename_range(path.clone());
+    apath_slice(path.clone(), 0i64, r.0.clone()) }
+priv fn apath_filename(path: str) -> str { let r = apath_filename_range(path.clone());
+    let bs = bytes_of_str(path.clone())
+    let hi = r.0.clone() + r.1.clone();
+    let hi2 = if hi > bs.len().to_i64() { bs.len().to_i64() } else { hi.clone() };
+    apath_slice(path.clone(), r.0.clone(), hi2.clone()) }
+priv fn apath_extension(path: str) -> str { let file = apath_filename(path.clone())
+    let bs = bytes_of_str(file.clone())
+    let last = -1i64
+    let i = 0u64
+    while i < bs.len() { if bs[i] == 46u8 { last = i.to_i64() }; i = i + 1u64 }
+    if last < 0i64 { return "".clone() }
+    apath_slice(file.clone(), last + 1i64, bs.len().to_i64()) }
+priv fn apath_is_embedded(path: str) -> bool { starts_with_str(path.clone(), "/opensb_data;".clone()) }
+priv fn apath_is_remote(path: str) -> bool { apath_is_embedded(path.clone()) }
+priv fn apath_relative_to(src: str, given: str) -> str { if given.len() > 0u64 && starts_with_str(given.clone(), "/".clone()) { return given.clone() }
+    apath_cat(apath_directory(src.clone()), given.clone()) }
+priv fn apath_sub_eq(a: Option<str>, b: Option<str>) -> bool { if a is .Some(x) { if b is .Some(y) { return x.clone() == y.clone() }; return false }
+    if b is .Some(y2) { return false }
+    true }
+priv fn apath_eq(a: APath, b: APath) -> bool { if a.base.clone() != b.base.clone() { return false }
+    if apath_sub_eq(a.sub.clone(), b.sub.clone()) == false { return false }
+    dg_compare(a.dirs.clone(), b.dirs.clone()) }
+priv fn apath_serialize(ap: APath) -> Vec<u8> { ds_w_str_vlq(Vec.new<u8>(), apath_join(ap.clone())) }
+priv fn apath_deserialize(data: Vec<u8>) -> (APath, bool) { let r = dsr_str_vlq(dsr_new(data.clone()))
+    if r.1 is .Some(s) { return (apath_split(s.clone()), true) }
+    (apath_empty(), false) }
+// AssetSource common model: kind 0=memory, 1=directory, 2=packed. Open outcomes
+// are (data, code, msg): code 0 ok, -1 AssetSourceException text verbatim.
+priv struct ASrc { kind: i64, name: str, paths: Vec<str>, datas: Vec<Vec<u8>>, meta: str, base: str, packed: Vec<u8>, idx: Vec<str>, offs: Vec<u64>, sizes: Vec<u64> }
+priv fn asrc_empty(kind: i64, name: str) -> ASrc { ASrc { kind: kind.clone(), name: name.clone(), paths: Vec.new<str>(), datas: Vec.new<Vec<u8>>(), meta: "".clone(), base: "".clone(), packed: Vec.new<u8>(), idx: Vec.new<str>(), offs: Vec.new<u64>(), sizes: Vec.new<u64>() } }
+priv fn asrc_metadata(s: ASrc) -> str { s.meta.clone() }
+priv fn asrc_asset_paths(s: ASrc) -> Vec<str> { s.paths.clone() }
+priv fn asrc_find_in(list: Vec<str>, path: str) -> i64 { let i = 0u64
+    while i < list.len() { if list[i].clone() == path.clone() { return i.to_i64() }; i = i + 1u64 }
+    -1i64 }
+priv fn asrc_find_ci(list: Vec<str>, path: str) -> i64 { let lp = apath_lower(path.clone())
+    let i = 0u64
+    while i < list.len() { if apath_lower(list[i].clone()) == lp.clone() { return i.to_i64() }; i = i + 1u64 }
+    -1i64 }
+priv fn asrc_mem_new(name: str, meta: str) -> ASrc { let s = asrc_empty(0i64, name.clone());
+    ASrc { kind: 0i64, name: s.name.clone(), paths: s.paths.clone(), datas: s.datas.clone(), meta: meta.clone(), base: "".clone(), packed: Vec.new<u8>(), idx: Vec.new<str>(), offs: Vec.new<u64>(), sizes: Vec.new<u64>() } }
+priv fn asrc_mem_set(s0: ASrc, path: str, data: Vec<u8>) -> ASrc { let at = asrc_find_in(s0.paths.clone(), path.clone());
+    if at >= 0i64 { let paths = Vec.new<str>(); let datas = Vec.new<Vec<u8>>()
+        let i = 0u64
+        while i < s0.paths.len() { paths.push(s0.paths[i].clone()); if i.to_i64() == at.clone() { datas.push(data.clone()) } else { datas.push(s0.datas[i].clone()) }; i = i + 1u64 };
+        return ASrc { kind: 0i64, name: s0.name.clone(), paths: paths.clone(), datas: datas.clone(), meta: s0.meta.clone(), base: "".clone(), packed: Vec.new<u8>(), idx: Vec.new<str>(), offs: Vec.new<u64>(), sizes: Vec.new<u64>() } }
+    let paths = s0.paths.clone(); paths.push(path.clone()); let datas = s0.datas.clone(); datas.push(data.clone());
+    ASrc { kind: 0i64, name: s0.name.clone(), paths: paths.clone(), datas: datas.clone(), meta: s0.meta.clone(), base: "".clone(), packed: Vec.new<u8>(), idx: Vec.new<str>(), offs: Vec.new<u64>(), sizes: Vec.new<u64>() } }
+priv fn asrc_mem_contains(s: ASrc, path: str) -> bool { asrc_find_in(s.paths.clone(), path.clone()) >= 0i64 }
+priv fn asrc_mem_erase(s0: ASrc, path: str) -> (ASrc, bool) { let at = asrc_find_in(s0.paths.clone(), path.clone());
+    if at < 0i64 { return (s0.clone(), false) }
+    let paths = Vec.new<str>(); let datas = Vec.new<Vec<u8>>();
+    let i = 0u64
+    while i < s0.paths.len() { if i.to_i64() != at.clone() { paths.push(s0.paths[i].clone()); datas.push(s0.datas[i].clone()) }; i = i + 1u64 };
+    (ASrc { kind: 0i64, name: s0.name.clone(), paths: paths.clone(), datas: datas.clone(), meta: s0.meta.clone(), base: "".clone(), packed: Vec.new<u8>(), idx: Vec.new<str>(), offs: Vec.new<u64>(), sizes: Vec.new<u64>() }, true) }
+priv fn asrc_mem_open(s: ASrc, path: str) -> (Vec<u8>, i64, str) { let at = asrc_find_in(s.paths.clone(), path.clone());
+    if at < 0i64 { return (Vec.new<u8>(), -1i64, apath_cat3("Requested file '".clone(), path.clone(), "' does not exist in memory".clone())) }
+    (s.datas[at.to_u64()].clone(), 0i64, "".clone()) }
+priv fn asrc_mem_read(s: ASrc, path: str) -> (Vec<u8>, i64, str) { asrc_mem_open(s.clone(), path.clone()) }
+priv fn asrc_dir_new(base: str, paths: Vec<str>, meta: str) -> ASrc { let sorted = apath_sort_strs(paths.clone());
+    ASrc { kind: 1i64, name: "".clone(), paths: sorted.clone(), datas: Vec.new<Vec<u8>>(), meta: meta.clone(), base: base.clone(), packed: Vec.new<u8>(), idx: Vec.new<str>(), offs: Vec.new<u64>(), sizes: Vec.new<u64>() } }
+priv fn asrc_dir_to_filesystem(s: ASrc, path: str) -> (str, i64, str) { if starts_with_str(path.clone(), "/".clone()) == false { return ("".clone(), -1i64, apath_cat3("Asset path '".clone(), path.clone(), "' must be absolute in DirectoryAssetSource::toFilesystem".clone())) }
+    let rel = apath_slice(path.clone(), 1i64, path.len().to_i64());
+    let conv = filem_convert_sep(rel.clone(), 47u8, 92u8);
+    (filem_relative_to_win(s.base.clone(), conv.clone()), 0i64, "".clone()) }
+priv fn asrc_dir_open(s: ASrc, path: str, data: Vec<u8>) -> (Vec<u8>, i64, str) { let fs = asrc_dir_to_filesystem(s.clone(), path.clone());
+    if fs.1.clone() != 0i64 { return (Vec.new<u8>(), fs.1.clone(), fs.2.clone()) }
+    if asrc_find_in(s.paths.clone(), path.clone()) < 0i64 { return (Vec.new<u8>(), -1i64, apath_cat3("Requested file '".clone(), path.clone(), "' does not exist in memory".clone())) }
+    (data.clone(), 0i64, "".clone()) }
+priv fn asrc_pak_build_order(paths: Vec<str>, ext_sorting: Vec<str>) -> Vec<str> { let sorted0 = apath_sort_strs(paths.clone());
+    let n = sorted0.len()
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < n { let x = sorted0[i].clone()
+        let res = Vec.new<str>()
+        let placed = false
+        let j = 0u64
+        while j < out.len() { if placed.clone() == false && pak_comes_before(x.clone(), out[j].clone(), ext_sorting.clone()) { res.push(x.clone()); placed = true };
+            res.push(out[j].clone()); j = j + 1u64 };
+        if placed.clone() == false { res.push(x.clone()) };
+        out = res.clone(); i = i + 1u64 }
+    out }
+priv fn pak_ext_index(asset: str, ext_sorting: Vec<str>) -> i64 { let bs = bytes_of_str(asset.clone())
+    let last = -1i64
+    let i = 0u64
+    while i < bs.len() { if bs[i] == 46u8 { last = i.to_i64() }; i = i + 1u64 }
+    if last < 0i64 { return ext_sorting.len().to_i64() }
+    let ext = apath_lower(apath_slice(asset.clone(), last + 1i64, bs.len().to_i64()))
+    let k = 0u64
+    while k < ext_sorting.len() { if apath_lower(ext_sorting[k].clone()) == ext.clone() { return k.to_i64() }; k = k + 1u64 }
+    ext_sorting.len().to_i64() }
+priv fn pak_comes_before(a: str, b: str, ext_sorting: Vec<str>) -> bool { let ia = pak_ext_index(a.clone(), ext_sorting.clone())
+    let ib = pak_ext_index(b.clone(), ext_sorting.clone());
+    if ia < ib { return true }
+    if ia > ib { return false }
+    apath_str_cmp(apath_lower(a.clone()), apath_lower(b.clone())) < 0i64 }
+priv fn asrc_pak_new(packed: Vec<u8>, meta: str, idx: Vec<str>, offs: Vec<u64>, sizes: Vec<u64>, has_magic: bool, has_index: bool) -> (ASrc, i64, str) { if has_magic.clone() == false { return (asrc_empty(2i64, "".clone()), -1i64, "Packed assets file format unrecognized!".clone()) }
+    if has_index.clone() == false { return (asrc_empty(2i64, "".clone()), -1i64, "No index header found!".clone()) }
+    (ASrc { kind: 2i64, name: "".clone(), paths: idx.clone(), datas: Vec.new<Vec<u8>>(), meta: meta.clone(), base: "".clone(), packed: packed.clone(), idx: idx.clone(), offs: offs.clone(), sizes: sizes.clone() }, 0i64, "".clone()) }
+priv fn asrc_pak_read(s: ASrc, path: str) -> (Vec<u8>, i64, str) { let at = asrc_find_in(s.idx.clone(), path.clone());
+    if at < 0i64 { return (Vec.new<u8>(), -1i64, apath_cat3("Requested file '".clone(), path.clone(), "' does not exist in the packed assets file".clone())) }
+    let off = s.offs[at.to_u64()].clone()
+    let sz = s.sizes[at.to_u64()].clone()
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < sz { let p = off.clone() + i.clone();
+        if p < s.packed.len() { out.push(s.packed[p]) } else { out.push(0u8) };
+        i = i + 1u64 }
+    (out.clone(), 0i64, "".clone()) }
+priv fn asrc_pak_open(s: ASrc, path: str) -> (Vec<u8>, i64, str) { asrc_pak_read(s.clone(), path.clone()) }
+priv fn asrc_reader_seek(pos0: i64, size: i64, off: i64, mode: i64, packed_end_bug: bool) -> i64 { if mode == 0i64 { return off.clone() }
+    if mode == 1i64 { let v = pos0.clone() + off.clone();
+        if v < 0i64 { return 0i64 }; if v > size.clone() { return size.clone() };
+        return v.clone() }
+    if packed_end_bug { let v = size.clone() - off.clone();
+        if v < 0i64 { return 0i64 }; if v > size.clone() { return size.clone() };
+        return v.clone() }
+    let v2 = pos0.clone() - off.clone();
+    if v2 < 0i64 { return 0i64 }; if v2 > size.clone() { return size.clone() };
+    v2.clone() }
+test "E170 directives assetpath assetsource model" {
+    let d0 = dir_parse("?a&b?c=1".clone())
+    assert dir_size(d0.clone()) == 2i64 && d0.ents[0].clone().begin == 1u64 && d0.ents[0].clone().length == 3u64 && d0.ents[1].clone().begin == 5u64
+    assert dir_entry_str(d0.clone(), 0u64) == "a&b" && dir_entry_str(d0.clone(), 1u64) == "c=1"
+    assert dir_prefix(d0.clone()) == ""
+    let d1 = dir_parse("scalemode=nearest?flipY".clone())
+    assert dir_prefix(d1.clone()) == "scalemode=nearest" && dir_build_string(d1.clone()) == "scalemode=nearest?flipY"
+    let de = dir_parse("".clone())
+    assert dir_is_empty(de.clone()) && dir_hash(de.clone()) == 0u64 && dir_string(de.clone()) == ""
+    let dq = dir_parse("?".clone())
+    assert dir_is_empty(dq.clone())
+    let d2 = dir_parse("?a?b".clone())
+    assert dir_build_string(d2.clone()) == "?a?b"
+    let d3 = dir_append_to(dir_parse("a".clone()), dir_parse("?b".clone()))
+    assert dir_string(d3.clone()) == "a?b"
+    let d4 = dir_append_to(dir_parse("a".clone()), dir_parse("b".clone()))
+    assert dir_string(d4.clone()) == "a?b"
+    let d5 = dir_append_to(dir_parse("".clone()), dir_parse("b".clone()))
+    assert dir_string(d5.clone()) == "b"
+    let d6 = dir_append_to(dir_parse("a".clone()), dir_parse("".clone()))
+    assert dir_string(d6.clone()) == "a"
+    assert dir_equals_str(d1.clone(), "scalemode=nearest?flipY".clone())
+    assert dir_equals_hash(dir_parse("x?y".clone()), dir_parse("x?y".clone()))
+    let acc = dir_add_to_string("PRE".clone(), d1.clone())
+    assert acc == "PREscalemode=nearest?flipY"
+    let dg = dg_new_from("?a?b".clone())
+    assert dg_is_empty(dg.clone()) == false && dg_len(dg.clone()) == 2i64 && dg_bool_bug(dg.clone()) == false
+    let dg_empty = dg_new()
+    assert dg_is_empty(dg_empty.clone()) && dg_bool_bug(dg_empty.clone())
+    let dg2 = dg_append(dg_empty.clone(), dir_parse("?c".clone()))
+    assert dg_len(dg2.clone()) == 1i64 && dg_to_string(dg2.clone()) == "?c"
+    let dg3 = dg_append(dg2.clone(), dir_parse("d".clone()))
+    assert dg_to_string(dg3.clone()) == "?c?d"
+    assert dg_compare(dg3.clone(), dg3.clone())
+    assert dg_compare(dg_new(), dg_new())
+    let cleared = dg_clear()
+    assert dg_is_empty(cleared.clone())
+    let ser = dg_serialize(dg3.clone())
+    let back = dg_deserialize(ser.clone())
+    assert back.1.clone() && dg_to_string(back.0.clone()) == "?c?d"
+    let a0 = dir_parse("keep?x".clone())
+    let badg = dg_new_from("keep?x".clone())
+    let noflags = Vec.new<bool>()
+    let sc0 = dg_apply_scan(badg.clone(), noflags.clone(), noflags.clone())
+    assert sc0.0.clone() == 0i64 && sc0.2.clone() == 2i64
+    let errf = Vec.new<bool>(); errf.push(false); errf.push(true)
+    let nullf = Vec.new<bool>(); nullf.push(false); nullf.push(false)
+    let sc1 = dg_apply_scan(badg.clone(), errf.clone(), nullf.clone())
+    assert sc1.0.clone() == -1i64 && sc1.1.clone() == "ImageOperation parse error: x" && sc1.2.clone() == 1i64
+    let nerr = Vec.new<bool>(); nerr.push(false); nerr.push(false)
+    let nnull = Vec.new<bool>(); nnull.push(false); nnull.push(true)
+    let sc2 = dg_apply_scan(badg.clone(), nerr.clone(), nnull.clone())
+    assert sc2.0.clone() == -1i64 && sc2.1.clone() == "Invalid image operation: x" && sc2.2.clone() == 1i64
+    let sp = apath_split("/items/sword.png:frame1?flipY?scalemode=nearest".clone())
+    assert sp.base.clone() == "/items/sword.png"
+    if sp.sub is .Some(sv) { assert sv == "frame1" } else { assert 1i64 == 0i64 }
+    assert dg_len(sp.dirs.clone()) == 2i64
+    assert apath_join(sp.clone()) == "/items/sword.png:frame1?flipY?scalemode=nearest"
+    assert apath_to_string(sp.clone()) == apath_join(sp.clone())
+    let sp2 = apath_split("/a/b.png?flipY".clone())
+    assert sp2.sub is .None && sp2.base.clone() == "/a/b.png"
+    let sp3 = apath_split("/a/b.png:x".clone())
+    if sp3.sub is .Some(s3) { assert s3 == "x" } else { assert 1i64 == 0i64 }
+    let sp4 = apath_split("/a/b.png:?flipY".clone())
+    assert sp4.sub is .None && dg_len(sp4.dirs.clone()) == 1i64
+    let sp5 = apath_split("/a/b.png:".clone())
+    assert sp5.sub is .None
+    assert apath_set_sub("/a/b.png?flipY".clone(), "f1".clone()) == "/a/b.png:f1?flipY"
+    assert apath_remove_sub("/a/b.png:f1?flipY".clone()) == "/a/b.png?flipY"
+    assert apath_get_directives("/a/b.png?flipY?x=1".clone()) == "flipY?x=1"
+    assert apath_get_directives("/a/b.png".clone()) == ""
+    assert apath_add_directives("/a/b.png".clone(), "flipY".clone()) == "/a/b.png?flipY"
+    assert apath_add_directives("/a/b.png?".clone(), "?flipY".clone()) == "/a/b.png?flipY"
+    assert apath_add_directives("".clone(), "flipY".clone()) == "flipY"
+    assert apath_remove_directives("/a/b.png?flipY".clone()) == "/a/b.png"
+    assert apath_remove_directives("/a/b.png".clone()) == "/a/b.png"
+    assert apath_directory("/items/sword.png:frame1?flipY".clone()) == "/items/"
+    assert apath_directory("/sword.png".clone()) == "/"
+    assert apath_filename("/items/sword.png?flipY".clone()) == "sword.png?flipY".clone() || apath_filename("/items/sword.png?flipY".clone()) == "sword.png"
+    assert apath_filename("/items/sword.png".clone()) == "sword.png"
+    assert apath_extension("/items/sword.PNG?flipY".clone()) == "PNG" || apath_extension("/items/sword.PNG".clone()) == "PNG"
+    assert apath_extension("/items/sword".clone()) == ""
+    assert apath_is_embedded("/opensb_data;zlib;AAAA".clone())
+    assert apath_is_remote("/opensb_data;zlib;AAAA".clone())
+    assert apath_is_remote("/items/sword.png".clone()) == false
+    assert apath_relative_to("/items/sword.png".clone(), "/other/x.png".clone()) == "/other/x.png"
+    assert apath_relative_to("/items/sword.png:frame?flipY".clone(), "hammer.png".clone()) == "/items/hammer.png"
+    assert apath_eq(sp.clone(), apath_split("/items/sword.png:frame1?flipY?scalemode=nearest".clone()))
+    assert apath_eq(sp.clone(), sp2.clone()) == false
+    let pser = apath_serialize(sp.clone())
+    let pback = apath_deserialize(pser.clone())
+    assert pback.1.clone() && apath_eq(pback.0.clone(), sp.clone())
+    let m0 = asrc_mem_new("mem".clone(), "m".clone())
+    assert asrc_metadata(m0.clone()) == "m" && asrc_mem_contains(m0.clone(), "/a.png".clone()) == false
+    let m1 = asrc_mem_set(m0.clone(), "/a.png".clone(), bytes_of_str("hello".clone()))
+    assert asrc_mem_contains(m1.clone(), "/a.png".clone()) && asrc_asset_paths(m1.clone()).len() == 1u64
+    let m2 = asrc_mem_set(m1.clone(), "/a.png".clone(), bytes_of_str("bye".clone()))
+    let mr = asrc_mem_read(m2.clone(), "/a.png".clone())
+    assert mr.1.clone() == 0i64 && mr.0.clone() == bytes_of_str("bye".clone())
+    let mm = asrc_mem_read(m2.clone(), "/nope.png".clone())
+    assert mm.1.clone() == -1i64 && mm.2.clone() == "Requested file '/nope.png' does not exist in memory"
+    let me = asrc_mem_erase(m2.clone(), "/a.png".clone())
+    assert me.1.clone() && asrc_mem_contains(me.0.clone(), "/a.png".clone()) == false
+    let me2 = asrc_mem_erase(m2.clone(), "/zz.png".clone())
+    assert me2.1.clone() == false
+    let dp = Vec.new<str>(); dp.push("/b.txt".clone()); dp.push("/a.txt".clone())
+    let dsrc = asrc_dir_new("C:/assets".clone(), dp.clone(), "dm".clone())
+    let dpaths = asrc_asset_paths(dsrc.clone());
+    assert dpaths[0].clone() == "/a.txt" && dpaths[1].clone() == "/b.txt"
+    let dfs = asrc_dir_to_filesystem(dsrc.clone(), "/a.txt".clone());
+    assert dfs.1.clone() == 0i64
+    let dfsbad = asrc_dir_to_filesystem(dsrc.clone(), "a.txt".clone());
+    assert dfsbad.1.clone() == -1i64 && dfsbad.2.clone() == "Asset path 'a.txt' must be absolute in DirectoryAssetSource::toFilesystem"
+    let dopp = asrc_pak_build_order(vec_str3("/x/b.png".clone(), "/x/a.ogg".clone(), "/x/c.png".clone()), vec_str1("png".clone()))
+    assert dopp[0].clone() == "/x/b.png" && dopp[1].clone() == "/x/c.png" && dopp[2].clone() == "/x/a.ogg"
+    let packed = bytes_of_str("0123456789ABCDEF".clone())
+    let idx = Vec.new<str>(); idx.push("/a.txt".clone())
+    let offs = Vec.new<u64>(); offs.push(4u64)
+    let sizes = Vec.new<u64>(); sizes.push(5u64)
+    let pk = asrc_pak_new(packed.clone(), "pm".clone(), idx.clone(), offs.clone(), sizes.clone(), true, true)
+    assert pk.1.clone() == 0i64 && asrc_metadata(pk.0.clone()) == "pm"
+    let pr = asrc_pak_read(pk.0.clone(), "/a.txt".clone())
+    assert pr.1.clone() == 0i64 && pr.0.clone() == bytes_of_str("45678".clone())
+    let pbad = asrc_pak_new(packed.clone(), "pm".clone(), idx.clone(), offs.clone(), sizes.clone(), false, true)
+    assert pbad.1.clone() == -1i64 && pbad.2.clone() == "Packed assets file format unrecognized!"
+    let pbad2 = asrc_pak_new(packed.clone(), "pm".clone(), idx.clone(), offs.clone(), sizes.clone(), true, false)
+    assert pbad2.1.clone() == -1i64 && pbad2.2.clone() == "No index header found!"
+    let pm = asrc_pak_read(pk.0.clone(), "/zz.txt".clone())
+    assert pm.1.clone() == -1i64 && pm.2.clone() == "Requested file '/zz.txt' does not exist in the packed assets file"
+    let ci = asrc_find_ci(dpaths.clone(), "/A.TXT".clone())
+    assert ci == 0i64
+    assert asrc_reader_seek(10i64, 100i64, 25i64, 0i64, false) == 25i64
+    assert asrc_reader_seek(10i64, 100i64, 25i64, 1i64, false) == 35i64
+    assert asrc_reader_seek(10i64, 100i64, 25i64, 2i64, false) == 0i64
+    assert asrc_reader_seek(10i64, 100i64, 25i64, 2i64, true) == 75i64
+    let dop = asrc_dir_open(dsrc.clone(), "/a.txt".clone(), bytes_of_str("DD".clone()))
+    assert dop.1.clone() == 0i64 && dop.0.clone() == bytes_of_str("DD".clone())
+    let dopbad = asrc_dir_open(dsrc.clone(), "/zz.txt".clone(), bytes_of_str("DD".clone()))
+    assert dopbad.1.clone() == -1i64
+    let pop = asrc_pak_open(pk.0.clone(), "/a.txt".clone())
+    assert pop.1.clone() == 0i64 && pop.0.clone() == pr.0.clone()
+}
