@@ -329,3 +329,4 @@
 - E176/M04bh StarText + StarBytes + MapMixin models (escape-code strip/processText, byte-order swap, sorted map_* surface with verbatim MapException texts): done, gate 239/239. See wiki/m04bh-text-bytes-map.md.
 - E177/M04bi ListMixin exact + StarArray models (lst_* ends/remove-all/upper-bound/random-access/front surface with verbatim OutOfRange texts, list hasher oracle; arr_* filled/copy/toSize/lexicographic): done, gate 240/240. See wiki/m04bi-list-array.md.
 - E178/M04bj Line2D exact model (ln2_* full StarLine.hpp surface incl. exact intersection/coincidental branch, rotation/flips, hash fold; M08 line_* retained): done, gate 241/241. See wiki/m04bj-line.md.
+- E179/M04bk StarAStar Search generic model (ast_* transcription of Start/explore/reconstructPath incl. first-visit skip, earlyExploration and returnBestIfFailed; M15c pf_find_path retained): done, gate 242/242. See wiki/m04bk-astar-search.md.
