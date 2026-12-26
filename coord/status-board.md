@@ -1,6 +1,6 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-26T19:04:38Z
+Обновлено (UTC): 2026-12-26T19:06:19Z
 Ветка: `main` · HEAD: `8ae33b6` (E202/M04b5) поверх `7b608e3` (E201/M04b4), `c97e89e` (E198/M13e follow-up З-2), `5759cb1` (E200/M04b3), `6f1a024` (E198/M13e), `85bf457`, `a27fe73`, `7bd0d53`.
 Канонический реестр: `coord/tasks.json` (39 задач E198–E232). Этот файл — проекция.
 
@@ -8,8 +8,10 @@
 
 | ID | Статус | Владелец | Провайдер / модель | client_request_id | Что дальше |
 |---|---|---|---|---|---|
-| E199-T1 | claimed (running) | opencode-imp-01 (IMP) | opencode / opencode/deepseek-v4.1-flash-free | E199-T1-opencode-imp-01-r1 | patch proposal + отчёт по ImageScaling closeout → `coord/reports/E199-T1--opencode-imp-01--r1.md`; по получении — ревью ORC, применение, wiki m07h, коммит E199 |
-| E200-T3 | claimed (running) | claude-ver-01 (VER) | claude / opus (effort high) | E200-T3-claude-ver-01-r1 | независимая перепроверка E200/M04b3 ChatProcessor (read-only) → вердикт; затем закрыть или фикс-коммит |
+| E199-T1 | claimed (running, r2) | opencode-imp-01 (IMP) | opencode / opencode/deepseek-v4.1-flash-free | E199-T1-opencode-imp-01-r2 | первый запуск прерван по таймауту 1800с; запрошен компактный отчёт в `coord/reports/E199-T1--opencode-imp-01--r1.md` без сборки; затем ревью ORC, применение, wiki m07h, коммит E199 |
+| E200-T3 | claimed (running, r2) | claude-ver-01 (VER) | claude / opus (effort high) | E200-T3-claude-ver-01-r2 | проверка завершена (completed), вывод оборвался; запрошена сжатая вердикт-сводка; затем закрыть или фикс-коммит |
+| E203-T1 | claimed (recon) | orchestrator-01 (ORC) | freecode / free | — | recon TenantDatabase поручен native explore ses_d4c413abeffeUmID5CpX7SNjfM; по отчёту — реализация E203/M04b6 |
+| E204-T1 | claimed (recon) | orchestrator-01 (ORC) | freecode / free | — | recon PlayerLog + CollectionDatabase поручен native explore ses_d4c413805ffeK4kF2VTlTWZxPv; по отчёту — реализация E204/M04b7 |
 
 ## Done
 
