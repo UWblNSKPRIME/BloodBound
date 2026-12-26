@@ -53111,3 +53111,960 @@ test "bloodbound.E198 perlin parity" {
     let af2 = perlinf_assign(perlinf_default(), sf.0.clone())
     assert af2.typ == 1i64 && af2.seed == 11u64 && af2.p.len() == 1026u64 && af2.g3.len() == 1026u64 && perlinf_get2(af2.clone(), 0.37f32, -1.25f32) == perlinf_get2(sf.0.clone(), 0.37f32, -1.25f32)
 }
+
+// ----- E200/M04b3: ChatProcessor model (StarChatProcessor.hpp:15-86, StarChatProcessor.cpp) -----
+// ConnectionId = u16, ServerConnectionId = 0 (StarGameTypes.hpp:133-134); ServerNick = "server" (cpp:5).
+// Reuses E95/M22q ChatRecvMsg/MsgCtx (mode u8: Local0 Party1 Broadcast2 Whisper3 CommandResult4
+// RadioMessage5 World6) and chatrecv_empty_data().
+// Upstream m_clients (HashMap), m_nicks (StringMap) and m_channels (StringMap) iterate in unspecified
+// hash order; this model keeps insertion order for clients, nicks, channels, rules and promises.
+// CommandHandler = function<ServerCommandResult(u16,String,String)>, ServerCommandResult =
+// Variant<String, RpcPromise<String>> (StarGameTypes.hpp:13). Capturing closures cannot be stored in
+// Blood, so the handler is a scripted rule table: chatcp_handler_on, chatcp_handler_add(command,
+// kind, response, promise_id) (kind 0 = String response, kind 1 = RpcPromise registered under
+// promise_id), chatcp_handler_off (clears rules, like clearCommandHandler). The handler receives
+// only the command token here; with the handler on and no matching rule the result is an empty
+// String response (nothing appended). RpcPromise completion is injected via chatcp_promise_complete
+// and drained by chatcp_update_promises.
+// reset() is declared in the hpp (line 30) but not defined in the cpp; chatcp_reset clears clients,
+// nicks and channels only (per its comment), keeping handler state and promises.
+// Upstream bug preserved in renick (cpp:79-89): makeNickUnique(nick) is computed then overwritten
+// with the raw nick; the raw nick is stored on the client, returned and put into m_nicks.
+// connectClient appends "Player '<nick>' connected" to existing clients BEFORE m_clients.add, so a
+// duplicate id appends the notification and then reports the add error (upstream throw point).
+// Errors: upstream throws MapException on missing clients (Map::get / Map::take) or duplicate add;
+// the model returns the error text as the result's last str ("" on success).
+// String semantics: beginsWith/substr(1), splitAny("",1) (StarString.cpp:343-360,381-392: first
+// whitespace token; remainder keeps everything after it except leading whitespace; no token leaves
+// the string unchanged) and trim() (StarString.cpp:11-18 whitespace). All codepoint-based.
+priv struct ChatCpClient { conn: u16, nick: str, pending: Vec<ChatRecvMsg> }
+priv struct ChatCpChan { name: str, members: Vec<u16> }
+priv struct ChatCpRule { command: str, kind: i64, text: str, promise_id: u64 }
+priv struct ChatCpProm { id: u64, conn: u16, finished: bool, ok: bool, text: str }
+priv struct ChatProc { clients: Vec<ChatCpClient>, nicks: Vec<(str, u16)>, channels: Vec<ChatCpChan>, handler_on: bool, rules: Vec<ChatCpRule>, proms: Vec<ChatCpProm> }
+priv fn chatcp_new() -> ChatProc {
+    ChatProc { clients: Vec.new<ChatCpClient>(), nicks: Vec.new<(str, u16)>(), channels: Vec.new<ChatCpChan>(), handler_on: false, rules: Vec.new<ChatCpRule>(), proms: Vec.new<ChatCpProm>() }
+}
+priv fn chatcp_is_space(c: u32) -> bool { c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 65279u32 }
+priv fn chatcp_err_key_u16(conn: u16) -> str {
+    let e = "Key '".clone(); e.push(num_i64_str(conn.to_i64())); e.push("' not found in Map::get()".clone())
+    e.clone()
+}
+priv fn chatcp_err_take_u16(conn: u16) -> str {
+    let e = "Key '".clone(); e.push(num_i64_str(conn.to_i64())); e.push("' not found in Map::take()".clone())
+    e.clone()
+}
+priv fn chatcp_err_add_u16(conn: u16) -> str {
+    let e = "Entry with key '".clone(); e.push(num_i64_str(conn.to_i64())); e.push("' already present.".clone())
+    e.clone()
+}
+priv fn chatcp_starts_with(s: str, pre: str) -> bool {
+    let a = star_chars_vec(s.clone())
+    let b = star_chars_vec(pre.clone())
+    if a.len() < b.len() { return false }
+    let i = 0u64
+    while i < b.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn chatcp_substr_from(s: str, start: u64) -> str {
+    let a = star_chars_vec(s.clone())
+    if start >= a.len() { return "".clone() }
+    let out = Vec.new<u32>()
+    let i = start
+    while i < a.len() { out.push(a[i]); i = i + 1u64 }
+    star_str_from_chars(out)
+}
+priv fn chatcp_trim(s: str) -> str {
+    let a = star_chars_vec(s.clone())
+    let n = a.len()
+    let b = 0u64
+    while b < n && chatcp_is_space(a[b]) { b = b + 1u64 }
+    let e = n
+    while e > b && chatcp_is_space(a[e - 1u64]) { e = e - 1u64 }
+    let out = Vec.new<u32>()
+    let i = b
+    while i < e { out.push(a[i]); i = i + 1u64 }
+    star_str_from_chars(out)
+}
+/// String::extract("") = splitAny("",1) first element; remainder (with leading whitespace dropped,
+/// trailing kept), or "" when there is only one token; whitespace-only input -> ("", original).
+priv fn chatcp_extract(s: str) -> (str, str) {
+    let a = star_chars_vec(s.clone())
+    let n = a.len()
+    let i = 0u64
+    while i < n && chatcp_is_space(a[i]) { i = i + 1u64 }
+    if i >= n { return ("".clone(), s.clone()) }
+    let t0 = i
+    while i < n && chatcp_is_space(a[i]) == false { i = i + 1u64 }
+    let tok = Vec.new<u32>()
+    let j = t0
+    while j < i { tok.push(a[j]); j = j + 1u64 }
+    let tok_s = star_str_from_chars(tok)
+    while i < n && chatcp_is_space(a[i]) { i = i + 1u64 }
+    if i >= n { return (tok_s.clone(), "".clone()) }
+    let rest = Vec.new<u32>()
+    let k = i
+    while k < n { rest.push(a[k]); k = k + 1u64 }
+    (tok_s.clone(), star_str_from_chars(rest))
+}
+priv fn chatcp_msg(mode: u8, channel: str, from: u16, nick: str, text: str, data: std.json.Value) -> ChatRecvMsg {
+    ChatRecvMsg { ctx: MsgCtx { mode: mode, channel: channel.clone() }, from_conn: from, from_nick: nick.clone(), portrait: "".clone(), text: text.clone(), data: data.clone() }
+}
+priv fn chatcp_client_idx(p: ChatProc, conn: u16) -> i64 {
+    let i = 0u64
+    while i < p.clients.len() {
+        if p.clients[i].conn == conn { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn chatcp_nick_idx(p: ChatProc, nick: str) -> i64 {
+    let i = 0u64
+    while i < p.nicks.len() {
+        let ent = p.nicks[i].clone()
+        if ent.0 == nick { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn chatcp_chan_idx(p: ChatProc, name: str) -> i64 {
+    let i = 0u64
+    while i < p.channels.len() {
+        if p.channels[i].name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn chatcp_prom_idx(p: ChatProc, id: u64) -> i64 {
+    let i = 0u64
+    while i < p.proms.len() {
+        if p.proms[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+/// m_nicks.remove(nick).
+priv fn chatcp_nick_remove(p: ChatProc, nick: str) -> ChatProc {
+    let q = p.clone()
+    let out = Vec.new<(str, u16)>()
+    let i = 0u64
+    while i < q.nicks.len() {
+        let ent = q.nicks[i].clone()
+        if ent.0 != nick { out.push(ent.clone()) }
+        i = i + 1u64
+    }
+    q.nicks = out.clone()
+    q.clone()
+}
+/// m_nicks[nick] = conn (operator[] override semantics).
+priv fn chatcp_nick_set(p: ChatProc, nick: str, conn: u16) -> ChatProc {
+    let q = chatcp_nick_remove(p.clone(), nick.clone())
+    q.nicks.push((nick.clone(), conn))
+    q.clone()
+}
+/// makeNickUnique (cpp:220-225): append "_" until the nick is unused and not ServerNick.
+priv fn chatcp_make_nick_unique(p: ChatProc, nick0: str) -> str {
+    let nick = nick0.clone()
+    while chatcp_nick_idx(p.clone(), nick.clone()) >= 0i64 || nick == "server" { nick.push("_".clone()) }
+    nick.clone()
+}
+/// connectClient (cpp:7-27): default nick "Player_{clientId}", make unique, notify existing clients
+/// ("Player '<nick>' connected", Broadcast from server) BEFORE adding; duplicate id reports the
+/// Map::add error after the notifications were appended (upstream throw point).
+priv fn chatcp_connect(p: ChatProc, clientId: u16, nick0: str) -> (ChatProc, str, str) {
+    let nick = nick0.clone()
+    if nick.len() == 0u64 {
+        nick = "Player_".clone()
+        nick.push(num_i64_str(clientId.to_i64()))
+    }
+    nick = chatcp_make_nick_unique(p.clone(), nick.clone())
+    let note = "Player '".clone(); note.push(nick.clone()); note.push("' connected".clone())
+    let q = p.clone()
+    let i = 0u64
+    while i < q.clients.len() {
+        let c = q.clients[i].clone()
+        c.pending.push(chatcp_msg(2u8, "".clone(), 0u16, "server".clone(), note.clone(), chatrecv_empty_data()))
+        q.clients[i] = c.clone()
+        i = i + 1u64
+    }
+    if chatcp_client_idx(q.clone(), clientId) >= 0i64 { return (q.clone(), "".clone(), chatcp_err_add_u16(clientId)) }
+    q.clients.push(ChatCpClient { conn: clientId, nick: nick.clone(), pending: Vec.new<ChatRecvMsg>() })
+    let r = chatcp_nick_set(q.clone(), nick.clone(), clientId)
+    (r.clone(), nick.clone(), "".clone())
+}
+/// disconnectClient (cpp:29-49): leave every channel, take client (Map::take miss error), remove
+/// nick, notify remaining clients "Player '<nick>' disconnected", return the taken pending list.
+priv fn chatcp_disconnect(p: ChatProc, clientId: u16) -> (ChatProc, Vec<ChatRecvMsg>, str) {
+    let ci0 = chatcp_client_idx(p.clone(), clientId)
+    if ci0 < 0i64 { return (p.clone(), Vec.new<ChatRecvMsg>(), chatcp_err_take_u16(clientId)) }
+    let q = p.clone()
+    let chans = chatcp_client_channels(q.clone(), clientId)
+    let j = 0u64
+    while j < chans.len() {
+        let lr = chatcp_leave_channel(q.clone(), clientId, chans[j].clone())
+        q = lr.0.clone()
+        j = j + 1u64
+    }
+    let ci = chatcp_client_idx(q.clone(), clientId)
+    let c = q.clients[ci.to_u64()].clone()
+    let nc = Vec.new<ChatCpClient>()
+    let i = 0u64
+    while i < q.clients.len() {
+        if i != ci.to_u64() { nc.push(q.clients[i].clone()) }
+        i = i + 1u64
+    }
+    q.clients = nc.clone()
+    q = chatcp_nick_remove(q.clone(), c.nick.clone())
+    let note = "Player '".clone(); note.push(c.nick.clone()); note.push("' disconnected".clone())
+    let k = 0u64
+    while k < q.clients.len() {
+        let cc = q.clients[k].clone()
+        cc.pending.push(chatcp_msg(2u8, "".clone(), 0u16, "server".clone(), note.clone(), chatrecv_empty_data()))
+        q.clients[k] = cc.clone()
+        k = k + 1u64
+    }
+    (q.clone(), c.pending.clone(), "".clone())
+}
+priv fn chatcp_clients(p: ChatProc) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    let i = 0u64
+    while i < p.clients.len() { out.push(p.clients[i].conn); i = i + 1u64 }
+    out
+}
+priv fn chatcp_has_client(p: ChatProc, clientId: u16) -> bool { chatcp_client_idx(p.clone(), clientId) >= 0i64 }
+/// hpp:30 "Clears all clients and channels" (reset() is not defined in the cpp).
+priv fn chatcp_reset(p: ChatProc) -> ChatProc {
+    let q = p.clone()
+    q.clients = Vec.new<ChatCpClient>()
+    q.nicks = Vec.new<(str, u16)>()
+    q.channels = Vec.new<ChatCpChan>()
+    q.clone()
+}
+/// findNick (cpp:61-68): nick map first, then ServerNick -> ServerConnectionId.
+priv fn chatcp_find_nick(p: ChatProc, nick: str) -> Option<u16> {
+    let ni = chatcp_nick_idx(p.clone(), nick.clone())
+    if ni >= 0i64 {
+        let ent = p.nicks[ni.to_u64()].clone()
+        return .Some(ent.1)
+    }
+    if nick == "server" { return .Some(0u16) }
+    .None
+}
+/// connectionNick (cpp:70-77): server id -> "server", else m_clients.get(clientId).nick.
+priv fn chatcp_connection_nick(p: ChatProc, conn: u16) -> (str, str) {
+    if conn == 0u16 { return ("server".clone(), "".clone()) }
+    let ci = chatcp_client_idx(p.clone(), conn)
+    if ci < 0i64 { return ("".clone(), chatcp_err_key_u16(conn)) }
+    let c = p.clients[ci.to_u64()].clone()
+    (c.nick.clone(), "".clone())
+}
+/// renick (cpp:79-89): old nick removed, makeNickUnique computed then discarded (upstream bug: raw
+/// nick stored and returned), nicks map gets raw nick -> clientId.
+priv fn chatcp_renick(p: ChatProc, clientId: u16, nick: str) -> (ChatProc, str, str) {
+    let q = p.clone()
+    let ci = chatcp_client_idx(q.clone(), clientId)
+    if ci < 0i64 { return (p.clone(), "".clone(), chatcp_err_key_u16(clientId)) }
+    let oldc = q.clients[ci.to_u64()].clone()
+    let old = oldc.nick.clone()
+    q = chatcp_nick_remove(q.clone(), old.clone())
+    let uni = chatcp_make_nick_unique(q.clone(), nick.clone())
+    let c = q.clients[ci.to_u64()].clone()
+    c.nick = uni.clone()
+    c.nick = nick.clone()
+    q.clients[ci.to_u64()] = c.clone()
+    let r = chatcp_nick_set(q.clone(), nick.clone(), clientId)
+    (r.clone(), nick.clone(), "".clone())
+}
+/// joinChannel (cpp:91-96): create on join; true only if membership changed.
+priv fn chatcp_join_channel(p: ChatProc, clientId: u16, channelName: str) -> (ChatProc, bool) {
+    let q = p.clone()
+    let chi = chatcp_chan_idx(q.clone(), channelName.clone())
+    if chi < 0i64 {
+        let m = Vec.new<u16>()
+        m.push(clientId)
+        q.channels.push(ChatCpChan { name: channelName.clone(), members: m.clone() })
+        return (q.clone(), true)
+    }
+    let ch = q.channels[chi.to_u64()].clone()
+    let k = 0u64
+    while k < ch.members.len() {
+        if ch.members[k] == clientId { return (q.clone(), false) }
+        k = k + 1u64
+    }
+    ch.members.push(clientId)
+    q.channels[chi.to_u64()] = ch.clone()
+    (q.clone(), true)
+}
+/// leaveChannel (cpp:98-101): m_channels[channelName].remove(clientId) — operator[] creates an
+/// empty channel entry when absent; true only if the client was a member.
+priv fn chatcp_leave_channel(p: ChatProc, clientId: u16, channelName: str) -> (ChatProc, bool) {
+    let q = p.clone()
+    let chi = chatcp_chan_idx(q.clone(), channelName.clone())
+    if chi < 0i64 {
+        q.channels.push(ChatCpChan { name: channelName.clone(), members: Vec.new<u16>() })
+        return (q.clone(), false)
+    }
+    let ch = q.channels[chi.to_u64()].clone()
+    let out = Vec.new<u16>()
+    let removed = false
+    let k = 0u64
+    while k < ch.members.len() {
+        if ch.members[k] == clientId { removed = true } else { out.push(ch.members[k]) }
+        k = k + 1u64
+    }
+    ch.members = out.clone()
+    q.channels[chi.to_u64()] = ch.clone()
+    (q.clone(), removed)
+}
+priv fn chatcp_client_channels(p: ChatProc, clientId: u16) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < p.channels.len() {
+        let ch = p.channels[i].clone()
+        let k = 0u64
+        let found = false
+        while k < ch.members.len() {
+            if ch.members[k] == clientId { found = true }
+            k = k + 1u64
+        }
+        if found { out.push(ch.name.clone()) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn chatcp_active_channels(p: ChatProc) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < p.channels.len() {
+        if p.channels[i].members.len() > 0u64 { out.push(p.channels[i].name.clone()) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn chatcp_handler_on(p: ChatProc) -> ChatProc { let q = p.clone(); q.handler_on = true; q.clone() }
+priv fn chatcp_handler_off(p: ChatProc) -> ChatProc { let q = p.clone(); q.handler_on = false; q.rules = Vec.new<ChatCpRule>(); q.clone() }
+priv fn chatcp_handler_add(p: ChatProc, command: str, kind: i64, text: str, promise_id: u64) -> ChatProc {
+    let q = p.clone()
+    q.rules.push(ChatCpRule { command: command.clone(), kind: kind, text: text.clone(), promise_id: promise_id })
+    q.clone()
+}
+priv fn chatcp_promise_complete(p: ChatProc, id: u64, ok: bool, text: str) -> ChatProc {
+    let q = p.clone()
+    let i = chatcp_prom_idx(q.clone(), id)
+    if i >= 0i64 {
+        let pr = q.proms[i.to_u64()].clone()
+        pr.finished = true
+        pr.ok = ok
+        pr.text = text.clone()
+        q.proms[i.to_u64()] = pr.clone()
+    }
+    q.clone()
+}
+/// Append a message to every connected client's pending list (HashMap iteration order upstream).
+priv fn chatcp_deliver_all(p: ChatProc, m: ChatRecvMsg) -> ChatProc {
+    let q = p.clone()
+    let i = 0u64
+    while i < q.clients.len() {
+        let c = q.clients[i].clone()
+        c.pending.push(m.clone())
+        q.clients[i] = c.clone()
+        i = i + 1u64
+    }
+    q.clone()
+}
+/// handleCommand (cpp:227-271): "/" commands. Returns (state, handled, message, err); for "//" the
+/// first slash is stripped and the message is NOT handled. Response (non-empty) becomes a
+/// CommandResult (mode 4) message from "server"; m_clients.get(from) miss -> Map::get error.
+priv fn chatcp_handle_command(p: ChatProc, m: ChatRecvMsg) -> (ChatProc, bool, ChatRecvMsg, str) {
+    let msg = m.clone()
+    if chatcp_starts_with(msg.text.clone(), "/".clone()) == false { return (p.clone(), false, msg.clone(), "".clone()) }
+    if chatcp_starts_with(msg.text.clone(), "//".clone()) {
+        msg.text = chatcp_substr_from(msg.text.clone(), 1u64)
+        return (p.clone(), false, msg.clone(), "".clone())
+    }
+    let cl = chatcp_extract(chatcp_substr_from(msg.text.clone(), 1u64))
+    let command = cl.0.clone()
+    let commandLine = cl.1.clone()
+    let response = "".clone()
+    let q = p.clone()
+    let handled = true
+    if command == "nick" {
+        let rr = chatcp_renick(q.clone(), msg.from_conn, chatcp_trim(commandLine.clone()))
+        if rr.2.clone() != "" { return (rr.0.clone(), true, msg.clone(), rr.2.clone()) }
+        q = rr.0.clone()
+        response = "Nick changed to ".clone()
+        response.push(rr.1.clone())
+    } else if command == "w" {
+        let ex = chatcp_extract(commandLine.clone())
+        let target = ex.0.clone()
+        let rest = ex.1.clone()
+        let ti = chatcp_nick_idx(q.clone(), target.clone())
+        if ti >= 0i64 {
+            let ent = q.nicks[ti.to_u64()].clone()
+            let wr = chatcp_whisper(q.clone(), msg.from_conn, ent.1, chatcp_trim(rest.clone()), chatrecv_empty_data())
+            if wr.1.clone() != "" { return (wr.0.clone(), true, msg.clone(), wr.1.clone()) }
+            q = wr.0.clone()
+        } else {
+            response = "No such nick ".clone()
+            response.push(target.clone())
+        }
+    } else if q.handler_on {
+        let ri = 0u64
+        let rfound = false
+        let rule = ChatCpRule { command: "".clone(), kind: 0i64, text: "".clone(), promise_id: 0u64 }
+        while ri < q.rules.len() {
+            if rfound == false && q.rules[ri].command == command {
+                rule = q.rules[ri].clone()
+                rfound = true
+            }
+            ri = ri + 1u64
+        }
+        if rfound && rule.kind == 1i64 {
+            q.proms.push(ChatCpProm { id: rule.promise_id, conn: msg.from_conn, finished: false, ok: false, text: "".clone() })
+        }
+        if rfound && rule.kind == 0i64 { response = rule.text.clone() }
+    } else {
+        response = "No such command ".clone()
+        response.push(command.clone())
+    }
+    if response.len() > 0u64 {
+        let ci = chatcp_client_idx(q.clone(), msg.from_conn)
+        if ci < 0i64 { return (q.clone(), handled, msg.clone(), chatcp_err_key_u16(msg.from_conn)) }
+        let c = q.clients[ci.to_u64()].clone()
+        c.pending.push(chatcp_msg(4u8, "".clone(), 0u16, "server".clone(), response.clone(), chatrecv_empty_data()))
+        q.clients[ci.to_u64()] = c.clone()
+    }
+    (q.clone(), handled, msg.clone(), "".clone())
+}
+/// broadcast (cpp:125-142): Broadcast message; handleCommand first (handled commands are not
+/// delivered), else append to every client.
+priv fn chatcp_broadcast(p: ChatProc, sourceConnectionId: u16, text: str, data: std.json.Value) -> (ChatProc, str) {
+    let nr = chatcp_connection_nick(p.clone(), sourceConnectionId)
+    if nr.1.clone() != "" { return (p.clone(), nr.1.clone()) }
+    let m = chatcp_msg(2u8, "".clone(), sourceConnectionId, nr.0.clone(), text.clone(), data.clone())
+    let hr = chatcp_handle_command(p.clone(), m.clone())
+    if hr.3.clone() != "" { return (hr.0.clone(), hr.3.clone()) }
+    if hr.1 { return (hr.0.clone(), "".clone()) }
+    (chatcp_deliver_all(hr.0.clone(), hr.2.clone()), "".clone())
+}
+/// message (cpp:144-163): channel message with the given context mode; handleCommand first, else
+/// append to every member of m_channels[channelName] (operator[] creates the channel when absent).
+priv fn chatcp_message(p: ChatProc, sourceConnectionId: u16, mode: u8, channelName: str, text: str, data: std.json.Value) -> (ChatProc, str) {
+    let nr = chatcp_connection_nick(p.clone(), sourceConnectionId)
+    if nr.1.clone() != "" { return (p.clone(), nr.1.clone()) }
+    let m = chatcp_msg(mode, channelName.clone(), sourceConnectionId, nr.0.clone(), text.clone(), data.clone())
+    let hr = chatcp_handle_command(p.clone(), m.clone())
+    if hr.3.clone() != "" { return (hr.0.clone(), hr.3.clone()) }
+    if hr.1 { return (hr.0.clone(), "".clone()) }
+    let q = hr.0.clone()
+    if chatcp_chan_idx(q.clone(), channelName.clone()) < 0i64 {
+        q.channels.push(ChatCpChan { name: channelName.clone(), members: Vec.new<u16>() })
+    }
+    let chi = chatcp_chan_idx(q.clone(), channelName.clone())
+    let ch = q.channels[chi.to_u64()].clone()
+    let k = 0u64
+    while k < ch.members.len() {
+        let ci = chatcp_client_idx(q.clone(), ch.members[k])
+        if ci < 0i64 { return (q.clone(), chatcp_err_key_u16(ch.members[k])) }
+        let c = q.clients[ci.to_u64()].clone()
+        c.pending.push(hr.2.clone())
+        q.clients[ci.to_u64()] = c.clone()
+        k = k + 1u64
+    }
+    (q.clone(), "".clone())
+}
+/// whisper (cpp:165-184): Whisper message; handleCommand first, else append to source (when not
+/// server) and target. Source is resolved before the target (Map::get errors in that order).
+priv fn chatcp_whisper(p: ChatProc, sourceConnectionId: u16, targetClientId: u16, text: str, data: std.json.Value) -> (ChatProc, str) {
+    let nr = chatcp_connection_nick(p.clone(), sourceConnectionId)
+    if nr.1.clone() != "" { return (p.clone(), nr.1.clone()) }
+    let m = chatcp_msg(3u8, "".clone(), sourceConnectionId, nr.0.clone(), text.clone(), data.clone())
+    let hr = chatcp_handle_command(p.clone(), m.clone())
+    if hr.3.clone() != "" { return (hr.0.clone(), hr.3.clone()) }
+    if hr.1 { return (hr.0.clone(), "".clone()) }
+    let q = hr.0.clone()
+    if sourceConnectionId != 0u16 {
+        let si = chatcp_client_idx(q.clone(), sourceConnectionId)
+        if si < 0i64 { return (q.clone(), chatcp_err_key_u16(sourceConnectionId)) }
+        let sc = q.clients[si.to_u64()].clone()
+        sc.pending.push(hr.2.clone())
+        q.clients[si.to_u64()] = sc.clone()
+    }
+    let ti = chatcp_client_idx(q.clone(), targetClientId)
+    if ti < 0i64 { return (q.clone(), chatcp_err_key_u16(targetClientId)) }
+    let tc = q.clients[ti.to_u64()].clone()
+    tc.pending.push(hr.2.clone())
+    q.clients[ti.to_u64()] = tc.clone()
+    (q.clone(), "".clone())
+}
+priv fn chatcp_admin_broadcast(p: ChatProc, text: str) -> (ChatProc, str) { chatcp_broadcast(p.clone(), 0u16, text.clone(), chatrecv_empty_data()) }
+priv fn chatcp_admin_message(p: ChatProc, mode: u8, channelName: str, text: str) -> (ChatProc, str) { chatcp_message(p.clone(), 0u16, mode, channelName.clone(), text.clone(), chatrecv_empty_data()) }
+priv fn chatcp_admin_whisper(p: ChatProc, targetClientId: u16, text: str) -> (ChatProc, str) { chatcp_whisper(p.clone(), 0u16, targetClientId, text.clone(), chatrecv_empty_data()) }
+/// pullPendingMessages (cpp:201-206): take (clear) the client's pending list; unknown -> empty.
+priv fn chatcp_pull_pending(p: ChatProc, clientId: u16) -> (ChatProc, Vec<ChatRecvMsg>) {
+    let q = p.clone()
+    let ci = chatcp_client_idx(q.clone(), clientId)
+    if ci < 0i64 { return (q.clone(), Vec.new<ChatRecvMsg>()) }
+    let c = q.clients[ci.to_u64()].clone()
+    let taken = c.pending.clone()
+    c.pending = Vec.new<ChatRecvMsg>()
+    q.clients[ci.to_u64()] = c.clone()
+    (q.clone(), taken)
+}
+/// updatePromises (cpp:273-292): finished promises append CommandResult (from server) with the
+/// result text, or "Error: <error>" on failure, when non-empty, then are removed. Injected
+/// completion replaces RpcPromise; a missing client -> Map::get error (already processed promises
+/// stay removed, as in upstream where remove(uuid) happens before the next get).
+priv fn chatcp_update_promises(p: ChatProc) -> (ChatProc, str) {
+    let q = p.clone()
+    let i = 0u64
+    while i < q.proms.len() {
+        let pr = q.proms[i].clone()
+        if pr.finished {
+            let response = "".clone()
+            if pr.ok { response = pr.text.clone() } else { response = "Error: ".clone(); response.push(pr.text.clone()) }
+            if response.len() > 0u64 {
+                let ci = chatcp_client_idx(q.clone(), pr.conn)
+                if ci < 0i64 { return (q.clone(), chatcp_err_key_u16(pr.conn)) }
+                let c = q.clients[ci.to_u64()].clone()
+                c.pending.push(chatcp_msg(4u8, "".clone(), 0u16, "server".clone(), response.clone(), chatrecv_empty_data()))
+                q.clients[ci.to_u64()] = c.clone()
+            }
+            let kept = Vec.new<ChatCpProm>()
+            let k = 0u64
+            while k < q.proms.len() {
+                if k != i { kept.push(q.proms[k].clone()) }
+                k = k + 1u64
+            }
+            q.proms = kept.clone()
+        } else {
+            i = i + 1u64
+        }
+    }
+    (q.clone(), "".clone())
+}
+
+// ----- E200/M04b3: test (ChatProcessor model) -----
+test "bloodbound.E200 chatprocessor" {
+    let p0 = chatcp_new()
+    assert p0.clients.len() == 0u64 && p0.nicks.len() == 0u64 && p0.channels.len() == 0u64 && p0.handler_on == false
+    // connect
+    let c1 = chatcp_connect(p0.clone(), 1u16, "Alice".clone())
+    assert c1.1 == "Alice" && c1.2 == ""
+    let p1 = c1.0.clone()
+    assert chatcp_clients(p1.clone()).len() == 1u64 && chatcp_clients(p1.clone())[0] == 1u16
+    assert chatcp_has_client(p1.clone(), 1u16) && chatcp_has_client(p1.clone(), 2u16) == false
+    assert chatcp_pull_pending(p1.clone(), 1u16).1.len() == 0u64
+    let c2 = chatcp_connect(p1.clone(), 2u16, "Alice".clone())
+    assert c2.1 == "Alice_" && c2.2 == ""
+    let p2 = c2.0.clone()
+    let pd1 = chatcp_pull_pending(p2.clone(), 1u16)
+    assert pd1.1.len() == 1u64
+    let m1 = pd1.1[0].clone()
+    assert m1.ctx.mode == 2u8 && m1.ctx.channel == "" && m1.from_conn == 0u16 && m1.from_nick == "server" && m1.text == "Player 'Alice_' connected" && m1.portrait == ""
+    let p2b = pd1.0.clone()
+    assert chatcp_pull_pending(p2b.clone(), 2u16).1.len() == 0u64
+    let c3 = chatcp_connect(p2b.clone(), 3u16, "".clone())
+    assert c3.1 == "Player_3" && c3.2 == ""
+    let c4 = chatcp_connect(c3.0.clone(), 4u16, "server".clone())
+    assert c4.1 == "server_" && c4.2 == ""
+    let c5 = chatcp_connect(c4.0.clone(), 5u16, "Alice".clone())
+    assert c5.1 == "Alice__" && c5.2 == ""
+    let p5 = c5.0.clone()
+    assert chatcp_clients(p5.clone()).len() == 5u64 && chatcp_clients(p5.clone())[4] == 5u16
+    // clear all pendings
+    let p5a = chatcp_pull_pending(p5.clone(), 1u16).0.clone()
+    let p5b = chatcp_pull_pending(p5a.clone(), 2u16).0.clone()
+    let p5c = chatcp_pull_pending(p5b.clone(), 3u16).0.clone()
+    let p5d = chatcp_pull_pending(p5c.clone(), 4u16).0.clone()
+    let p5e = chatcp_pull_pending(p5d.clone(), 5u16).0.clone()
+    // duplicate connect: notification appended BEFORE the Map::add error (upstream throw point)
+    let cd = chatcp_connect(p5e.clone(), 1u16, "X".clone())
+    assert cd.1 == "" && cd.2 == "Entry with key '1' already present."
+    let pdup = cd.0.clone()
+    let pdd = chatcp_pull_pending(pdup.clone(), 1u16)
+    assert pdd.1.len() == 1u64
+    assert pdd.1[0].text == "Player 'X' connected" && pdd.1[0].ctx.mode == 2u8 && pdd.1[0].from_nick == "server"
+    assert pdup.clients.len() == 5u64 && pdup.nicks.len() == 5u64
+    let pdd2 = chatcp_pull_pending(pdd.0.clone(), 2u16)
+    assert pdd2.1.len() == 1u64 && pdd2.1[0].text == "Player 'X' connected"
+    // findNick / connectionNick
+    let fn1 = chatcp_find_nick(pdd2.0.clone(), "Alice".clone())
+    assert fn1 is .Some(_)
+    let fn1v = fn1 ?? 9u16
+    assert fn1v == 1u16
+    let fns = chatcp_find_nick(pdd2.0.clone(), "server".clone())
+    assert fns is .Some(_)
+    assert (fns ?? 9u16) == 0u16
+    assert chatcp_find_nick(pdd2.0.clone(), "alice".clone()).is_none()
+    assert chatcp_find_nick(pdd2.0.clone(), "Alice_".clone()).is_some()
+    assert chatcp_find_nick(pdd2.0.clone(), "server_".clone()).is_some()
+    let cn0 = chatcp_connection_nick(pdd2.0.clone(), 0u16)
+    assert cn0.0 == "server" && cn0.1 == ""
+    let cn9 = chatcp_connection_nick(pdd2.0.clone(), 9u16)
+    assert cn9.0 == "" && cn9.1 == "Key '9' not found in Map::get()"
+    let cn3 = chatcp_connection_nick(pdd2.0.clone(), 3u16)
+    assert cn3.0 == "Player_3" && cn3.1 == ""
+
+    // renick upstream bug: raw nick stored/returned, nicks map gets raw nick
+    let r0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
+    let r1 = chatcp_connect(r0.clone(), 2u16, "Bob".clone()).0.clone()
+    let rr1 = chatcp_renick(r1.clone(), 1u16, "Bob".clone())
+    assert rr1.1 == "Bob" && rr1.2 == ""
+    let r2 = rr1.0.clone()
+    assert chatcp_connection_nick(r2.clone(), 1u16).0 == "Bob"
+    assert chatcp_connection_nick(r2.clone(), 2u16).0 == "Bob"
+    let rfn = chatcp_find_nick(r2.clone(), "Bob".clone())
+    assert rfn is .Some(_)
+    assert (rfn ?? 9u16) == 1u16
+    assert chatcp_find_nick(r2.clone(), "Alice".clone()).is_none()
+    assert chatcp_make_nick_unique(r2.clone(), "Bob".clone()) == "Bob_"
+    assert chatcp_make_nick_unique(r2.clone(), "server".clone()) == "server_"
+    let rr99 = chatcp_renick(r2.clone(), 99u16, "X".clone())
+    assert rr99.1 == "" && rr99.2 == "Key '99' not found in Map::get()"
+
+    // channels
+    let k0 = chatcp_connect(chatcp_new(), 1u16, "A".clone()).0.clone()
+    let k1 = chatcp_connect(k0.clone(), 2u16, "B".clone()).0.clone()
+    let j1 = chatcp_join_channel(k1.clone(), 1u16, "trade".clone())
+    assert j1.1 == true
+    let k2 = j1.0.clone()
+    let j2 = chatcp_join_channel(k2.clone(), 1u16, "trade".clone())
+    assert j2.1 == false
+    let j3 = chatcp_join_channel(j2.0.clone(), 2u16, "trade".clone())
+    assert j3.1 == true
+    let j4 = chatcp_join_channel(j3.0.clone(), 1u16, "tmp".clone())
+    assert j4.1 == true
+    let l1 = chatcp_leave_channel(j4.0.clone(), 1u16, "tmp".clone())
+    assert l1.1 == true
+    let k3 = l1.0.clone()
+    let l2 = chatcp_leave_channel(k3.clone(), 1u16, "never".clone())
+    assert l2.1 == false
+    let k4 = l2.0.clone()
+    assert k4.channels.len() == 3u64
+    assert chatcp_active_channels(k4.clone()).len() == 1u64 && chatcp_active_channels(k4.clone())[0] == "trade"
+    let cc1 = chatcp_client_channels(k4.clone(), 1u16)
+    assert cc1.len() == 1u64 && cc1[0] == "trade"
+    let jg = chatcp_join_channel(k4.clone(), 9u16, "ghost".clone())
+    assert jg.1 == true
+    let k5 = jg.0.clone()
+    assert chatcp_active_channels(k5.clone()).len() == 2u64 && chatcp_active_channels(k5.clone())[1] == "ghost"
+    let cc9 = chatcp_client_channels(k5.clone(), 9u16)
+    assert cc9.len() == 1u64 && cc9[0] == "ghost"
+
+    // broadcast / message / whisper / admin*
+    let b0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
+    let b1 = chatcp_connect(b0.clone(), 2u16, "Bob".clone()).0.clone()
+    let b2 = chatcp_connect(b1.clone(), 3u16, "Cara".clone()).0.clone()
+    let b3 = chatcp_join_channel(b2.clone(), 1u16, "trade".clone()).0.clone()
+    let b4 = chatcp_join_channel(b3.clone(), 2u16, "trade".clone()).0.clone()
+    let b5 = chatcp_pull_pending(b4.clone(), 1u16).0.clone()
+    let b6 = chatcp_pull_pending(b5.clone(), 2u16).0.clone()
+    let b7 = chatcp_pull_pending(b6.clone(), 3u16).0.clone()
+    let bc = chatcp_broadcast(b7.clone(), 1u16, "hello".clone(), chatrecv_empty_data())
+    assert bc.1 == ""
+    let b8 = bc.0.clone()
+    let bp1 = chatcp_pull_pending(b8.clone(), 1u16)
+    assert bp1.1.len() == 1u64 && bp1.1[0].text == "hello" && bp1.1[0].ctx.mode == 2u8 && bp1.1[0].from_conn == 1u16 && bp1.1[0].from_nick == "Alice"
+    let bp2 = chatcp_pull_pending(bp1.0.clone(), 2u16)
+    assert bp2.1.len() == 1u64 && bp2.1[0].text == "hello"
+    let bp3 = chatcp_pull_pending(bp2.0.clone(), 3u16)
+    assert bp3.1.len() == 1u64 && bp3.1[0].text == "hello"
+    let ab = chatcp_admin_broadcast(bp3.0.clone(), "x".clone())
+    assert ab.1 == ""
+    let ap1 = chatcp_pull_pending(ab.0.clone(), 1u16)
+    assert ap1.1.len() == 1u64 && ap1.1[0].from_conn == 0u16 && ap1.1[0].from_nick == "server" && ap1.1[0].text == "x"
+    let ap2 = chatcp_pull_pending(ap1.0.clone(), 2u16)
+    assert ap2.1.len() == 1u64 && ap2.1[0].from_nick == "server"
+    let ap3 = chatcp_pull_pending(ap2.0.clone(), 3u16)
+    // message: members of channel get ctx{mode, channel}, source not in channel does not get it
+    let ms = chatcp_message(ap3.0.clone(), 3u16, 1u8, "trade".clone(), "yo".clone(), chatrecv_empty_data())
+    assert ms.1 == ""
+    let mp1 = chatcp_pull_pending(ms.0.clone(), 1u16)
+    assert mp1.1.len() == 1u64 && mp1.1[0].ctx.mode == 1u8 && mp1.1[0].ctx.channel == "trade" && mp1.1[0].from_conn == 3u16 && mp1.1[0].from_nick == "Cara" && mp1.1[0].text == "yo"
+    let mp2 = chatcp_pull_pending(mp1.0.clone(), 2u16)
+    assert mp2.1.len() == 1u64 && mp2.1[0].text == "yo"
+    let mp3 = chatcp_pull_pending(mp2.0.clone(), 3u16)
+    assert mp3.1.len() == 0u64
+    let ms9 = chatcp_message(mp3.0.clone(), 9u16, 1u8, "trade".clone(), "hi".clone(), chatrecv_empty_data())
+    assert ms9.0.channels.len() == mp3.0.channels.len() && ms9.1 == "Key '9' not found in Map::get()"
+    let ms10 = chatcp_message(mp3.0.clone(), 1u16, 1u8, "general".clone(), "x".clone(), chatrecv_empty_data())
+    assert ms10.1 == "" && ms10.0.channels.len() == mp3.0.channels.len() + 1u64
+    assert chatcp_pull_pending(ms10.0.clone(), 1u16).1.len() == 0u64
+    assert chatcp_active_channels(ms10.0.clone()).len() == 1u64
+    let ws = chatcp_whisper(ms10.0.clone(), 1u16, 2u16, "psst".clone(), chatrecv_empty_data())
+    assert ws.1 == ""
+    let wp1 = chatcp_pull_pending(ws.0.clone(), 1u16)
+    assert wp1.1.len() == 1u64 && wp1.1[0].ctx.mode == 3u8 && wp1.1[0].ctx.channel == "" && wp1.1[0].from_conn == 1u16 && wp1.1[0].text == "psst"
+    let wp2 = chatcp_pull_pending(wp1.0.clone(), 2u16)
+    assert wp2.1.len() == 1u64 && wp2.1[0].text == "psst" && wp2.1[0].from_nick == "Alice"
+    let aw = chatcp_admin_whisper(wp2.0.clone(), 2u16, "t".clone())
+    assert aw.1 == ""
+    assert chatcp_pull_pending(aw.0.clone(), 1u16).1.len() == 0u64
+    let aw2 = chatcp_pull_pending(aw.0.clone(), 2u16)
+    assert aw2.1.len() == 1u64 && aw2.1[0].from_conn == 0u16 && aw2.1[0].from_nick == "server" && aw2.1[0].text == "t"
+    let w99 = chatcp_whisper(aw2.0.clone(), 1u16, 99u16, "x".clone(), chatrecv_empty_data())
+    assert w99.1 == "Key '99' not found in Map::get()"
+    assert chatcp_pull_pending(w99.0.clone(), 1u16).1.len() == 1u64
+    let w98 = chatcp_whisper(w99.0.clone(), 99u16, 2u16, "x".clone(), chatrecv_empty_data())
+    assert w98.1 == "Key '99' not found in Map::get()"
+    assert chatcp_pull_pending(w98.0.clone(), 2u16).1.len() == 0u64
+    // pullPending clears and preserves order
+    let pp = chatcp_pull_pending(w98.0.clone(), 1u16)
+    assert pp.1.len() == 1u64 && pp.1[0].text == "x" && pp.1[0].ctx.mode == 3u8
+    assert chatcp_pull_pending(pp.0.clone(), 1u16).1.len() == 0u64
+    assert chatcp_pull_pending(pp.0.clone(), 99u16).1.len() == 0u64
+
+    // commands without handler
+    let q0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
+    let q1 = chatcp_connect(q0.clone(), 2u16, "Bob".clone()).0.clone()
+    let q2 = chatcp_pull_pending(q1.clone(), 1u16).0.clone()
+    let q3 = chatcp_pull_pending(q2.clone(), 2u16).0.clone()
+    let b_hello = chatcp_broadcast(q3.clone(), 1u16, "hello".clone(), chatrecv_empty_data())
+    let q4 = b_hello.0.clone()
+    let hp1 = chatcp_pull_pending(q4.clone(), 1u16)
+    assert hp1.1.len() == 1u64 && hp1.1[0].text == "hello"
+    let hp2 = chatcp_pull_pending(hp1.0.clone(), 2u16)
+    assert hp2.1.len() == 1u64 && hp2.1[0].text == "hello"
+    let q5 = hp2.0.clone()
+    let b_slash = chatcp_broadcast(q5.clone(), 1u16, "//hello".clone(), chatrecv_empty_data())
+    assert b_slash.1 == ""
+    let q6 = b_slash.0.clone()
+    let sp1 = chatcp_pull_pending(q6.clone(), 1u16)
+    assert sp1.1.len() == 1u64 && sp1.1[0].text == "/hello" && sp1.1[0].ctx.mode == 2u8
+    let sp2 = chatcp_pull_pending(sp1.0.clone(), 2u16)
+    assert sp2.1.len() == 1u64 && sp2.1[0].text == "/hello"
+    let q7 = sp2.0.clone()
+    // /nick Carol
+    let b_nick = chatcp_broadcast(q7.clone(), 1u16, "/nick Carol".clone(), chatrecv_empty_data())
+    assert b_nick.1 == "" && chatcp_connection_nick(b_nick.0.clone(), 1u16).0 == "Carol"
+    let q8 = b_nick.0.clone()
+    let np1 = chatcp_pull_pending(q8.clone(), 1u16)
+    assert np1.1.len() == 1u64 && np1.1[0].ctx.mode == 4u8 && np1.1[0].from_conn == 0u16 && np1.1[0].from_nick == "server" && np1.1[0].text == "Nick changed to Carol"
+    let np2 = chatcp_pull_pending(np1.0.clone(), 2u16)
+    assert np2.1.len() == 0u64
+    assert chatcp_find_nick(np2.0.clone(), "Carol".clone()).is_some() && chatcp_find_nick(np2.0.clone(), "Alice".clone()).is_none()
+    let q9 = np2.0.clone()
+    // /w Bob hey
+    let w_ok = chatcp_broadcast(q9.clone(), 1u16, "/w Bob hey".clone(), chatrecv_empty_data())
+    assert w_ok.1 == ""
+    let q10 = w_ok.0.clone()
+    let xp1 = chatcp_pull_pending(q10.clone(), 1u16)
+    assert xp1.1.len() == 1u64 && xp1.1[0].ctx.mode == 3u8 && xp1.1[0].from_conn == 1u16 && xp1.1[0].from_nick == "Carol" && xp1.1[0].text == "hey"
+    let xp2 = chatcp_pull_pending(xp1.0.clone(), 2u16)
+    assert xp2.1.len() == 1u64 && xp2.1[0].text == "hey"
+    let q11 = xp2.0.clone()
+    // /w Zed hey
+    let w_zed = chatcp_broadcast(q11.clone(), 1u16, "/w Zed hey".clone(), chatrecv_empty_data())
+    let q12 = w_zed.0.clone()
+    let zp1 = chatcp_pull_pending(q12.clone(), 1u16)
+    assert zp1.1.len() == 1u64 && zp1.1[0].text == "No such nick Zed"
+    let zp2 = chatcp_pull_pending(zp1.0.clone(), 2u16)
+    assert zp2.1.len() == 0u64
+    let q13 = zp2.0.clone()
+    // /w  (empty target)
+    let w_e = chatcp_broadcast(q13.clone(), 1u16, "/w".clone(), chatrecv_empty_data())
+    let q14 = w_e.0.clone()
+    let ep1 = chatcp_pull_pending(q14.clone(), 1u16)
+    assert ep1.1.len() == 1u64 && ep1.1[0].text == "No such nick " && ep1.1[0].ctx.mode == 4u8
+    let q15 = chatcp_pull_pending(ep1.0.clone(), 2u16).0.clone()
+    // /w Bob  (empty text whisper)
+    let w_et = chatcp_broadcast(q15.clone(), 1u16, "/w Bob".clone(), chatrecv_empty_data())
+    let q16 = w_et.0.clone()
+    let et1 = chatcp_pull_pending(q16.clone(), 1u16)
+    assert et1.1.len() == 1u64 && et1.1[0].ctx.mode == 3u8 && et1.1[0].text == ""
+    let et2 = chatcp_pull_pending(et1.0.clone(), 2u16)
+    assert et2.1.len() == 1u64 && et2.1[0].text == "" && et2.1[0].ctx.mode == 3u8
+    let q17 = et2.0.clone()
+    // /w Bob /nick Eve -> inner command consumes whisper
+    let w_in = chatcp_broadcast(q17.clone(), 1u16, "/w Bob /nick Eve".clone(), chatrecv_empty_data())
+    assert w_in.1 == "" && chatcp_connection_nick(w_in.0.clone(), 1u16).0 == "Eve"
+    let q18 = w_in.0.clone()
+    let ip1 = chatcp_pull_pending(q18.clone(), 1u16)
+    assert ip1.1.len() == 1u64 && ip1.1[0].text == "Nick changed to Eve" && ip1.1[0].ctx.mode == 4u8
+    let ip2 = chatcp_pull_pending(ip1.0.clone(), 2u16)
+    assert ip2.1.len() == 0u64
+    let q19 = ip2.0.clone()
+    // unknown commands
+    let f1 = chatcp_broadcast(q19.clone(), 1u16, "/foo".clone(), chatrecv_empty_data())
+    let fp1 = chatcp_pull_pending(f1.0.clone(), 1u16)
+    assert fp1.1.len() == 1u64 && fp1.1[0].text == "No such command foo"
+    let q20 = chatcp_pull_pending(fp1.0.clone(), 2u16).0.clone()
+    let f2 = chatcp_broadcast(q20.clone(), 1u16, "/".clone(), chatrecv_empty_data())
+    let fp2 = chatcp_pull_pending(f2.0.clone(), 1u16)
+    assert fp2.1.len() == 1u64 && fp2.1[0].text == "No such command "
+    let q21 = chatcp_pull_pending(fp2.0.clone(), 2u16).0.clone()
+    let f3 = chatcp_broadcast(q21.clone(), 1u16, "/NICK x".clone(), chatrecv_empty_data())
+    let fp3 = chatcp_pull_pending(f3.0.clone(), 1u16)
+    assert fp3.1.len() == 1u64 && fp3.1[0].text == "No such command NICK"
+    let q22 = chatcp_pull_pending(fp3.0.clone(), 2u16).0.clone()
+    // "/nick" with no argument renicks to ""
+    let f4 = chatcp_broadcast(q22.clone(), 1u16, "/nick".clone(), chatrecv_empty_data())
+    assert f4.1 == "" && chatcp_connection_nick(f4.0.clone(), 1u16).0 == ""
+    let fp4 = chatcp_pull_pending(f4.0.clone(), 1u16)
+    assert fp4.1.len() == 1u64 && fp4.1[0].text == "Nick changed to "
+    assert chatcp_find_nick(fp4.0.clone(), "".clone()).is_some()
+    // handler on: CommandResult appended, non-command still broadcast, empty response appends nothing
+    let h0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
+    let h1 = chatcp_connect(h0.clone(), 2u16, "Bob".clone()).0.clone()
+    let h2 = chatcp_pull_pending(h1.clone(), 1u16).0.clone()
+    let h3 = chatcp_pull_pending(h2.clone(), 2u16).0.clone()
+    let h4 = chatcp_handler_on(h3.clone())
+    let h5 = chatcp_handler_add(h4.clone(), "foo".clone(), 0i64, "OK".clone(), 0u64)
+    let hb1 = chatcp_broadcast(h5.clone(), 1u16, "/foo a b".clone(), chatrecv_empty_data())
+    assert hb1.1 == ""
+    let h6 = hb1.0.clone()
+    let hc1 = chatcp_pull_pending(h6.clone(), 1u16)
+    assert hc1.1.len() == 1u64 && hc1.1[0].ctx.mode == 4u8 && hc1.1[0].text == "OK"
+    let hc2 = chatcp_pull_pending(hc1.0.clone(), 2u16)
+    assert hc2.1.len() == 0u64
+    let h7 = hc2.0.clone()
+    // handler enabled, unknown command -> empty String response, nothing appended
+    let hb2 = chatcp_broadcast(h7.clone(), 1u16, "/bar".clone(), chatrecv_empty_data())
+    assert hb2.1 == ""
+    let hz1 = chatcp_pull_pending(hb2.0.clone(), 1u16)
+    assert hz1.1.len() == 0u64
+    let hz2 = chatcp_pull_pending(hz1.0.clone(), 2u16)
+    assert hz2.1.len() == 0u64
+    let h8 = hz2.0.clone()
+    // non-command with handler enabled -> normal broadcast
+    let hb3 = chatcp_broadcast(h8.clone(), 1u16, "plain".clone(), chatrecv_empty_data())
+    let hn1 = chatcp_pull_pending(hb3.0.clone(), 1u16)
+    assert hn1.1.len() == 1u64 && hn1.1[0].text == "plain"
+    let hn2 = chatcp_pull_pending(hn1.0.clone(), 2u16)
+    assert hn2.1.len() == 1u64 && hn2.1[0].text == "plain"
+    let h9 = hn2.0.clone()
+    // handler off clears rules
+    let h10 = chatcp_handler_off(h9.clone())
+    let hb4 = chatcp_broadcast(h10.clone(), 1u16, "/foo".clone(), chatrecv_empty_data())
+    let ho1 = chatcp_pull_pending(hb4.0.clone(), 1u16)
+    assert ho1.1.len() == 1u64 && ho1.1[0].text == "No such command foo"
+    let h11 = chatcp_pull_pending(ho1.0.clone(), 2u16).0.clone()
+    let h12 = chatcp_handler_on(h11.clone())
+    assert h12.rules.len() == 0u64
+    let hb5 = chatcp_broadcast(h12.clone(), 1u16, "/foo".clone(), chatrecv_empty_data())
+    let ho2 = chatcp_pull_pending(hb5.0.clone(), 1u16)
+    assert ho2.1.len() == 0u64
+    let h13 = chatcp_pull_pending(ho2.0.clone(), 2u16).0.clone()
+    // promises
+    let pr0 = chatcp_handler_add(chatcp_handler_on(h13.clone()), "slow".clone(), 1i64, "".clone(), 42u64)
+    let pb0 = chatcp_broadcast(pr0.clone(), 1u16, "/slow".clone(), chatrecv_empty_data())
+    assert pb0.1 == ""
+    let pr1 = pb0.0.clone()
+    assert pr1.proms.len() == 1u64
+    let prm = pr1.proms[0].clone()
+    assert prm.id == 42u64 && prm.conn == 1u16 && prm.finished == false && prm.ok == false && prm.text == ""
+    assert chatcp_pull_pending(pr1.clone(), 1u16).1.len() == 0u64
+    let up0 = chatcp_update_promises(pr1.clone())
+    assert up0.1 == "" && up0.0.proms.len() == 1u64
+    assert chatcp_pull_pending(up0.0.clone(), 1u16).1.len() == 0u64
+    assert chatcp_promise_complete(up0.0.clone(), 99u64, true, "nope".clone()).proms.len() == 1u64
+    let pc1 = chatcp_promise_complete(up0.0.clone(), 42u64, true, "done".clone())
+    let up1 = chatcp_update_promises(pc1.clone())
+    assert up1.1 == "" && up1.0.proms.len() == 0u64
+    let upr = chatcp_pull_pending(up1.0.clone(), 1u16)
+    assert upr.1.len() == 1u64 && upr.1[0].ctx.mode == 4u8 && upr.1[0].text == "done" && upr.1[0].from_conn == 0u16
+    // failed promise -> "Error: <text>"
+    let pb1 = chatcp_broadcast(upr.0.clone(), 1u16, "/slow".clone(), chatrecv_empty_data())
+    let pr2 = pb1.0.clone()
+    assert pr2.proms.len() == 1u64
+    let pc2 = chatcp_promise_complete(pr2.clone(), 42u64, false, "boom".clone())
+    let up2 = chatcp_update_promises(pc2.clone())
+    let upf = chatcp_pull_pending(up2.0.clone(), 1u16)
+    assert upf.1.len() == 1u64 && upf.1[0].text == "Error: boom" && up2.0.proms.len() == 0u64
+    // succeeded with empty text -> removed, nothing appended
+    let pb2 = chatcp_broadcast(upf.0.clone(), 1u16, "/slow".clone(), chatrecv_empty_data())
+    let pr3 = pb2.0.clone()
+    let pc3 = chatcp_promise_complete(pr3.clone(), 42u64, true, "".clone())
+    let up3 = chatcp_update_promises(pc3.clone())
+    assert up3.0.proms.len() == 0u64 && chatcp_pull_pending(up3.0.clone(), 1u16).1.len() == 0u64
+    // failed with empty text -> "Error: "
+    let pb3 = chatcp_broadcast(up3.0.clone(), 1u16, "/slow".clone(), chatrecv_empty_data())
+    let pc4 = chatcp_promise_complete(pb3.0.clone(), 42u64, false, "".clone())
+    let up4 = chatcp_update_promises(pc4.clone())
+    let upe = chatcp_pull_pending(up4.0.clone(), 1u16)
+    assert upe.1.len() == 1u64 && upe.1[0].text == "Error: " && up4.0.proms.len() == 0u64
+    // promise for a missing client -> error, finished promise stays (upstream get throws before remove)
+    let pm0 = chatcp_handler_add(chatcp_handler_on(h3.clone()), "gone".clone(), 1i64, "".clone(), 7u64)
+    let pm1 = chatcp_broadcast(pm0.clone(), 1u16, "/gone".clone(), chatrecv_empty_data()).0.clone()
+    let pm2 = chatcp_disconnect(pm1.clone(), 1u16).0.clone()
+    let pm3 = chatcp_promise_complete(pm2.clone(), 7u64, true, "late".clone())
+    let upm = chatcp_update_promises(pm3.clone())
+    assert upm.1 == "Key '1' not found in Map::get()" && upm.0.proms.len() == 1u64
+
+    // server as source of commands
+    let s0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
+    let s1 = chatcp_connect(s0.clone(), 2u16, "Bob".clone()).0.clone()
+    let s2 = chatcp_pull_pending(s1.clone(), 1u16).0.clone()
+    let s3 = chatcp_pull_pending(s2.clone(), 2u16).0.clone()
+    let sa1 = chatcp_admin_broadcast(s3.clone(), "/foo".clone())
+    assert sa1.1 == "Key '0' not found in Map::get()"
+    let sa2 = chatcp_admin_broadcast(s3.clone(), "/nick x".clone())
+    assert sa2.1 == "Key '0' not found in Map::get()"
+    let sa3 = chatcp_admin_broadcast(s3.clone(), "//x".clone())
+    assert sa3.1 == ""
+    let sx1 = chatcp_pull_pending(sa3.0.clone(), 1u16)
+    assert sx1.1.len() == 1u64 && sx1.1[0].text == "/x" && sx1.1[0].ctx.mode == 2u8 && sx1.1[0].from_conn == 0u16
+    let sx2 = chatcp_pull_pending(sx1.0.clone(), 2u16)
+    assert sx2.1.len() == 1u64 && sx2.1[0].text == "/x"
+    let s4 = chatcp_join_channel(sx2.0.clone(), 1u16, "trade".clone()).0.clone()
+    let sam1 = chatcp_admin_message(s4.clone(), 1u8, "trade".clone(), "/foo".clone())
+    assert sam1.1 == "Key '0' not found in Map::get()"
+    let sam2 = chatcp_admin_message(s4.clone(), 1u8, "trade".clone(), "hi".clone())
+    assert sam2.1 == ""
+    let sm1 = chatcp_pull_pending(sam2.0.clone(), 1u16)
+    assert sm1.1.len() == 1u64 && sm1.1[0].ctx.mode == 1u8 && sm1.1[0].ctx.channel == "trade" && sm1.1[0].from_conn == 0u16 && sm1.1[0].from_nick == "server" && sm1.1[0].text == "hi"
+    let sm2 = chatcp_pull_pending(sm1.0.clone(), 2u16)
+    assert sm2.1.len() == 0u64
+
+    // disconnect: leaves channels, notifies remaining, returns pending, Map::take error on repeat
+    let d0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
+    let d1 = chatcp_connect(d0.clone(), 2u16, "Bob".clone()).0.clone()
+    let d2 = chatcp_pull_pending(d1.clone(), 1u16).0.clone()
+    let d3 = chatcp_pull_pending(d2.clone(), 2u16).0.clone()
+    let d4 = chatcp_join_channel(d3.clone(), 2u16, "trade".clone()).0.clone()
+    let dw = chatcp_whisper(d4.clone(), 1u16, 2u16, "bye".clone(), chatrecv_empty_data())
+    assert dw.1 == ""
+    let dd = chatcp_disconnect(dw.0.clone(), 2u16)
+    assert dd.2 == ""
+    assert dd.1.len() == 1u64 && dd.1[0].ctx.mode == 3u8 && dd.1[0].text == "bye"
+    let d5 = dd.0.clone()
+    assert chatcp_has_client(d5.clone(), 2u16) == false && chatcp_clients(d5.clone()).len() == 1u64
+    assert chatcp_active_channels(d5.clone()).len() == 0u64
+    assert chatcp_find_nick(d5.clone(), "Bob".clone()).is_none()
+    let dp1 = chatcp_pull_pending(d5.clone(), 1u16)
+    assert dp1.1.len() == 2u64
+    assert dp1.1[0].text == "bye" && dp1.1[0].ctx.mode == 3u8
+    assert dp1.1[1].text == "Player 'Bob' disconnected" && dp1.1[1].ctx.mode == 2u8 && dp1.1[1].from_conn == 0u16 && dp1.1[1].from_nick == "server"
+    let dd2 = chatcp_disconnect(dp1.0.clone(), 2u16)
+    assert dd2.1.len() == 0u64 && dd2.2 == "Key '2' not found in Map::take()"
+
+    // pump / tokenizer helpers
+    let ex1 = chatcp_extract(" /w  bob hi  ".clone())
+    assert ex1.0 == "/w" && ex1.1 == "bob hi  "
+    let ex2 = chatcp_extract("   ".clone())
+    assert ex2.0 == "" && ex2.1 == "   "
+    let ex3 = chatcp_extract("".clone())
+    assert ex3.0 == "" && ex3.1 == ""
+    let ex4 = chatcp_extract("solo".clone())
+    assert ex4.0 == "solo" && ex4.1 == ""
+    assert chatcp_trim("  a b  ".clone()) == "a b" && chatcp_trim("".clone()) == ""
+    assert chatcp_starts_with("//x".clone(), "/".clone()) && chatcp_starts_with("//x".clone(), "//".clone()) && chatcp_starts_with("x".clone(), "//".clone()) == false
+    assert chatcp_substr_from("abc".clone(), 1u64) == "bc" && chatcp_substr_from("abc".clone(), 5u64) == ""
+
+    // reset: clears clients/nicks/channels, keeps handler state and promises
+    let z0 = chatcp_connect(chatcp_new(), 1u16, "Alice".clone()).0.clone()
+    let z1 = chatcp_join_channel(z0.clone(), 1u16, "trade".clone()).0.clone()
+    let z2 = chatcp_handler_add(chatcp_handler_on(z1.clone()), "slow".clone(), 1i64, "".clone(), 42u64)
+    let z3 = chatcp_pull_pending(z2.clone(), 1u16).0.clone()
+    let z4 = chatcp_broadcast(z3.clone(), 1u16, "/slow".clone(), chatrecv_empty_data()).0.clone()
+    assert z4.proms.len() == 1u64 && z4.rules.len() == 1u64 && z4.handler_on
+    let z5 = chatcp_reset(z4.clone())
+    assert z5.clients.len() == 0u64 && z5.nicks.len() == 0u64 && z5.channels.len() == 0u64
+    assert chatcp_has_client(z5.clone(), 1u16) == false && chatcp_active_channels(z5.clone()).len() == 0u64
+    assert chatcp_find_nick(z5.clone(), "Alice".clone()).is_none()
+    assert z5.handler_on && z5.rules.len() == 1u64 && z5.proms.len() == 1u64
+}
