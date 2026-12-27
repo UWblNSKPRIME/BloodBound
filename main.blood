@@ -58221,3 +58221,994 @@ test "bloodbound.E204 playerlog collections" {
     let ed = coll_load(Vec.new<(str, Option<std.json.Value>)>(), e204_novars(), e204_noitems())
     assert ed.1 == "" && coll_collections(ed.0.clone()).len() == 0u64
 }
+
+// ===== E205/M04b8: ForceRegions (StarForceRegions.hpp/.cpp) =====
+// Model: original fields are Vec2F / float (f32). Values are stored widened into
+// f64 (V2/PolyD/Line2) but every operation that is float arithmetic upstream
+// (JSON parse, translate, boundBox, DataStream) rounds through f32 here.
+// Variant<PfrDir, PfrRad, PfrGrad> is modelled as PfrVar { kind 0/1/2 + payload };
+// all payloads are kept (default-initialized for the inactive ones), equality and
+// DataStream only look at the active one.
+// Deferred: MovementController::updateForceRegions force math, World/physics
+// queries, Lua bindings, callers translation, DataStream version checks.
+priv struct PfrPcf { kind: u32, categories: StrSet }
+priv struct PfrDir { shape: PolyD, x_target_velocity: Option<f32>, y_target_velocity: Option<f32>, control_force: f32, category_filter: PfrPcf }
+priv struct PfrRad { center_x: f32, center_y: f32, outer_radius: f32, inner_radius: f32, target_radial_velocity: f32, control_force: f32, category_filter: PfrPcf }
+priv struct PfrGrad { shape: PolyD, gradient: Line2, base_target_velocity: f32, base_control_force: f32, category_filter: PfrPcf }
+priv struct PfrVar { kind: i64, dir: PfrDir, rad: PfrRad, grad: PfrGrad }
+
+priv fn pfr_some(x: f32) -> Option<f32> { .Some(x.clone()) }
+priv fn pfr_none() -> Option<f32> { Option<f32>.None }
+priv fn pfr_poly_empty() -> PolyD { PolyD { verts: Vec.new<V2>() } }
+priv fn pfr_line2_zero() -> Line2 { Line2 { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } } }
+/// PhysicsCategoryFilter(Type type = Blacklist, StringSet categories = {}) (hpp:15).
+priv fn pfr_pcf_default() -> PfrPcf { PfrPcf { kind: 1u32, categories: strset_new() } }
+priv fn pfr_pcf_whitelist(categories: StrSet) -> PfrPcf { PfrPcf { kind: 0u32, categories: categories.clone() } }
+priv fn pfr_pcf_blacklist(categories: StrSet) -> PfrPcf { PfrPcf { kind: 1u32, categories: categories.clone() } }
+priv fn pfr_dir_default() -> PfrDir {
+    PfrDir { shape: pfr_poly_empty(), x_target_velocity: pfr_none(), y_target_velocity: pfr_none(), control_force: 0.0f32, category_filter: pfr_pcf_default() }
+}
+priv fn pfr_rad_default() -> PfrRad {
+    PfrRad { center_x: 0.0f32, center_y: 0.0f32, outer_radius: 0.0f32, inner_radius: 0.0f32, target_radial_velocity: 0.0f32, control_force: 0.0f32, category_filter: pfr_pcf_default() }
+}
+priv fn pfr_grad_default() -> PfrGrad {
+    PfrGrad { shape: pfr_poly_empty(), gradient: pfr_line2_zero(), base_target_velocity: 0.0f32, base_control_force: 0.0f32, category_filter: pfr_pcf_default() }
+}
+priv fn pfr_var_default() -> PfrVar {
+    PfrVar { kind: 0i64, dir: pfr_dir_default(), rad: pfr_rad_default(), grad: pfr_grad_default() }
+}
+
+// ---- PhysicsCategoryFilter (cpp:7-28) ----
+/// SetMixin::hasIntersection (StarSet.hpp:222): any common element.
+priv fn pfr_pcf_has_intersection(a: PfrPcf, b: PfrPcf) -> bool {
+    let i = 0u64
+    while i < a.categories.items.len() {
+        if strset_contains(b.categories.clone(), a.categories.items[i].clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// check (cpp:18-24): Whitelist -> intersection; anything else (incl. raw
+/// unknown enum values) -> !intersection.
+priv fn pfr_pcf_check(f: PfrPcf, other: StrSet) -> bool {
+    let inter = pfr_pcf_has_intersection(f.clone(), PfrPcf { kind: 0u32, categories: other.clone() })
+    if f.kind == 0u32 { inter } else { !inter }
+}
+priv fn pfr_strset_eq(a: StrSet, b: StrSet) -> bool {
+    if a.items.len() != b.items.len() { return false }
+    let i = 0u64
+    while i < a.items.len() {
+        if strset_contains(b.clone(), a.items[i].clone()) == false { return false }
+        i = i + 1u64
+    }
+    true
+}
+/// operator== (cpp:26-28): tie(type, categories); set equality is order-insensitive.
+priv fn pfr_pcf_eq(a: PfrPcf, b: PfrPcf) -> bool { a.kind == b.kind && pfr_strset_eq(a.categories.clone(), b.categories.clone()) }
+
+// ---- JSON helpers (StarJson.cpp / StarJsonExtra.cpp) ----
+/// Json::opt(key) (StarJson.cpp:526-531): non-object -> ptr(key) throws; missing
+/// or null -> None (returns Null value + empty error); else Some(value).
+priv fn pfr_opt(cfg: std.json.Value, key: str) -> (std.json.Value, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (std.json.Value.Null, e.clone())
+    }
+    let val = star_json_get_key(cfg.clone(), key.clone()) ?? std.json.Value.Null
+    if star_json_is_null(val.clone()) { return (std.json.Value.Null, "".clone()) }
+    (val.clone(), "".clone())
+}
+/// Json::optFloat(key) (StarJson.cpp:540-545): missing/null -> None; else toFloat().
+priv fn pfr_opt_f32(cfg: std.json.Value, key: str) -> (Option<f32>, str) {
+    let o = pfr_opt(cfg.clone(), key.clone())
+    if o.1 != "" { return (pfr_none(), o.1.clone()) }
+    if star_json_is_null(o.0.clone()) { return (pfr_none(), "".clone()) }
+    let f = liq_to_f32(o.0.clone())
+    if f.1 != "" { return (pfr_none(), f.1.clone()) }
+    (pfr_some(f.0.clone()), "".clone())
+}
+/// Json::contains(key) (StarJson.cpp:327-332): non-object -> error; else presence.
+priv fn pfr_contains(cfg: std.json.Value, key: str) -> (bool, str) {
+    if cfg is .Object { .. } {
+        return (star_json_contains_key(cfg.clone(), key.clone()), "".clone())
+    }
+    (false, "contains() called on improper json type".clone())
+}
+/// jsonToVec2D (StarJsonExtra.cpp:23-28): array of size exactly 2, elements getDouble.
+priv fn pfr_vec2d(v: std.json.Value) -> (V2, str) {
+    let zero = V2 { x: 0.0, y: 0.0 }
+    if v is .List { .. } {
+        let n = star_json_size(v.clone()) ?? 0u64
+        if n == 2u64 {
+            let dx = spt_to_double(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+            if dx.1 != "" { return (zero.clone(), dx.1.clone()) }
+            let dy = spt_to_double(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+            if dy.1 != "" { return (zero.clone(), dy.1.clone()) }
+            return (V2 { x: dx.0.clone(), y: dy.0.clone() }, "".clone())
+        }
+    }
+    (zero.clone(), "Json not an array of size 2 in jsonToVec2D".clone())
+}
+/// jsonToRectD (StarJsonExtra.cpp:135-152): non-array -> error; size != 4 && != 2
+/// -> proper size error; size 4 -> RectD(x0,y0,x1,y1) = mn/mx, no reorder;
+/// size 2 -> jsonToVec2D(0), jsonToVec2D(1), inner errors wrapped.
+priv fn pfr_rectd(v: std.json.Value) -> (RectD, str) {
+    let zero = RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } }
+    if (v is .List { .. }) == false { return (zero.clone(), "Json not an array in jsonToRectD".clone()) }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 4u64 && n != 2u64 { return (zero.clone(), "Json not an array of proper size in jsonToRectD".clone()) }
+    if n == 4u64 {
+        let x0 = spt_to_double(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+        if x0.1 != "" { return (zero.clone(), x0.1.clone()) }
+        let y0 = spt_to_double(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+        if y0.1 != "" { return (zero.clone(), y0.1.clone()) }
+        let x1 = spt_to_double(star_json_at(v.clone(), 2u64) ?? std.json.Value.Null)
+        if x1.1 != "" { return (zero.clone(), x1.1.clone()) }
+        let y1 = spt_to_double(star_json_at(v.clone(), 3u64) ?? std.json.Value.Null)
+        if y1.1 != "" { return (zero.clone(), y1.1.clone()) }
+        return (RectD { mn: V2 { x: x0.0.clone(), y: y0.0.clone() }, mx: V2 { x: x1.0.clone(), y: y1.0.clone() } }, "".clone())
+    }
+    let lo = pfr_vec2d(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    if lo.1 != "" { return (zero.clone(), spt_wrap("Inner position not well formed in jsonToRectD", lo.1.clone())) }
+    let hi = pfr_vec2d(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if hi.1 != "" { return (zero.clone(), spt_wrap("Inner position not well formed in jsonToRectD", hi.1.clone())) }
+    (RectD { mn: lo.0.clone(), mx: hi.0.clone() }, "".clone())
+}
+/// jsonToPolyF (StarJsonExtra.cpp:247-254): iterateArray, each jsonToVec2F
+/// (strict size-2 f32 pair), then fixInsideOutPoly (StarJsonExtra.hpp:375-382).
+priv fn pfr_poly_from_json(v: std.json.Value) -> (PolyD, str) {
+    let out = Vec.new<V2>()
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (PolyD { verts: out.clone() }, a.1.clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let i = 0u64
+    while i < n {
+        let e = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+        let xy = spt_vec2f(e.clone())
+        if xy.1 != "" { return (PolyD { verts: out.clone() }, xy.1.clone()) }
+        out.push(V2 { x: xy.0.0.to_f64(), y: xy.0.1.to_f64() })
+        i = i + 1u64
+    }
+    (fix_inside_out_poly(PolyD { verts: out.clone() }), "".clone())
+}
+/// PolyF(RectF) (StarPoly.hpp:236-239): (min), (max.x,min.y), (max),
+/// (min.x,max.y); coordinates rounded to f32; no inside-out fix.
+priv fn pfr_poly_from_rect(rd: RectD) -> PolyD {
+    let mnx = rd.mn.x.to_f32()
+    let mny = rd.mn.y.to_f32()
+    let mxx = rd.mx.x.to_f32()
+    let mxy = rd.mx.y.to_f32()
+    let out = Vec.new<V2>()
+    out.push(V2 { x: mnx.to_f64(), y: mny.to_f64() })
+    out.push(V2 { x: mxx.to_f64(), y: mny.to_f64() })
+    out.push(V2 { x: mxx.to_f64(), y: mxy.to_f64() })
+    out.push(V2 { x: mnx.to_f64(), y: mxy.to_f64() })
+    PolyD { verts: out.clone() }
+}
+/// Json::get(size_t index) (StarJson.cpp:334-338, 1016-1024): non-array error;
+/// out of range -> "Json::get(<i>) out of range".
+priv fn pfr_index_get(v: std.json.Value, i: u64) -> (std.json.Value, str) {
+    if (v is .List { .. }) == false {
+        let e = "Cannot call get with index on Json type ".clone()
+        e.push(star_json_type_name(v.clone()))
+        e.push(", must be Array type".clone())
+        return (std.json.Value.Null, e.clone())
+    }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if i >= n {
+        let e = "Json::get(".clone()
+        e.push(num_i64_str(i.to_i64()))
+        e.push(") out of range".clone())
+        return (std.json.Value.Null, e.clone())
+    }
+    (star_json_at(v.clone(), i) ?? std.json.Value.Null, "".clone())
+}
+/// jsonToLine2F (StarJsonExtra.cpp:273-275): Line2F(jsonToVec2F(v.get(0)),
+/// jsonToVec2F(v.get(1))); Line2(min=a, max=b) (StarLine.hpp:35-36); extra
+/// elements ignored.
+priv fn pfr_line2f_from_json(v: std.json.Value) -> (Line2, str) {
+    let z = pfr_line2_zero()
+    let a = pfr_index_get(v.clone(), 0u64)
+    if a.1 != "" { return (z.clone(), a.1.clone()) }
+    let pa = spt_vec2f(a.0.clone())
+    if pa.1 != "" { return (z.clone(), pa.1.clone()) }
+    let b = pfr_index_get(v.clone(), 1u64)
+    if b.1 != "" { return (z.clone(), b.1.clone()) }
+    let pb = spt_vec2f(b.0.clone())
+    if pb.1 != "" { return (z.clone(), pb.1.clone()) }
+    (Line2 { mn: V2 { x: pa.0.0.to_f64(), y: pa.0.1.to_f64() }, mx: V2 { x: pb.0.0.to_f64(), y: pb.0.1.to_f64() } }, "".clone())
+}
+/// jsonToStringSet (StarJsonExtra.cpp:310-315): iterateArray, each toString(),
+/// deduplicated set (hash order upstream -> insertion order in DNA).
+priv fn pfr_stringset_from_json(v: std.json.Value) -> (StrSet, str) {
+    let s0 = strset_new()
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (s0.clone(), a.1.clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let s = s0.clone()
+    let i = 0u64
+    while i < n {
+        let e = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+        let t = spt_to_string(e.clone())
+        if t.1 != "" { return (s0.clone(), t.1.clone()) }
+        s = strset_add(s.clone(), t.0.clone())
+        i = i + 1u64
+    }
+    (s.clone(), "".clone())
+}
+
+// ---- jsonTo* (StarForceRegions.cpp) ----
+/// jsonToPhysicsCategoryFilter (cpp:42-52): opt whitelist then opt blacklist;
+/// both present -> error; null values count as absent.
+priv fn pfr_pcf_from_json(cfg: std.json.Value) -> (PfrPcf, str) {
+    let w = pfr_opt(cfg.clone(), "categoryWhitelist".clone())
+    if w.1 != "" { return (pfr_pcf_default(), w.1.clone()) }
+    let b = pfr_opt(cfg.clone(), "categoryBlacklist".clone())
+    if b.1 != "" { return (pfr_pcf_default(), b.1.clone()) }
+    let has_w = star_json_is_null(w.0.clone()) == false
+    let has_b = star_json_is_null(b.0.clone()) == false
+    if has_w && has_b { return (pfr_pcf_default(), "Cannot specify both a physics category whitelist and blacklist".clone()) }
+    if has_w {
+        let s = pfr_stringset_from_json(w.0.clone())
+        if s.1 != "" { return (pfr_pcf_default(), s.1.clone()) }
+        return (pfr_pcf_whitelist(s.0.clone()), "".clone())
+    }
+    if has_b {
+        let s = pfr_stringset_from_json(b.0.clone())
+        if s.1 != "" { return (pfr_pcf_default(), s.1.clone()) }
+        return (pfr_pcf_blacklist(s.0.clone()), "".clone())
+    }
+    (pfr_pcf_default(), "".clone())
+}
+/// Region part of DirectionalForceRegion/GradientForceRegion::fromJson
+/// (cpp:56-59, 144-147): contains("polyRegion") -> jsonToPolyF(get) else
+/// PolyF(jsonToRectF(get("rectRegion"))).
+priv fn pfr_region_from_json(cfg: std.json.Value) -> (PolyD, str) {
+    let c = pfr_contains(cfg.clone(), "polyRegion".clone())
+    if c.1 != "" { return (pfr_poly_empty(), c.1.clone()) }
+    if c.0 {
+        let g = spt_key_get(cfg.clone(), "polyRegion".clone())
+        if g.1 != "" { return (pfr_poly_empty(), g.1.clone()) }
+        return pfr_poly_from_json(g.0 ?? std.json.Value.Null)
+    }
+    let g = spt_key_get(cfg.clone(), "rectRegion".clone())
+    if g.1 != "" { return (pfr_poly_empty(), g.1.clone()) }
+    let r = pfr_rectd(g.0 ?? std.json.Value.Null)
+    if r.1 != "" { return (pfr_poly_empty(), r.1.clone()) }
+    (pfr_poly_from_rect(r.0.clone()), "".clone())
+}
+/// DirectionalForceRegion::fromJson (cpp:54-65).
+priv fn pfr_dir_from_json(cfg: std.json.Value) -> (PfrDir, str) {
+    let d0 = pfr_dir_default()
+    let reg = pfr_region_from_json(cfg.clone())
+    if reg.1 != "" { return (d0.clone(), reg.1.clone()) }
+    let xv = pfr_opt_f32(cfg.clone(), "xTargetVelocity".clone())
+    if xv.1 != "" { return (d0.clone(), xv.1.clone()) }
+    let yv = pfr_opt_f32(cfg.clone(), "yTargetVelocity".clone())
+    if yv.1 != "" { return (d0.clone(), yv.1.clone()) }
+    let cf = liq_key_f32_req(cfg.clone(), "controlForce".clone())
+    if cf.1 != "" { return (d0.clone(), cf.1.clone()) }
+    let pcf = pfr_pcf_from_json(cfg.clone())
+    if pcf.1 != "" { return (d0.clone(), pcf.1.clone()) }
+    (PfrDir { shape: reg.0.clone(), x_target_velocity: xv.0.clone(), y_target_velocity: yv.0.clone(), control_force: cf.0.clone(), category_filter: pcf.0.clone() }, "".clone())
+}
+/// RadialForceRegion::fromJson (cpp:98-107): center = opt("center").apply(
+/// jsonToVec2F).value() -> missing/null gives Vec2F() = (0,0) without error;
+/// present value must be a size-2 array; all other fields getFloat required.
+priv fn pfr_rad_from_json(cfg: std.json.Value) -> (PfrRad, str) {
+    let r0 = pfr_rad_default()
+    let c = pfr_opt(cfg.clone(), "center".clone())
+    if c.1 != "" { return (r0.clone(), c.1.clone()) }
+    let cx: f32 = 0.0f32
+    let cy: f32 = 0.0f32
+    if star_json_is_null(c.0.clone()) == false {
+        let xy = spt_vec2f(c.0.clone())
+        if xy.1 != "" { return (r0.clone(), xy.1.clone()) }
+        cx = xy.0.0
+        cy = xy.0.1
+    }
+    let orr = liq_key_f32_req(cfg.clone(), "outerRadius".clone())
+    if orr.1 != "" { return (r0.clone(), orr.1.clone()) }
+    let irr = liq_key_f32_req(cfg.clone(), "innerRadius".clone())
+    if irr.1 != "" { return (r0.clone(), irr.1.clone()) }
+    let trv = liq_key_f32_req(cfg.clone(), "targetRadialVelocity".clone())
+    if trv.1 != "" { return (r0.clone(), trv.1.clone()) }
+    let cf = liq_key_f32_req(cfg.clone(), "controlForce".clone())
+    if cf.1 != "" { return (r0.clone(), cf.1.clone()) }
+    let pcf = pfr_pcf_from_json(cfg.clone())
+    if pcf.1 != "" { return (r0.clone(), pcf.1.clone()) }
+    (PfrRad { center_x: cx, center_y: cy, outer_radius: orr.0.clone(), inner_radius: irr.0.clone(), target_radial_velocity: trv.0.clone(), control_force: cf.0.clone(), category_filter: pcf.0.clone() }, "".clone())
+}
+/// GradientForceRegion::fromJson (cpp:142-153).
+priv fn pfr_grad_from_json(cfg: std.json.Value) -> (PfrGrad, str) {
+    let g0 = pfr_grad_default()
+    let reg = pfr_region_from_json(cfg.clone())
+    if reg.1 != "" { return (g0.clone(), reg.1.clone()) }
+    let gg = spt_key_get(cfg.clone(), "gradient".clone())
+    if gg.1 != "" { return (g0.clone(), gg.1.clone()) }
+    let gr = pfr_line2f_from_json(gg.0 ?? std.json.Value.Null)
+    if gr.1 != "" { return (g0.clone(), gr.1.clone()) }
+    let btv = liq_key_f32_req(cfg.clone(), "baseTargetVelocity".clone())
+    if btv.1 != "" { return (g0.clone(), btv.1.clone()) }
+    let bcf = liq_key_f32_req(cfg.clone(), "baseControlForce".clone())
+    if bcf.1 != "" { return (g0.clone(), bcf.1.clone()) }
+    let pcf = pfr_pcf_from_json(cfg.clone())
+    if pcf.1 != "" { return (g0.clone(), pcf.1.clone()) }
+    (PfrGrad { shape: reg.0.clone(), gradient: gr.0.clone(), base_target_velocity: btv.0.clone(), base_control_force: bcf.0.clone(), category_filter: pcf.0.clone() }, "".clone())
+}
+/// jsonToPhysicsForceRegion (cpp:187-197): getString("type"), equalsIgnoreCase
+/// against the three names, else error echoing the original string.
+priv fn pfr_from_json(cfg: std.json.Value) -> (PfrVar, str) {
+    let v0 = pfr_var_default()
+    let ty = liq_key_str_req(cfg.clone(), "type".clone())
+    if ty.1 != "" { return (v0.clone(), ty.1.clone()) }
+    let sv = sv_from_str(ty.0.clone())
+    if sv_equals_ignore_case(sv.clone(), sv_from_str("DirectionalForceRegion".clone())) {
+        let d = pfr_dir_from_json(cfg.clone())
+        if d.1 != "" { return (v0.clone(), d.1.clone()) }
+        return (PfrVar { kind: 0i64, dir: d.0.clone(), rad: pfr_rad_default(), grad: pfr_grad_default() }, "".clone())
+    }
+    if sv_equals_ignore_case(sv.clone(), sv_from_str("RadialForceRegion".clone())) {
+        let r = pfr_rad_from_json(cfg.clone())
+        if r.1 != "" { return (v0.clone(), r.1.clone()) }
+        return (PfrVar { kind: 1i64, dir: pfr_dir_default(), rad: r.0.clone(), grad: pfr_grad_default() }, "".clone())
+    }
+    if sv_equals_ignore_case(sv.clone(), sv_from_str("GradientForceRegion".clone())) {
+        let g = pfr_grad_from_json(cfg.clone())
+        if g.1 != "" { return (v0.clone(), g.1.clone()) }
+        return (PfrVar { kind: 2i64, dir: pfr_dir_default(), rad: pfr_rad_default(), grad: g.0.clone() }, "".clone())
+    }
+    let e = "No such physics force region type '".clone()
+    e.push(ty.0.clone())
+    e.push("'".clone())
+    (v0.clone(), e.clone())
+}
+
+// ---- boundBox / translate (f32 arithmetic on stored widened coordinates) ----
+/// DirectionalForceRegion::boundBox (cpp:67-69) = region.boundBox().
+priv fn pfr_dir_bound_box(d: PfrDir) -> RectD { poly_bound_box(d.shape.clone()) }
+/// GradientForceRegion::boundBox (cpp:155-157) = region.boundBox() (gradient excluded).
+priv fn pfr_grad_bound_box(g: PfrGrad) -> RectD { poly_bound_box(g.shape.clone()) }
+/// RadialForceRegion::boundBox (cpp:109-111): RectF::withCenter(center,
+/// Vec2F::filled(outerRadius)) = Box(center - size/2, center + size/2) (StarRect.hpp:315-318).
+priv fn pfr_rad_bound_box(r: PfrRad) -> RectD {
+    let half = r.outer_radius * 0.5f32
+    let mnx = r.center_x - half
+    let mny = r.center_y - half
+    let mxx = r.center_x + half
+    let mxy = r.center_y + half
+    RectD { mn: V2 { x: mnx.to_f64(), y: mny.to_f64() }, mx: V2 { x: mxx.to_f64(), y: mxy.to_f64() } }
+}
+priv fn pfr_bound_box(v: PfrVar) -> RectD {
+    if v.kind == 0i64 { return pfr_dir_bound_box(v.dir.clone()) }
+    if v.kind == 1i64 { return pfr_rad_bound_box(v.rad.clone()) }
+    if v.kind == 2i64 { return pfr_grad_bound_box(v.grad.clone()) }
+    rect_null()
+}
+/// Polygon::translate (StarPoly.hpp:363-366): vertex += pos in f32.
+priv fn pfr_poly_translate_f32(p: PolyD, dx: f32, dy: f32) -> PolyD {
+    let out = Vec.new<V2>()
+    let i = 0u64
+    while i < p.verts.len() {
+        let v = p.verts[i].clone()
+        out.push(V2 { x: (v.x.to_f32() + dx).to_f64(), y: (v.y.to_f32() + dy).to_f64() })
+        i = i + 1u64
+    }
+    PolyD { verts: out.clone() }
+}
+/// DirectionalForceRegion::translate (cpp:71-73): region.translate(pos).
+priv fn pfr_dir_translate(d: PfrDir, dx: f32, dy: f32) -> PfrDir {
+    PfrDir { shape: pfr_poly_translate_f32(d.shape.clone(), dx.clone(), dy.clone()), x_target_velocity: d.x_target_velocity.clone(), y_target_velocity: d.y_target_velocity.clone(), control_force: d.control_force.clone(), category_filter: d.category_filter.clone() }
+}
+/// RadialForceRegion::translate (cpp:113-115): center += pos.
+priv fn pfr_rad_translate(r: PfrRad, dx: f32, dy: f32) -> PfrRad {
+    PfrRad { center_x: r.center_x + dx, center_y: r.center_y + dy, outer_radius: r.outer_radius.clone(), inner_radius: r.inner_radius.clone(), target_radial_velocity: r.target_radial_velocity.clone(), control_force: r.control_force.clone(), category_filter: r.category_filter.clone() }
+}
+/// Line2::translate: min += pos, max += pos in f32.
+priv fn pfr_line2_translate_f32(l: Line2, dx: f32, dy: f32) -> Line2 {
+    Line2 { mn: V2 { x: (l.mn.x.to_f32() + dx).to_f64(), y: (l.mn.y.to_f32() + dy).to_f64() }, mx: V2 { x: (l.mx.x.to_f32() + dx).to_f64(), y: (l.mx.y.to_f32() + dy).to_f64() } }
+}
+/// GradientForceRegion::translate (cpp:159-162): region and gradient both move.
+priv fn pfr_grad_translate(g: PfrGrad, dx: f32, dy: f32) -> PfrGrad {
+    PfrGrad { shape: pfr_poly_translate_f32(g.shape.clone(), dx.clone(), dy.clone()), gradient: pfr_line2_translate_f32(g.gradient.clone(), dx.clone(), dy.clone()), base_target_velocity: g.base_target_velocity.clone(), base_control_force: g.base_control_force.clone(), category_filter: g.category_filter.clone() }
+}
+priv fn pfr_translate(v: PfrVar, dx: f32, dy: f32) -> PfrVar {
+    if v.kind == 0i64 { return PfrVar { kind: 0i64, dir: pfr_dir_translate(v.dir.clone(), dx.clone(), dy.clone()), rad: v.rad.clone(), grad: v.grad.clone() } }
+    if v.kind == 1i64 { return PfrVar { kind: 1i64, dir: v.dir.clone(), rad: pfr_rad_translate(v.rad.clone(), dx.clone(), dy.clone()), grad: v.grad.clone() } }
+    if v.kind == 2i64 { return PfrVar { kind: 2i64, dir: v.dir.clone(), rad: v.rad.clone(), grad: pfr_grad_translate(v.grad.clone(), dx.clone(), dy.clone()) } }
+    v.clone()
+}
+
+// ---- equality (operator== of each type; Polygon == is vertex-list == order-sensitive) ----
+/// Polygon::operator== (StarPoly.hpp:422-424): m_vertexes ==.
+priv fn pfr_poly_eq(a: PolyD, b: PolyD) -> bool {
+    if a.verts.len() != b.verts.len() { return false }
+    let i = 0u64
+    while i < a.verts.len() {
+        let va = a.verts[i].clone()
+        let vb = b.verts[i].clone()
+        if va.x != vb.x || va.y != vb.y { return false }
+        i = i + 1u64
+    }
+    true
+}
+/// Line::operator==: min == && max == (order matters).
+priv fn pfr_line2_eq(a: Line2, b: Line2) -> bool { a.mn.x == b.mn.x && a.mn.y == b.mn.y && a.mx.x == b.mx.x && a.mx.y == b.mx.y }
+/// Maybe<float>::operator==: both empty or both present and equal (0.0 != absent).
+priv fn pfr_opt_f32_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(z) { return x == z }
+        return false
+    }
+    if b is .Some(z2) { return false }
+    true
+}
+/// DirectionalForceRegion::operator== (cpp:75-78).
+priv fn pfr_dir_eq(a: PfrDir, b: PfrDir) -> bool {
+    pfr_poly_eq(a.shape.clone(), b.shape.clone()) && pfr_opt_f32_eq(a.x_target_velocity.clone(), b.x_target_velocity.clone()) && pfr_opt_f32_eq(a.y_target_velocity.clone(), b.y_target_velocity.clone()) && a.control_force == b.control_force && pfr_pcf_eq(a.category_filter.clone(), b.category_filter.clone())
+}
+/// RadialForceRegion::operator== (cpp:117-120).
+priv fn pfr_rad_eq(a: PfrRad, b: PfrRad) -> bool {
+    a.center_x == b.center_x && a.center_y == b.center_y && a.outer_radius == b.outer_radius && a.inner_radius == b.inner_radius && a.target_radial_velocity == b.target_radial_velocity && a.control_force == b.control_force && pfr_pcf_eq(a.category_filter.clone(), b.category_filter.clone())
+}
+/// GradientForceRegion::operator== (cpp:164-167).
+priv fn pfr_grad_eq(a: PfrGrad, b: PfrGrad) -> bool {
+    pfr_poly_eq(a.shape.clone(), b.shape.clone()) && pfr_line2_eq(a.gradient.clone(), b.gradient.clone()) && a.base_target_velocity == b.base_target_velocity && a.base_control_force == b.base_control_force && pfr_pcf_eq(a.category_filter.clone(), b.category_filter.clone())
+}
+/// Variant equality: same type tag and equal active payload.
+priv fn pfr_eq(a: PfrVar, b: PfrVar) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == 0i64 { return pfr_dir_eq(a.dir.clone(), b.dir.clone()) }
+    if a.kind == 1i64 { return pfr_rad_eq(a.rad.clone(), b.rad.clone()) }
+    if a.kind == 2i64 { return pfr_grad_eq(a.grad.clone(), b.grad.clone()) }
+    false
+}
+
+// ---- DataStream (StarForceRegions.cpp:30-40, 80-96, 122-140, 169-185; BE) ----
+// Primitives: enum Type = underlying int32 BE (StarDataStream.hpp:204-215, raw
+// value read unchecked); String = vlq bytes + utf8; container = vlq count +
+// elements (StarDataStream.hpp:329-333); StringSet container of String; Polygon
+// = container of Vec2F (2 x f32be); Box/Line = min Vec2F then max Vec2F; Maybe<T>
+// = bool present + value; Variant tag = 1 byte VariantTypeIndex (StarVariant.hpp:15).
+// Upstream StringSet iteration order is hash order; here insertion order (documented).
+priv fn pfr_ds_w_vec2f(data: Vec<u8>, x: f32, y: f32) -> Vec<u8> { ds_w_f32be(ds_w_f32be(data.clone(), x.clone()), y.clone()) }
+priv fn pfr_ds_w_poly(data: Vec<u8>, p: PolyD) -> Vec<u8> {
+    let o = ds_w_vlq_u(data.clone(), p.verts.len())
+    let i = 0u64
+    while i < p.verts.len() {
+        let v = p.verts[i].clone()
+        o = pfr_ds_w_vec2f(o.clone(), v.x.to_f32(), v.y.to_f32())
+        i = i + 1u64
+    }
+    o.clone()
+}
+priv fn pfr_ds_w_strset(data: Vec<u8>, s: StrSet) -> Vec<u8> {
+    let o = ds_w_vlq_u(data.clone(), s.items.len())
+    let i = 0u64
+    while i < s.items.len() {
+        o = ds_w_str_vlq(o.clone(), s.items[i].clone())
+        i = i + 1u64
+    }
+    o.clone()
+}
+priv fn pfr_ds_w_pcf(data: Vec<u8>, f: PfrPcf) -> Vec<u8> {
+    let o = ds_w_u32be(data.clone(), f.kind.clone())
+    pfr_ds_w_strset(o.clone(), f.categories.clone())
+}
+priv fn pfr_ds_w_dir(data: Vec<u8>, d: PfrDir) -> Vec<u8> {
+    let o = pfr_ds_w_poly(data.clone(), d.shape.clone())
+    o = ds_w_maybe_f32b(o.clone(), d.x_target_velocity.clone())
+    o = ds_w_maybe_f32b(o.clone(), d.y_target_velocity.clone())
+    o = ds_w_f32be(o.clone(), d.control_force.clone())
+    pfr_ds_w_pcf(o.clone(), d.category_filter.clone())
+}
+priv fn pfr_ds_w_rad(data: Vec<u8>, r: PfrRad) -> Vec<u8> {
+    let o = pfr_ds_w_vec2f(data.clone(), r.center_x.clone(), r.center_y.clone())
+    o = ds_w_f32be(o.clone(), r.outer_radius.clone())
+    o = ds_w_f32be(o.clone(), r.inner_radius.clone())
+    o = ds_w_f32be(o.clone(), r.target_radial_velocity.clone())
+    o = ds_w_f32be(o.clone(), r.control_force.clone())
+    pfr_ds_w_pcf(o.clone(), r.category_filter.clone())
+}
+priv fn pfr_ds_w_grad(data: Vec<u8>, g: PfrGrad) -> Vec<u8> {
+    let o = pfr_ds_w_poly(data.clone(), g.shape.clone())
+    o = pfr_ds_w_vec2f(o.clone(), g.gradient.mn.x.to_f32(), g.gradient.mn.y.to_f32())
+    o = pfr_ds_w_vec2f(o.clone(), g.gradient.mx.x.to_f32(), g.gradient.mx.y.to_f32())
+    o = ds_w_f32be(o.clone(), g.base_target_velocity.clone())
+    o = ds_w_f32be(o.clone(), g.base_control_force.clone())
+    pfr_ds_w_pcf(o.clone(), g.category_filter.clone())
+}
+/// Variant: 1-byte type index (0 Dir, 1 Rad, 2 Grad) then active payload.
+priv fn pfr_ds_w_variant(data: Vec<u8>, v: PfrVar) -> Vec<u8> {
+    if v.kind == 0i64 { return pfr_ds_w_dir(ds_w_u8(data.clone(), 0u8), v.dir.clone()) }
+    if v.kind == 1i64 { return pfr_ds_w_rad(ds_w_u8(data.clone(), 1u8), v.rad.clone()) }
+    if v.kind == 2i64 { return pfr_ds_w_grad(ds_w_u8(data.clone(), 2u8), v.grad.clone()) }
+    data.clone()
+}
+// Readers: (remaining, Option<value>); None on truncated/invalid input, input
+// cursor returned unchanged. Unknown variant tag -> None (upstream makeType throws).
+priv fn pfr_dsr_vec2f(mr: DsR) -> (DsR, Option<(f32, f32)>) {
+    let sx = dsr_f32be(mr.clone())
+    if sx.1 is .Some(x) {
+        let sy = dsr_f32be(sx.0.clone())
+        if sy.1 is .Some(y) { return (sy.0.clone(), .Some((x.clone(), y.clone()))) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_poly(mr: DsR) -> (DsR, Option<PolyD>) {
+    let s = dsr_vlq_u(mr.clone())
+    if s.1 is .Some(n) {
+        let out = Vec.new<V2>()
+        let r = s.0.clone()
+        let ok = true
+        let i = 0u64
+        while ok && i < n {
+            let v = pfr_dsr_vec2f(r.clone())
+            if v.1 is .Some(xy) {
+                out.push(V2 { x: xy.0.to_f64(), y: xy.1.to_f64() })
+                r = v.0.clone()
+            } else { ok = false }
+            i = i + 1u64
+        }
+        if ok { return (r.clone(), .Some(PolyD { verts: out.clone() })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_strset(mr: DsR) -> (DsR, Option<StrSet>) {
+    let s = dsr_vlq_u(mr.clone())
+    if s.1 is .Some(n) {
+        let acc = strset_new()
+        let r = s.0.clone()
+        let ok = true
+        let i = 0u64
+        while ok && i < n {
+            let t = dsr_str_vlq(r.clone())
+            if t.1 is .Some(x) {
+                acc = strset_add(acc.clone(), x.clone())
+                r = t.0.clone()
+            } else { ok = false }
+            i = i + 1u64
+        }
+        if ok { return (r.clone(), .Some(acc.clone())) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_pcf(mr: DsR) -> (DsR, Option<PfrPcf>) {
+    let k = dsr_u32be(mr.clone())
+    if k.1 is .Some(kind) {
+        let cs = pfr_dsr_strset(k.0.clone())
+        if cs.1 is .Some(cat) { return (cs.0.clone(), .Some(PfrPcf { kind: kind.clone(), categories: cat.clone() })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_line2(mr: DsR) -> (DsR, Option<Line2>) {
+    let a = pfr_dsr_vec2f(mr.clone())
+    if a.1 is .Some(mn) {
+        let b = pfr_dsr_vec2f(a.0.clone())
+        if b.1 is .Some(mx) { return (b.0.clone(), .Some(Line2 { mn: V2 { x: mn.0.to_f64(), y: mn.1.to_f64() }, mx: V2 { x: mx.0.to_f64(), y: mx.1.to_f64() } })) }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_dir(mr: DsR) -> (DsR, Option<PfrDir>) {
+    let s1 = pfr_dsr_poly(mr.clone())
+    if s1.1 is .Some(reg) {
+        let s2 = dsr_maybe_f32b(s1.0.clone())
+        if s2.1 is .Some(xv) {
+            let s3 = dsr_maybe_f32b(s2.0.clone())
+            if s3.1 is .Some(yv) {
+                let s4 = dsr_f32be(s3.0.clone())
+                if s4.1 is .Some(cf) {
+                    let s5 = pfr_dsr_pcf(s4.0.clone())
+                    if s5.1 is .Some(pcf) {
+                        return (s5.0.clone(), .Some(PfrDir { shape: reg.clone(), x_target_velocity: xv.clone(), y_target_velocity: yv.clone(), control_force: cf.clone(), category_filter: pcf.clone() }))
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_rad(mr: DsR) -> (DsR, Option<PfrRad>) {
+    let s1 = pfr_dsr_vec2f(mr.clone())
+    if s1.1 is .Some(cxy) {
+        let s2 = dsr_f32be(s1.0.clone())
+        if s2.1 is .Some(orr) {
+            let s3 = dsr_f32be(s2.0.clone())
+            if s3.1 is .Some(irr) {
+                let s4 = dsr_f32be(s3.0.clone())
+                if s4.1 is .Some(trv) {
+                    let s5 = dsr_f32be(s4.0.clone())
+                    if s5.1 is .Some(cf) {
+                        let s6 = pfr_dsr_pcf(s5.0.clone())
+                        if s6.1 is .Some(pcf) {
+                            return (s6.0.clone(), .Some(PfrRad { center_x: cxy.0.clone(), center_y: cxy.1.clone(), outer_radius: orr.clone(), inner_radius: irr.clone(), target_radial_velocity: trv.clone(), control_force: cf.clone(), category_filter: pcf.clone() }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_grad(mr: DsR) -> (DsR, Option<PfrGrad>) {
+    let s1 = pfr_dsr_poly(mr.clone())
+    if s1.1 is .Some(reg) {
+        let s2 = pfr_dsr_line2(s1.0.clone())
+        if s2.1 is .Some(gr) {
+            let s3 = dsr_f32be(s2.0.clone())
+            if s3.1 is .Some(btv) {
+                let s4 = dsr_f32be(s3.0.clone())
+                if s4.1 is .Some(bcf) {
+                    let s5 = pfr_dsr_pcf(s4.0.clone())
+                    if s5.1 is .Some(pcf) {
+                        return (s5.0.clone(), .Some(PfrGrad { shape: reg.clone(), gradient: gr.clone(), base_target_velocity: btv.clone(), base_control_force: bcf.clone(), category_filter: pcf.clone() }))
+                    }
+                }
+            }
+        }
+    }
+    (mr.clone(), .None)
+}
+priv fn pfr_dsr_variant(mr: DsR) -> (DsR, Option<PfrVar>) {
+    let t = dsr_u8(mr.clone())
+    if t.1 is .Some(tag) {
+        if tag == 0u8 {
+            let d = pfr_dsr_dir(t.0.clone())
+            if d.1 is .Some(x) { return (d.0.clone(), .Some(PfrVar { kind: 0i64, dir: x.clone(), rad: pfr_rad_default(), grad: pfr_grad_default() })) }
+        }
+        if tag == 1u8 {
+            let d = pfr_dsr_rad(t.0.clone())
+            if d.1 is .Some(x) { return (d.0.clone(), .Some(PfrVar { kind: 1i64, dir: pfr_dir_default(), rad: x.clone(), grad: pfr_grad_default() })) }
+        }
+        if tag == 2u8 {
+            let d = pfr_dsr_grad(t.0.clone())
+            if d.1 is .Some(x) { return (d.0.clone(), .Some(PfrVar { kind: 2i64, dir: pfr_dir_default(), rad: pfr_rad_default(), grad: x.clone() })) }
+        }
+    }
+    (mr.clone(), .None)
+}
+
+priv fn pfr_j(js: str) -> std.json.Value { star_json_parse_value(js.clone()) ?? std.json.Value.Null }
+
+test "bloodbound.E205 forceregions" {
+    // ===== PhysicsCategoryFilter (StarForceRegions.hpp:9-28) =====
+    let def = pfr_pcf_default()
+    assert def.kind == 1u32 && strset_size(def.categories.clone()) == 0u64
+    let cs = strset_add(strset_add(strset_new(), "player".clone()), "monster".clone())
+    assert pfr_pcf_check(def.clone(), strset_new()) == true
+    assert pfr_pcf_check(def.clone(), cs.clone()) == true
+    // blacklist excludes listed categories; whitelist requires a match
+    let bl = pfr_pcf_blacklist(strset_add(strset_new(), "player".clone()))
+    assert pfr_pcf_check(bl.clone(), cs.clone()) == false
+    assert pfr_pcf_check(bl.clone(), strset_add(strset_new(), "itemdrop".clone())) == true
+    assert pfr_pcf_check(bl.clone(), strset_new()) == true
+    let wl = pfr_pcf_whitelist(strset_add(strset_new(), "player".clone()))
+    assert pfr_pcf_check(wl.clone(), cs.clone()) == true
+    assert pfr_pcf_check(wl.clone(), strset_add(strset_new(), "itemdrop".clone())) == false
+    assert pfr_pcf_check(wl.clone(), strset_new()) == false
+    let wl_empty = pfr_pcf_whitelist(strset_new())
+    assert pfr_pcf_check(wl_empty.clone(), cs.clone()) == false && pfr_pcf_check(wl_empty.clone(), strset_new()) == false
+    let bl_empty = pfr_pcf_blacklist(strset_new())
+    assert pfr_pcf_check(bl_empty.clone(), cs.clone()) == true && pfr_pcf_check(bl_empty.clone(), strset_new()) == true
+    // categories compared case-sensitively
+    assert pfr_pcf_check(wl.clone(), strset_add(strset_new(), "Player".clone())) == false
+    assert pfr_pcf_check(bl.clone(), strset_add(strset_new(), "Player".clone())) == true
+    // equality: tie(type, categories); sets compare order-insensitively
+    let wl2 = pfr_pcf_whitelist(strset_add(strset_add(strset_new(), "monster".clone()), "player".clone()))
+    let wl_both = pfr_pcf_whitelist(cs.clone())
+    assert pfr_pcf_eq(wl_both.clone(), wl2.clone()) == true
+    assert pfr_pcf_eq(wl.clone(), wl2.clone()) == false
+    assert pfr_pcf_eq(wl.clone(), wl_empty.clone()) == false
+    assert pfr_pcf_eq(wl.clone(), pfr_pcf_blacklist(strset_add(strset_new(), "player".clone()))) == false
+    assert pfr_pcf_eq(pfr_pcf_blacklist(strset_new()), def.clone()) == true
+    assert pfr_pcf_eq(wl_empty.clone(), bl_empty.clone()) == false
+    // raw enum value 7 != Whitelist: check behaves like blacklist (cpp:18-24)
+    let odd = PfrPcf { kind: 7u32, categories: strset_add(strset_new(), "player".clone()) }
+    assert pfr_pcf_check(odd.clone(), cs.clone()) == false && pfr_pcf_check(odd.clone(), strset_new()) == true && pfr_pcf_eq(odd.clone(), bl.clone()) == false
+
+    // ===== jsonToPhysicsCategoryFilter (cpp:42-52) =====
+    let jp_none = pfr_pcf_from_json(pfr_j("{}"))
+    assert jp_none.1 == "" && pfr_pcf_eq(jp_none.0.clone(), def.clone())
+    let jp_w = pfr_pcf_from_json(pfr_j("{\"categoryWhitelist\":[\"player\",\"monster\",\"player\"]}"))
+    assert jp_w.1 == "" && jp_w.0.clone().kind == 0u32 && pfr_strset_eq(jp_w.0.clone().categories.clone(), cs.clone())
+    assert strset_size(jp_w.0.clone().categories.clone()) == 2u64
+    // duplicate entries deduplicated by StringSet
+    let jp_dup = pfr_pcf_from_json(pfr_j("{\"categoryBlacklist\":[\"a\",\"a\",\"a\"]}"))
+    assert jp_dup.1 == "" && strset_size(jp_dup.0.clone().categories.clone()) == 1u64
+    let jp_b = pfr_pcf_from_json(pfr_j("{\"categoryBlacklist\":[\"player\"]}"))
+    assert jp_b.1 == "" && pfr_pcf_eq(jp_b.0.clone(), bl.clone())
+    // null value treated as absent (opt returns Nothing)
+    let jp_nw = pfr_pcf_from_json(pfr_j("{\"categoryWhitelist\":null,\"categoryBlacklist\":[\"player\"]}"))
+    assert jp_nw.1 == "" && pfr_pcf_eq(jp_nw.0.clone(), bl.clone())
+    let jp_nb = pfr_pcf_from_json(pfr_j("{\"categoryBlacklist\":null}"))
+    assert jp_nb.1 == "" && pfr_pcf_eq(jp_nb.0.clone(), def.clone())
+    // both present -> error even when empty; null blacklist does not count as present
+    assert pfr_pcf_from_json(pfr_j("{\"categoryWhitelist\":[],\"categoryBlacklist\":[]}")).1 == "Cannot specify both a physics category whitelist and blacklist"
+    let jp_wn = pfr_pcf_from_json(pfr_j("{\"categoryWhitelist\":[\"a\"],\"categoryBlacklist\":null}"))
+    assert jp_wn.1 == "" && jp_wn.0.clone().kind == 0u32 && strset_contains(jp_wn.0.clone().categories.clone(), "a".clone()) == true
+    // non-array list, non-string entry, non-object config
+    assert pfr_pcf_from_json(pfr_j("{\"categoryWhitelist\":5}")).1 == "Improper conversion to JsonArray from int"
+    assert pfr_pcf_from_json(pfr_j("{\"categoryBlacklist\":{}}")).1 == "Improper conversion to JsonArray from object"
+    assert pfr_pcf_from_json(pfr_j("{\"categoryWhitelist\":[1]}")).1 == "Cannot convert from int to string"
+    assert pfr_pcf_from_json(pfr_j("{\"categoryBlacklist\":[\"a\",null]}")).1 == "Cannot convert from null to string"
+    assert pfr_pcf_from_json(pfr_j("[]")).1 == "Cannot call get with key on Json type array, must be Object type"
+    assert pfr_pcf_from_json(pfr_j("null")).1 == "Cannot call get with key on Json type null, must be Object type"
+    let jp_be = pfr_pcf_from_json(pfr_j("{\"categoryWhitelist\":[]}"))
+    assert jp_be.1 == "" && jp_be.0.clone().kind == 0u32 && strset_size(jp_be.0.clone().categories.clone()) == 0u64
+
+    // ===== DirectionalForceRegion::fromJson (cpp:54-65) =====
+    let d1 = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":5}"))
+    assert d1.1 == "" && d1.0.clone().kind == 0i64
+    let dd = d1.0.clone().dir.clone()
+    assert dd.shape.clone().verts.len() == 4u64
+    let dv = dd.shape.clone().verts.clone()
+    assert dv[0u64].x == 0.0 && dv[0u64].y == 0.0
+    assert dv[1u64].x == 10.0 && dv[1u64].y == 0.0
+    assert dv[2u64].x == 10.0 && dv[2u64].y == 20.0
+    assert dv[3u64].x == 0.0 && dv[3u64].y == 20.0
+    assert pfr_opt_f32_eq(dd.x_target_velocity.clone(), pfr_none()) && pfr_opt_f32_eq(dd.y_target_velocity.clone(), pfr_none())
+    assert dd.control_force == 5.0f32 && pfr_pcf_eq(dd.category_filter.clone(), def.clone())
+    // optional velocities accepted as numbers (int/float), explicit null -> None
+    let d2 = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":5,\"xTargetVelocity\":3,\"yTargetVelocity\":2.5}"))
+    assert d2.1 == ""
+    assert pfr_opt_f32_eq(d2.0.clone().dir.clone().x_target_velocity.clone(), pfr_some(3.0f32)) && pfr_opt_f32_eq(d2.0.clone().dir.clone().y_target_velocity.clone(), pfr_some(2.5f32))
+    let d2n = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":5,\"xTargetVelocity\":null,\"yTargetVelocity\":null}"))
+    assert d2n.1 == "" && pfr_opt_f32_eq(d2n.0.clone().dir.clone().x_target_velocity.clone(), pfr_none()) && pfr_opt_f32_eq(d2n.0.clone().dir.clone().y_target_velocity.clone(), pfr_none())
+    // type matched case-insensitively
+    assert pfr_from_json(pfr_j("{\"type\":\"directionalforceregion\",\"rectRegion\":[0,0,1,1],\"controlForce\":5}")).1 == ""
+    assert pfr_from_json(pfr_j("{\"type\":\"DIRECTIONALFORCEREGION\",\"rectRegion\":[0,0,1,1],\"controlForce\":5}")).1 == ""
+    // controlForce / velocities errors
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1]}")).1 == "No such key in Json::get(\"controlForce\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":null}")).1 == "Improper conversion to double from null"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":\"x\"}")).1 == "Improper conversion to double from string"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":5,\"xTargetVelocity\":\"a\"}")).1 == "Improper conversion to double from string"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":5,\"yTargetVelocity\":true}")).1 == "Improper conversion to double from bool"
+    // error precedence: region, then velocities, then controlForce, then categoryFilter
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"categoryWhitelist\":[],\"categoryBlacklist\":[]}")).1 == "No such key in Json::get(\"controlForce\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":5,\"categoryWhitelist\":[],\"categoryBlacklist\":[]}")).1 == "Cannot specify both a physics category whitelist and blacklist"
+    // region keys
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"controlForce\":5}")).1 == "No such key in Json::get(\"rectRegion\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":null,\"rectRegion\":[0,0,1,1],\"controlForce\":5}")).1 == "Improper conversion to JsonArray from null"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[],\"controlForce\":5}")).1 == ""
+    let dp = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,0],[10,0],[10,10]],\"rectRegion\":[0,0,1,1],\"controlForce\":5}"))
+    assert dp.1 == "" && dp.0.clone().dir.clone().shape.clone().verts.len() == 3u64
+    assert dp.0.clone().dir.clone().shape.clone().verts[2u64].x == 10.0 && dp.0.clone().dir.clone().shape.clone().verts[2u64].y == 10.0
+    // clockwise (inside-out) polygon reversed by fixInsideOutPoly (StarJsonExtra.hpp:375-382)
+    let dcw = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,0],[0,10],[10,10],[10,0]],\"controlForce\":5}"))
+    assert dcw.1 == ""
+    let cv = dcw.0.clone().dir.clone().shape.clone().verts.clone()
+    assert cv.len() == 4u64
+    assert cv[0u64].x == 10.0 && cv[0u64].y == 0.0
+    assert cv[1u64].x == 10.0 && cv[1u64].y == 10.0
+    assert cv[2u64].x == 0.0 && cv[2u64].y == 10.0
+    assert cv[3u64].x == 0.0 && cv[3u64].y == 0.0
+    // 2-vertex poly not reversed (sides <= 2)
+    let d2v = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,0],[0,10]],\"controlForce\":5}"))
+    assert d2v.1 == "" && d2v.0.clone().dir.clone().shape.clone().verts[0u64].x == 0.0 && d2v.0.clone().dir.clone().shape.clone().verts[0u64].y == 0.0
+    // polyRegion strictness: iterateArray + jsonToVec2F
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":{},\"controlForce\":5}")).1 == "Improper conversion to JsonArray from object"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,0],[1]],\"controlForce\":5}")).1 == "Json not an array of size 2 in jsonToVec2F"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,0],5],\"controlForce\":5}")).1 == "Json not an array of size 2 in jsonToVec2F"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,\"x\"]],\"controlForce\":5}")).1 == "Improper conversion to double from string"
+    let dempty = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[],\"controlForce\":5}"))
+    assert dempty.1 == "" && dempty.0.clone().dir.clone().shape.clone().verts.len() == 0u64 && rect_is_null(pfr_bound_box(dempty.0.clone())) == true
+
+    // ---- rectRegion forms (jsonToRectD, StarJsonExtra.cpp:135-152) ----
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":5,\"controlForce\":5}")).1 == "Json not an array in jsonToRectD"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":{},\"controlForce\":5}")).1 == "Json not an array in jsonToRectD"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10],\"controlForce\":5}")).1 == "Json not an array of proper size in jsonToRectD"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1,1],\"controlForce\":5}")).1 == "Json not an array of proper size in jsonToRectD"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[\"a\",0,1,1],\"controlForce\":5}")).1 == "Improper conversion to double from string"
+    // size 4 keeps x0,y0,x1,y1 order as mn/mx without reordering
+    let drev = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[10,20,0,0],\"controlForce\":5}"))
+    assert drev.1 == ""
+    let rv = drev.0.clone().dir.clone().shape.clone().verts.clone()
+    assert rv[0u64].x == 10.0 && rv[0u64].y == 20.0 && rv[1u64].x == 0.0 && rv[1u64].y == 20.0 && rv[2u64].x == 0.0 && rv[2u64].y == 0.0 && rv[3u64].x == 10.0 && rv[3u64].y == 0.0
+    // size 2: two positions via jsonToVec2D; inner errors wrapped
+    let d2p = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[[0,0],[10,10]],\"controlForce\":5}"))
+    assert d2p.1 == ""
+    let p2v = d2p.0.clone().dir.clone().shape.clone().verts.clone()
+    assert p2v.len() == 4u64 && p2v[0u64].x == 0.0 && p2v[0u64].y == 0.0 && p2v[2u64].x == 10.0 && p2v[2u64].y == 10.0
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[[0],[10,10]],\"controlForce\":5}")).1 == "Inner position not well formed in jsonToRectD: Json not an array of size 2 in jsonToVec2D"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[5,[10,10]],\"controlForce\":5}")).1 == "Inner position not well formed in jsonToRectD: Json not an array of size 2 in jsonToVec2D"
+    assert pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[[0,0],[10,\"x\"]],\"controlForce\":5}")).1 == "Inner position not well formed in jsonToRectD: Improper conversion to double from string"
+
+    // ---- RadialForceRegion::fromJson (cpp:98-107) ----
+    let r1 = pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}"))
+    assert r1.1 == "" && r1.0.clone().kind == 1i64
+    let rr = r1.0.clone().rad.clone()
+    assert rr.center_x == 0.0f32 && rr.center_y == 0.0f32
+    assert rr.outer_radius == 8.0f32 && rr.inner_radius == 2.0f32 && rr.target_radial_velocity == 3.0f32 && rr.control_force == 4.0f32
+    assert pfr_pcf_eq(rr.category_filter.clone(), def.clone())
+    let r2 = pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"center\":[3,4],\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}"))
+    assert r2.1 == "" && r2.0.clone().rad.clone().center_x == 3.0f32 && r2.0.clone().rad.clone().center_y == 4.0f32
+    let r3 = pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"center\":null,\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}"))
+    assert r3.1 == "" && r3.0.clone().rad.clone().center_x == 0.0f32 && r3.0.clone().rad.clone().center_y == 0.0f32
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"center\":[3],\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}")).1 == "Json not an array of size 2 in jsonToVec2F"
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"center\":\"c\",\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}")).1 == "Json not an array of size 2 in jsonToVec2F"
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"center\":[\"a\",0],\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}")).1 == "Improper conversion to double from string"
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}")).1 == "No such key in Json::get(\"outerRadius\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"outerRadius\":8,\"targetRadialVelocity\":3,\"controlForce\":4}")).1 == "No such key in Json::get(\"innerRadius\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"outerRadius\":8,\"innerRadius\":2,\"controlForce\":4}")).1 == "No such key in Json::get(\"targetRadialVelocity\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3}")).1 == "No such key in Json::get(\"controlForce\")"
+    // no radius validation (negative outer radius, inner > outer accepted)
+    let rneg = pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"outerRadius\":-4,\"innerRadius\":10,\"targetRadialVelocity\":0,\"controlForce\":1}"))
+    assert rneg.1 == "" && rneg.0.clone().rad.clone().outer_radius == -4.0f32 && rneg.0.clone().rad.clone().inner_radius == 10.0f32
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4,\"categoryWhitelist\":[],\"categoryBlacklist\":[]}")).1 == "Cannot specify both a physics category whitelist and blacklist"
+    assert pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"outerRadius\":null,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}")).1 == "Improper conversion to double from null"
+    let rf = pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"center\":[1,2],\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4,\"categoryWhitelist\":[\"player\"]}"))
+    assert rf.1 == "" && rf.0.clone().rad.clone().category_filter.clone().kind == 0u32 && strset_contains(rf.0.clone().rad.clone().category_filter.clone().categories.clone(), "player".clone()) == true
+
+    // ---- GradientForceRegion::fromJson (cpp:142-153) ----
+    let g1 = pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,10,10],\"gradient\":[[1,2],[3,4]],\"baseTargetVelocity\":5,\"baseControlForce\":6}"))
+    assert g1.1 == "" && g1.0.clone().kind == 2i64
+    let gg = g1.0.clone().grad.clone()
+    assert gg.shape.clone().verts.len() == 4u64 && gg.shape.clone().verts[2u64].x == 10.0 && gg.shape.clone().verts[2u64].y == 10.0
+    assert gg.gradient.clone().mn.x == 1.0 && gg.gradient.clone().mn.y == 2.0 && gg.gradient.clone().mx.x == 3.0 && gg.gradient.clone().mx.y == 4.0
+    assert gg.base_target_velocity == 5.0f32 && gg.base_control_force == 6.0f32 && pfr_pcf_eq(gg.category_filter.clone(), def.clone())
+    // extra gradient elements ignored; gradient orientation kept as given (mn=first, mx=second)
+    let g2 = pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"polyRegion\":[],\"gradient\":[[3,4],[1,2],[9,9]],\"baseTargetVelocity\":5,\"baseControlForce\":6}"))
+    assert g2.1 == "" && g2.0.clone().grad.clone().gradient.clone().mn.x == 3.0 && g2.0.clone().grad.clone().gradient.clone().mx.x == 1.0
+    // gradient errors (jsonToLine2F: v.get(0), v.get(1); StarJsonExtra.cpp:273-275)
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == "No such key in Json::get(\"gradient\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":null,\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == "Cannot call get with index on Json type null, must be Array type"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":[[0,0]],\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == "Json::get(1) out of range"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":{\"a\":1},\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == "Cannot call get with index on Json type object, must be Array type"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":[[0,0],[1]],\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == "Json not an array of size 2 in jsonToVec2F"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":[[0,0],\"x\"],\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == "Json not an array of size 2 in jsonToVec2F"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":[[\"a\",0],[0,0]],\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == "Improper conversion to double from string"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":[[0,0],[0,0]]}")).1 == "No such key in Json::get(\"baseTargetVelocity\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":[[0,0],[0,0]],\"baseTargetVelocity\":5}")).1 == "No such key in Json::get(\"baseControlForce\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1],\"gradient\":[[0,0],[0,0]],\"baseTargetVelocity\":5,\"baseControlForce\":\"b\"}")).1 == "Improper conversion to double from string"
+    // field order: region, gradient, baseTargetVelocity, baseControlForce, categoryFilter
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"gradient\":[[0,0]]}")).1 == "No such key in Json::get(\"rectRegion\")"
+    assert pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,1,1]}")).1 == "No such key in Json::get(\"gradient\")"
+
+    // ---- jsonToPhysicsForceRegion dispatch (cpp:187-197) ----
+    assert pfr_from_json(pfr_j("{\"type\":\"MagneticForceRegion\"}")).1 == "No such physics force region type 'MagneticForceRegion'"
+    let bad_type = pfr_from_json(pfr_j("{\"type\":\"Bogus\"}"))
+    assert bad_type.1 == "No such physics force region type 'Bogus'" && bad_type.0.clone().kind == 0i64
+    assert pfr_from_json(pfr_j("{}")).1 == "No such key in Json::get(\"type\")"
+    assert pfr_from_json(pfr_j("{\"type\":7}")).1 == "Cannot convert from int to string"
+    assert pfr_from_json(pfr_j("{\"type\":null}")).1 == "Cannot convert from null to string"
+    assert pfr_from_json(pfr_j("[]")).1 == "Cannot call get with key on Json type array, must be Object type"
+    assert pfr_from_json(pfr_j("{\"type\":\"RADIALFORCEREGION\",\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}")).1 == ""
+    assert pfr_from_json(pfr_j("{\"type\":\"gradientforceregion\",\"polyRegion\":[],\"gradient\":[[0,0],[1,1]],\"baseTargetVelocity\":5,\"baseControlForce\":6}")).1 == ""
+
+    // ---- boundBox (cpp:67-69, 109-111, 155-157; Rect::withCenter StarRect.hpp:315-318) ----
+    let bb1 = pfr_bound_box(d1.0.clone())
+    assert bb1.mn.x == 0.0 && bb1.mn.y == 0.0 && bb1.mx.x == 10.0 && bb1.mx.y == 20.0
+    let rcen = pfr_from_json(pfr_j("{\"type\":\"RadialForceRegion\",\"center\":[10,20],\"outerRadius\":8,\"innerRadius\":2,\"targetRadialVelocity\":3,\"controlForce\":4}"))
+    let rbb = pfr_bound_box(rcen.0.clone())
+    assert rbb.mn.x == 6.0 && rbb.mn.y == 16.0 && rbb.mx.x == 14.0 && rbb.mx.y == 24.0
+    // negative outerRadius: min > max (no reorder)
+    let rbbn = pfr_bound_box(rneg.0.clone())
+    assert rbbn.mn.x == 2.0 && rbbn.mn.y == 2.0 && rbbn.mx.x == -2.0 && rbbn.mx.y == -2.0
+    // gradient boundBox is region only (gradient [[1,2],[3,4]] ignored)
+    let gbb = pfr_bound_box(g1.0.clone())
+    assert gbb.mn.x == 0.0 && gbb.mn.y == 0.0 && gbb.mx.x == 10.0 && gbb.mx.y == 10.0
+
+    // ---- translate (cpp:71-73, 113-115, 159-162) ----
+    let dt = pfr_translate(d2.0.clone(), 2.5f32, -1.5f32)
+    let dtv = dt.dir.clone().shape.clone().verts.clone()
+    assert dtv[0u64].x == 2.5 && dtv[0u64].y == -1.5 && dtv[2u64].x == 12.5 && dtv[2u64].y == 18.5
+    assert pfr_opt_f32_eq(dt.dir.clone().x_target_velocity.clone(), pfr_some(3.0f32)) && pfr_opt_f32_eq(dt.dir.clone().y_target_velocity.clone(), pfr_some(2.5f32)) && dt.dir.clone().control_force == 5.0f32
+    // radial: center += pos, other fields unchanged
+    let rt = pfr_translate(rcen.0.clone(), 2.0f32, 3.0f32)
+    assert rt.rad.clone().center_x == 12.0f32 && rt.rad.clone().center_y == 23.0f32 && rt.rad.clone().outer_radius == 8.0f32 && rt.rad.clone().inner_radius == 2.0f32 && rt.rad.clone().target_radial_velocity == 3.0f32 && rt.rad.clone().control_force == 4.0f32
+    // gradient: region and gradient line both move, scalars unchanged
+    let gt = pfr_translate(g1.0.clone(), 1.0f32, 2.0f32)
+    let gtv = gt.grad.clone().shape.clone().verts.clone()
+    assert gtv[0u64].x == 1.0 && gtv[0u64].y == 2.0 && gtv[2u64].x == 11.0 && gtv[2u64].y == 12.0
+    assert gt.grad.clone().gradient.clone().mn.x == 2.0 && gt.grad.clone().gradient.clone().mn.y == 4.0 && gt.grad.clone().gradient.clone().mx.x == 4.0 && gt.grad.clone().gradient.clone().mx.y == 6.0
+    assert gt.grad.clone().base_target_velocity == 5.0f32 && gt.grad.clone().base_control_force == 6.0f32
+    // value semantics: source variant unchanged; unknown kind passes through
+    assert d2.0.clone().dir.clone().shape.clone().verts[0u64].x == 0.0
+    let oddvar = PfrVar { kind: 9i64, dir: pfr_dir_default(), rad: pfr_rad_default(), grad: pfr_grad_default() }
+    assert rect_is_null(pfr_bound_box(oddvar.clone())) == true && pfr_translate(oddvar.clone(), 1.0f32, 1.0f32).clone().kind == 9i64
+    assert pfr_eq(oddvar.clone(), oddvar.clone()) == false
+    assert uuid_to_hex(pfr_ds_w_variant(Vec.new<u8>(), oddvar.clone()).clone()) == ""
+
+    // ---- equality (cpp:75-78, 117-120, 164-167; StarPoly.hpp:422-424) ----
+    assert pfr_eq(d1.0.clone(), d1.0.clone()) == true
+    let d1copy = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":5}"))
+    assert pfr_eq(d1.0.clone(), d1copy.0.clone()) == true
+    assert pfr_eq(d1.0.clone(), r1.0.clone()) == false
+    // 0.0 present != absent for Maybe<float>
+    let dz = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":5,\"xTargetVelocity\":0}"))
+    let dnz = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,1,1],\"controlForce\":5}"))
+    assert dz.1 == "" && dnz.1 == ""
+    assert pfr_opt_f32_eq(dz.0.clone().dir.clone().x_target_velocity.clone(), pfr_some(0.0f32)) && pfr_opt_f32_eq(dnz.0.clone().dir.clone().x_target_velocity.clone(), pfr_none())
+    assert pfr_eq(dz.0.clone(), dnz.0.clone()) == false
+    // controlForce differs
+    let dcf = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":6}"))
+    assert pfr_eq(d1.0.clone(), dcf.0.clone()) == false
+    // polygon vertex order matters: clockwise input reversed vs ccw stays -> different lists
+    let dr = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,0],[0,5],[5,5],[5,0]],\"controlForce\":5}"))
+    let dr2 = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"polyRegion\":[[0,0],[5,0],[5,5],[0,5]],\"controlForce\":5}"))
+    assert dr.1 == "" && dr2.1 == ""
+    assert pfr_poly_eq(dr.0.clone().dir.clone().shape.clone(), dr2.0.clone().dir.clone().shape.clone()) == false
+    // category filter difference, set order difference
+    let dw = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":5,\"categoryWhitelist\":[\"player\"]}"))
+    let dw2 = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":5,\"categoryWhitelist\":[\"player\",\"monster\"]}"))
+    let dw3 = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":5,\"categoryWhitelist\":[\"monster\"]}"))
+    assert dw.1 == "" && dw2.1 == "" && dw3.1 == ""
+    assert pfr_eq(d1.0.clone(), dw.0.clone()) == false && pfr_eq(dw.0.clone(), dw2.0.clone()) == false
+    // whitelist ["player","monster"] vs ["monster","player"] equal (set equality)
+    let dw4 = pfr_from_json(pfr_j("{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,10,20],\"controlForce\":5,\"categoryWhitelist\":[\"monster\",\"player\"]}"))
+    assert dw4.1 == "" && pfr_eq(dw2.0.clone(), dw4.0.clone()) == true
+    // radial equality
+    assert pfr_rad_eq(rcen.0.clone().rad.clone(), rf.0.clone().rad.clone()) == false
+    assert pfr_rad_eq(rcen.0.clone().rad.clone(), rcen.0.clone().rad.clone()) == true
+    // gradient equality: reversed gradient differs; same region/gradient but diff base control differs
+    let g2r = pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,10,10],\"gradient\":[[3,4],[1,2]],\"baseTargetVelocity\":5,\"baseControlForce\":6}"))
+    assert g2r.1 == "" && pfr_eq(g1.0.clone(), g2r.0.clone()) == false
+    assert pfr_poly_eq(g1.0.clone().grad.clone().shape.clone(), g2r.0.clone().grad.clone().shape.clone()) == true
+    let gbc = pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,10,10],\"gradient\":[[1,2],[3,4]],\"baseTargetVelocity\":5,\"baseControlForce\":7}"))
+    assert gbc.1 == "" && pfr_eq(g1.0.clone(), gbc.0.clone()) == false
+    let gbt = pfr_from_json(pfr_j("{\"type\":\"GradientForceRegion\",\"rectRegion\":[0,0,10,10],\"gradient\":[[1,2],[3,4]],\"baseTargetVelocity\":6,\"baseControlForce\":6}"))
+    assert gbt.1 == "" && pfr_eq(g1.0.clone(), gbt.0.clone()) == false
+
+    // ---- DataStream (StarForceRegions.cpp:30-40, 80-96, 122-140, 169-185) ----
+    // PCF: enum Type int32 BE + StringSet container (vlq count + vlq strings)
+    assert uuid_to_hex(pfr_ds_w_pcf(Vec.new<u8>(), def.clone()).clone()) == "0000000100"
+    assert uuid_to_hex(pfr_ds_w_pcf(Vec.new<u8>(), bl.clone()).clone()) == "000000010106706c61796572"
+    assert uuid_to_hex(pfr_ds_w_pcf(Vec.new<u8>(), wl.clone()).clone()) == "000000000106706c61796572"
+    // raw unknown enum value written as-is and read back unchecked
+    assert uuid_to_hex(pfr_ds_w_pcf(Vec.new<u8>(), odd.clone()).clone()) == "000000070106706c61796572"
+    let pr = pfr_dsr_pcf(dsr_new(pfr_ds_w_pcf(Vec.new<u8>(), odd.clone()).clone()))
+    if pr.1 is .Some(x) { assert x.clone().kind == 7u32 && strset_size(x.clone().categories.clone()) == 1u64 && strset_contains(x.clone().categories.clone(), "player".clone()) } else { assert false }
+    // Maybe<float>: bool present + f32be (StarDataStreamExtra.hpp:280-311)
+    assert uuid_to_hex(ds_w_maybe_f32b(Vec.new<u8>(), pfr_none())) == "00"
+    assert uuid_to_hex(ds_w_maybe_f32b(Vec.new<u8>(), pfr_some(1.5f32))) == "013fc00000"
+    let mb0 = dsr_maybe_f32b(dsr_new(ds_w_maybe_f32b(Vec.new<u8>(), pfr_some(1.5f32))))
+    if mb0.1 is .Some(inner) { assert pfr_opt_f32_eq(inner.clone(), pfr_some(1.5f32)) } else { assert false }
+    let mb1 = dsr_maybe_f32b(dsr_new(ds_w_maybe_f32b(Vec.new<u8>(), pfr_none())))
+    if mb1.1 is .Some(inner2) { assert pfr_opt_f32_eq(inner2.clone(), pfr_none()) } else { assert false }
+    // Directional variant full byte layout: tag 00, poly vlq 04 + 4 f32 pairs, Maybe x2 = 00,
+    // controlForce f32, PCF default 0000000100
+    let d1bytes = pfr_ds_w_variant(Vec.new<u8>(), d1.0.clone())
+    assert uuid_to_hex(d1bytes.clone()) == "0004000000000000000041200000000000004120000041a000000000000041a00000000040a000000000000100"
+    assert d1bytes.len() == 45u64
+    let d1rt = pfr_dsr_variant(dsr_new(d1bytes.clone()))
+    if d1rt.1 is .Some(x) { assert pfr_eq(x.clone(), d1.0.clone()) && d1rt.0.clone().pos == 45u64 } else { assert false }
+    // Radial variant layout: tag 01, center 2xf32, outer, inner, targetRadialVelocity, controlForce, PCF
+    let rcen_bytes = pfr_ds_w_variant(Vec.new<u8>(), rcen.0.clone())
+    assert uuid_to_hex(rcen_bytes.clone()) == "014120000041a00000410000004000000040400000408000000000000100"
+    assert rcen_bytes.len() == 30u64
+    let rrt = pfr_dsr_variant(dsr_new(rcen_bytes.clone()))
+    if rrt.1 is .Some(x) { assert pfr_eq(x.clone(), rcen.0.clone()) && rrt.0.clone().pos == 30u64 } else { assert false }
+    // Gradient variant layout: tag 02, poly, gradient 2 f32 pairs, baseTargetVelocity, baseControlForce, PCF
+    let g1bytes = pfr_ds_w_variant(Vec.new<u8>(), g1.0.clone())
+    assert uuid_to_hex(g1bytes.clone()) == "020400000000000000004120000000000000412000004120000000000000412000003f80000040000000404000004080000040a0000040c000000000000100"
+    assert g1bytes.len() == 63u64
+    let grt = pfr_dsr_variant(dsr_new(g1bytes.clone()))
+    if grt.1 is .Some(x) { assert pfr_eq(x.clone(), g1.0.clone()) && grt.0.clone().pos == 63u64 } else { assert false }
+    // directional with xTargetVelocity present: Maybe = 01 + f32be (3.0 = 40400000), yTargetVelocity absent = 00
+    let d2bytes = pfr_ds_w_variant(Vec.new<u8>(), d2.0.clone())
+    let d2rt = pfr_dsr_variant(dsr_new(d2bytes.clone()))
+    if d2rt.1 is .Some(x) { assert pfr_eq(x.clone(), d2.0.clone()) && d2bytes.len() == 53u64 } else { assert false }
+    // single-poly roundtrip via pfr_dsr_poly and line2 via pfr_dsr_line2
+    let prt = pfr_dsr_poly(dsr_new(pfr_ds_w_poly(Vec.new<u8>(), d1.0.clone().dir.clone().shape.clone()).clone()))
+    if prt.1 is .Some(x) { assert pfr_poly_eq(x.clone(), d1.0.clone().dir.clone().shape.clone()) } else { assert false }
+    let lrt = pfr_dsr_line2(dsr_new(pfr_ds_w_vec2f(pfr_ds_w_vec2f(Vec.new<u8>(), 1.0f32, 2.0f32), 3.0f32, 4.0f32).clone()))
+    if lrt.1 is .Some(x) { assert pfr_line2_eq(x.clone(), g1.0.clone().grad.clone().gradient.clone()) } else { assert false }
+    // truncated input: None and cursor unchanged
+    let trunc = Vec.new<u8>()
+    let ti = 0u64
+    while ti < 15u64 && ti < d1bytes.len() { trunc.push(d1bytes[ti]); ti = ti + 1u64 }
+    let trt = pfr_dsr_variant(dsr_new(trunc.clone()))
+    assert trt.1 is .None && trt.0.clone().pos == 0u64
+    let tpc = pfr_dsr_pcf(dsr_new(ds_w_u8(Vec.new<u8>(), 0u8)))
+    assert tpc.1 is .None && tpc.0.clone().pos == 0u64
+    // unknown variant tag -> None (Blood divergence: upstream makeType throws)
+    let bt = pfr_dsr_variant(dsr_new(ds_w_u8(Vec.new<u8>(), 9u8)))
+    assert bt.1 is .None && bt.0.clone().pos == 0u64
+    // truncated strset: vlq count 2 but only one string present
+    let tss = pfr_dsr_strset(dsr_new(ds_w_str_vlq(ds_w_vlq_u(Vec.new<u8>(), 2u64), "a".clone()).clone()))
+    assert tss.1 is .None && tss.0.clone().pos == 0u64
+}
