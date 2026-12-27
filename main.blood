@@ -61305,3 +61305,2089 @@ test "bloodbound.E207 terrain selectors" {
     let d6 = tlr_create_type(tlr_tree_empty(), "max".clone(), std.json.Value.parse("{\"sources\":[{\"type\":\"ridgeblocks\"}]}")?, fp.clone())
     assert d6.2 == "Deferred terrain selector type 'ridgeblocks' (not implemented in E207)" && d6.1 == -1i64
 }
+
+// ===== E208/M13g: Spawner + SpawnerFacade (OpenStarbound/source/game/StarSpawner.hpp:1-116, .cpp:1-350, StarWorldGeneration.cpp:578-664) =====
+// SpawnerFacade is an abstract interface in upstream; here it is modelled as a plain value SpnFacade that is
+// explicitly threaded through the Spawner calls (Rust-style value semantics):
+//   geometry()            -> WorldGeom { w: geom_w, h: geom_h }
+//   clientWindows()       -> windows (RectD list)
+//   signalRegion(region)  -> ready_all || floor(region.mn / spawnCellSize) in ready_cells (cell key of the region min)
+//   isFreeSpace(area)     -> no occupied rect intersects area (edges inclusive; polygon collision modelled as AABB list)
+//   collision(p)          -> SpnTile.coll of the exact tile at (x,y); absent tile = CollisionKind::None (1)
+//   isBackgroundEmpty(p)  -> SpnTile.bg_empty; absent tile = false
+//   liquidLevel(p)        -> SpnTile.liquid (level only); absent tile = 0.0
+//   spawningProhibited(r) -> any tile in RectI::integral(r) with coll == Null (0) or dungeon == true
+//                            (the adapter flags Null-collision tiles and non-NoDungeonId dungeons)
+//   spawnSeed()/dayLevel()/threatLevel() -> spawn_seed / day_level / threat_level
+//   spawnProfile(pos)     -> first profile area covering floor(pos) in [x0,x1)x[y0,y1); else empty profile
+//   spawnEntity(e)        -> consumes the next id from spawn_ids (default 0 when exhausted), logs the entity and
+//                            stores it (with the assigned id) only when id != 0
+//   getEntity(id)         -> Some(entity) / None from the entities list
+//   despawnEntity(id)     -> appends id to despawned and removes the entity from entities
+// CollisionKind codes: Null=0, None=1, Platform=2, Dynamic=3, Slippery=4, Block=5; BlockCollisionSet={4,5}.
+// Coordinates are f64 here where upstream uses float (documented divergence; no f32 rounding of positions).
+// Spawner config /spawning.config is not present in the tree: spn_cfg_from_json takes the config JSON directly;
+// keys are required in StarSpawner.cpp:18-36 order except defaultActive (default true) and debug (default false).
+// Ambient randomness (Random::randf / randf(min,max) / randInt / shuffle / WeightedPool::select -> randd) uses the
+// injected RandSrc stream in SpnSpawner; the global Random in upstream is not modelled. Random::shuffle builds a
+// fresh entropy-seeded RandomSource in upstream and std::shuffle's permutation is implementation-defined: Blood
+// uses backward Fisher-Yates with rs_randu64() % (i + 1) on the same ambient stream.
+// Errors (missing config keys, Json conversion errors, unknown spawnType names) are returned as text ("" = ok)
+// instead of JsonException / SpawnTypeDatabase exceptions.
+priv struct SpnCfg {
+    cell_size: u64,
+    min_empty: u64,
+    min_liquid: u64,
+    min_near_surface: u64,
+    min_near_ceiling: u64,
+    min_air: u64,
+    min_exposed: u64,
+    near_surface_dist: u64,
+    near_ceiling_dist: u64,
+    min_day_level: f32,
+    min_liquid_level: f32,
+    check_resolution: f32,
+    surface_check_dist: i64,
+    ceiling_check_dist: i64,
+    prohibited_padding: f32,
+    cell_lifetime: f32,
+    window_border: u64,
+    default_active: bool,
+    debug: bool
+}
+priv fn spn_cfg_empty() -> SpnCfg {
+    SpnCfg { cell_size: 0u64, min_empty: 0u64, min_liquid: 0u64, min_near_surface: 0u64, min_near_ceiling: 0u64, min_air: 0u64, min_exposed: 0u64, near_surface_dist: 0u64, near_ceiling_dist: 0u64, min_day_level: 0.0f32, min_liquid_level: 0.0f32, check_resolution: 0.0f32, surface_check_dist: 0i64, ceiling_check_dist: 0i64, prohibited_padding: 0.0f32, cell_lifetime: 0.0f32, window_border: 0u64, default_active: true, debug: false }
+}
+/// Required getUInt(key) (StarSpawner.cpp:18-26): missing key -> No such key..., else toUInt.
+priv fn spn_key_uint(cfg: std.json.Value, key: str) -> (u64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0u64, g.1.clone()) }
+    spt_to_uint(g.0 ?? std.json.Value.Null)
+}
+/// Required getInt(key) (StarSpawner.cpp:31-32): missing key -> No such key..., else toInt.
+priv fn spn_key_int(cfg: std.json.Value, key: str) -> (i64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0i64, g.1.clone()) }
+    spt_to_int(g.0 ?? std.json.Value.Null)
+}
+/// Required getFloat(key) (StarSpawner.cpp:28-33): get(key).toFloat() -> toDouble errors
+/// "Improper conversion to double from <t>" then narrows the double to float.
+priv fn spn_key_float(cfg: std.json.Value, key: str) -> (f32, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0.0f32, g.1.clone()) }
+    let d = spt_to_double(g.0 ?? std.json.Value.Null)
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+/// Typed getBool(key, def) (StarJson.cpp:484-489): missing OR null -> def; else toBool
+/// ("Improper conversion to bool from <t>").
+priv fn spn_key_bool(cfg: std.json.Value, key: str, def: bool) -> (bool, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def.clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if v is .Null { return (def.clone(), "".clone()) }
+    if v is .Bool { let b = v.as_bool(); if b is .Some(x) { return (x.clone(), "".clone()) } }
+    let e = "Improper conversion to bool from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (def.clone(), e.clone())
+}
+/// Spawner::Spawner() config reads (cpp:14-40), in source order: 9 uints, 6 floats/ints, 2 lifetime/border,
+/// defaultActive (def true), debug (def false). First failure aborts.
+priv fn spn_cfg_from_json(cfg: std.json.Value) -> (SpnCfg, str) {
+    let out = spn_cfg_empty()
+    let r1 = spn_key_uint(cfg.clone(), "spawnCellSize".clone())
+    if r1.1 != "" { return (out.clone(), r1.1.clone()) }
+    out.cell_size = r1.0.clone()
+    let r2 = spn_key_uint(cfg.clone(), "spawnCellMinimumEmptyTiles".clone())
+    if r2.1 != "" { return (out.clone(), r2.1.clone()) }
+    out.min_empty = r2.0.clone()
+    let r3 = spn_key_uint(cfg.clone(), "spawnCellMinimumLiquidTiles".clone())
+    if r3.1 != "" { return (out.clone(), r3.1.clone()) }
+    out.min_liquid = r3.0.clone()
+    let r4 = spn_key_uint(cfg.clone(), "spawnCellMinimumNearSurfaceTiles".clone())
+    if r4.1 != "" { return (out.clone(), r4.1.clone()) }
+    out.min_near_surface = r4.0.clone()
+    let r5 = spn_key_uint(cfg.clone(), "spawnCellMinimumNearCeilingTiles".clone())
+    if r5.1 != "" { return (out.clone(), r5.1.clone()) }
+    out.min_near_ceiling = r5.0.clone()
+    let r6 = spn_key_uint(cfg.clone(), "spawnCellMinimumAirTiles".clone())
+    if r6.1 != "" { return (out.clone(), r6.1.clone()) }
+    out.min_air = r6.0.clone()
+    let r7 = spn_key_uint(cfg.clone(), "spawnCellMinimumExposedTiles".clone())
+    if r7.1 != "" { return (out.clone(), r7.1.clone()) }
+    out.min_exposed = r7.0.clone()
+    let r8 = spn_key_uint(cfg.clone(), "spawnCellNearSurfaceDistance".clone())
+    if r8.1 != "" { return (out.clone(), r8.1.clone()) }
+    out.near_surface_dist = r8.0.clone()
+    let r9 = spn_key_uint(cfg.clone(), "spawnCellNearCeilingDistance".clone())
+    if r9.1 != "" { return (out.clone(), r9.1.clone()) }
+    out.near_ceiling_dist = r9.0.clone()
+    let r10 = spn_key_float(cfg.clone(), "minimumDayLevel".clone())
+    if r10.1 != "" { return (out.clone(), r10.1.clone()) }
+    out.min_day_level = r10.0.clone()
+    let r11 = spn_key_float(cfg.clone(), "minimumLiquidLevel".clone())
+    if r11.1 != "" { return (out.clone(), r11.1.clone()) }
+    out.min_liquid_level = r11.0.clone()
+    let r12 = spn_key_float(cfg.clone(), "spawnCheckResolution".clone())
+    if r12.1 != "" { return (out.clone(), r12.1.clone()) }
+    out.check_resolution = r12.0.clone()
+    let r13 = spn_key_int(cfg.clone(), "spawnSurfaceCheckDistance".clone())
+    if r13.1 != "" { return (out.clone(), r13.1.clone()) }
+    out.surface_check_dist = r13.0.clone()
+    let r14 = spn_key_int(cfg.clone(), "spawnCeilingCheckDistance".clone())
+    if r14.1 != "" { return (out.clone(), r14.1.clone()) }
+    out.ceiling_check_dist = r14.0.clone()
+    let r15 = spn_key_float(cfg.clone(), "spawnProhibitedCheckPadding".clone())
+    if r15.1 != "" { return (out.clone(), r15.1.clone()) }
+    out.prohibited_padding = r15.0.clone()
+    let r16 = spn_key_float(cfg.clone(), "spawnCellLifetime".clone())
+    if r16.1 != "" { return (out.clone(), r16.1.clone()) }
+    out.cell_lifetime = r16.0.clone()
+    let r17 = spn_key_uint(cfg.clone(), "windowActivationBorder".clone())
+    if r17.1 != "" { return (out.clone(), r17.1.clone()) }
+    out.window_border = r17.0.clone()
+    let r18 = spn_key_bool(cfg.clone(), "defaultActive".clone(), true)
+    if r18.1 != "" { return (out.clone(), r18.1.clone()) }
+    out.default_active = r18.0.clone()
+    let r19 = spn_key_bool(cfg.clone(), "debug".clone(), false)
+    if r19.1 != "" { return (out.clone(), r19.1.clone()) }
+    out.debug = r19.0.clone()
+    (out.clone(), "".clone())
+}
+
+// --- SpawnerFacade value model (StarSpawner.hpp:17-41) ---
+priv struct SpnTile { x: i64, y: i64, coll: i64, bg_empty: bool, liquid: f32, dungeon: bool }
+priv struct SpnProfileArea { x0: i64, y0: i64, x1: i64, y1: i64, profile: SpawnProfileM }
+priv struct SpnEntity { id: i64, monster: str, pos: V2, keep_alive: bool, variant_seed: u64, variant_params: std.json.Value, create_params: std.json.Value, level: f32 }
+priv struct SpnFacade {
+    geom_w: f64,
+    geom_h: f64,
+    windows: Vec<RectD>,
+    ready_all: bool,
+    ready_cells: Vec<(i64, i64)>,
+    tiles: Vec<SpnTile>,
+    occupied: Vec<RectD>,
+    profiles: Vec<SpnProfileArea>,
+    spawn_seed: u64,
+    day_level: f32,
+    threat_level: f32,
+    spawn_ids: Vec<i64>,
+    spawn_next: u64,
+    entities: Vec<SpnEntity>,
+    despawned: Vec<i64>,
+    spawn_log: Vec<SpnEntity>
+}
+priv fn spn_tile(x: i64, y: i64, coll: i64, bg_empty: bool, liquid: f32, dungeon: bool) -> SpnTile {
+    SpnTile { x: x.clone(), y: y.clone(), coll: coll.clone(), bg_empty: bg_empty.clone(), liquid: liquid.clone(), dungeon: dungeon.clone() }
+}
+priv fn spn_profile_area(x0: i64, y0: i64, x1: i64, y1: i64, profile: SpawnProfileM) -> SpnProfileArea {
+    SpnProfileArea { x0: x0.clone(), y0: y0.clone(), x1: x1.clone(), y1: y1.clone(), profile: profile.clone() }
+}
+priv fn spn_entity(id: i64, monster: str, pos: V2, keep_alive: bool, variant_seed: u64, variant_params: std.json.Value, create_params: std.json.Value, level: f32) -> SpnEntity {
+    SpnEntity { id: id.clone(), monster: monster.clone(), pos: pos.clone(), keep_alive: keep_alive.clone(), variant_seed: variant_seed.clone(), variant_params: variant_params.clone(), create_params: create_params.clone(), level: level.clone() }
+}
+priv fn spn_facade_empty() -> SpnFacade {
+    SpnFacade { geom_w: 0.0, geom_h: 0.0, windows: Vec.new<RectD>(), ready_all: false, ready_cells: Vec.new<(i64, i64)>(), tiles: Vec.new<SpnTile>(), occupied: Vec.new<RectD>(), profiles: Vec.new<SpnProfileArea>(), spawn_seed: 0u64, day_level: 0.0f32, threat_level: 0.0f32, spawn_ids: Vec.new<i64>(), spawn_next: 0u64, entities: Vec.new<SpnEntity>(), despawned: Vec.new<i64>(), spawn_log: Vec.new<SpnEntity>() }
+}
+/// WorldGeometry(width, height) facade constructor (geom 0 x 0 = Euclidean, no wrap).
+priv fn spn_facade_new(w: f64, h: f64) -> SpnFacade {
+    let f = spn_facade_empty()
+    f.geom_w = w.clone()
+    f.geom_h = h.clone()
+    f.clone()
+}
+// --- SpawnerFacade queries and mutations (StarSpawner.hpp:17-41; adapter StarWorldGeneration.cpp:578-664) ---
+priv fn spn_tile_find(f: SpnFacade, x: i64, y: i64) -> Option<SpnTile> {
+    let i = 0u64
+    while i < f.tiles.len() {
+        let t = f.tiles[i.clone()].clone()
+        if t.x == x && t.y == y { return .Some(t.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// collision(p): exact tile lookup; absent tile = CollisionKind::None (1).
+priv fn spn_facade_collision(f: SpnFacade, x: i64, y: i64) -> i64 {
+    let t = spn_tile_find(f.clone(), x.clone(), y.clone())
+    if t is .Some(tv) { return tv.coll.clone() }
+    1i64
+}
+/// isBackgroundEmpty(p): absent tile = false.
+priv fn spn_facade_bg_empty(f: SpnFacade, x: i64, y: i64) -> bool {
+    let t = spn_tile_find(f.clone(), x.clone(), y.clone())
+    if t is .Some(tv) { return tv.bg_empty.clone() }
+    false
+}
+/// liquidLevel(p).level: absent tile = 0.0.
+priv fn spn_facade_liquid(f: SpnFacade, x: i64, y: i64) -> f32 {
+    let t = spn_tile_find(f.clone(), x.clone(), y.clone())
+    if t is .Some(tv) { return tv.liquid.clone() }
+    0.0f32
+}
+/// spawningProhibited(area) (adapter:612-625): RectI::integral(area) = floor(min)..ceil(max) half-open;
+/// any tile with coll == Null (0) or dungeon == true prohibits.
+priv fn spn_facade_prohibited(f: SpnFacade, area: RectD) -> bool {
+    let x0 = std.f64.floor(area.mn.x).to_i64()
+    let y0 = std.f64.floor(area.mn.y).to_i64()
+    let x1 = std.f64.ceil(area.mx.x).to_i64()
+    let y1 = std.f64.ceil(area.mx.y).to_i64()
+    let x = x0
+    while x < x1 {
+        let y = y0
+        while y < y1 {
+            let t = spn_tile_find(f.clone(), x.clone(), y.clone())
+            if t is .Some(tv) { if tv.coll == 0i64 || tv.dungeon { return true } }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    false
+}
+/// isFreeSpace(area) (adapter:600-602): polygon collision modelled as AABB overlap with edges inclusive.
+priv fn spn_facade_free_space(f: SpnFacade, area: RectD) -> bool {
+    let i = 0u64
+    while i < f.occupied.len() {
+        if rect_intersects(f.occupied[i.clone()].clone(), area.clone(), true) { return false }
+        i = i + 1u64
+    }
+    true
+}
+/// signalRegion(region): ready_all, else the cell key floor(region.mn / spawnCellSize) in ready_cells.
+priv fn spn_facade_signal_region(f: SpnFacade, cell_size: u64, area: RectD) -> bool {
+    if f.ready_all { return true }
+    let s = cell_size.to_f64()
+    let cx = std.f64.floor(area.mn.x / s.clone()).to_i64()
+    let cy = std.f64.floor(area.mn.y / s.clone()).to_i64()
+    let i = 0u64
+    while i < f.ready_cells.len() {
+        let c = f.ready_cells[i.clone()].clone()
+        if c.0 == cx && c.1 == cy { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// spawnProfile(position) (adapter:631-643): block biome at floor(position); profiles list is first-match.
+/// No profile area -> empty profile (empty spawnTypes, monsterParameters null).
+priv fn spn_facade_profile(f: SpnFacade, pos: V2) -> SpawnProfileM {
+    let ix = std.f64.floor(pos.x).to_i64()
+    let iy = std.f64.floor(pos.y).to_i64()
+    let i = 0u64
+    while i < f.profiles.len() {
+        let pa = f.profiles[i.clone()].clone()
+        if ix >= pa.x0 && ix < pa.x1 && iy >= pa.y0 && iy < pa.y1 { return pa.profile.clone() }
+        i = i + 1u64
+    }
+    sprofile_default()
+}
+/// spawnEntity(entity): id from spawn_ids[spawn_next] (default NullEntityId = 0 when exhausted); logs the
+/// attempt and stores the entity only for a nonzero id.
+priv fn spn_facade_spawn_entity(f0: SpnFacade, e: SpnEntity) -> (SpnFacade, i64) {
+    let f = f0.clone()
+    let id = if f.spawn_next < f.spawn_ids.len() { f.spawn_ids[f.spawn_next.clone()].clone() } else { 0i64 }
+    f.spawn_next = f.spawn_next.clone() + 1u64
+    let rec = e.clone()
+    rec.id = id.clone()
+    f.spawn_log.push(rec.clone())
+    if id != 0i64 { f.entities.push(rec.clone()) }
+    (f.clone(), id.clone())
+}
+/// getEntity(id): Some(entity) for the first matching stored entity, else None.
+priv fn spn_facade_get_entity(f: SpnFacade, id: i64) -> Option<SpnEntity> {
+    let i = 0u64
+    while i < f.entities.len() {
+        let e = f.entities[i.clone()].clone()
+        if e.id == id { return .Some(e.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// despawnEntity(id): records the request in despawned and removes the entity from entities.
+priv fn spn_facade_despawn_entity(f0: SpnFacade, id: i64) -> SpnFacade {
+    let f = f0.clone()
+    f.despawned.push(id.clone())
+    let es: Vec<SpnEntity> = Vec.new<SpnEntity>()
+    let i = 0u64
+    while i < f.entities.len() {
+        let e = f.entities[i.clone()].clone()
+        if e.id != id { es.push(e.clone()) }
+        i = i + 1u64
+    }
+    f.entities = es.clone()
+    f.clone()
+}
+
+// --- Spawner state (StarSpawner.hpp:64-114) ---
+priv struct SpnCellInfo { x: i64, y: i64, ttl: f32 }
+priv struct SpnDebugInfo { x: i64, y: i64, params: SpawnParamM, spawns: i64, attempts: i64 }
+priv struct SpnMBox { name: str, bx: RectD }
+priv struct SpnSpawner {
+    cfg: SpnCfg,
+    active: bool,
+    has_facade: bool,
+    spawned: Vec<i64>,
+    cells: Vec<SpnCellInfo>,
+    dbg: Vec<SpnDebugInfo>,
+    rng: RandSrc,
+    db: SpawnTypeDbM,
+    mboxes: Vec<SpnMBox>
+}
+/// Spawner ctor (cpp:14-40) + injected collaborators: ambient RNG stream seed, spawn type database,
+/// monster standing-poly bound boxes. active = defaultActive; facade pointer starts empty.
+priv fn spn_new(cfg: SpnCfg, rng_seed: u64, db: SpawnTypeDbM, mboxes: Vec<SpnMBox>) -> SpnSpawner {
+    SpnSpawner { cfg: cfg.clone(), active: cfg.default_active.clone(), has_facade: false, spawned: Vec.new<i64>(), cells: Vec.new<SpnCellInfo>(), dbg: Vec.new<SpnDebugInfo>(), rng: rs_new(rng_seed.clone()), db: db.clone(), mboxes: mboxes.clone() }
+}
+priv fn spn_mbox(name: str, x0: f64, y0: f64, x1: f64, y1: f64) -> SpnMBox {
+    SpnMBox { name: name.clone(), bx: RectD { mn: V2 { x: x0, y: y0 }, mx: V2 { x: x1, y: y1 } } }
+}
+priv fn spn_active(sp: SpnSpawner) -> bool { sp.active.clone() }
+/// setActive (cpp:54-56): only flips the flag.
+priv fn spn_set_active(sp0: SpnSpawner, active: bool) -> SpnSpawner {
+    let sp = sp0.clone()
+    sp.active = active.clone()
+    sp.clone()
+}
+/// init (cpp:43-45): installs the facade (replaces any previous one, state is kept).
+priv fn spn_init(sp0: SpnSpawner, f: SpnFacade) -> SpnSpawner {
+    let sp = sp0.clone()
+    sp.has_facade = true
+    sp.clone()
+}
+/// uninit (cpp:47-52): requests despawn of every tracked id (even if the entity is already gone), then drops
+/// the facade. The spawned-id set, cells and debug info survive. No facade -> no-op (null deref upstream).
+priv fn spn_uninit(sp0: SpnSpawner, f0: SpnFacade) -> (SpnSpawner, SpnFacade) {
+    let sp = sp0.clone()
+    let f = f0.clone()
+    if sp.has_facade {
+        let i = 0u64
+        while i < sp.spawned.len() {
+            f = spn_facade_despawn_entity(f.clone(), sp.spawned[i.clone()].clone())
+            i = i + 1u64
+        }
+    }
+    sp.has_facade = false
+    (sp.clone(), f.clone())
+}
+
+// --- cell helpers ---
+/// cellIndexForPosition (cpp:106-108): Vec2I::floor(position / S) per component.
+priv fn spn_cell_for_position(cfg: SpnCfg, pos: V2) -> (i64, i64) {
+    let s = cfg.cell_size.to_f64()
+    (std.f64.floor(pos.x / s.clone()).to_i64(), std.f64.floor(pos.y / s.clone()).to_i64())
+}
+/// cellRegion (cpp:122-124): withSize(cell * S, (S, S)).
+priv fn spn_cell_region(cfg: SpnCfg, cx: i64, cy: i64) -> RectD {
+    let s = cfg.cell_size.to_f64()
+    let x = cx.to_f64() * s.clone()
+    let y = cy.to_f64() * s.clone()
+    RectD { mn: V2 { x: x.clone(), y: y.clone() }, mx: V2 { x: x.clone() + s.clone(), y: y.clone() + s.clone() } }
+}
+/// cellIndexesForRange (cpp:110-120): splitRect(range) (null -> no cells; world x-wrap through wg_split_rect),
+/// each wrapped piece scaled by 1/S then RectI::integral (floor min, ceil max); walk x outer, y inner over the
+/// half-open ranges. No dedup. cellSize == 0 is division by zero upstream -> no cells here.
+priv fn spn_cell_indexes_for_range(cfg: SpnCfg, f: SpnFacade, range: RectD) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = Vec.new<(i64, i64)>()
+    if cfg.cell_size == 0u64 { return out.clone() }
+    if rect_is_null(range.clone()) { return out.clone() }
+    let s = cfg.cell_size.to_f64()
+    let g = WorldGeom { w: f.geom_w.clone(), h: f.geom_h.clone() }
+    let parts = wg_split_rect(g.clone(), range.clone())
+    let pi = 0u64
+    while pi < parts.len() {
+        let pr = parts[pi.clone()].clone()
+        let r = pr.rect.clone()
+        let x0 = std.f64.floor(r.mn.x / s.clone()).to_i64()
+        let y0 = std.f64.floor(r.mn.y / s.clone()).to_i64()
+        let x1 = std.f64.ceil(r.mx.x / s.clone()).to_i64()
+        let y1 = std.f64.ceil(r.mx.y / s.clone()).to_i64()
+        let x = x0
+        while x < x1 {
+            let y = y0
+            while y < y1 {
+                out.push((x.clone(), y.clone()))
+                y = y + 1i64
+            }
+            x = x + 1i64
+        }
+        pi = pi + 1u64
+    }
+    out.clone()
+}
+priv fn spn_cell_index_of(cells: Vec<SpnCellInfo>, cx: i64, cy: i64) -> i64 {
+    let i = 0u64
+    while i < cells.len() {
+        let c = cells[i.clone()].clone()
+        if c.x == cx && c.y == cy { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn spn_cells_contains(cells: Vec<SpnCellInfo>, cx: i64, cy: i64) -> bool {
+    spn_cell_index_of(cells.clone(), cx.clone(), cy.clone()) >= 0i64
+}
+/// m_activeSpawnCells[cell] = ttl: replace existing entry or append (insertion order kept).
+priv fn spn_cells_set(cells0: Vec<SpnCellInfo>, cx: i64, cy: i64, ttl: f32) -> Vec<SpnCellInfo> {
+    let cells = cells0.clone()
+    let idx = spn_cell_index_of(cells.clone(), cx.clone(), cy.clone())
+    if idx >= 0i64 {
+        cells[idx.to_u64()] = SpnCellInfo { x: cx.clone(), y: cy.clone(), ttl: ttl.clone() }
+        return cells.clone()
+    }
+    cells.push(SpnCellInfo { x: cx.clone(), y: cy.clone(), ttl: ttl.clone() })
+    cells.clone()
+}
+/// TTL of a cell (0.0 when absent).
+priv fn spn_cells_ttl(cells: Vec<SpnCellInfo>, cx: i64, cy: i64) -> f32 {
+    let idx = spn_cell_index_of(cells.clone(), cx.clone(), cy.clone())
+    if idx >= 0i64 { return cells[idx.to_u64()].clone().ttl.clone() }
+    0.0f32
+}
+priv fn spn_spawned_contains(ids: Vec<i64>, id: i64) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i.clone()].clone() == id { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// HashSet<EntityId>::add: unique, kept in ascending id order (upstream iteration order unspecified).
+priv fn spn_spawned_insert(ids0: Vec<i64>, id: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    let placed = false
+    let i = 0u64
+    while i < ids0.len() {
+        let cur = ids0[i.clone()].clone()
+        if placed == false && cur == id { return ids0.clone() }
+        if placed == false && id < cur { out.push(id.clone()); placed = true }
+        out.push(cur.clone())
+        i = i + 1u64
+    }
+    if placed == false { out.push(id.clone()) }
+    out.clone()
+}
+priv fn spn_mbox_find(boxes: Vec<SpnMBox>, name: str) -> RectD {
+    let i = 0u64
+    while i < boxes.len() {
+        let b = boxes[i.clone()].clone()
+        if b.name == name { return b.bx.clone() }
+        i = i + 1u64
+    }
+    RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } }
+}
+/// m_debugSpawnInfo[cell] = {params, 0, 0}: replace existing record or append.
+priv fn spn_dbg_set(dbg0: Vec<SpnDebugInfo>, cx: i64, cy: i64, params: SpawnParamM) -> Vec<SpnDebugInfo> {
+    let dbg = dbg0.clone()
+    let i = 0u64
+    while i < dbg.len() {
+        let d = dbg[i.clone()].clone()
+        if d.x == cx && d.y == cy {
+            dbg[i.clone()] = SpnDebugInfo { x: cx.clone(), y: cy.clone(), params: params.clone(), spawns: 0i64, attempts: 0i64 }
+            return dbg.clone()
+        }
+        i = i + 1u64
+    }
+    dbg.push(SpnDebugInfo { x: cx.clone(), y: cy.clone(), params: params.clone(), spawns: 0i64, attempts: 0i64 })
+    dbg.clone()
+}
+/// debugInfo.spawnAttempts++ / debugInfo.spawns++ (entry is created at the start of spawnInCell).
+priv fn spn_dbg_bump(dbg0: Vec<SpnDebugInfo>, cx: i64, cy: i64, add_spawns: i64, add_attempts: i64) -> Vec<SpnDebugInfo> {
+    let dbg = dbg0.clone()
+    let i = 0u64
+    while i < dbg.len() {
+        let d = dbg[i.clone()].clone()
+        if d.x == cx && d.y == cy {
+            dbg[i.clone()] = SpnDebugInfo { x: cx.clone(), y: cy.clone(), params: d.params.clone(), spawns: d.spawns.clone() + add_spawns.clone(), attempts: d.attempts.clone() + add_attempts.clone() }
+            return dbg.clone()
+        }
+        i = i + 1u64
+    }
+    dbg.clone()
+}
+/// Debug record for a cell, None when absent.
+priv fn spn_dbg_get(dbg: Vec<SpnDebugInfo>, cx: i64, cy: i64) -> Option<SpnDebugInfo> {
+    let i = 0u64
+    while i < dbg.len() {
+        let d = dbg[i.clone()].clone()
+        if d.x == cx && d.y == cy { return .Some(d.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+// --- ambient randomness (StarRandom.cpp:78-117; WeightedPool select -> StarWeightedPool.hpp) ---
+/// Random::randf(): (randu32() & 0x7fffffff) / 2147483648.0f -> one gen32 draw.
+priv fn spn_randf(sp0: SpnSpawner) -> (f32, SpnSpawner) {
+    let sp = sp0.clone()
+    let r = rs_randf01(sp.rng.clone())
+    sp.rng = r.1.clone()
+    (r.0.to_f32(), sp.clone())
+}
+/// Random::randf(min, max) (StarRandom.cpp:107-111): bounds checked BEFORE the draw
+/// ("Maximum bound in randf must be >= minimum bound!"), then randf() * (max - min) + min in float.
+priv fn spn_randf_range(sp0: SpnSpawner, lo: f32, hi: f32) -> (f32, SpnSpawner, str) {
+    let sp = sp0.clone()
+    if hi < lo.clone() { return (0.0f32, sp.clone(), "Maximum bound in randf must be >= minimum bound!".clone()) }
+    let r = spn_randf(sp.clone())
+    let v = r.0.clone() * (hi.clone() - lo.clone()) + lo.clone()
+    (v, r.1.clone(), "".clone())
+}
+/// staticRandomU64(seedMix, worldSeed): XXH64 seeded with 1997293021376312589 over the ordered u64 pair
+/// (seedMix, worldSeed) serialized little-endian in one stream (StarStaticRandom.hpp:26-48, StarXXHash.hpp:67-98).
+@overflow(wrap)
+priv fn spn_static_random_u64(a: u64, b: u64) -> u64 {
+    let bs: Vec<u8> = Vec.new<u8>()
+    let i = 0u64
+    while i < 8u64 { bs.push(((a >> (i.clone() * 8u64)) & 255u64).to_u8()); i = i + 1u64 }
+    let j = 0u64
+    while j < 8u64 { bs.push(((b >> (j.clone() * 8u64)) & 255u64).to_u8()); j = j + 1u64 }
+    xxh64(bs.clone(), 1997293021376312589u64)
+}
+/// Random::shuffle over the candidate positions: injected ambient RandSrc, backward Fisher-Yates with
+/// rs_randu64() % (i + 1) (upstream builds a fresh entropy-seeded RandomSource and std::shuffle's permutation
+/// is implementation-defined, so the exact permutation is a documented modelling choice).
+priv fn spn_shuffle_positions(sp0: SpnSpawner, items0: Vec<V2>) -> (Vec<V2>, SpnSpawner) {
+    let sp = sp0.clone()
+    let a = items0.clone()
+    let n = a.len()
+    if n > 1u64 {
+        let i = n - 1u64
+        while i > 0u64 {
+            let r = rs_randu64(sp.rng.clone())
+            sp.rng = r.1.clone()
+            let j = r.0.clone() % (i.clone() + 1u64)
+            let ti = a[i.clone()].clone()
+            let tj = a[j.clone()].clone()
+            a[i.clone()] = tj.clone()
+            a[j.clone()] = ti.clone()
+            i = i - 1u64
+        }
+    }
+    (a.clone(), sp.clone())
+}
+// --- cell qualification, placement and spawning (StarSpawner.cpp:127-259, 261-314) ---
+/// spawnParametersForCell (cpp:127-207): scan S x S tiles (x outer, y inner). Only CollisionKind::None tiles
+/// count: empty++, liquid++ when level > minimumLiquidLevel, exposed++ when background empty; terrain category
+/// is exclusive: near-surface (block set {Slippery,Block} or Platform at y-sd, sd = 1..nearSurfaceDistance),
+/// else near-ceiling (block set only at y+cd, cd = 1..nearCeilingDistance), else air. Areas are enabled when
+/// their count strictly exceeds the minimum, except Solid which is enabled when emptyCount < minimumEmptyTiles.
+/// No areas -> None. Region = Exposed when exposedCount >= minimumExposedTiles else Enclosed; Time = Day when
+/// facade.dayLevel() >= minimumDayLevel else Night. Area codes ascending: Surface 0, Ceiling 1, Air 2, Liquid 3,
+/// Solid 4; region codes Enclosed 1 / Exposed 2 (0 = All); time codes Day 1 / Night 2 (0 = All).
+priv fn spn_spawn_parameters_for_cell(sp: SpnSpawner, f: SpnFacade, cx: i64, cy: i64) -> Option<SpawnParamM> {
+    let s = sp.cfg.cell_size.to_i64()
+    let x0 = cx.clone() * s.clone()
+    let y0 = cy.clone() * s.clone()
+    let x1 = x0.clone() + s.clone()
+    let y1 = y0.clone() + s.clone()
+    let empty_count = 0u64
+    let near_surface_count = 0u64
+    let near_ceiling_count = 0u64
+    let air_count = 0u64
+    let liquid_count = 0u64
+    let exposed_count = 0u64
+    let x = x0
+    while x < x1 {
+        let y = y0
+        while y < y1 {
+            if spn_facade_collision(f.clone(), x.clone(), y.clone()) == 1i64 {
+                empty_count = empty_count + 1u64
+                if spn_facade_liquid(f.clone(), x.clone(), y.clone()) > sp.cfg.min_liquid_level { liquid_count = liquid_count + 1u64 }
+                if spn_facade_bg_empty(f.clone(), x.clone(), y.clone()) { exposed_count = exposed_count + 1u64 }
+                let near_surface = false
+                let sd = 1u64
+                while sd <= sp.cfg.near_surface_dist {
+                    let coll = spn_facade_collision(f.clone(), x.clone(), y.clone() - sd.to_i64())
+                    if coll == 4i64 || coll == 5i64 || coll == 2i64 { near_surface = true; break }
+                    sd = sd + 1u64
+                }
+                let near_ceiling = false
+                if near_surface == false {
+                    let cd = 1u64
+                    while cd <= sp.cfg.near_ceiling_dist {
+                        let coll = spn_facade_collision(f.clone(), x.clone(), y.clone() + cd.to_i64())
+                        if coll == 4i64 || coll == 5i64 { near_ceiling = true; break }
+                        cd = cd + 1u64
+                    }
+                }
+                if near_surface { near_surface_count = near_surface_count + 1u64 }
+                else if near_ceiling { near_ceiling_count = near_ceiling_count + 1u64 }
+                else { air_count = air_count + 1u64 }
+            }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    // Set<SpawnParameters::Area> order is the enum order: Surface, Ceiling, Air, Liquid, Solid.
+    let areas: Vec<u8> = Vec.new<u8>()
+    if near_surface_count > sp.cfg.min_near_surface { areas.push(0u8) }
+    if near_ceiling_count > sp.cfg.min_near_ceiling { areas.push(1u8) }
+    if air_count > sp.cfg.min_air { areas.push(2u8) }
+    if liquid_count > sp.cfg.min_liquid { areas.push(3u8) }
+    if empty_count < sp.cfg.min_empty { areas.push(4u8) }
+    if areas.len() == 0u64 { return .None }
+    let reg = 1i64
+    if exposed_count >= sp.cfg.min_exposed { reg = 2i64 }
+    let tm = 2i64
+    if f.day_level >= sp.cfg.min_day_level { tm = 1i64 }
+    .Some(SpawnParamM { areas: areas.clone(), reg: reg.clone(), tm: tm.clone() })
+}
+/// checkPosition lambda of adjustSpawnRegion (cpp:211-246). Order matters: occupied box -> allow iff Solid;
+/// liquid at floor(box center) >= minimumLiquidLevel -> allow iff Liquid (both BEFORE the prohibition check);
+/// prohibited(region padded) -> reject; Air -> accept; Surface (else-if Ceiling when Surface is absent) scans
+/// from (center.x, yMin) - (0, sd), sd = 0..=spawnSurfaceCheckDistance (block set or Platform) or
+/// (center.x, yMax) + (0, cd), cd = 0..=spawnCeilingCheckDistance (block set only); otherwise reject.
+/// Both boxes and coordinates are f64 here; floor uses std.f64.floor.
+priv fn spn_check_position(sp: SpnSpawner, f: SpnFacade, pos: V2, bound_box: RectD, areas: Vec<u8>) -> bool {
+    let box_area = rect_translate(bound_box.clone(), pos.clone())
+    if spn_facade_free_space(f.clone(), box_area.clone()) == false { return sparam_areas_have(areas.clone(), 4u8) }
+    let c = rect_center(box_area.clone())
+    if spn_facade_liquid(f.clone(), std.f64.floor(c.x.clone()).to_i64(), std.f64.floor(c.y.clone()).to_i64()) >= sp.cfg.min_liquid_level {
+        return sparam_areas_have(areas.clone(), 3u8)
+    }
+    let pad = sp.cfg.prohibited_padding.to_f64()
+    let padded = RectD { mn: V2 { x: box_area.mn.x.clone() - pad.clone(), y: box_area.mn.y.clone() - pad.clone() }, mx: V2 { x: box_area.mx.x.clone() + pad.clone(), y: box_area.mx.y.clone() + pad.clone() } }
+    if spn_facade_prohibited(f.clone(), padded) { return false }
+    if sparam_areas_have(areas.clone(), 2u8) { return true }
+    if sparam_areas_have(areas.clone(), 0u8) {
+        let sd = 0i64
+        while sd <= sp.cfg.surface_check_dist {
+            let coll = spn_facade_collision(f.clone(), std.f64.floor(c.x.clone()).to_i64(), std.f64.floor(box_area.mn.y.clone() - sd.to_f64()).to_i64())
+            if coll == 4i64 || coll == 5i64 || coll == 2i64 { return true }
+            sd = sd + 1i64
+        }
+    } else if sparam_areas_have(areas.clone(), 1u8) {
+        let cd = 0i64
+        while cd <= sp.cfg.ceiling_check_dist {
+            let coll = spn_facade_collision(f.clone(), std.f64.floor(c.x.clone()).to_i64(), std.f64.floor(box_area.mx.y.clone() + cd.to_f64()).to_i64())
+            if coll == 4i64 || coll == 5i64 { return true }
+            cd = cd + 1i64
+        }
+    }
+    false
+}
+/// adjustSpawnRegion (cpp:209-259): enumerate candidates x = xMin..xMax, y = yMin..yMax (both inclusive, step
+/// spawnCheckResolution, x outer y inner), shuffle once, return the first passing candidate (in candidate
+/// coordinates, i.e. the bound-box translation base). Resolution that is not > 0 returns None (upstream loops
+/// forever for 0 / negative; NaN enumerates one candidate then returns None in C++: modelled as None too).
+priv fn spn_adjust_spawn_region(sp0: SpnSpawner, f: SpnFacade, spawn_region: RectD, bound_box: RectD, params: SpawnParamM) -> (Option<V2>, SpnSpawner) {
+    let sp = sp0.clone()
+    let res = sp.cfg.check_resolution.to_f64()
+    if !(res > 0.0) { return (.None, sp.clone()) }
+    let try_pos: Vec<V2> = Vec.new<V2>()
+    let x = spawn_region.mn.x.clone()
+    while x <= spawn_region.mx.x {
+        let y = spawn_region.mn.y.clone()
+        while y <= spawn_region.mx.y {
+            try_pos.push(V2 { x: x.clone(), y: y.clone() })
+            y = y + res.clone()
+        }
+        x = x + res.clone()
+    }
+    let sh = spn_shuffle_positions(sp.clone(), try_pos.clone())
+    sp = sh.1.clone()
+    let arr = sh.0.clone()
+    let i = 0u64
+    while i < arr.len() {
+        let p = arr[i.clone()].clone()
+        if spn_check_position(sp.clone(), f.clone(), p.clone(), bound_box.clone(), params.areas.clone()) {
+            return (.Some(p.clone()), sp.clone())
+        }
+        i = i + 1u64
+    }
+    (.None, sp.clone())
+}
+/// spawnInCell (cpp:261-314). Returns (spawner, facade, error): error is "" on success or the spawnType
+/// lookup message ("No such spawnType '<name>'"), which aborts the call like the upstream exception.
+/// Steps: cell parameters (None -> return) -> debug record {params,0,0} -> profile at the cell center ->
+/// for each spawnTypes item in StrSet order (upstream Set<String> order unspecified): lookup, compatible,
+/// one randf chance draw (roll < spawnChance) -> spawnSeed = staticRandomU64(seedMix, facade.spawnSeed()) ->
+/// inclusive randInt(groupSize) (bounds error "Maximum bound in randInt must be >= minimum bound!") ->
+/// per member: pool select (one randd draw, NPos/empty pool -> "") or fixed name, bound box from the injected
+/// monster table (missing name -> zero box at origin; real monster database deferred), debug attempts++,
+/// adjustSpawnRegion, on success level = threatLevel + randf(day or night adjustment by
+/// dayLevel >= minimumDayLevel) (bounds error aborts), profile again at the accepted position for
+/// createMonster params, entity position / keepAlive=true, facade spawnEntity, nonzero id tracked in the set,
+/// debug spawns++ (also for a null id). Variant seed uses only (seedMix, spawnSeed) - no cell position.
+priv fn spn_spawn_in_cell(sp0: SpnSpawner, f0: SpnFacade, cx: i64, cy: i64) -> (SpnSpawner, SpnFacade, str) {
+    let sp = sp0.clone()
+    let f = f0.clone()
+    let po = spn_spawn_parameters_for_cell(sp.clone(), f.clone(), cx.clone(), cy.clone())
+    if po is .None { return (sp.clone(), f.clone(), "".clone()) }
+    let cell_params = po ?? sparam_default()
+    if sp.cfg.debug { sp.dbg = spn_dbg_set(sp.dbg.clone(), cx.clone(), cy.clone(), cell_params.clone()) }
+    let spawn_region = spn_cell_region(sp.cfg.clone(), cx.clone(), cy.clone())
+    let profile = spn_facade_profile(f.clone(), rect_center(spawn_region.clone()))
+    let ti = 0u64
+    while ti < profile.spawn_types.items.len() {
+        let tname = profile.spawn_types.items[ti.clone()].clone()
+        ti = ti + 1u64
+        let st_r = spt_db_spawntype(sp.db.clone(), tname.clone())
+        if st_r.1 != "" { return (sp.clone(), f.clone(), st_r.1.clone()) }
+        let st = st_r.0.clone()
+        if sparam_compatible(st.spawn_params.clone(), cell_params.clone()) {
+            let roll = spn_randf(sp.clone())
+            sp = roll.1.clone()
+            if roll.0 < st.spawn_chance {
+                let spawn_seed = spn_static_random_u64(st.seed_mix.clone(), f.spawn_seed.clone())
+                let gr = rs_randint_range_checked(sp.rng.clone(), st.group_size.0.clone(), st.group_size.1.clone())
+                if gr.2 < 0i64 { return (sp.clone(), f.clone(), "Maximum bound in randInt must be >= minimum bound!".clone()) }
+                sp.rng = gr.1.clone()
+                let target = gr.0.clone()
+                let day = f.day_level >= sp.cfg.min_day_level
+                let adj = if day { st.day_adj.clone() } else { st.night_adj.clone() }
+                let mi = 0i64
+                while mi < target {
+                    let mname = st.monster_type_name.clone()
+                    if st.monster_is_pool {
+                        let dr = rs_randd01(sp.rng.clone())
+                        sp.rng = dr.1.clone()
+                        let ix = wps_select_index_target(st.monster_pool.clone(), dr.0.clone())
+                        if ix >= 0i64 { mname = st.monster_pool.items[ix.to_u64()].clone().v.clone() } else { mname = "".clone() }
+                    }
+                    let mbox = spn_mbox_find(sp.mboxes.clone(), mname.clone())
+                    if sp.cfg.debug { sp.dbg = spn_dbg_bump(sp.dbg.clone(), cx.clone(), cy.clone(), 0i64, 1i64) }
+                    let adj_r = spn_adjust_spawn_region(sp.clone(), f.clone(), spawn_region.clone(), mbox.clone(), st.spawn_params.clone())
+                    sp = adj_r.1.clone()
+                    if adj_r.0 is .Some(posv) {
+                        let lv_r = spn_randf_range(sp.clone(), adj.0.clone(), adj.1.clone())
+                        sp = lv_r.1.clone()
+                        if lv_r.2 != "" { return (sp.clone(), f.clone(), lv_r.2.clone()) }
+                        let level = f.threat_level.clone() + lv_r.0.clone()
+                        let p2 = spn_facade_profile(f.clone(), posv.clone())
+                        let ent = spn_entity(0i64, mname.clone(), posv.clone(), true, spawn_seed.clone(), st.monster_params.clone(), p2.monster_params.clone(), level.clone())
+                        let sr = spn_facade_spawn_entity(f.clone(), ent.clone())
+                        f = sr.0.clone()
+                        if sr.1 != 0i64 { sp.spawned = spn_spawned_insert(sp.spawned.clone(), sr.1.clone()) }
+                        if sp.cfg.debug { sp.dbg = spn_dbg_bump(sp.dbg.clone(), cx.clone(), cy.clone(), 1i64, 0i64) }
+                    }
+                    mi = mi + 1i64
+                }
+            }
+        }
+    }
+    (sp.clone(), f.clone(), "".clone())
+}
+
+// --- activation, update, debug view (StarSpawner.cpp:58-104, 320-348) ---
+/// activateRegion (cpp:58-67): per cell in range order: signalRegion(cellRegion) -> spawn when active and the
+/// cell key is absent (spawnInCell) -> ALWAYS set cells[cell] = spawnCellLifetime afterwards (even when no
+/// monster qualified; unready cells are not refreshed). A spawnInCell error aborts before the TTL assignment
+/// (upstream exception unwinds out of activateRegion). No facade -> no-op.
+priv fn spn_activate_region(sp0: SpnSpawner, f0: SpnFacade, area: RectD) -> (SpnSpawner, SpnFacade, str) {
+    let sp = sp0.clone()
+    let f = f0.clone()
+    if sp.has_facade == false { return (sp.clone(), f.clone(), "".clone()) }
+    let cells = spn_cell_indexes_for_range(sp.cfg.clone(), f.clone(), area.clone())
+    let i = 0u64
+    while i < cells.len() {
+        let c = cells[i.clone()].clone()
+        let creg = spn_cell_region(sp.cfg.clone(), c.0.clone(), c.1.clone())
+        if spn_facade_signal_region(f.clone(), sp.cfg.cell_size.clone(), creg) {
+            if sp.active && spn_cells_contains(sp.cells.clone(), c.0.clone(), c.1.clone()) == false {
+                let r = spn_spawn_in_cell(sp.clone(), f.clone(), c.0.clone(), c.1.clone())
+                sp = r.0.clone()
+                f = r.1.clone()
+                if r.2 != "" { return (sp.clone(), f.clone(), r.2.clone()) }
+            }
+            sp.cells = spn_cells_set(sp.cells.clone(), c.0.clone(), c.1.clone(), sp.cfg.cell_lifetime.clone())
+        }
+        i = i + 1u64
+    }
+    (sp.clone(), f.clone(), "".clone())
+}
+/// activateEmptyRegion (cpp:69-73): no signal, no spawn; assigns cells[cell] = spawnCellLifetime for every
+/// cell in range INCLUDING existing keys (header comment says "does nothing if already active" but the code
+/// refreshes TTL unconditionally). No facade -> no-op.
+priv fn spn_activate_empty_region(sp0: SpnSpawner, f0: SpnFacade, area: RectD) -> (SpnSpawner, SpnFacade) {
+    let sp = sp0.clone()
+    let f = f0.clone()
+    if sp.has_facade == false { return (sp.clone(), f.clone()) }
+    let cells = spn_cell_indexes_for_range(sp.cfg.clone(), f.clone(), area.clone())
+    let i = 0u64
+    while i < cells.len() {
+        let c = cells[i.clone()].clone()
+        sp.cells = spn_cells_set(sp.cells.clone(), c.0.clone(), c.1.clone(), sp.cfg.cell_lifetime.clone())
+        i = i + 1u64
+    }
+    (sp.clone(), f.clone())
+}
+/// update (cpp:76-104): no facade -> return. 1) for each client window that is not the default zero rect
+/// (RectF() is modelled as (0,0)-(0,0); upstream leaves the default ctor members uninitialized):
+/// activateRegion(window.padded(windowActivationBorder)) - an error aborts update like an exception.
+/// 2) TTL := TTL - dt for ALL active cells (including ones refreshed this tick); erase when TTL < 0.
+/// 3) sweep tracked ids in ascending order: missing entity -> drop tracking entry WITHOUT despawn; entity
+///    whose current position's cell is not in the active-cell map -> despawnEntity(id) + drop; else keep.
+///    Inactive mode still refreshes cells and sweeps entities.
+/// 4) if active and debug: prune debug records of cells no longer active (debugShowSpawnCells first step;
+///    polygon/text drawing is deferred, see spn_debug_view).
+priv fn spn_update(sp0: SpnSpawner, f0: SpnFacade, dt: f32) -> (SpnSpawner, SpnFacade, str) {
+    let sp = sp0.clone()
+    let f = f0.clone()
+    if sp.has_facade == false { return (sp.clone(), f.clone(), "".clone()) }
+    let wi = 0u64
+    while wi < f.windows.len() {
+        let w = f.windows[wi.clone()].clone()
+        let is_zero = w.mn.x == 0.0 && w.mn.y == 0.0 && w.mx.x == 0.0 && w.mx.y == 0.0
+        if is_zero == false {
+            let border = sp.cfg.window_border.to_f64()
+            let padded = RectD { mn: V2 { x: w.mn.x.clone() - border.clone(), y: w.mn.y.clone() - border.clone() }, mx: V2 { x: w.mx.x.clone() + border.clone(), y: w.mx.y.clone() + border.clone() } }
+            let ar = spn_activate_region(sp.clone(), f.clone(), padded)
+            sp = ar.0.clone()
+            f = ar.1.clone()
+            if ar.2 != "" { return (sp.clone(), f.clone(), ar.2.clone()) }
+        }
+        wi = wi + 1u64
+    }
+    let nc: Vec<SpnCellInfo> = Vec.new<SpnCellInfo>()
+    let ci = 0u64
+    while ci < sp.cells.len() {
+        let c = sp.cells[ci.clone()].clone()
+        let nt = c.ttl.clone() - dt.clone()
+        if nt >= 0.0f32 { nc.push(SpnCellInfo { x: c.x.clone(), y: c.y.clone(), ttl: nt.clone() }) }
+        ci = ci + 1u64
+    }
+    sp.cells = nc.clone()
+    let ns: Vec<i64> = Vec.new<i64>()
+    let si = 0u64
+    while si < sp.spawned.len() {
+        let id = sp.spawned[si.clone()].clone()
+        let eo = spn_facade_get_entity(f.clone(), id.clone())
+        if eo is .Some(ent) {
+            let cc = spn_cell_for_position(sp.cfg.clone(), ent.pos.clone())
+            if spn_cells_contains(sp.cells.clone(), cc.0.clone(), cc.1.clone()) {
+                ns.push(id.clone())
+            } else {
+                f = spn_facade_despawn_entity(f.clone(), id.clone())
+            }
+        }
+        si = si + 1u64
+    }
+    sp.spawned = ns.clone()
+    if sp.active && sp.cfg.debug { sp = spn_debug_prune(sp.clone()) }
+    (sp.clone(), f.clone(), "".clone())
+}
+/// First step of debugShowSpawnCells (cpp:321-323): drop debug records whose cell is no longer active.
+priv fn spn_debug_prune(sp0: SpnSpawner) -> SpnSpawner {
+    let sp = sp0.clone()
+    let keep: Vec<SpnDebugInfo> = Vec.new<SpnDebugInfo>()
+    let i = 0u64
+    while i < sp.dbg.len() {
+        let d = sp.dbg[i.clone()].clone()
+        if spn_cells_contains(sp.cells.clone(), d.x.clone(), d.y.clone()) { keep.push(d.clone()) }
+        i = i + 1u64
+    }
+    sp.dbg = keep.clone()
+    sp.clone()
+}
+/// WorldGeometry::rectIntersectsRect (StarWorldGeometry.cpp:241-249): splitRect on both boxes, then
+/// intersects() (edges inclusive) on any pair.
+priv fn spn_geom_rects_intersect(g: WorldGeom, a: RectD, b: RectD) -> bool {
+    let sa = wg_split_rect(g.clone(), a.clone())
+    let sb = wg_split_rect(g.clone(), b.clone())
+    let i = 0u64
+    while i < sa.len() {
+        let pa = sa[i.clone()].clone()
+        let ra = pa.rect.clone()
+        let j = 0u64
+        while j < sb.len() {
+            let pb = sb[j.clone()].clone()
+            let rb = pb.rect.clone()
+            if rect_intersects(ra.clone(), rb.clone(), true) { return true }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+/// regionVisibleToClient (cpp:325-331): any client window intersects the cell region through geometry.
+priv fn spn_debug_visible(cfg: SpnCfg, f: SpnFacade, cx: i64, cy: i64) -> bool {
+    let cr = spn_cell_region(cfg.clone(), cx.clone(), cy.clone())
+    let g = WorldGeom { w: f.geom_w.clone(), h: f.geom_h.clone() }
+    let i = 0u64
+    while i < f.windows.len() {
+        if spn_geom_rects_intersect(g.clone(), f.windows[i.clone()].clone(), cr.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// Debug data view (SpatialLogger polygon / area-region-time text drawing is deferred): recorded debug cells
+/// that are still in the active-cell map and visible to a client window, in insertion order.
+priv fn spn_debug_view(sp: SpnSpawner, f: SpnFacade) -> Vec<SpnDebugInfo> {
+    let out: Vec<SpnDebugInfo> = Vec.new<SpnDebugInfo>()
+    let i = 0u64
+    while i < sp.dbg.len() {
+        let d = sp.dbg[i.clone()].clone()
+        if spn_cells_contains(sp.cells.clone(), d.x.clone(), d.y.clone()) && spn_debug_visible(sp.cfg.clone(), f.clone(), d.x.clone(), d.y.clone()) {
+            out.push(d.clone())
+        }
+        i = i + 1u64
+    }
+    out.clone()
+}
+// ----- E208 test helpers -----
+priv fn spnt_cfg_json(cell_size: u64, min_empty: u64, min_liquid: u64, min_surf: u64, min_ceil: u64, min_air: u64, min_exp: u64, near_surf: u64, near_ceil: u64, min_day: f64, min_liq_lvl: f64, res: f64, surf_dist: i64, ceil_dist: i64, pad: f64, life: f64, border: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("spawnCellSize".clone(), std.json.Value.from_u64(cell_size.clone()))
+    ob.push("spawnCellMinimumEmptyTiles".clone(), std.json.Value.from_u64(min_empty.clone()))
+    ob.push("spawnCellMinimumLiquidTiles".clone(), std.json.Value.from_u64(min_liquid.clone()))
+    ob.push("spawnCellMinimumNearSurfaceTiles".clone(), std.json.Value.from_u64(min_surf.clone()))
+    ob.push("spawnCellMinimumNearCeilingTiles".clone(), std.json.Value.from_u64(min_ceil.clone()))
+    ob.push("spawnCellMinimumAirTiles".clone(), std.json.Value.from_u64(min_air.clone()))
+    ob.push("spawnCellMinimumExposedTiles".clone(), std.json.Value.from_u64(min_exp.clone()))
+    ob.push("spawnCellNearSurfaceDistance".clone(), std.json.Value.from_u64(near_surf.clone()))
+    ob.push("spawnCellNearCeilingDistance".clone(), std.json.Value.from_u64(near_ceil.clone()))
+    ob.push("minimumDayLevel".clone(), std.json.Value.from_f64(min_day.clone()))
+    ob.push("minimumLiquidLevel".clone(), std.json.Value.from_f64(min_liq_lvl.clone()))
+    ob.push("spawnCheckResolution".clone(), std.json.Value.from_f64(res.clone()))
+    ob.push("spawnSurfaceCheckDistance".clone(), std.json.Value.from_i64(surf_dist.clone()))
+    ob.push("spawnCeilingCheckDistance".clone(), std.json.Value.from_i64(ceil_dist.clone()))
+    ob.push("spawnProhibitedCheckPadding".clone(), std.json.Value.from_f64(pad.clone()))
+    ob.push("spawnCellLifetime".clone(), std.json.Value.from_f64(life.clone()))
+    ob.push("windowActivationBorder".clone(), std.json.Value.from_u64(border.clone()))
+    ob.finish()
+}
+priv fn spnt_cfg(cell_size: u64, min_empty: u64, min_liquid: u64, min_surf: u64, min_ceil: u64, min_air: u64, min_exp: u64, near_surf: u64, near_ceil: u64, min_day: f64, min_liq_lvl: f64, res: f64, surf_dist: i64, ceil_dist: i64, pad: f64, life: f64, border: u64) -> SpnCfg {
+    let r = spn_cfg_from_json(spnt_cfg_json(cell_size, min_empty, min_liquid, min_surf, min_ceil, min_air, min_exp, near_surf, near_ceil, min_day, min_liq_lvl, res, surf_dist, ceil_dist, pad, life, border))
+    assert r.1 == ""
+    r.0.clone()
+}
+/// Base fixture: cell 8, every minimum 0, near distances 2, minimumDayLevel 0, minimumLiquidLevel 0.5,
+/// resolution 1, surface/ceiling check distance 1, no padding, lifetime 4, border 0, defaultActive/debug defaults.
+priv fn spnt_cfg_base() -> SpnCfg {
+    spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+}
+priv fn spnt_db(entries: str) -> SpawnTypeDbM {
+    let files = Vec.new<(str, Option<std.json.Value>)>()
+    let j = star_json_parse_value(entries.clone()) ?? std.json.Value.Null
+    files.push(("t.spawntypes".clone(), .Some(j.clone())))
+    let r = spt_db_new(files.clone())
+    assert r.1 == ""
+    r.0.clone()
+}
+priv fn spnt_db_empty() -> SpawnTypeDbM { spnt_db("[]".clone()) }
+priv fn spnt_mboxes_empty() -> Vec<SpnMBox> { Vec.new<SpnMBox>() }
+priv fn spnt_profile(names: Vec<str>, mparams: std.json.Value) -> SpawnProfileM {
+    let s = strset_new()
+    let i = 0u64
+    while i < names.len() {
+        s = strset_add(s.clone(), names[i.clone()].clone())
+        i = i + 1u64
+    }
+    sprofile_new(s.clone(), mparams.clone())
+}
+priv fn spnt_profile1(name: str, mparams: std.json.Value) -> SpawnProfileM {
+    let names: Vec<str> = Vec.new<str>()
+    names.push(name.clone())
+    spnt_profile(names.clone(), mparams.clone())
+}
+priv fn spnt_set_tile(f0: SpnFacade, x: i64, y: i64, coll: i64, bg_empty: bool, liquid: f32, dungeon: bool) -> SpnFacade {
+    let f = f0.clone()
+    let i = 0u64
+    let done = false
+    while i < f.tiles.len() {
+        let t = f.tiles[i.clone()].clone()
+        if t.x == x && t.y == y && done == false {
+            f.tiles[i.clone()] = spn_tile(x.clone(), y.clone(), coll.clone(), bg_empty.clone(), liquid.clone(), dungeon.clone())
+            done = true
+        }
+        i = i + 1u64
+    }
+    if done == false { f.tiles.push(spn_tile(x.clone(), y.clone(), coll.clone(), bg_empty.clone(), liquid.clone(), dungeon.clone())) }
+    f.clone()
+}
+/// Fill a cellSize x cellSize cell with one collision kind / dungeon flag.
+priv fn spnt_fill_cell(f0: SpnFacade, cx: i64, cy: i64, cell: i64, coll: i64, dungeon: bool) -> SpnFacade {
+    let f = f0.clone()
+    let x0 = cx.clone() * cell.clone()
+    let y0 = cy.clone() * cell.clone()
+    let x = x0.clone()
+    while x < x0.clone() + cell.clone() {
+        let y = y0.clone()
+        while y < y0.clone() + cell.clone() {
+            f = spnt_set_tile(f.clone(), x.clone(), y.clone(), coll.clone(), false, 0.0f32, dungeon.clone())
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    f.clone()
+}
+priv fn spnt_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> RectD {
+    RectD { mn: V2 { x: x0, y: y0 }, mx: V2 { x: x1, y: y1 } }
+}
+/// Cell (0,0) / (1,0) fixture for an 8-tile cell: the whole cell is Dynamic except one empty Air tile at
+/// (cx*8, 0) (near distances 2, nothing in the block sets around it). With minima 0 the cell parameters are
+/// Air + Exposed + Day (day_level 1.0).
+priv fn spnt_air_cell_facade(w: f64, h: f64, cells: Vec<i64>) -> SpnFacade {
+    let f = spn_facade_new(w, h)
+    let i = 0u64
+    while i < cells.len() {
+        let cx = cells[i.clone()].clone()
+        f = spnt_fill_cell(f.clone(), cx.clone(), 0i64, 8i64, 3i64, false)
+        f = spnt_set_tile(f.clone(), cx.clone() * 8i64, 0i64, 1i64, false, 0.0f32, false)
+        i = i + 1u64
+    }
+    f.day_level = 1.0f32
+    f.clone()
+}
+
+priv fn spnt_profile0(mparams: std.json.Value) -> SpawnProfileM {
+    let names: Vec<str> = Vec.new<str>()
+    spnt_profile(names.clone(), mparams.clone())
+}
+priv fn spnt_cells1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.new<i64>()
+    v.push(a.clone())
+    v.clone()
+}
+priv fn spnt_cells2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.new<i64>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.clone()
+}
+/// JObject String field ("") when missing or not a string.
+priv fn spnt_jstr(v: std.json.Value, key: str) -> str {
+    let k = star_json_get_key(v.clone(), key.clone())
+    if k is .Some(kv) {
+        let s = kv.as_str()
+        if s is .Some(sv) { return sv.clone() }
+    }
+    "".clone()
+}
+priv fn spnt_run_activate(cfg: SpnCfg, seed: u64, db: SpawnTypeDbM, mboxes: Vec<SpnMBox>, f: SpnFacade, trig: RectD) -> (SpnSpawner, SpnFacade, str) {
+    let sp = spn_init(spn_new(cfg.clone(), seed.clone(), db.clone(), mboxes.clone()), f.clone())
+    spn_activate_region(sp.clone(), f.clone(), trig.clone())
+}
+/// Flip the dungeon flag of every existing tile in a cellSize x cellSize cell.
+priv fn spnt_cell_dungeon(f0: SpnFacade, cx: i64, cy: i64, cell: i64, dungeon: bool) -> SpnFacade {
+    let f = f0.clone()
+    let x0 = cx.clone() * cell.clone()
+    let y0 = cy.clone() * cell.clone()
+    let x = x0.clone()
+    while x < x0.clone() + cell.clone() {
+        let y = y0.clone()
+        while y < y0.clone() + cell.clone() {
+            let t = spn_tile_find(f.clone(), x.clone(), y.clone())
+            if t is .Some(tv) { f = spnt_set_tile(f.clone(), x.clone(), y.clone(), tv.coll.clone(), tv.bg_empty.clone(), tv.liquid.clone(), dungeon.clone()) }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    f.clone()
+}
+
+test "bloodbound.E208 spawner" {
+    // ================= 1. config parsing (StarSpawner.cpp:14-40) =================
+    let c0 = spn_cfg_from_json(std.json.Value.parse("{}")?)
+    assert c0.1 == "No such key in Json::get(\"spawnCellSize\")"
+    let cnull = spn_cfg_from_json(std.json.Value.parse("null")?)
+    assert cnull.1 == "Cannot call get with key on Json type null, must be Object type"
+    let cnum = spn_cfg_from_json(std.json.Value.parse("5")?)
+    assert cnum.1 == "Cannot call get with key on Json type int, must be Object type"
+    let carr = spn_cfg_from_json(std.json.Value.parse("[]")?)
+    assert carr.1 == "Cannot call get with key on Json type array, must be Object type"
+    let cstr = spn_cfg_from_json(std.json.Value.parse("\"x\"")?)
+    assert cstr.1 == "Cannot call get with key on Json type string, must be Object type"
+    let base_v = spnt_cfg_json(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let okc = spn_cfg_from_json(base_v.clone())
+    assert okc.1 == ""
+    let okck = okc.0.clone()
+    assert okck.cell_size == 8u64 && okck.min_empty == 0u64 && okck.near_surface_dist == 2u64 && okck.min_day_level == 0.0f32
+    assert okck.min_liquid_level == 0.5f32 && okck.check_resolution == 1.0f32 && okck.surface_check_dist == 1i64 && okck.ceiling_check_dist == 1i64
+    assert okck.prohibited_padding == 0.0f32 && okck.cell_lifetime == 4.0f32 && okck.window_border == 0u64
+    assert okck.default_active == true && okck.debug == false
+    // typed conversions per key
+    let e_uint_s = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnCellSize".clone(), std.json.Value.Str { value: "x".clone() }))
+    assert e_uint_s.1 == "Improper conversion to unsigned int from string"
+    let e_uint_b = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnCellSize".clone(), std.json.Value.Bool { value: true }))
+    assert e_uint_b.1 == "Improper conversion to unsigned int from bool"
+    let e_uint_n = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnCellSize".clone(), std.json.Value.Null))
+    assert e_uint_n.1 == "Improper conversion to unsigned int from null"
+    let e_uint_o = spn_cfg_from_json(jp_obj_set(base_v.clone(), "windowActivationBorder".clone(), std.json.Value.parse("{}")?))
+    assert e_uint_o.1 == "Improper conversion to unsigned int from object"
+    let e_dbl_s = spn_cfg_from_json(jp_obj_set(base_v.clone(), "minimumDayLevel".clone(), std.json.Value.Str { value: "x".clone() }))
+    assert e_dbl_s.1 == "Improper conversion to double from string"
+    let e_dbl_n = spn_cfg_from_json(jp_obj_set(base_v.clone(), "minimumLiquidLevel".clone(), std.json.Value.Null))
+    assert e_dbl_n.1 == "Improper conversion to double from null"
+    let e_dbl_b = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnCheckResolution".clone(), std.json.Value.Bool { value: false }))
+    assert e_dbl_b.1 == "Improper conversion to double from bool"
+    let e_dbl_a = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnProhibitedCheckPadding".clone(), std.json.Value.parse("[1]")?))
+    assert e_dbl_a.1 == "Improper conversion to double from array"
+    let e_int_s = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnSurfaceCheckDistance".clone(), std.json.Value.Str { value: "x".clone() }))
+    assert e_int_s.1 == "Improper conversion to int from string"
+    let e_int_o = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnCeilingCheckDistance".clone(), std.json.Value.parse("{}")?))
+    assert e_int_o.1 == "Improper conversion to int from object"
+    let e_int_n = spn_cfg_from_json(jp_obj_set(base_v.clone(), "spawnCeilingCheckDistance".clone(), std.json.Value.Null))
+    assert e_int_n.1 == "Improper conversion to int from null"
+    let e_bool_s = spn_cfg_from_json(jp_obj_set(base_v.clone(), "defaultActive".clone(), std.json.Value.Str { value: "yes".clone() }))
+    assert e_bool_s.1 == "Improper conversion to bool from string"
+    let e_bool_i = spn_cfg_from_json(jp_obj_set(base_v.clone(), "debug".clone(), std.json.Value.from_i64(1)))
+    assert e_bool_i.1 == "Improper conversion to bool from int"
+    let e_bool_f = spn_cfg_from_json(jp_obj_set(base_v.clone(), "debug".clone(), std.json.Value.from_f64(1.0)))
+    assert e_bool_f.1 == "Improper conversion to bool from float"
+    // getBool(key, def): missing or null -> default; explicit values honoured
+    let c_nulls = spn_cfg_from_json(jp_obj_set(jp_obj_set(base_v.clone(), "defaultActive".clone(), std.json.Value.Null), "debug".clone(), std.json.Value.Null))
+    assert c_nulls.1 == "" && c_nulls.0.default_active == true && c_nulls.0.debug == false
+    let c_flags = spn_cfg_from_json(jp_obj_set(jp_obj_set(base_v.clone(), "defaultActive".clone(), std.json.Value.Bool { value: false }), "debug".clone(), std.json.Value.Bool { value: true }))
+    assert c_flags.1 == "" && c_flags.0.default_active == false && c_flags.0.debug == true
+    // first failing key in source order wins (spawnCellSize before minimumDayLevel)
+    let e_order = spn_cfg_from_json(jp_obj_set(jp_obj_set(base_v.clone(), "spawnCellSize".clone(), std.json.Value.Str { value: "x".clone() }), "minimumDayLevel".clone(), std.json.Value.Str { value: "y".clone() }))
+    assert e_order.1 == "Improper conversion to unsigned int from string"
+    // a missing key late in the list: spawnCheckResolution
+    let late_missing = spn_cfg_from_json(std.json.Value.parse("{\"spawnCellSize\":8,\"spawnCellMinimumEmptyTiles\":0,\"spawnCellMinimumLiquidTiles\":0,\"spawnCellMinimumNearSurfaceTiles\":0,\"spawnCellMinimumNearCeilingTiles\":0,\"spawnCellMinimumAirTiles\":0,\"spawnCellMinimumExposedTiles\":0,\"spawnCellNearSurfaceDistance\":2,\"spawnCellNearCeilingDistance\":2,\"minimumDayLevel\":0,\"minimumLiquidLevel\":0.5,\"spawnSurfaceCheckDistance\":1,\"spawnCeilingCheckDistance\":1,\"spawnProhibitedCheckPadding\":0,\"spawnCellLifetime\":4,\"windowActivationBorder\":0}")?)
+    assert late_missing.1 == "No such key in Json::get(\"spawnCheckResolution\")"
+    // defaults only: defaultActive/debug keys absent
+    let no_flags = spn_cfg_from_json(std.json.Value.parse("{\"spawnCellSize\":8,\"spawnCellMinimumEmptyTiles\":0,\"spawnCellMinimumLiquidTiles\":0,\"spawnCellMinimumNearSurfaceTiles\":0,\"spawnCellMinimumNearCeilingTiles\":0,\"spawnCellMinimumAirTiles\":0,\"spawnCellMinimumExposedTiles\":0,\"spawnCellNearSurfaceDistance\":2,\"spawnCellNearCeilingDistance\":2,\"minimumDayLevel\":0,\"minimumLiquidLevel\":0.5,\"spawnCheckResolution\":1,\"spawnSurfaceCheckDistance\":1,\"spawnCeilingCheckDistance\":1,\"spawnProhibitedCheckPadding\":0,\"spawnCellLifetime\":4,\"windowActivationBorder\":0}")?)
+    assert no_flags.1 == "" && no_flags.0.default_active == true && no_flags.0.debug == false
+
+    // ================= 2. cell indexing / range enumeration (cpp:106-125) =================
+    let cf8 = spnt_cfg_base()
+    let fg = spn_facade_new(32.0, 32.0)
+    // S=8, width=32, region x=[30,34], y=[0,8]: wrapped pieces -> (3,0) then (0,0)
+    let ids1 = spn_cell_indexes_for_range(cf8.clone(), fg.clone(), spnt_rect(30.0, 0.0, 34.0, 8.0))
+    assert ids1.len() == 2u64
+    assert ids1[0].0 == 3i64 && ids1[0].1 == 0i64 && ids1[1].0 == 0i64 && ids1[1].1 == 0i64
+    // position (-0.1, 7.9) maps directly to (-1, 0)
+    let ic = spn_cell_for_position(cf8.clone(), V2 { x: -0.1, y: 7.9 })
+    assert ic.0 == -1i64 && ic.1 == 0i64
+    let ic2 = spn_cell_for_position(cf8.clone(), V2 { x: 8.0, y: 15.999 })
+    assert ic2.0 == 1i64 && ic2.1 == 1i64
+    let cr30 = spn_cell_region(cf8.clone(), 3i64, 0i64)
+    assert cr30.mn.x == 24.0 && cr30.mn.y == 0.0 && cr30.mx.x == 32.0 && cr30.mx.y == 8.0
+    // x outer, y inner, half-open ranges: [1,9]x[1,3] -> x 0..1, y 0
+    let ids2 = spn_cell_indexes_for_range(cf8.clone(), fg.clone(), spnt_rect(1.0, 1.0, 9.0, 3.0))
+    assert ids2.len() == 2u64 && ids2[0].0 == 0i64 && ids2[0].1 == 0i64 && ids2[1].0 == 1i64 && ids2[1].1 == 0i64
+    // 2x2 cells: x outer, y inner
+    let ids3 = spn_cell_indexes_for_range(cf8.clone(), fg.clone(), spnt_rect(0.0, 0.0, 16.0, 16.0))
+    assert ids3.len() == 4u64
+    assert ids3[0].0 == 0i64 && ids3[0].1 == 0i64 && ids3[1].0 == 0i64 && ids3[1].1 == 1i64
+    assert ids3[2].0 == 1i64 && ids3[2].1 == 0i64 && ids3[3].0 == 1i64 && ids3[3].1 == 1i64
+    // whole range covering the world width does not split: w=32, [0,32] -> 4 cells
+    let ids4 = spn_cell_indexes_for_range(cf8.clone(), fg.clone(), spnt_rect(0.0, 0.0, 32.0, 8.0))
+    assert ids4.len() == 4u64 && ids4[3].0 == 3i64 && ids4[3].1 == 0i64
+    // no wrap when geometry w == 0: [30,34] -> cells 3 and 4
+    let ids5 = spn_cell_indexes_for_range(cf8.clone(), spn_facade_new(0.0, 0.0), spnt_rect(30.0, 0.0, 34.0, 8.0))
+    assert ids5.len() == 2u64 && ids5[0].0 == 3i64 && ids5[1].0 == 4i64
+    // null rect -> no cells; cellSize 0 -> no cells
+    let ids6 = spn_cell_indexes_for_range(cf8.clone(), fg.clone(), spnt_rect(5.0, 5.0, 5.0, 9.0))
+    assert ids6.len() == 0u64
+    let cf_zero = spnt_cfg(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    assert spn_cell_indexes_for_range(cf_zero.clone(), fg.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0)).len() == 0u64
+    // active-cell map helpers
+    let cs0: Vec<SpnCellInfo> = Vec.new<SpnCellInfo>()
+    assert spn_cells_ttl(cs0.clone(), 1i64, 2i64) == 0.0f32 && spn_cell_index_of(cs0.clone(), 1i64, 2i64) == -1i64
+    let cs1 = spn_cells_set(cs0.clone(), 1i64, 2i64, 3.0f32)
+    let cs2 = spn_cells_set(cs1.clone(), 1i64, 2i64, 5.0f32)
+    let cs3 = spn_cells_set(cs2.clone(), 0i64, 0i64, 1.5f32)
+    assert cs3.len() == 2u64 && spn_cells_ttl(cs3.clone(), 1i64, 2i64) == 5.0f32 && spn_cells_ttl(cs3.clone(), 0i64, 0i64) == 1.5f32
+    assert spn_cell_index_of(cs3.clone(), 1i64, 2i64) == 0i64 && spn_cell_index_of(cs3.clone(), 0i64, 0i64) == 1i64 && spn_cell_index_of(cs3.clone(), 9i64, 9i64) == -1i64
+    assert spn_cells_contains(cs3.clone(), 1i64, 2i64) && spn_cells_contains(cs3.clone(), 1i64, 3i64) == false
+    // spawned-id set: ascending, unique
+    let si0: Vec<i64> = Vec.new<i64>()
+    let si_1 = spn_spawned_insert(si0.clone(), 5i64)
+    assert spn_spawned_contains(si_1.clone(), 5i64) && spn_spawned_contains(si_1.clone(), 4i64) == false
+    let si2 = spn_spawned_insert(si_1.clone(), 2i64)
+    let si3 = spn_spawned_insert(si2.clone(), 5i64)
+    let si4 = spn_spawned_insert(si3.clone(), 9i64)
+    assert si4.len() == 3u64 && si4[0] == 2i64 && si4[1] == 5i64 && si4[2] == 9i64
+    // debug record helpers: set replaces, bump increments, get reads
+    let dbg0: Vec<SpnDebugInfo> = Vec.new<SpnDebugInfo>()
+    let dm0 = sparam_default()
+    let dbg_1 = spn_dbg_set(dbg0.clone(), 1i64, 1i64, dm0.clone())
+    let dg1 = spn_dbg_get(dbg_1.clone(), 1i64, 1i64)
+    assert dg1 is .Some(_)
+    if dg1 is .Some(x1) { assert x1.spawns == 0i64 && x1.attempts == 0i64 }
+    assert spn_dbg_get(dbg_1.clone(), 0i64, 0i64) is .None
+    let dbg_2 = spn_dbg_bump(dbg_1.clone(), 1i64, 1i64, 1i64, 0i64)
+    let dbg_3 = spn_dbg_bump(dbg_2.clone(), 1i64, 1i64, 0i64, 1i64)
+    let dbg_4 = spn_dbg_set(dbg_3.clone(), 1i64, 1i64, dm0.clone())
+    assert dbg_4.len() == 1u64
+    let dg4 = spn_dbg_get(dbg_4.clone(), 1i64, 1i64)
+    assert dg4 is .Some(_)
+    if dg4 is .Some(x2) { assert x2.spawns == 0i64 && x2.attempts == 0i64 }
+    let dg3 = spn_dbg_get(dbg_3.clone(), 1i64, 1i64)
+    assert dg3 is .Some(_)
+    if dg3 is .Some(x3) { assert x3.spawns == 1i64 && x3.attempts == 1i64 }
+    // mbox lookup: first match, missing -> zero rect at origin
+    let mbx: Vec<SpnMBox> = Vec.new<SpnMBox>()
+    mbx.push(spn_mbox("a".clone(), 1.0, 2.0, 3.0, 4.0))
+    mbx.push(spn_mbox("a".clone(), 5.0, 6.0, 7.0, 8.0))
+    let mba = spn_mbox_find(mbx.clone(), "a".clone())
+    assert mba.mn.x == 1.0 && mba.mn.y == 2.0 && mba.mx.x == 3.0 && mba.mx.y == 4.0
+    let mbm = spn_mbox_find(mbx.clone(), "zz".clone())
+    assert mbm.mn.x == 0.0 && mbm.mn.y == 0.0 && mbm.mx.x == 0.0 && mbm.mx.y == 0.0
+    // facade queries: tile lookup first match (duplicate rows: the first wins), absent defaults, prohibited, free space, signal, entity table
+    let fq = spn_facade_empty()
+    fq = spnt_set_tile(fq.clone(), 2i64, 3i64, 5i64, true, 0.75f32, false)
+    fq.tiles.push(spn_tile(2i64, 3i64, 4i64, false, 0.25f32, false))
+    fq = spnt_set_tile(fq.clone(), 5i64, 5i64, 0i64, false, 0.0f32, false)
+    fq = spnt_set_tile(fq.clone(), 6i64, 6i64, 3i64, false, 0.0f32, true)
+    let tqo = spn_tile_find(fq.clone(), 2i64, 3i64)
+    assert tqo is .Some(_)
+    if tqo is .Some(tq) { assert tq.coll == 5i64 && tq.bg_empty == true && tq.liquid == 0.75f32 && tq.x == 2i64 && tq.y == 3i64 }
+    assert spn_tile_find(fq.clone(), 9i64, 9i64) is .None
+    assert spn_facade_collision(fq.clone(), 2i64, 3i64) == 5i64 && spn_facade_collision(fq.clone(), 9i64, 9i64) == 1i64
+    assert spn_facade_bg_empty(fq.clone(), 2i64, 3i64) == true && spn_facade_bg_empty(fq.clone(), 9i64, 9i64) == false
+    assert spn_facade_liquid(fq.clone(), 2i64, 3i64) == 0.75f32 && spn_facade_liquid(fq.clone(), 9i64, 9i64) == 0.0f32
+    // spawningProhibited: Null collision tile or dungeon flag; RectI::integral = floor(min) .. ceil(max), x < max
+    assert spn_facade_prohibited(fq.clone(), spnt_rect(5.0, 5.0, 5.5, 5.5)) == true
+    assert spn_facade_prohibited(fq.clone(), spnt_rect(6.0, 6.6, 6.5, 6.5)) == true
+    assert spn_facade_prohibited(fq.clone(), spnt_rect(0.0, 0.0, 2.0, 2.0)) == false
+    // a fractional min still floors into tile (5,5); the max is ceil'ed, so 5.01 reaches tile 5 as well
+    assert spn_facade_prohibited(fq.clone(), spnt_rect(5.0001, 5.0, 5.5, 5.5)) == true
+    assert spn_facade_prohibited(fq.clone(), spnt_rect(1.5, 1.5, 5.0, 5.0)) == false
+    assert spn_facade_prohibited(fq.clone(), spnt_rect(1.5, 1.5, 5.01, 5.01)) == true
+    // free space: overlap with edges inclusive
+    fq.occupied.push(spnt_rect(10.0, 10.0, 12.0, 12.0))
+    assert spn_facade_free_space(fq.clone(), spnt_rect(0.0, 0.0, 9.999, 1.0)) == true
+    assert spn_facade_free_space(fq.clone(), spnt_rect(9.0, 9.0, 10.0, 10.5)) == false
+    assert spn_facade_free_space(fq.clone(), spnt_rect(11.0, 11.0, 11.5, 11.5)) == false
+    // touching the occupied box at its max edge still counts as overlap (edges inclusive)
+    assert spn_facade_free_space(fq.clone(), spnt_rect(12.0, 12.0, 13.0, 13.0)) == false
+    assert spn_facade_free_space(fq.clone(), spnt_rect(12.001, 12.0, 13.0, 13.0)) == true
+    // signalRegion: ready_all, else floor(region.mn / S) cell key
+    let fs = spn_facade_new(32.0, 32.0)
+    assert spn_facade_signal_region(fs.clone(), 8u64, spnt_rect(0.0, 0.0, 8.0, 8.0)) == false
+    fs.ready_cells.push((1i64, 1i64))
+    assert spn_facade_signal_region(fs.clone(), 8u64, spnt_rect(8.0, 8.0, 16.0, 16.0)) == true
+    assert spn_facade_signal_region(fs.clone(), 8u64, spnt_rect(15.9, 15.9, 24.0, 24.0)) == true
+    assert spn_facade_signal_region(fs.clone(), 8u64, spnt_rect(4.0, 4.0, 12.0, 12.0)) == false
+    fs.ready_all = true
+    assert spn_facade_signal_region(fs.clone(), 8u64, spnt_rect(100.0, 100.0, 108.0, 108.0)) == true
+    // spawnProfile: first matching profile area (floored position, [x0,x1)x[y0,y1)), else empty profile
+    let fp0 = spn_facade_new(32.0, 32.0)
+    let pr_a = spnt_profile1("a".clone(), std.json.Value.from_i64(1))
+    let pr_b = spnt_profile1("b".clone(), std.json.Value.from_i64(2))
+    fp0.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, pr_a.clone()))
+    fp0.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, pr_b.clone()))
+    fp0.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, pr_a.clone()))
+    let pf1 = spn_facade_profile(fp0.clone(), V2 { x: 3.9, y: 3.9 })
+    assert strset_contains(pf1.spawn_types.clone(), "a".clone()) && sj_opt_i64_or(star_json_opt_int(pf1.monster_params.clone()), 0i64) == 1i64
+    let pf2 = spn_facade_profile(fp0.clone(), V2 { x: 4.0, y: 4.0 })
+    assert strset_contains(pf2.spawn_types.clone(), "b".clone()) && sj_opt_i64_or(star_json_opt_int(pf2.monster_params.clone()), 0i64) == 2i64
+    let pf3 = spn_facade_profile(fp0.clone(), V2 { x: 8.0, y: 0.0 })
+    assert pf3.spawn_types.items.len() == 0u64 && pf3.monster_params is .Null
+    let pf4 = spn_facade_profile(fp0.clone(), V2 { x: -0.001, y: 0.0 })
+    assert pf4.spawn_types.items.len() == 0u64
+    // spawnEntity / getEntity / despawnEntity
+    let fe0 = spn_facade_empty()
+    fe0.spawn_ids.push(0i64)
+    fe0.spawn_ids.push(42i64)
+    let se1 = spn_facade_spawn_entity(fe0.clone(), spn_entity(0i64, "m".clone(), V2 { x: 1.0, y: 2.0 }, true, 0u64, std.json.Value.Null, std.json.Value.Null, 1.0f32))
+    assert se1.1 == 0i64 && se1.0.spawn_log.len() == 1u64 && se1.0.entities.len() == 0u64 && se1.0.spawn_next == 1u64
+    let se2 = spn_facade_spawn_entity(se1.0.clone(), spn_entity(0i64, "n".clone(), V2 { x: 3.0, y: 4.0 }, true, 5u64, std.json.Value.Null, std.json.Value.Null, 2.0f32))
+    assert se2.1 == 42i64 && se2.0.spawn_log.len() == 2u64 && se2.0.entities.len() == 1u64
+    let geo = spn_facade_get_entity(se2.0.clone(), 42i64)
+    assert geo is .Some(_)
+    if geo is .Some(ge) { assert ge.id == 42i64 && ge.monster == "n" && ge.pos.x == 3.0 && ge.pos.y == 4.0 && ge.keep_alive == true && ge.variant_seed == 5u64 && ge.level == 2.0f32 }
+    assert spn_facade_get_entity(se2.0.clone(), 0i64) is .None
+    // ids exhausted -> default NullEntityId 0, still logged, not stored
+    let se3 = spn_facade_spawn_entity(se2.0.clone(), spn_entity(0i64, "z".clone(), V2 { x: 0.0, y: 0.0 }, true, 0u64, std.json.Value.Null, std.json.Value.Null, 0.0f32))
+    assert se3.1 == 0i64 && se3.0.spawn_log.len() == 3u64 && se3.0.entities.len() == 1u64
+    // despawnEntity: id recorded, entity removed, other entities kept
+    // the facade copy for the despawn case carries one more id so "p" is stored under 77
+    let fe0b = se2.0.clone()
+    fe0b.spawn_ids.push(77i64)
+    let se2b = spn_facade_spawn_entity(fe0b.clone(), spn_entity(0i64, "p".clone(), V2 { x: 0.0, y: 0.0 }, true, 0u64, std.json.Value.Null, std.json.Value.Null, 0.0f32))
+    assert se2b.1 == 77i64
+    let fd1 = spn_facade_despawn_entity(se2b.0.clone(), 42i64)
+    assert fd1.despawned.len() == 1u64 && fd1.despawned[0] == 42i64 && fd1.entities.len() == 1u64
+    assert spn_facade_get_entity(fd1.clone(), 42i64) is .None
+    let ge2o = spn_facade_get_entity(fd1.clone(), se2b.1)
+    assert ge2o is .Some(_)
+    if ge2o is .Some(ge2) { assert ge2.monster == "p" }
+
+    // ================= 3. static random / randf helpers =================
+    let sp_r = spn_new(spnt_cfg_base(), 123u64, spnt_db_empty(), spnt_mboxes_empty())
+    let simr0 = rs_new(123u64)
+    let simf0 = rs_randf01(simr0.clone())
+    let rf1 = spn_randf(sp_r.clone())
+    assert rf1.0 == simf0.0.to_f32() && rf1.1.rng.index == simf0.1.index && rf1.1.rng.carry == simf0.1.carry
+    let rf2 = spn_randf_range(sp_r.clone(), 2.0f32, 1.0f32)
+    assert rf2.2 == "Maximum bound in randf must be >= minimum bound!"
+    assert rf2.1.rng.index == sp_r.rng.index && rf2.1.rng.carry == sp_r.rng.carry
+    let rf3 = spn_randf_range(sp_r.clone(), 1.5f32, 1.5f32)
+    assert rf3.2 == "" && rf3.0 == 1.5f32
+    let rf4 = spn_randf_range(sp_r.clone(), 0.0f32, 4.0f32)
+    assert rf4.2 == "" && rf4.0 == rf1.0 * 4.0f32
+    // staticRandomU64(seedMix, worldSeed): XXH64 with seed 1997293021376312589 over the LE u64 pair
+    let sr = spn_static_random_u64(1u64, 1000u64)
+    let sbs: Vec<u8> = Vec.new<u8>()
+    sbs.push(1u8)
+    let z = 0u64
+    while z < 7u64 { sbs.push(0u8); z = z + 1u64 }
+    sbs.push(232u8)
+    sbs.push(3u8)
+    z = 0u64
+    while z < 6u64 { sbs.push(0u8); z = z + 1u64 }
+    assert sr == xxh64(sbs.clone(), 1997293021376312589u64)
+    assert spn_static_random_u64(1u64, 1000u64) == sr && spn_static_random_u64(2u64, 1000u64) != sr
+}
+
+test "bloodbound.E208 spawner 2" {
+    // ================= 4. qualification counts (cpp:127-207, vector 4) =================
+    let cf4 = spnt_cfg(4u64, 5u64, 1u64, 1u64, 1u64, 1u64, 2u64, 2u64, 2u64, 0.5, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let f4 = spn_facade_new(0.0, 0.0)
+    f4 = spnt_fill_cell(f4.clone(), 0i64, 0i64, 4i64, 3i64, false)
+    f4 = spnt_set_tile(f4.clone(), 0i64, 0i64, 1i64, true, 0.6f32, false)
+    f4 = spnt_set_tile(f4.clone(), 1i64, 0i64, 1i64, true, 0.0f32, false)
+    f4 = spnt_set_tile(f4.clone(), 2i64, 0i64, 1i64, false, 0.0f32, false)
+    f4 = spnt_set_tile(f4.clone(), 3i64, 0i64, 1i64, false, 0.0f32, false)
+    f4 = spnt_set_tile(f4.clone(), 0i64, 1i64, 5i64, false, 0.0f32, false)
+    f4 = spnt_set_tile(f4.clone(), 1i64, -1i64, 2i64, false, 0.0f32, false)
+    f4 = spnt_set_tile(f4.clone(), 3i64, -2i64, 5i64, false, 0.0f32, false)
+    f4.day_level = 0.5f32
+    // empty=4, liquid=1 (level 0.6>0.5), surface=2, ceiling=1, air=1, exposed=2
+    let sp4 = spn_new(cf4.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let pp4 = spn_spawn_parameters_for_cell(sp4.clone(), f4.clone(), 0i64, 0i64)
+    assert pp4 is .Some(_)
+    if pp4 is .Some(pv) { assert pv.areas.len() == 2u64 && pv.areas[0] == 0u8 && pv.areas[1] == 4u8 && pv.reg == 2i64 && pv.tm == 1i64 }
+    // minimumEmptyTiles 4 removes Solid (empty=4 is not < 4)
+    let cf4b = spnt_cfg(4u64, 4u64, 1u64, 1u64, 1u64, 1u64, 2u64, 2u64, 2u64, 0.5, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let sp4b = spn_new(cf4b.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let pp4b = spn_spawn_parameters_for_cell(sp4b.clone(), f4.clone(), 0i64, 0i64)
+    assert pp4b is .Some(_)
+    if pp4b is .Some(pv) { assert pv.areas.len() == 1u64 && pv.areas[0] == 0u8 && pv.reg == 2i64 && pv.tm == 1i64 }
+    // day level just below the threshold -> Night; exposed below the threshold -> Enclosed
+    let f4n = f4.clone()
+    f4n.day_level = 0.499f32
+    let pp4n = spn_spawn_parameters_for_cell(sp4.clone(), f4n.clone(), 0i64, 0i64)
+    assert pp4n is .Some(_)
+    if pp4n is .Some(pv) { assert pv.reg == 2i64 && pv.tm == 2i64 && pv.areas.len() == 2u64 }
+    let cf4e = spnt_cfg(4u64, 5u64, 1u64, 1u64, 1u64, 1u64, 3u64, 2u64, 2u64, 0.5, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let sp4e = spn_new(cf4e.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let pp4e = spn_spawn_parameters_for_cell(sp4e.clone(), f4.clone(), 0i64, 0i64)
+    assert pp4e is .Some(_)
+    if pp4e is .Some(pv) { assert pv.reg == 1i64 && pv.tm == 1i64 && pv.areas.len() == 2u64 && pv.areas[0] == 0u8 && pv.areas[1] == 4u8 }
+    // all minima 0 / empty cell -> None
+    let cf4z = spnt_cfg(4u64, 0u64, 99u64, 99u64, 99u64, 99u64, 99u64, 2u64, 2u64, 0.5, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let sp4z = spn_new(cf4z.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let f4z = spnt_fill_cell(spn_facade_new(0.0, 0.0), 0i64, 0i64, 4i64, 3i64, false)
+    let pp4z = spn_spawn_parameters_for_cell(sp4z.clone(), f4z.clone(), 0i64, 0i64)
+    assert pp4z is .None
+    // only coll == None (1) counts: a Dynamic (3) tile is not empty
+    let cf4y = spnt_cfg(4u64, 1u64, 99u64, 99u64, 99u64, 99u64, 99u64, 2u64, 2u64, 0.5, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let sp4y = spn_new(cf4y.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let f4y = spnt_fill_cell(spn_facade_new(0.0, 0.0), 0i64, 0i64, 4i64, 3i64, false)
+    // empty count is 0 (Dynamic is not empty), 0 < 1 -> Solid is the only area
+    let pp4y = spn_spawn_parameters_for_cell(sp4y.clone(), f4y.clone(), 0i64, 0i64)
+    assert pp4y is .Some(_)
+    if pp4y is .Some(pv) { assert pv.areas.len() == 1u64 && pv.areas[0] == 4u8 }
+    // a tile with a platform 1 below and a block 1 above contributes to Surface only
+    let cf4p = spnt_cfg(4u64, 0u64, 99u64, 0u64, 0u64, 99u64, 99u64, 2u64, 2u64, 0.0, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let sp4p = spn_new(cf4p.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let f4p = spnt_fill_cell(spn_facade_new(0.0, 0.0), 0i64, 0i64, 4i64, 3i64, false)
+    f4p = spnt_set_tile(f4p.clone(), 1i64, 0i64, 1i64, false, 0.0f32, false)
+    f4p = spnt_set_tile(f4p.clone(), 1i64, -1i64, 2i64, false, 0.0f32, false)
+    f4p = spnt_set_tile(f4p.clone(), 1i64, 1i64, 5i64, false, 0.0f32, false)
+    let pp4p = spn_spawn_parameters_for_cell(sp4p.clone(), f4p.clone(), 0i64, 0i64)
+    assert pp4p is .Some(_)
+    if pp4p is .Some(pv) { assert pv.areas.len() == 1u64 && pv.areas[0] == 0u8 && pv.reg == 1i64 && pv.tm == 1i64 }
+
+    // ================= 5. liquid threshold and placement branch order (cpp:142,183,214-237) =================
+    let cf5 = spnt_cfg(4u64, 0u64, 0u64, 99u64, 99u64, 0u64, 99u64, 1u64, 1u64, 1.0, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let f5a = spn_facade_new(0.0, 0.0)
+    f5a = spnt_fill_cell(f5a.clone(), 0i64, 0i64, 4i64, 3i64, false)
+    f5a = spnt_set_tile(f5a.clone(), 0i64, 0i64, 1i64, false, 0.5f32, false)
+    let sp5a = spn_new(cf5.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let pp5a = spn_spawn_parameters_for_cell(sp5a.clone(), f5a.clone(), 0i64, 0i64)
+    // sampled liquid 0.5 is not > minimumLiquidLevel 0.5 -> no Liquid; Air only; Enclosed; Night
+    assert pp5a is .Some(_)
+    if pp5a is .Some(pv) { assert pv.areas.len() == 1u64 && pv.areas[0] == 2u8 && pv.reg == 1i64 && pv.tm == 2i64 }
+    let f5b = spnt_set_tile(f5a.clone(), 0i64, 0i64, 1i64, false, 0.6f32, false)
+    let pp5b = spn_spawn_parameters_for_cell(sp5a.clone(), f5b.clone(), 0i64, 0i64)
+    assert pp5b is .Some(_)
+    if pp5b is .Some(pv) { assert pv.areas.len() == 2u64 && pv.areas[0] == 2u8 && pv.areas[1] == 3u8 }
+    // every cell tile is flagged dungeon; tile (3,3) carries liquid 0.5 -> a box centred on (3.5,3.5) samples it
+    let f5base = spnt_cell_dungeon(f5b.clone(), 0i64, 0i64, 4i64, true)
+    let db5s = "[{\"name\":\"liq\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":{\"areas\":[\"liquid\",\"solid\"],\"region\":\"enclosed\",\"time\":\"night\"}},".clone()
+    db5s.push("{\"name\":\"liqonly\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":{\"areas\":[\"liquid\"],\"region\":\"enclosed\",\"time\":\"night\"}}]".clone())
+    let db5 = spnt_db(db5s.clone())
+    let mbs5: Vec<SpnMBox> = Vec.new<SpnMBox>()
+    mbs5.push(spn_mbox("m".clone(), 0.0, 0.0, 1.0, 1.0))
+    let pr5 = spnt_profile1("liq".clone(), std.json.Value.Null)
+    let pr5o = spnt_profile1("liqonly".clone(), std.json.Value.Null)
+    // (a) occupied box only at candidate (0,0) (Solid branch), liquid only at candidate (3,3) (Liquid branch),
+    // prohibition rejects every candidate: both pass before the prohibition check
+    let f5c = spnt_set_tile(f5base.clone(), 3i64, 3i64, 3i64, false, 0.5f32, true)
+    f5c.ready_all = true
+    f5c.occupied.push(spnt_rect(-0.5, -0.5, 0.5, 0.5))
+    f5c.spawn_ids.push(1i64)
+    f5c.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, pr5.clone()))
+    let r5a = spnt_run_activate(cf5.clone(), 11u64, db5.clone(), mbs5.clone(), f5c.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r5a.2 == "" && r5a.0.spawned.len() == 1u64 && r5a.1.entities.len() == 1u64
+    let e5a = spn_facade_get_entity(r5a.1.clone(), r5a.0.spawned[0].clone())
+    assert e5a is .Some(_)
+    if e5a is .Some(ev) {
+        let at_solid = ev.pos.x == 0.0 && ev.pos.y == 0.0
+        let at_liquid = ev.pos.x == 3.0 && ev.pos.y == 3.0
+        assert at_solid || at_liquid
+    }
+    // (b) no liquid tile -> only the occupied Solid candidate (0,0) passes
+    let f5d = spnt_set_tile(f5base.clone(), 3i64, 3i64, 3i64, false, 0.0f32, true)
+    f5d.ready_all = true
+    f5d.occupied.push(spnt_rect(-0.5, -0.5, 0.5, 0.5))
+    f5d.spawn_ids.push(1i64)
+    f5d.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, pr5.clone()))
+    let r5b = spnt_run_activate(cf5.clone(), 11u64, db5.clone(), mbs5.clone(), f5d.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r5b.2 == "" && r5b.1.entities.len() == 1u64
+    let e5b = spn_facade_get_entity(r5b.1.clone(), r5b.0.spawned[0].clone())
+    assert e5b is .Some(_)
+    if e5b is .Some(ev) { assert ev.pos.x == 0.0 && ev.pos.y == 0.0 }
+    // (c) no occupied box -> the two free Liquid candidates (0,0) (liquid 0.6) and (3,3) (liquid 0.5) pass
+    let f5e = spnt_set_tile(f5base.clone(), 3i64, 3i64, 3i64, false, 0.5f32, true)
+    f5e.ready_all = true
+    f5e.spawn_ids.push(1i64)
+    f5e.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, pr5.clone()))
+    let r5c = spnt_run_activate(cf5.clone(), 11u64, db5.clone(), mbs5.clone(), f5e.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r5c.2 == "" && r5c.1.entities.len() == 1u64
+    let e5c = spn_facade_get_entity(r5c.1.clone(), r5c.0.spawned[0].clone())
+    assert e5c is .Some(_)
+    if e5c is .Some(ev) { assert (ev.pos.x == 0.0 && ev.pos.y == 0.0) || (ev.pos.x == 3.0 && ev.pos.y == 3.0) }
+    // (d) no occupied box and no liquid at (3,3): the only accepted candidate is the liquid tile (0,0)
+    // (Liquid branch); every other dry/free candidate is rejected by the dungeon prohibition check
+    let f5f = spnt_set_tile(f5base.clone(), 3i64, 3i64, 3i64, false, 0.0f32, true)
+    f5f.ready_all = true
+    f5f.spawn_ids.push(1i64)
+    f5f.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, pr5.clone()))
+    let r5d = spnt_run_activate(cf5.clone(), 11u64, db5.clone(), mbs5.clone(), f5f.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r5d.2 == "" && r5d.1.entities.len() == 1u64 && r5d.0.spawned[0] == 1i64
+    let e5d = spn_facade_get_entity(r5d.1.clone(), 1i64)
+    assert e5d is .Some(_)
+    if e5d is .Some(ev) { assert ev.pos.x == 0.0 && ev.pos.y == 0.0 }
+    // (e) Liquid-only type: an occupied candidate is rejected (Solid not allowed), the liquid candidate passes
+    let f5g = spnt_set_tile(f5base.clone(), 3i64, 3i64, 3i64, false, 0.5f32, true)
+    f5g.ready_all = true
+    f5g.occupied.push(spnt_rect(-0.5, -0.5, 0.5, 0.5))
+    f5g.spawn_ids.push(1i64)
+    f5g.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, pr5o.clone()))
+    let r5e = spnt_run_activate(cf5.clone(), 11u64, db5.clone(), mbs5.clone(), f5g.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r5e.2 == "" && r5e.1.entities.len() == 1u64
+    let e5e = spn_facade_get_entity(r5e.1.clone(), r5e.0.spawned[0].clone())
+    assert e5e is .Some(_)
+    if e5e is .Some(ev) { assert ev.pos.x == 3.0 && ev.pos.y == 3.0 }
+    // and with no liquid tile the Liquid-only type spawns nothing
+    let f5h = spnt_set_tile(f5base.clone(), 3i64, 3i64, 3i64, false, 0.0f32, true)
+    f5h.ready_all = true
+    f5h.occupied.push(spnt_rect(-0.5, -0.5, 0.5, 0.5))
+    f5h.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, pr5o.clone()))
+    let r5f = spnt_run_activate(cf5.clone(), 11u64, db5.clone(), mbs5.clone(), f5h.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r5f.2 == "" && r5f.1.spawn_log.len() == 0u64
+    // ================= 6. Surface / Ceiling / Air placement (cpp:238-246, vector 6) =================
+    // Cell (0,0) of 4x4: surface entry at (0,0) with the floor block two tiles below at (0,-2); near
+    // distance 2, placement surface check distance 1. Air entry at (3,3). Cell areas = Surface + Air.
+    let cf6 = spnt_cfg(4u64, 0u64, 99u64, 0u64, 99u64, 0u64, 99u64, 2u64, 2u64, 1.0, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let f6 = spn_facade_new(0.0, 0.0)
+    f6 = spnt_fill_cell(f6.clone(), 0i64, 0i64, 4i64, 3i64, false)
+    f6 = spnt_set_tile(f6.clone(), 0i64, 0i64, 1i64, false, 0.0f32, false)
+    f6 = spnt_set_tile(f6.clone(), 0i64, -2i64, 5i64, false, 0.0f32, false)
+    f6 = spnt_set_tile(f6.clone(), 3i64, 3i64, 1i64, false, 0.0f32, false)
+    f6.ready_all = true
+    let sp6 = spn_new(cf6.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let pp6 = spn_spawn_parameters_for_cell(sp6.clone(), f6.clone(), 0i64, 0i64)
+    assert pp6 is .Some(_)
+    if pp6 is .Some(pv) { assert pv.areas.len() == 2u64 && pv.areas[0] == 0u8 && pv.areas[1] == 2u8 && pv.reg == 1i64 && pv.tm == 2i64 }
+    let db6s = "[{\"name\":\"sc\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":{\"areas\":[\"surface\",\"ceiling\"],\"region\":\"enclosed\",\"time\":\"night\"}},".clone()
+    db6s.push("{\"name\":\"c\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":{\"area\":\"ceiling\",\"region\":\"enclosed\",\"time\":\"night\"}},".clone())
+    db6s.push("{\"name\":\"a\",\"monsterType\":\"m\",\"spawnChance\":1,\"spawnParameters\":{\"area\":\"air\",\"region\":\"enclosed\",\"time\":\"night\"}}]".clone())
+    let db6 = spnt_db(db6s.clone())
+    let mbs6: Vec<SpnMBox> = Vec.new<SpnMBox>()
+    mbs6.push(spn_mbox("m".clone(), 0.0, 0.0, 1.0, 1.0))
+    // A: Surface+Ceiling requested, floor absent within the scan, dry/free and not prohibited -> Reject
+    let f6a = f6.clone()
+    f6a.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, spnt_profile1("sc".clone(), std.json.Value.Null)))
+    let r6a = spnt_run_activate(cf6.clone(), 21u64, db6.clone(), mbs6.clone(), f6a.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r6a.2 == "" && r6a.1.spawn_log.len() == 0u64 && r6a.0.spawned.len() == 0u64
+    // B: Ceiling area needs its own cell layout (compatibility requires a shared area): the ceiling-only type
+    // is placed under the cell's overhead block (0,1) or the test block (1,1), both at y = 0
+    let cf6c = spnt_cfg(4u64, 0u64, 99u64, 99u64, 0u64, 0u64, 99u64, 2u64, 1u64, 1.0, 0.5, 1.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let f6b = spn_facade_new(0.0, 0.0)
+    f6b = spnt_fill_cell(f6b.clone(), 0i64, 0i64, 4i64, 3i64, false)
+    f6b = spnt_set_tile(f6b.clone(), 0i64, 0i64, 1i64, false, 0.0f32, false)
+    f6b = spnt_set_tile(f6b.clone(), 0i64, 1i64, 5i64, false, 0.0f32, false)
+    f6b = spnt_set_tile(f6b.clone(), 1i64, 1i64, 5i64, false, 0.0f32, false)
+    f6b = spnt_set_tile(f6b.clone(), 3i64, 3i64, 1i64, false, 0.0f32, false)
+    f6b.ready_all = true
+    f6b.spawn_ids.push(1i64)
+    f6b.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, spnt_profile1("c".clone(), std.json.Value.Null)))
+    let sp6c = spn_new(cf6c.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    let pp6c = spn_spawn_parameters_for_cell(sp6c.clone(), f6b.clone(), 0i64, 0i64)
+    assert pp6c is .Some(_)
+    if pp6c is .Some(pv) { assert pv.areas.len() == 2u64 && pv.areas[0] == 1u8 && pv.areas[1] == 2u8 && pv.reg == 1i64 && pv.tm == 2i64 }
+    let r6b = spnt_run_activate(cf6c.clone(), 21u64, db6.clone(), mbs6.clone(), f6b.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r6b.2 == "" && r6b.1.entities.len() == 1u64
+    let e6b = spn_facade_get_entity(r6b.1.clone(), r6b.0.spawned[0].clone())
+    assert e6b is .Some(_)
+    if e6b is .Some(ev) { assert ev.pos.y == 0.0 && (ev.pos.x == 0.0 || ev.pos.x == 1.0) }
+    // C: adding Air permits the dry/free candidate without any Surface/Ceiling scan
+    let f6c = f6.clone()
+    f6c.spawn_ids.push(1i64)
+    f6c.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, spnt_profile1("a".clone(), std.json.Value.Null)))
+    let r6c = spnt_run_activate(cf6.clone(), 21u64, db6.clone(), mbs6.clone(), f6c.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r6c.2 == "" && r6c.1.entities.len() == 1u64 && r6c.0.spawned.len() == 1u64
+    let e6c = spn_facade_get_entity(r6c.1.clone(), r6c.0.spawned[0].clone())
+    assert e6c is .Some(_)
+    if e6c is .Some(ev) {
+        assert ev.pos.x == std.f64.floor(ev.pos.x) && ev.pos.y == std.f64.floor(ev.pos.y)
+        assert ev.pos.x >= 0.0 && ev.pos.x <= 3.0 && ev.pos.y >= 0.0 && ev.pos.y <= 3.0
+    }
+    // D: Surface takes priority over Ceiling (else-if): with Surface in the requested set the overhead
+    // block is only seen by the Surface scan (candidates (1,1) and (1,2)), the Ceiling scan never runs
+    let f6d = spnt_set_tile(f6.clone(), 1i64, 1i64, 5i64, false, 0.0f32, false)
+    f6d.ready_all = true
+    f6d.spawn_ids.push(1i64)
+    f6d.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, spnt_profile1("sc".clone(), std.json.Value.Null)))
+    let r6d = spnt_run_activate(cf6.clone(), 21u64, db6.clone(), mbs6.clone(), f6d.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r6d.2 == "" && r6d.1.entities.len() == 1u64
+    let e6d = spn_facade_get_entity(r6d.1.clone(), r6d.0.spawned[0].clone())
+    assert e6d is .Some(_)
+    if e6d is .Some(ev) { assert ev.pos.x == 1.0 && (ev.pos.y == 1.0 || ev.pos.y == 2.0) }
+    // E: prohibited (dungeon flag) dry/free candidates reject even when Air is allowed
+    let f6e = spnt_cell_dungeon(f6.clone(), 0i64, 0i64, 4i64, true)
+    // candidates on x == 4 or y == 4 fall outside the 4x4 tile map, so they are flagged as well
+    let b6e = 0i64
+    while b6e <= 4i64 {
+        f6e = spnt_set_tile(f6e.clone(), 4i64, b6e.clone(), 1i64, false, 0.0f32, true)
+        f6e = spnt_set_tile(f6e.clone(), b6e.clone(), 4i64, 1i64, false, 0.0f32, true)
+        b6e = b6e + 1i64
+    }
+    f6e.ready_all = true
+    f6e.profiles.push(spn_profile_area(0i64, 0i64, 4i64, 4i64, spnt_profile1("a".clone(), std.json.Value.Null)))
+    let r6e = spnt_run_activate(cf6.clone(), 21u64, db6.clone(), mbs6.clone(), f6e.clone(), spnt_rect(0.0, 0.0, 3.0, 3.0))
+    assert r6e.2 == "" && r6e.1.spawn_log.len() == 0u64
+
+    // ================= 7. candidate enumeration and shuffled first passing candidate (cpp:209-259, vector 7) =================
+    let cf7 = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 4.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    // region [0,8]x[0,8], step 4 -> 9 candidates: index = ix*3 + iy, position (ix*4, iy*4)
+    // dungeon tiles prohibit every candidate except indices 4 = (4,4) and 8 = (8,8)
+    let f7 = spn_facade_new(0.0, 0.0)
+    let idxs7: Vec<i64> = Vec.new<i64>()
+    idxs7.push(0i64)
+    idxs7.push(1i64)
+    idxs7.push(2i64)
+    idxs7.push(3i64)
+    idxs7.push(5i64)
+    idxs7.push(6i64)
+    idxs7.push(7i64)
+    let q7 = 0u64
+    while q7 < idxs7.len() {
+        let ii7 = idxs7[q7.clone()].clone()
+        let ix7 = ii7 / 3i64
+        let iy7 = ii7 % 3i64
+        f7 = spnt_set_tile(f7.clone(), ix7.clone() * 4i64, iy7.clone() * 4i64, 3i64, false, 0.0f32, true)
+        q7 = q7 + 1u64
+    }
+    // independent simulation of the documented shuffle: backward Fisher-Yates, j = randu64 % (i+1)
+    let sim7: Vec<i64> = Vec.new<i64>()
+    let s7i = 0i64
+    while s7i < 9i64 { sim7.push(s7i.clone()); s7i = s7i + 1i64 }
+    let simr7 = rs_new(777u64)
+    let si7 = 8i64
+    while si7 > 0i64 {
+        let sr7 = rs_randu64(simr7.clone())
+        simr7 = sr7.1.clone()
+        let jj7 = (sr7.0.clone() % (si7.clone() + 1i64).to_u64()).to_i64()
+        let ta7 = sim7[si7.to_u64()].clone()
+        let tb7 = sim7[jj7.to_u64()].clone()
+        sim7[si7.to_u64()] = tb7.clone()
+        sim7[jj7.to_u64()] = ta7.clone()
+        si7 = si7 - 1i64
+    }
+    let exp7 = -1i64
+    let k7 = 0u64
+    while k7 < 9u64 {
+        let id7 = sim7[k7.clone()].clone()
+        if exp7 < 0i64 && (id7 == 4i64 || id7 == 8i64) { exp7 = id7.clone() }
+        k7 = k7 + 1u64
+    }
+    assert exp7 == 4i64 || exp7 == 8i64
+    let exp_ix7 = exp7 / 3i64
+    let exp_iy7 = exp7 % 3i64
+    let air_only7: Vec<u8> = Vec.new<u8>()
+    air_only7.push(2u8)
+    let par7 = sparam_new(air_only7.clone(), 0i64, 0i64)
+    let box7 = spnt_rect(0.0, 0.0, 1.0, 1.0)
+    let sp7a = spn_new(cf7.clone(), 777u64, spnt_db_empty(), spnt_mboxes_empty())
+    let adj7 = spn_adjust_spawn_region(sp7a.clone(), f7.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0), box7.clone(), par7.clone())
+    assert adj7.0 is .Some(_)
+    if adj7.0 is .Some(pv7) { assert pv7.x == (exp_ix7 * 4i64).to_f64() && pv7.y == (exp_iy7 * 4i64).to_f64() }
+    // max boundaries are enumerated: only (8,8) passes when every other candidate is prohibited
+    let f7b = spn_facade_new(0.0, 0.0)
+    let c7 = 0i64
+    while c7 < 9i64 {
+        if c7 != 8i64 { f7b = spnt_set_tile(f7b.clone(), (c7 / 3i64) * 4i64, (c7 % 3i64) * 4i64, 3i64, false, 0.0f32, true) }
+        c7 = c7 + 1i64
+    }
+    let sp7b = spn_new(cf7.clone(), 777u64, spnt_db_empty(), spnt_mboxes_empty())
+    let adj7b = spn_adjust_spawn_region(sp7b.clone(), f7b.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0), box7.clone(), par7.clone())
+    assert adj7b.0 is .Some(_)
+    if adj7b.0 is .Some(pv7) { assert pv7.x == 8.0 && pv7.y == 8.0 }
+    // resolution <= 0 -> None (no infinite loop)
+    let cf7z = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 0.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let sp7z = spn_new(cf7z.clone(), 777u64, spnt_db_empty(), spnt_mboxes_empty())
+    assert spn_adjust_spawn_region(sp7z.clone(), f7.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0), box7.clone(), par7.clone()).0 is .None
+    let cf7n = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, -2.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let sp7n = spn_new(cf7n.clone(), 777u64, spnt_db_empty(), spnt_mboxes_empty())
+    assert spn_adjust_spawn_region(sp7n.clone(), f7.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0), box7.clone(), par7.clone()).0 is .None
+    // zero candidates region? a single point region yields one candidate
+    let sp7o = spn_new(cf7.clone(), 777u64, spnt_db_empty(), spnt_mboxes_empty())
+    let adj7o = spn_adjust_spawn_region(sp7o.clone(), spn_facade_new(0.0, 0.0), spnt_rect(2.0, 2.0, 2.0, 2.0), box7.clone(), par7.clone())
+    assert adj7o.0 is .Some(_)
+    if adj7o.0 is .Some(pv7) { assert pv7.x == 2.0 && pv7.y == 2.0 }
+}
+
+test "bloodbound.E208 spawner 3" {
+    // ================= 8. chance roll, group size, level, variant seed, profiles (cpp:271-313, vector 8) =================
+    // find an ambient RNG seed whose first randf roll skips (>= 0.25) and second accepts (< 0.25); the
+    // report's 0.25 / 0.24 rolls are realised this way instead of hard-coding a draw.
+    // small seeds (< 2^32) keep the second randf draw >= 0.5, so 64-bit seeds are used and their rolls are
+    // verified directly: 2^32 + 1 gives 0.9497 (skip) then 0.0449 (accept); 2^32 + 2 starts with 0.2152 (accept)
+    let seed8 = 4294967297u64
+    let rr8c = rs_new(seed8.clone())
+    let c8a = rs_randf01(rr8c.clone())
+    let c8b = rs_randf01(c8a.1.clone())
+    assert c8a.0 >= 0.25 && c8b.0 < 0.25
+    let cf8b = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 16.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    cf8b.debug = true
+    let db8 = spnt_db("[{\"name\":\"t1\",\"monsterType\":\"m\",\"spawnChance\":0.25,\"groupSize\":[2,2],\"spawnParameters\":null,\"monsterParameters\":{\"w\":1},\"dayLevelAdjustment\":[-1,-1],\"nightLevelAdjustment\":[0,0]}]".clone())
+    let mbs8: Vec<SpnMBox> = Vec.new<SpnMBox>()
+    mbs8.push(spn_mbox("m".clone(), 0.0, 0.0, 1.0, 1.0))
+    let pf8p0 = spnt_profile0(std.json.Value.parse("{\"where\":\"p0\"}")?)
+    let pf8p8 = spnt_profile0(std.json.Value.parse("{\"where\":\"p8\"}")?)
+    let pf8c = spnt_profile1("t1".clone(), std.json.Value.parse("{\"where\":\"c\"}")?)
+    let f8 = spnt_air_cell_facade(32.0, 32.0, spnt_cells2(0i64, 1i64))
+    f8.ready_all = true
+    f8.spawn_seed = 1000u64
+    f8.threat_level = 3.0f32
+    f8.profiles.push(spn_profile_area(0i64, 0i64, 1i64, 1i64, pf8p0.clone()))
+    f8.profiles.push(spn_profile_area(8i64, 0i64, 9i64, 1i64, pf8p8.clone()))
+    f8.profiles.push(spn_profile_area(0i64, 0i64, 16i64, 8i64, pf8c.clone()))
+    f8.spawn_ids.push(7i64)
+    f8.spawn_ids.push(8i64)
+    f8.spawn_ids.push(9i64)
+    f8.spawn_ids.push(10i64)
+    let sp8 = spn_init(spn_new(cf8b.clone(), seed8.clone(), db8.clone(), mbs8.clone()), f8.clone())
+    // first roll (>= 0.25) skips cell (0,0): no spawn, TTL still assigned; the debug record for the cell is
+    // written before the spawnType loop, so it exists with zero spawns / zero attempts
+    let r8a = spn_activate_region(sp8.clone(), f8.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r8a.2 == "" && r8a.1.spawn_log.len() == 0u64 && r8a.0.spawned.len() == 0u64 && r8a.0.dbg.len() == 1u64
+    let dg8a0 = spn_dbg_get(r8a.0.dbg.clone(), 0i64, 0i64)
+    assert dg8a0 is .Some(_)
+    if dg8a0 is .Some(dv) { assert dv.spawns == 0i64 && dv.attempts == 0i64 && dv.x == 0i64 && dv.y == 0i64 }
+    assert spn_cells_ttl(r8a.0.cells.clone(), 0i64, 0i64) == 4.0f32
+    // second roll (< 0.25) accepts cell (1,0): groupSize [2,2] -> two trials, both place at (8,0)
+    let r8b = spn_activate_region(r8a.0.clone(), r8a.1.clone(), spnt_rect(8.0, 0.0, 16.0, 8.0))
+    assert r8b.2 == "" && r8b.1.spawn_log.len() == 2u64 && r8b.1.entities.len() == 2u64
+    let sp8_ids = r8b.0.spawned.clone()
+    assert sp8_ids.len() == 2u64 && sp8_ids[0] == 7i64 && sp8_ids[1] == 8i64
+    let dg8 = spn_dbg_get(r8b.0.dbg.clone(), 1i64, 0i64)
+    assert dg8 is .Some(_)
+    if dg8 is .Some(dv) { assert dv.spawns == 2i64 && dv.attempts == 2i64 && dv.x == 1i64 && dv.y == 0i64 }
+    assert r8b.0.dbg.len() == 2u64
+    let var8 = spn_static_random_u64(1u64, 1000u64)
+    let e8a = spn_facade_get_entity(r8b.1.clone(), 7i64)
+    let e8b = spn_facade_get_entity(r8b.1.clone(), 8i64)
+    assert e8a is .Some(_) && e8b is .Some(_)
+    if e8a is .Some(ev) {
+        assert ev.monster == "m" && ev.pos.x == 8.0 && ev.pos.y == 0.0 && ev.keep_alive == true
+        assert ev.level == 2.0f32
+        assert ev.variant_seed == var8
+        let wv8 = star_json_get_key(ev.variant_params.clone(), "w".clone()) ?? std.json.Value.Null
+        assert sj_opt_i64_or(star_json_opt_int(wv8.clone()), 0i64) == 1i64
+        assert spnt_jstr(ev.create_params.clone(), "where".clone()) == "p8"
+    }
+    if e8b is .Some(ev) { assert ev.variant_seed == var8 && ev.level == 2.0f32 && spnt_jstr(ev.create_params.clone(), "where".clone()) == "p8" }
+    // same seedMix/worldSeed pair in another cell gives the same variant seed; another worldSeed differs
+    let f8c = spnt_air_cell_facade(32.0, 32.0, spnt_cells2(0i64, 1i64))
+    f8c.ready_all = true
+    f8c.spawn_seed = 1000u64
+    f8c.threat_level = 3.0f32
+    f8c.profiles.push(spn_profile_area(0i64, 0i64, 1i64, 1i64, pf8p0.clone()))
+    f8c.profiles.push(spn_profile_area(8i64, 0i64, 9i64, 1i64, pf8p8.clone()))
+    f8c.profiles.push(spn_profile_area(0i64, 0i64, 16i64, 8i64, pf8c.clone()))
+    f8c.spawn_ids.push(21i64)
+    f8c.spawn_ids.push(22i64)
+    f8c.spawn_ids.push(23i64)
+    f8c.spawn_ids.push(24i64)
+    let sp8c = spn_init(spn_new(cf8b.clone(), seed8.clone(), db8.clone(), mbs8.clone()), f8c.clone())
+    let r8c = spn_activate_region(sp8c.clone(), f8c.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r8c.2 == "" && r8c.1.spawn_log.len() == 0u64
+    let r8d = spn_activate_region(r8c.0.clone(), r8c.1.clone(), spnt_rect(8.0, 0.0, 16.0, 8.0))
+    assert r8d.2 == "" && r8d.1.entities.len() == 2u64
+    let e8c = spn_facade_get_entity(r8d.1.clone(), 21i64)
+    assert e8c is .Some(_)
+    if e8c is .Some(ev) { assert ev.variant_seed == var8 }
+    let var8_o = spn_static_random_u64(1u64, 1001u64)
+    assert var8_o != var8
+    let f8e = spnt_air_cell_facade(32.0, 32.0, spnt_cells2(0i64, 1i64))
+    f8e.ready_all = true
+    f8e.spawn_seed = 1001u64
+    f8e.threat_level = 3.0f32
+    f8e.profiles.push(spn_profile_area(0i64, 0i64, 16i64, 8i64, pf8c.clone()))
+    f8e.spawn_ids.push(31i64)
+    f8e.spawn_ids.push(32i64)
+    f8e.spawn_ids.push(33i64)
+    f8e.spawn_ids.push(34i64)
+    let sp8e = spn_init(spn_new(cf8b.clone(), seed8.clone(), db8.clone(), mbs8.clone()), f8e.clone())
+    let r8e = spn_activate_region(sp8e.clone(), f8e.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    let r8f = spn_activate_region(r8e.0.clone(), r8e.1.clone(), spnt_rect(8.0, 0.0, 16.0, 8.0))
+    assert r8f.2 == "" && r8f.1.entities.len() == 2u64
+    let e8e = spn_facade_get_entity(r8f.1.clone(), 31i64)
+    assert e8e is .Some(_)
+    if e8e is .Some(ev) { assert ev.variant_seed == var8_o && spnt_jstr(ev.create_params.clone(), "where".clone()) == "c" }
+    // center vs chosen point profile parameters: the spawn type comes from the cell center, while the entity
+    // keeps the accepted point's parameters. Cell (0,0) chose (0,0) in the r8d run only for cell (1,0);
+    // here activate cell (0,0) with roll 1st skipped -> use a fresh seed whose first roll accepts.
+    let seed8ok = 4294967298u64
+    let rr8o = rs_new(seed8ok.clone())
+    let c8o = rs_randf01(rr8o.clone())
+    assert c8o.0 < 0.25
+    let f8g = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f8g.ready_all = true
+    f8g.spawn_seed = 1000u64
+    f8g.threat_level = 3.0f32
+    f8g.profiles.push(spn_profile_area(0i64, 0i64, 1i64, 1i64, pf8p0.clone()))
+    f8g.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, pf8c.clone()))
+    f8g.spawn_ids.push(51i64)
+    f8g.spawn_ids.push(52i64)
+    let sp8g = spn_init(spn_new(cf8b.clone(), seed8ok.clone(), db8.clone(), mbs8.clone()), f8g.clone())
+    let r8g = spn_activate_region(sp8g.clone(), f8g.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r8g.2 == "" && r8g.1.entities.len() == 2u64
+    let e8g = spn_facade_get_entity(r8g.1.clone(), 51i64)
+    assert e8g is .Some(_)
+    if e8g is .Some(ev) {
+        assert ev.pos.x == 0.0 && ev.pos.y == 0.0
+        assert ev.variant_seed == var8
+        let wv8g = star_json_get_key(ev.variant_params.clone(), "w".clone()) ?? std.json.Value.Null
+        assert sj_opt_i64_or(star_json_opt_int(wv8g.clone()), 0i64) == 1i64
+        assert spnt_jstr(ev.create_params.clone(), "where".clone()) == "p0"
+    }
+    // debug record for cell (0,0) carries the cell parameters (Air + Exposed + Day)
+    let dg8g = spn_dbg_get(r8g.0.dbg.clone(), 0i64, 0i64)
+    assert dg8g is .Some(_)
+    if dg8g is .Some(dv) {
+        assert dv.spawns == 2i64 && dv.attempts == 2i64
+        assert dv.params.areas.len() == 1u64 && dv.params.areas[0] == 2u8 && dv.params.reg == 2i64 && dv.params.tm == 1i64
+    }
+
+    // ================= 9. null IDs, tracking set, missing entity (cpp:297-310, 96-100, vector 9) =================
+    let cf9 = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 16.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    cf9.debug = true
+    let db9 = spnt_db("[{\"name\":\"t1\",\"monsterType\":\"m\",\"spawnChance\":1,\"groupSize\":[2,2],\"spawnParameters\":null}]".clone())
+    let pf9c = spnt_profile1("t1".clone(), std.json.Value.Null)
+    let f9 = spnt_air_cell_facade(32.0, 32.0, spnt_cells2(0i64, 1i64))
+    f9.ready_all = true
+    f9.spawn_seed = 7u64
+    f9.profiles.push(spn_profile_area(0i64, 0i64, 16i64, 8i64, pf9c.clone()))
+    f9.spawn_ids.push(0i64)
+    f9.spawn_ids.push(42i64)
+    let sp9 = spn_init(spn_new(cf9.clone(), 5u64, db9.clone(), mbs8.clone()), f9.clone())
+    let r9a = spn_activate_region(sp9.clone(), f9.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r9a.2 == ""
+    // both members place: facade returned 0 then 42; both logged and counted, only 42 stored/tracked
+    assert r9a.1.spawn_log.len() == 2u64 && r9a.1.entities.len() == 1u64
+    assert r9a.1.spawn_log[0].id == 0i64 && r9a.1.spawn_log[1].id == 42i64
+    assert r9a.0.spawned.len() == 1u64 && r9a.0.spawned[0] == 42i64
+    let dg9a = spn_dbg_get(r9a.0.dbg.clone(), 0i64, 0i64)
+    assert dg9a is .Some(_)
+    if dg9a is .Some(dv) { assert dv.spawns == 2i64 && dv.attempts == 2i64 }
+    // a further 42 in the next cell still yields a single tracking entry
+    let f9b = r9a.1.clone()
+    // spawn_next is already 2, so entries 2 and 3 (both 42) are consumed by this second spawn
+    let ids9b: Vec<i64> = Vec.new<i64>()
+    ids9b.push(42i64)
+    ids9b.push(42i64)
+    ids9b.push(42i64)
+    ids9b.push(42i64)
+    f9b.spawn_ids = ids9b.clone()
+    let r9b = spn_activate_region(r9a.0.clone(), f9b.clone(), spnt_rect(8.0, 0.0, 16.0, 8.0))
+    // both members receive 42 again: still a single tracking entry (and both stored by the facade list model)
+    assert r9b.2 == "" && r9b.1.entities.len() == 3u64 && r9b.0.spawned.len() == 1u64 && r9b.0.spawned[0] == 42i64
+    assert r9b.1.spawn_log.len() == 4u64
+    let dg9b = spn_dbg_get(r9b.0.dbg.clone(), 1i64, 0i64)
+    assert dg9b is .Some(_)
+    if dg9b is .Some(dv) { assert dv.spawns == 2i64 && dv.attempts == 2i64 }
+    // missing 42 on the next sweep is forgotten with NO despawn call
+    let f9c = r9b.1.clone()
+    f9c.entities = Vec.new<SpnEntity>()
+    let u9 = spn_update(r9b.0.clone(), f9c.clone(), 0.0f32)
+    assert u9.2 == "" && u9.1.despawned.len() == 0u64 && u9.0.spawned.len() == 0u64 && u9.1.spawn_log.len() == 4u64
+
+    // ================= 10. lifecycle: TTL, refresh, inactive mode, same-tick spawn+despawn, uninit (vectors 2, 3, 10) =================
+    let cf10 = spnt_cfg_base()
+    let f10 = spn_facade_new(32.0, 32.0)
+    f10.ready_all = true
+    f10.windows.push(spnt_rect(0.0, 0.0, 8.0, 8.0))
+    let sp10 = spn_init(spn_new(cf10.clone(), 7u64, spnt_db_empty(), spnt_mboxes_empty()), f10.clone())
+    // tick dt=1 with a fresh window: cell (0,0) gets TTL 4 then decays to 3
+    let t10a = spn_update(sp10.clone(), f10.clone(), 1.0f32)
+    assert t10a.2 == "" && spn_cells_ttl(t10a.0.cells.clone(), 0i64, 0i64) == 3.0f32 && t10a.0.cells.len() == 1u64
+    // remove the window, tick dt=3: TTL reaches exactly 0 and the cell is preserved (erase only when < 0)
+    let f10b = t10a.1.clone()
+    f10b.windows = Vec.new<RectD>()
+    let t10b = spn_update(t10a.0.clone(), f10b.clone(), 3.0f32)
+    assert t10b.2 == "" && spn_cells_contains(t10b.0.cells.clone(), 0i64, 0i64) && spn_cells_ttl(t10b.0.cells.clone(), 0i64, 0i64) == 0.0f32
+    // entity 42 in cell (0,0) is despawned when the cell expires; entity 43 in a re-activated cell (1,0) survives
+    let f10c = t10b.1.clone()
+    f10c.entities.push(spn_entity(42i64, "m".clone(), V2 { x: 4.0, y: 4.0 }, true, 0u64, std.json.Value.Null, std.json.Value.Null, 0.0f32))
+    f10c.entities.push(spn_entity(43i64, "m".clone(), V2 { x: 10.0, y: 4.0 }, true, 0u64, std.json.Value.Null, std.json.Value.Null, 0.0f32))
+    let sp10c = t10b.0.clone()
+    sp10c.spawned = spn_spawned_insert(spn_spawned_insert(Vec.new<i64>(), 42i64), 43i64)
+    let t10ae = spn_activate_empty_region(sp10c.clone(), f10c.clone(), spnt_rect(8.0, 0.0, 16.0, 8.0))
+    assert spn_cells_ttl(t10ae.0.cells.clone(), 1i64, 0i64) == 4.0f32 && spn_cells_ttl(t10ae.0.cells.clone(), 0i64, 0i64) == 0.0f32
+    let t10c = spn_update(t10ae.0.clone(), t10ae.1.clone(), 0.25f32)
+    assert t10c.2 == ""
+    assert spn_cells_contains(t10c.0.cells.clone(), 0i64, 0i64) == false && spn_cells_contains(t10c.0.cells.clone(), 1i64, 0i64)
+    assert spn_cells_ttl(t10c.0.cells.clone(), 1i64, 0i64) == 3.75f32
+    assert t10c.1.despawned.len() == 1u64 && t10c.1.despawned[0] == 42i64
+    assert spn_facade_get_entity(t10c.1.clone(), 42i64) is .None && spn_facade_get_entity(t10c.1.clone(), 43i64) is .Some(_)
+    assert t10c.0.spawned.len() == 1u64 && t10c.0.spawned[0] == 43i64
+    // ---- inactive activation ----
+    let cf10i = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 16.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    cf10i.debug = true
+    cf10i.default_active = false
+    let db10i = spnt_db("[{\"name\":\"t1\",\"monsterType\":\"m\",\"spawnChance\":1,\"groupSize\":[1,1],\"spawnParameters\":null}]".clone())
+    let pf10i = spnt_profile1("t1".clone(), std.json.Value.Null)
+    let f10i = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f10i.ready_all = true
+    f10i.windows.push(spnt_rect(0.0, 0.0, 8.0, 8.0))
+    f10i.spawn_ids.push(77i64)
+    f10i.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, pf10i.clone()))
+    let sp10i = spn_init(spn_new(cf10i.clone(), 3u64, db10i.clone(), mbs8.clone()), f10i.clone())
+    assert spn_active(sp10i.clone()) == false
+    let t10i1 = spn_update(sp10i.clone(), f10i.clone(), 0.0f32)
+    // inactive: activation succeeds (TTL assigned) but nothing spawns and no debug record is written
+    assert t10i1.2 == "" && spn_cells_ttl(t10i1.0.cells.clone(), 0i64, 0i64) == 4.0f32 && t10i1.0.dbg.len() == 0u64 && t10i1.1.spawn_log.len() == 0u64
+    // active again, same cell already active -> still no spawn pass
+    let sp10i2 = spn_set_active(t10i1.0.clone(), true)
+    assert spn_active(sp10i2.clone()) == true
+    let t10i2 = spn_update(sp10i2.clone(), t10i1.1.clone(), 1.0f32)
+    assert t10i2.2 == "" && t10i2.0.dbg.len() == 0u64 && t10i2.1.spawn_log.len() == 0u64 && spn_cells_ttl(t10i2.0.cells.clone(), 0i64, 0i64) == 3.0f32
+    // drop readiness before the next update: the old TTL still decays (cell not refreshed)
+    let f10i3 = t10i2.1.clone()
+    f10i3.ready_all = false
+    let t10i3 = spn_update(t10i2.0.clone(), f10i3.clone(), 1.0f32)
+    assert t10i3.2 == "" && spn_cells_ttl(t10i3.0.cells.clone(), 0i64, 0i64) == 2.0f32 && t10i3.0.dbg.len() == 0u64
+    // let the cell expire (dt 2.5 -> TTL -0.5), then restore readiness: one fresh spawn pass happens
+    let f10i4 = t10i3.1.clone()
+    f10i4.ready_all = false
+    let t10i4 = spn_update(t10i3.0.clone(), f10i4.clone(), 2.5f32)
+    assert t10i4.2 == "" && t10i4.0.cells.len() == 0u64 && t10i4.0.dbg.len() == 0u64
+    let f10i5 = t10i4.1.clone()
+    f10i5.ready_all = true
+    let t10i5 = spn_update(t10i4.0.clone(), f10i5.clone(), 0.5f32)
+    assert t10i5.2 == "" && t10i5.1.spawn_log.len() == 1u64 && t10i5.0.spawned.len() == 1u64
+    let dg10i = spn_dbg_get(t10i5.0.dbg.clone(), 0i64, 0i64)
+    assert dg10i is .Some(_)
+    if dg10i is .Some(dv) { assert dv.spawns == 1i64 && dv.attempts == 1i64 }
+    // the freshly refreshed cell decays in the same tick: TTL 4 - 0.5 = 3.5
+    assert spn_cells_ttl(t10i5.0.cells.clone(), 0i64, 0i64) == 3.5f32
+    // inactive mode still refreshes cells and sweeps entities
+    let sp10i6 = spn_set_active(t10i5.0.clone(), false)
+    let f10i6 = t10i5.1.clone()
+    f10i6.windows = Vec.new<RectD>()
+    let t10i6 = spn_update(sp10i6.clone(), f10i6.clone(), 1.0f32)
+    assert t10i6.2 == "" && spn_cells_ttl(t10i6.0.cells.clone(), 0i64, 0i64) == 2.5f32 && t10i6.1.spawn_log.len() == 1u64
+    // empty activation at TTL 1 resets to 4 without any readiness call
+    let sp10e0 = sp10i6.clone()
+    sp10e0.cells = spn_cells_set(sp10e0.cells.clone(), 0i64, 0i64, 1.0f32)
+    let f10e0 = t10i6.1.clone()
+    f10e0.ready_all = false
+    let e10 = spn_activate_empty_region(sp10e0.clone(), f10e0.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert spn_cells_ttl(e10.0.cells.clone(), 0i64, 0i64) == 4.0f32 && e10.1.spawn_log.len() == 1u64 && e10.0.dbg.len() == 1u64
+    // ---- TTL=1, fresh window, tick dt=1.25: spawn and despawn inside one update ----
+    let cf10s = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 16.0, 1i64, 1i64, 0.0, 1.0, 0u64)
+    let f10s = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f10s.ready_all = true
+    f10s.windows.push(spnt_rect(0.0, 0.0, 8.0, 8.0))
+    f10s.spawn_seed = 9u64
+    f10s.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, pf10i.clone()))
+    f10s.spawn_ids.push(5i64)
+    let sp10s = spn_init(spn_new(cf10s.clone(), 4u64, db10i.clone(), mbs8.clone()), f10s.clone())
+    let t10s = spn_update(sp10s.clone(), f10s.clone(), 1.25f32)
+    assert t10s.2 == ""
+    assert t10s.1.spawn_log.len() == 1u64 && t10s.1.spawn_log[0].id == 5i64
+    assert t10s.1.entities.len() == 0u64 && t10s.1.despawned.len() == 1u64 && t10s.1.despawned[0] == 5i64
+    assert t10s.0.spawned.len() == 0u64 && t10s.0.cells.len() == 0u64
+    // TTL=1 with dt=1.0 exactly: TTL reaches 0, cell stays, the entity survives
+    let f10s2 = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f10s2.ready_all = true
+    f10s2.windows.push(spnt_rect(0.0, 0.0, 8.0, 8.0))
+    f10s2.spawn_seed = 9u64
+    f10s2.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, pf10i.clone()))
+    f10s2.spawn_ids.push(5i64)
+    let sp10s2 = spn_init(spn_new(cf10s.clone(), 4u64, db10i.clone(), mbs8.clone()), f10s2.clone())
+    let t10s2 = spn_update(sp10s2.clone(), f10s2.clone(), 1.0f32)
+    assert t10s2.2 == "" && t10s2.1.despawned.len() == 0u64 && t10s2.1.entities.len() == 1u64 && spn_cells_ttl(t10s2.0.cells.clone(), 0i64, 0i64) == 0.0f32
+    // ---- uninit with surviving IDs: every tracked ID is sent regardless of its position; state survives ----
+    let sp10u = spn_init(spn_new(cf10.clone(), 4u64, spnt_db_empty(), spnt_mboxes_empty()), spn_facade_new(32.0, 32.0))
+    sp10u.spawned = spn_spawned_insert(spn_spawned_insert(Vec.new<i64>(), 9i64), 3i64)
+    sp10u.cells = spn_cells_set(Vec.new<SpnCellInfo>(), 2i64, 2i64, 2.0f32)
+    sp10u.dbg = spn_dbg_set(Vec.new<SpnDebugInfo>(), 2i64, 2i64, sparam_default())
+    let f10u = spn_facade_new(32.0, 32.0)
+    f10u.entities.push(spn_entity(3i64, "a".clone(), V2 { x: 100.0, y: 100.0 }, true, 0u64, std.json.Value.Null, std.json.Value.Null, 0.0f32))
+    f10u.entities.push(spn_entity(9i64, "b".clone(), V2 { x: 200.0, y: 200.0 }, true, 0u64, std.json.Value.Null, std.json.Value.Null, 0.0f32))
+    let un10 = spn_uninit(sp10u.clone(), f10u.clone())
+    assert un10.0.has_facade == false
+    assert un10.1.despawned.len() == 2u64 && un10.1.despawned[0] == 3i64 && un10.1.despawned[1] == 9i64
+    assert un10.1.entities.len() == 0u64 && un10.1.spawn_log.len() == 0u64
+    assert un10.0.spawned.len() == 2u64 && un10.0.cells.len() == 1u64 && un10.0.dbg.len() == 1u64
+    // a second uninit without a facade is a no-op
+    let un10b = spn_uninit(un10.0.clone(), un10.1.clone())
+    assert un10b.1.despawned.len() == 2u64 && un10b.0.has_facade == false
+
+    // ================= 11. error propagation: unknown spawnType, randInt/randf bounds, weighted pool =================
+    // unknown spawnType: error returned, TTL not assigned (aborts before cells[cell] = lifetime)
+    let f11a = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11a.ready_all = true
+    f11a.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("ghost".clone(), std.json.Value.Null)))
+    let r11a = spnt_run_activate(spnt_cfg_base(), 5u64, spnt_db_empty(), mbs8.clone(), f11a.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11a.2 == "No such spawnType 'ghost'" && r11a.0.cells.len() == 0u64 && r11a.1.spawn_log.len() == 0u64
+    // randInt bounds: groupSize [3,1] -> "Maximum bound in randInt must be >= minimum bound!"
+    let cf11 = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.0, 0.5, 16.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let db11g = spnt_db("[{\"name\":\"bad\",\"monsterType\":\"m\",\"spawnChance\":1,\"groupSize\":[3,1],\"spawnParameters\":null}]".clone())
+    let f11b = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11b.ready_all = true
+    f11b.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("bad".clone(), std.json.Value.Null)))
+    let r11b = spnt_run_activate(cf11.clone(), 5u64, db11g.clone(), mbs8.clone(), f11b.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11b.2 == "Maximum bound in randInt must be >= minimum bound!" && r11b.0.cells.len() == 0u64 && r11b.1.spawn_log.len() == 0u64
+    // randf bounds on the night level adjustment: night [2, 1] with dayLevel < minimumDayLevel
+    let cf11n = spnt_cfg(8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 2u64, 0.5, 0.5, 16.0, 1i64, 1i64, 0.0, 4.0, 0u64)
+    let db11n = spnt_db("[{\"name\":\"badn\",\"monsterType\":\"m\",\"spawnChance\":1,\"groupSize\":[1,1],\"spawnParameters\":null,\"dayLevelAdjustment\":[0,0],\"nightLevelAdjustment\":[2,1]}]".clone())
+    let f11c = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11c.ready_all = true
+    f11c.day_level = 0.25f32
+    f11c.threat_level = 1.0f32
+    f11c.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("badn".clone(), std.json.Value.Null)))
+    let r11c = spnt_run_activate(cf11n.clone(), 5u64, db11n.clone(), mbs8.clone(), f11c.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11c.2 == "Maximum bound in randf must be >= minimum bound!" && r11c.0.cells.len() == 0u64 && r11c.1.spawn_log.len() == 0u64
+    // night branch is used when dayLevel < minimumDayLevel; fixed [0,0] interval -> level == threatLevel
+    let db11d = spnt_db("[{\"name\":\"okd\",\"monsterType\":\"m\",\"spawnChance\":1,\"groupSize\":[1,1],\"spawnParameters\":null,\"dayLevelAdjustment\":[5,5],\"nightLevelAdjustment\":[0.25,0.25]}]".clone())
+    let f11d = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11d.ready_all = true
+    f11d.day_level = 0.25f32
+    f11d.threat_level = 1.0f32
+    f11d.spawn_ids.push(8i64)
+    f11d.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("okd".clone(), std.json.Value.Null)))
+    let r11d = spnt_run_activate(cf11n.clone(), 6u64, db11d.clone(), mbs8.clone(), f11d.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11d.2 == "" && r11d.1.entities.len() == 1u64
+    let e11d = spn_facade_get_entity(r11d.1.clone(), 8i64)
+    assert e11d is .Some(_)
+    if e11d is .Some(ev) { assert ev.level == 1.25f32 && ev.monster == "m" }
+    // day branch when dayLevel >= minimumDayLevel: day [5,5] -> level = threat + 5
+    let f11e = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11e.ready_all = true
+    f11e.day_level = 0.5f32
+    f11e.threat_level = 1.0f32
+    f11e.spawn_ids.push(8i64)
+    f11e.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("okd".clone(), std.json.Value.Null)))
+    let r11e = spnt_run_activate(cf11n.clone(), 6u64, db11d.clone(), mbs8.clone(), f11e.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11e.2 == "" && r11e.1.entities.len() == 1u64
+    let e11e = spn_facade_get_entity(r11e.1.clone(), 8i64)
+    assert e11e is .Some(_)
+    if e11e is .Some(ev) { assert ev.level == 6.0f32 }
+    // weighted pool: single item and empty pool; pool choice uses one randd draw on the ambient stream
+    let db11s = "[{\"name\":\"one\",\"monsterType\":[[1,\"only\"]],\"spawnChance\":1,\"groupSize\":[1,1],\"spawnParameters\":null},".clone()
+    db11s.push("{\"name\":\"none\",\"monsterType\":[],\"spawnChance\":1,\"groupSize\":[1,1],\"spawnParameters\":null},".clone())
+    db11s.push("{\"name\":\"two\",\"monsterType\":[[1,\"a\"],[1,\"b\"]],\"spawnChance\":1,\"groupSize\":[1,1],\"spawnParameters\":null}]".clone())
+    let db11p = spnt_db(db11s.clone())
+    let f11p1 = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11p1.ready_all = true
+    f11p1.spawn_ids.push(12i64)
+    f11p1.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("one".clone(), std.json.Value.Null)))
+    let r11p1 = spnt_run_activate(cf11.clone(), 31u64, db11p.clone(), mbs8.clone(), f11p1.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11p1.2 == "" && r11p1.1.entities.len() == 1u64
+    let e11p1 = spn_facade_get_entity(r11p1.1.clone(), 12i64)
+    assert e11p1 is .Some(_)
+    if e11p1 is .Some(ev) { assert ev.monster == "only" && ev.pos.x == 0.0 && ev.pos.y == 0.0 }
+    let f11p2 = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11p2.ready_all = true
+    f11p2.spawn_ids.push(12i64)
+    f11p2.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("none".clone(), std.json.Value.Null)))
+    // empty pool -> monster name "" and the missing mbox name yields the zero rect at the origin
+    let r11p2 = spnt_run_activate(cf11.clone(), 31u64, db11p.clone(), mbs8.clone(), f11p2.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11p2.2 == "" && r11p2.1.entities.len() == 1u64
+    let e11p2 = spn_facade_get_entity(r11p2.1.clone(), 12i64)
+    assert e11p2 is .Some(_)
+    if e11p2 is .Some(ev) { assert ev.monster == "" && ev.pos.x == 0.0 && ev.pos.y == 0.0 }
+    // fixed monster name without an mbox entry also uses the zero rect
+    let f11p3 = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11p3.ready_all = true
+    f11p3.spawn_ids.push(12i64)
+    f11p3.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("okd".clone(), std.json.Value.Null)))
+    let r11p3 = spnt_run_activate(cf11n.clone(), 31u64, db11d.clone(), spnt_mboxes_empty(), f11p3.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11p3.2 == "" && r11p3.1.entities.len() == 1u64
+    // pool of two: expected pick computed by replaying the ambient stream (chance roll, randInt(1,1), randd)
+    let mbs11: Vec<SpnMBox> = Vec.new<SpnMBox>()
+    mbs11.push(spn_mbox("a".clone(), 0.0, 0.0, 0.0, 0.0))
+    mbs11.push(spn_mbox("b".clone(), 0.0, 0.0, 0.0, 0.0))
+    let f11p4 = spnt_air_cell_facade(32.0, 32.0, spnt_cells1(0i64))
+    f11p4.ready_all = true
+    f11p4.spawn_ids.push(12i64)
+    f11p4.profiles.push(spn_profile_area(0i64, 0i64, 8i64, 8i64, spnt_profile1("two".clone(), std.json.Value.Null)))
+    let r11p4 = spnt_run_activate(cf11.clone(), 42u64, db11p.clone(), mbs11.clone(), f11p4.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert r11p4.2 == "" && r11p4.1.entities.len() == 1u64
+    let rr11 = rs_new(42u64)
+    let rch11 = rs_randf01(rr11.clone())
+    let rgr11 = rs_randint_range_checked(rch11.1.clone(), 1i64, 1i64)
+    let rdn11 = rs_randd01(rgr11.1.clone())
+    let pool11 = wps_add(wps_add(wps_new(), 1.0, "a".clone()), 1.0, "b".clone())
+    let ix11 = wps_select_index_target(pool11.clone(), rdn11.0.clone())
+    let exp11 = if ix11 == 0i64 { "a".clone() } else { "b".clone() }
+    let e11p4 = spn_facade_get_entity(r11p4.1.clone(), 12i64)
+    assert e11p4 is .Some(_)
+    if e11p4 is .Some(ev) { assert ev.monster == exp11 }
+
+}
+
+test "bloodbound.E208 spawner 4" {
+    // ================= 12. debug prune/view, debugShowSpawnCells gating, no-facade no-ops =================
+    // debug view: recorded cells still active and visible to a client window, in insertion order
+    let f12 = spn_facade_new(32.0, 32.0)
+    f12.windows.push(spnt_rect(0.0, 0.0, 8.0, 8.0))
+    let sp12 = spn_init(spn_new(spnt_cfg_base(), 1u64, spnt_db_empty(), spnt_mboxes_empty()), f12.clone())
+    let c12a = spn_activate_empty_region(sp12.clone(), f12.clone(), spnt_rect(0.0, 0.0, 16.0, 8.0))
+    assert c12a.0.cells.len() == 2u64
+    let sp12a = c12a.0.clone()
+    sp12a.dbg = spn_dbg_set(sp12a.dbg.clone(), 1i64, 0i64, sparam_default())
+    sp12a.dbg = spn_dbg_set(sp12a.dbg.clone(), 0i64, 0i64, sparam_default())
+    sp12a.dbg = spn_dbg_set(sp12a.dbg.clone(), 5i64, 5i64, sparam_default())
+    let dv12 = spn_debug_view(sp12a.clone(), c12a.1.clone())
+    // (1,0) is visible to the window but inserted first; (0,0) is visible; (5,5) is not active -> dropped
+    assert dv12.len() == 2u64 && dv12[0].x == 1i64 && dv12[0].y == 0i64 && dv12[1].x == 0i64 && dv12[1].y == 0i64
+    // window far from the recorded cells -> nothing visible
+    let f12b = c12a.1.clone()
+    f12b.windows = Vec.new<RectD>()
+    f12b.windows.push(spnt_rect(16.0, 16.0, 24.0, 24.0))
+    assert spn_debug_view(sp12a.clone(), f12b.clone()).len() == 0u64
+    // wrap-aware visibility: window x=[30,34] wraps to pieces [30,32] and [0,2] -> intersects cell (0,0)
+    let f12c = c12a.1.clone()
+    f12c.windows = Vec.new<RectD>()
+    f12c.windows.push(spnt_rect(30.0, 0.0, 34.0, 8.0))
+    let dv12c = spn_debug_view(sp12a.clone(), f12c.clone())
+    assert dv12c.len() == 1u64 && dv12c[0].x == 0i64 && dv12c[0].y == 0i64
+    // prune on update (active && debug): debug records of cells no longer active are dropped
+    let cf12 = spnt_cfg_base()
+    cf12.debug = true
+    let f12d = spn_facade_new(32.0, 32.0)
+    let sp12d = spn_init(spn_new(cf12.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty()), f12d.clone())
+    sp12d.cells = spn_cells_set(spn_cells_set(Vec.new<SpnCellInfo>(), 0i64, 0i64, 4.0f32), 1i64, 0i64, 0.5f32)
+    sp12d.dbg = spn_dbg_set(spn_dbg_set(Vec.new<SpnDebugInfo>(), 0i64, 0i64, sparam_default()), 1i64, 0i64, sparam_default())
+    let u12 = spn_update(sp12d.clone(), f12d.clone(), 1.0f32)
+    assert u12.2 == "" && u12.0.dbg.len() == 1u64 && u12.0.dbg[0].x == 0i64 && spn_cells_ttl(u12.0.cells.clone(), 0i64, 0i64) == 3.0f32
+    // inactive mode does not prune debug records
+    let sp12e = spn_set_active(sp12d.clone(), false)
+    let u12e = spn_update(sp12e.clone(), f12d.clone(), 1.0f32)
+    assert u12e.2 == "" && u12e.0.dbg.len() == 2u64
+    // no facade: update, activateRegion, activateEmptyRegion are no-ops (null facade guard), uninit touches nothing
+    let sp12n = spn_new(cf12.clone(), 1u64, spnt_db_empty(), spnt_mboxes_empty())
+    assert sp12n.has_facade == false
+    let u12n = spn_update(sp12n.clone(), f12.clone(), 1.0f32)
+    assert u12n.2 == "" && u12n.0.cells.len() == 0u64 && u12n.0.dbg.len() == 0u64 && u12n.1.spawn_log.len() == 0u64
+    let a12n = spn_activate_region(sp12n.clone(), f12.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert a12n.2 == "" && a12n.0.cells.len() == 0u64 && a12n.1.spawn_log.len() == 0u64
+    let e12n = spn_activate_empty_region(sp12n.clone(), f12.clone(), spnt_rect(0.0, 0.0, 8.0, 8.0))
+    assert e12n.0.cells.len() == 0u64
+    let f12n = spn_facade_new(32.0, 32.0)
+    let un12n = spn_uninit(sp12n.clone(), f12n.clone())
+    assert un12n.0.has_facade == false && un12n.1.despawned.len() == 0u64
+}
