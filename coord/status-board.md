@@ -1,13 +1,13 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-27T16:28:02Z
-Ветка: `main` · HEAD: `e06b2f5` (E210/M13i Parallax + E209-T2 fix) поверх `c463e04` (coord), `c473a8d` (E216/E218 verification fixes), `58cb0f2` (E209/M13h), `dd78d71` (E208/M13g).
+Обновлено (UTC): 2026-12-27T17:45:50Z
+Ветка: `main` · HEAD: `d96fa7d` (E210-T2 fix: seed wrap, exact int64 JSON, fmt ties-to-even; wiki m13i) поверх `eb7bacd` (coord), `e06b2f5` (E210/M13i + E209-T2 fix), `c463e04` (coord), `c473a8d` (E216/E218 fixes), `58cb0f2` (E209/M13h), `dd78d71` (E208/M13g).
 Канонический реестр: `coord/tasks.json` (39 задач E198–E232). Этот файл — проекция.
 
 ## Гейт
-- `blood test --engine native` -> 301/301 passed.
-- `blood lint main.blood` -> 0 errors (20458 warnings).
-- `blood build --release --opt 2 -o bloodbound.exe` -> ok (1254400 байт).
+- `blood test --engine native` -> 302/302 passed.
+- `blood lint main.blood` -> 0 errors (20495 warnings).
+- `blood build --release --opt 2 -o bloodbound.exe` -> ok (1255424 байт).
 - `bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` -> 102 sources (base + opensb_base + 100 workshop), title.config, `Loaded /interface/title/starbound.png` (PNG декодирован).
 
 ## Активные задачи (claimed / in_progress)
@@ -21,12 +21,13 @@
 
 | Агент | Провайдер / модель | Задача | Отчёт |
 |---|---|---|---|
-| — | — | все codex-агенты idle (codex-ver-04 завершил E209-T2 r1); claude-ver-01/02 отчёт не поставили, повторно не запускаются | — |
+| codex-ver-06 | codex / gpt-6.3-astra (medium) | E210-T2 r2: повторная верификация E210/M13i по d96fa7d | `coord/reports/E210-T2--codex-ver-06--r2.md` (ожидается) |
 
 ## Принятые отчёты (ждут follow-up)
 
-- E209-T2 (codex-ver-04, r1): REJECT для 58cb0f2 — потеря точности `loops` через f64 и диапазон ctor; исправлено в e06b2f5 (`as_i64` + сужение i32, ctor narrowing, тест `bloodbound.E209 ambient loops precision` 66570-66618), цитаты wiki m13h исправлены; ждёт r2-реверификации (отчёт `coord/reports/E209-T2--codex-ver-04--r1.md`).
-- E210-T1: выполнен в e06b2f5 (код 65177-66134, 7 тестов 66157-66569), wiki `wiki/m13i-parallax.md`; E210-T2 верификация — запускается.
+- E210-T2 (codex-ver-06, r1): REJECT для e06b2f5 — 3 блокера: seed UINT64_MAX+1 без `@overflow(wrap)` (trap), целые JSON через f64 теряют младшие биты (repeat/frameNumber), fmt округляет половины от нуля вместо ties-to-even. Исправлено в d96fa7d: `plx_seed_add` (65905-65906, вызов 65939), `star_json_opt_int` as_i64-first (7631-7641), `plx_fmt_is_tie`/`plx_fmt_pick_upper` (65563-65593); тест `bloodbound.E210 parallax verification fixes b1 b2 b3` (66678-66712); wiki m13i обновлена. Ждёт r2 (`coord/reports/E210-T2--codex-ver-06--r1.md`).
+- E209-T2 r2 (codex-ver-05): ACCEPT для e06b2f5; E209 закрыт, редакционные правки wiki m13h внесены в eb7bacd.
+- E210-T1: выполнен (e06b2f5 + исправления d96fa7d; код 65195-66192, 8 тестов E210 66215-66712), wiki `wiki/m13i-parallax.md`.
 - E216-T2 (codex-ver-02): REJECT WIP; 2 пункта исправлены в c473a8d (JsonPatch test existence-before-value, table.sort comparator n>1), остальные в E216-T1 deferred.
 - E218-T2 (codex-ver-03): REJECT WIP; 2 пункта исправлены в c473a8d (pak коллизия /A->/a, preview PNG decode), остальные в E218-T1 deferred.
 - E207-T2: SHOULD-FIX — сузить worldWidth до u32 (StarTerrainDatabase.hpp:22/.cpp:29,37).
@@ -35,7 +36,7 @@
 - E228-T1..E231-T1: recon frontend/network/universe/application (отчёты на диске).
 
 ## Следующие шаги
-1. E209-T2 r2-реверификация (codex) по e06b2f5 и E210-T2 верификация (codex); отчёты в `coord/reports/`.
+1. E210-T2 r2-верификация (codex-ver-06) по d96fa7d; отчёт `coord/reports/E210-T2--codex-ver-06--r2.md`.
 2. E211/M13j BiomePlacement по отчёту `coord/reports/E211-T1--codex-rcn-07--r1.md` (28991 Б), затем E212–E215; параллельно E207-T2 / E204-T3 фиксы.
 3. Возврат к блокерам E216/E218 (Lua assets-колбэки/патчи, Workshop-набор, порядок патчей, Adam7, WorldStorage/потоки).
 4. E226/E231 живой клиент: окно/ввод/рендер и загрузка ассетов из Steam; скриншоты; E232-T2 финальный релиз.
