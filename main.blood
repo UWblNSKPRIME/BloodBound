@@ -66950,21 +66950,64 @@ priv fn bps_validate_base(base: str) -> str {
     if slashed { return bps_path_err(base.clone(), "cannot be a file".clone()) }
     "".clone()
 }
-/// maybeLexicalCast<size_t> on an all-digit buffer: empty, non-digit or overflow fails.
+/// Directives::parse (StarDirectives.cpp:145-176) + DirectivesGroup(String) (296-322):
+/// split the raw directives (starting at the first '?') on '?', drop empty fragments.
+/// The group is non-empty iff at least one fragment is non-empty; the AssetPath
+/// operator<< rendering (StarAssetPath.cpp:163-175) joins kept entries as "?<entry>".
+priv fn bps_directives_norm(raw: str) -> (bool, str) {
+    let b = bytes_of_str(raw.clone())
+    let n = b.len()
+    let out = "".clone()
+    let any = false
+    let i = 0u64
+    while i <= n {
+        let st = i.clone()
+        while i < n && b[i] != 63u8 { i = i + 1u64 }
+        if i > st {
+            any = true
+            out.push("?".clone())
+            out.push(slice_str(raw.clone(), st.clone(), i.clone()))
+        }
+        i = i + 1u64
+    }
+    (any.clone(), out.clone())
+}
+/// AssetPath rendering: base + (":" + sub when present) + normalized directives.
+priv fn bps_asset_format(base: str, has_sub: bool, sub: str, norm_dirs: str) -> str {
+    let p = base.clone()
+    if has_sub { p.push(":".clone()); p.push(sub.clone()) }
+    p.push(norm_dirs.clone())
+    p.clone()
+}
+/// maybeLexicalCast<size_t> (StarLexicalCast.hpp:16-20,35-47; fast_float.h:1466-1569):
+/// result starts at 0; a non-empty all-digit buffer is accepted, and a digit run that
+/// overflows uint64 returns result_out_of_range before writing, leaving 0. Empty or
+/// non-digit buffers fail (for '-' on an unsigned type fast_float returns invalid_argument;
+/// for any other non-digit res.ptr != last; empty input is invalid_argument).
 priv fn bps_parse_index(s: str) -> (bool, u64) {
     let b = bytes_of_str(s.clone())
     if b.len() == 0u64 { return (false, 0u64) }
     let acc = 0u64
+    let over = false
     let i = 0u64
     while i < b.len() {
         if b[i] < 48u8 || b[i] > 57u8 { return (false, 0u64) }
         let d = (b[i] - 48u8).to_u64()
-        if acc > 1844674407370955161u64 { return (false, 0u64) }
-        acc = acc * 10u64
-        if acc > 18446744073709551615u64 - d.clone() { return (false, 0u64) }
-        acc = acc + d.clone()
+        if over == false {
+            if acc > 1844674407370955161u64 {
+                over = true
+            } else {
+                let m = acc * 10u64
+                if m > 18446744073709551615u64 - d.clone() {
+                    over = true
+                } else {
+                    acc = m + d.clone()
+                }
+            }
+        }
         i = i + 1u64
     }
+    if over { return (true, 0u64) }
     (true, acc.clone())
 }
 /// Json::query = JsonPath::pathGet with parseQueryPath (StarJsonPath.cpp:37-73;
@@ -67053,27 +67096,30 @@ priv fn bps_path_get_query(doc: std.json.Value, path: str) -> (std.json.Value, s
     (cur.clone(), "".clone())
 }
 /// Root::singleton().assets()->json(path) handoff (StarRoot.cpp:68-72; StarAssets.cpp:570-575,
-/// 923-943,1493-1508). validatePath(components, true, false) runs before any asset lookup;
-/// directives are rejected; a sub-path queries the base JSON and wraps failures as
-/// "Could not read JSON value <base:sub>"; a missing base reports "Error loading asset <path>".
-priv fn bps_asset_get(env: BpsEnv, path: str) -> (Option<std.json.Value>, str) {
-    if env.ready == false { return (.None, "Root::singleton() called with no Root instance available".clone()) }
+/// 923-943,1387-1403,1493-1508). validatePath(components, true, false) runs before any asset
+/// lookup: base errors are formatted with the base path only; directives are parsed as
+/// Directives::parse (empty '?' fragments dropped) and any non-empty entry rejects the path
+/// using AssetPath operator<< formatting (base[:sub] plus "?"-prefixed kept entries).
+/// After validation, a missing base, a failed sub-path query or a sub-path on a missing base
+/// all surface from getAsset as "Error loading asset <base[:sub]>" (the original logs the
+/// query reason in doLoad and caches a null entry; bps_asset_get_diag returns that reason as
+/// its third element for diagnostics only).
+priv fn bps_asset_get_diag(env: BpsEnv, path: str) -> (Option<std.json.Value>, str, str) {
+    if env.ready == false { return (.None, "Root::singleton() called with no Root instance available".clone(), "".clone()) }
     let sp = bps_asset_split(path.clone())
     let base = sp.0.clone()
     let has_sub = sp.1.clone()
     let sub = sp.2.clone()
-    let directives = sp.3.clone()
+    let dn = bps_directives_norm(sp.3.clone())
     let ve = bps_validate_base(base.clone())
-    if ve != "" { return (.None, ve.clone()) }
-    if directives != "".clone() {
-        let joined = base.clone()
-        if has_sub { joined.push(":".clone()); joined.push(sub.clone()) }
-        joined.push(directives.clone())
+    if ve != "" { return (.None, ve.clone(), "".clone()) }
+    if dn.0 {
         let e = "Path '".clone()
-        e.push(joined.clone())
+        e.push(bps_asset_format(base.clone(), has_sub.clone(), sub.clone(), dn.1.clone()))
         e.push("' cannot contain directives".clone())
-        return (.None, e.clone())
+        return (.None, e.clone(), "".clone())
     }
+    let lookup = bps_asset_format(base.clone(), has_sub.clone(), sub.clone(), "".clone())
     let i = 0u64
     while i < env.assets.len() {
         let a = env.assets[i].clone()
@@ -67081,23 +67127,27 @@ priv fn bps_asset_get(env: BpsEnv, path: str) -> (Option<std.json.Value>, str) {
             if has_sub {
                 let g = bps_path_get_query(a.value.clone(), sub.clone())
                 if g.1 != "" {
-                    let e = "Could not read JSON value ".clone()
-                    e.push(base.clone())
-                    e.push(":".clone())
-                    e.push(sub.clone())
-                    e.push(": ".clone())
-                    e.push(g.1.clone())
-                    return (.None, e.clone())
+                    let detail = "Could not read JSON value ".clone()
+                    detail.push(lookup.clone())
+                    detail.push(": ".clone())
+                    detail.push(g.1.clone())
+                    let e = "Error loading asset ".clone()
+                    e.push(lookup.clone())
+                    return (.None, e.clone(), detail.clone())
                 }
-                return (.Some(g.0.clone()), "".clone())
+                return (.Some(g.0.clone()), "".clone(), "".clone())
             }
-            return (.Some(a.value.clone()), "".clone())
+            return (.Some(a.value.clone()), "".clone(), "".clone())
         }
         i = i + 1u64
     }
     let e = "Error loading asset ".clone()
-    e.push(path.clone())
-    (.None, e.clone())
+    e.push(lookup.clone())
+    (.None, e.clone(), "".clone())
+}
+priv fn bps_asset_get(env: BpsEnv, path: str) -> (Option<std.json.Value>, str) {
+    let r = bps_asset_get_diag(env.clone(), path.clone())
+    (r.0.clone(), r.1.clone())
 }
 priv fn bps_grass_def(env: BpsEnv, name: str) -> Option<BpsGrassDef> {
     let i = 0u64
@@ -67209,16 +67259,21 @@ priv fn bps_tdp_strict(cfg0: std.json.Value, env: BpsEnv) -> (TileDmgParams, str
 }
 
 /// TileDamageParameters(settings.get("damageTable", defPath), settings.getFloat("health", 1.0f))
-/// (StarPlantDatabase.cpp:210-212,245-247,283-285,335-337). C++ leaves the argument
-/// evaluation order unspecified; documented choice: damageTable first, then health. The
-/// present health value (default 1.0 for missing or null) overrides totalHealth.
+/// (StarPlantDatabase.cpp:210-212,245-247,283-285,335-337; StarJson.cpp:477-481,181-192).
+/// C++ leaves the argument evaluation order unspecified, but both arguments are fully
+/// evaluated before the TileDamageParameters constructor runs: first the raw damageTable get
+/// (missing key only defaults to defPath; null passes and fails during the table parse), then
+/// the health conversion (missing or null -> 1.0), then the damageTable parse/validation.
+/// An invalid health therefore beats any damageTable error, whether the table is inline or
+/// an asset path (including a missing asset or an asset that fails validation). The validated
+/// health value overrides totalHealth only after a successful table parse.
 priv fn bps_build_damage(settings: std.json.Value, def_path: str, env: BpsEnv) -> (TileDmgParams, str) {
     let dg = spt_key_get_or(settings.clone(), "damageTable".clone(), plx_js(def_path.clone()))
     if dg.1 != "" { return (tdp_default(), dg.1.clone()) }
-    let td = bps_tdp_strict(dg.0 ?? std.json.Value.Null, env.clone())
-    if td.1 != "" { return (tdp_default(), td.1.clone()) }
     let hl = plx_key_f32_def(settings.clone(), "health".clone(), 1.0f32)
     if hl.1 != "" { return (tdp_default(), hl.1.clone()) }
+    let td = bps_tdp_strict(dg.0 ?? std.json.Value.Null, env.clone())
+    if td.1 != "" { return (tdp_default(), td.1.clone()) }
     let p = td.0.clone()
     (TileDmgParams { factors_t: p.factors_t.clone(), factors_v: p.factors_v.clone(), recovery: p.recovery.clone(), req_harvest: p.req_harvest.clone(), max_effect: p.max_effect.clone(), total_health: hl.0.clone() }, "".clone())
 }
@@ -68583,7 +68638,8 @@ test "bloodbound.E211 biome placement parser and store" {
     exp.push(bps_json_repr(plx_jf(0.5f32)))
     exp.push(",\"blockSeed\":".clone())
     // ``Json(unsigned long long)`` stores int64 (StarJson.cpp:141-151): printed signed.
-    exp.push(bps_json_repr(std.json.Value.from_i64(star_json_u64_as_i64(16745781535191484885u64))))
+    // Independent literal: signed64(0xe864f795536249d5) = -1700962538518066731, not computed via the helper.
+    exp.push(bps_json_repr(std.json.Value.from_i64(-1700962538518066731i64)))
     exp.push(",\"randomItems\":[[\"microDungeon\",[\"A\"]],[\"microDungeon\",[\"A\"]],[\"microDungeon\",[\"A\"]]],\"densityFunction\":".clone())
     exp.push(pdef.clone())
     exp.push(",\"modulusDistortion\":".clone())
@@ -68601,6 +68657,14 @@ test "bloodbound.E211 biome placement parser and store" {
     assert rt.0.random_items.len() == 3u64 && rt.0.random_items[1u64].clone().micro[0u64].clone() == "A"
     let rtj = bps_dist_to_json(rt.0.clone())
     assert rtj.1.clone() == "" && bps_json_repr(rtj.0.clone()) == frepr.clone()
+    // PerlinF(Json) reads seed via getUInt over signed int64 bits (StarJson.cpp:210-217):
+    // the negative JSON literal round-trips to the unsigned seed and back to the same literal.
+    let pneg = perlinf_from_json_full(std.json.Value.parse("{\"seed\":-1700962538518066731,\"type\":\"perlin\"}")?)
+    assert pneg.1.clone() == "" && pneg.0.seed == 16745781535191484885u64 && pneg.0.typ == 1i64
+    let pnegj = perlinf_to_json(pneg.0.clone())
+    let pnegs = star_json_get_key(pnegj.clone(), "seed".clone()) ?? std.json.Value.Null
+    let snegs = pnegs.as_i64() ?? 0i64
+    assert snegs == -1700962538518066731i64
     // Store with singleton micro-dungeons A/B/C in order (used by the random table test).
     let sidx = jp_obj_set(tj.0.clone(), "randomItems".clone(), std.json.Value.parse("[[\"microDungeon\",[\"A\"]],[\"microDungeon\",[\"B\"]],[\"microDungeon\",[\"C\"]]]")?)
     let ds = bps_dist_from_store(sidx.clone(), env.clone())
@@ -68956,10 +69020,12 @@ test "bloodbound.E211 biome item creation and plants" {
     fv.push(BpsFoliageDef { name: "z".clone(), directory: "/foliage/z".clone(), settings: std.json.Value.parse("{\"shape\":\"s2\"}")? })
     let av = Vec.new<BpsAsset>()
     av.push(BpsAsset { path: "/tdp.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{\"plantish\":0.5,\"PROTECTED\":0.25,\"Plantish\":0.75},\"damageRecovery\":2.0}")? })
-    av.push(BpsAsset { path: "/plants/grassDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
-    av.push(BpsAsset { path: "/plants/bushDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
-    av.push(BpsAsset { path: "/plants/treeDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
-    av.push(BpsAsset { path: "/d.config".clone(), value: std.json.Value.parse("{\"r\":{\"damageFactors\":{},\"damageRecovery\":0.5},\"arr\":[10,20]}")? })
+    // Distinct default-asset recovery values detect any path swap between grass/bush/tree.
+    av.push(BpsAsset { path: "/plants/grassDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0.25}")? })
+    av.push(BpsAsset { path: "/plants/bushDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0.5}")? })
+    av.push(BpsAsset { path: "/plants/treeDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0.75}")? })
+    av.push(BpsAsset { path: "/badt.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{}}")? })
+    av.push(BpsAsset { path: "/d.config".clone(), value: std.json.Value.parse("{\"r\":{\"damageFactors\":{},\"damageRecovery\":0.5},\"arr\":[10,20],\"arrt\":[{\"damageFactors\":{},\"damageRecovery\":0.125},{\"damageFactors\":{},\"damageRecovery\":0.25}]}")? })
     let env = bps_env_new(true, BpsDb { grasses: gv.clone(), bushes: bv.clone(), stems: sv.clone(), foliages: fv.clone() }, av.clone())
     // buildGrassVariant: images required, ceiling default false, ephemeral default true, descriptions.
     let bg = bps_build_grass(env.clone(), "g1".clone(), 0.25f32)
@@ -68970,9 +69036,9 @@ test "bloodbound.E211 biome item creation and plants" {
     assert g1.hue_shift == 0.25f32 && g1.ceiling && g1.ephemeral == false
     assert star_json_equal(g1.descriptions.clone(), std.json.Value.parse("{\"stemDescription\":\"sd\",\"description\":\"my desc\"}")?)
     let gdef1 = bg.0.clone()
-    // Default damageTable /plants/grassDamage.config (factors {}, recovery 0); health default 1.0
+    // Default damageTable /plants/grassDamage.config (factors {}, recovery 0.25); health default 1.0
     // overrides totalHealth; harvestLevel default 1, maximumEffectTime default 1.5.
-    assert gdef1.tile_damage.factors_t.len() == 0u64 && gdef1.tile_damage.recovery == 0.0f32 && gdef1.tile_damage.req_harvest == 1u64 && gdef1.tile_damage.max_effect == 1.5f32 && gdef1.tile_damage.total_health == 1.0f32
+    assert gdef1.tile_damage.factors_t.len() == 0u64 && gdef1.tile_damage.recovery == 0.25f32 && gdef1.tile_damage.req_harvest == 1u64 && gdef1.tile_damage.max_effect == 1.5f32 && gdef1.tile_damage.total_health == 1.0f32
     let bg_def = bps_build_grass(env.clone(), "g1".clone(), 0.0f32)
     assert bg_def.1.clone() == "" && bg_def.0.ceiling && bg_def.0.ephemeral == false && bg_def.0.hue_shift == 0.0f32
     let bgz = bps_build_grass(env.clone(), "zz".clone(), 0.0f32)
@@ -69008,20 +69074,55 @@ test "bloodbound.E211 biome item creation and plants" {
     let env_no = bps_env_new(false, bps_db_empty(), Vec.new<BpsAsset>())
     let td_noroot = bps_tdp_strict(plx_js("/tdp.config".clone()), env_no.clone())
     assert td_noroot.1.clone() == "Root::singleton() called with no Root instance available"
-    // Asset paths: AssetPath::split + validateBasePath + Json::query
-    // (StarAssetPath.cpp:27-61; StarAssets.cpp:31-68,570-575,923-943).
+    // Asset paths: AssetPath::split + validateBasePath + validatePath (directives) +
+    // Json::query (StarAssetPath.cpp:27-61,163-175; StarAssets.cpp:31-68,70-91,570-575,
+    // 923-943; StarDirectives.cpp:145-176,296-322; StarJsonPath.hpp:134-166).
     let td_rel = bps_tdp_strict(plx_js("x.config".clone()), env.clone())
     assert td_rel.1.clone() == "Path 'x.config' must be absolute"
     let td_sub = bps_tdp_strict(plx_js("/d.config:r".clone()), env.clone())
     assert td_sub.1.clone() == "" && td_sub.0.recovery == 0.5f32 && td_sub.0.factors_t.len() == 0u64
+    // A trailing '?' yields an empty directives group: accepted, recovery 0.5.
+    let td_subq = bps_tdp_strict(plx_js("/d.config:r?".clone()), env.clone())
+    assert td_subq.1.clone() == "" && td_subq.0.recovery == 0.5f32 && td_subq.0.factors_t.len() == 0u64
+    // Query failures and a missing base both surface as "Error loading asset <formatted path>".
     let td_subn = bps_tdp_strict(plx_js("/d.config:zz".clone()), env.clone())
-    assert td_subn.1.clone() == "Could not read JSON value /d.config:zz: No such key 'zz' in pathGet(\"zz\")"
+    assert td_subn.1.clone() == "Error loading asset /d.config:zz"
     let td_subarr = bps_tdp_strict(plx_js("/d.config:arr[1]".clone()), env.clone())
     assert td_subarr.1.clone() == "Cannot call get with key on Json type int, must be Object type"
+    let td_subarr2 = bps_tdp_strict(plx_js("/d.config:arr[2]".clone()), env.clone())
+    assert td_subarr2.1.clone() == "Error loading asset /d.config:arr[2]"
+    let td_subarr0 = bps_tdp_strict(plx_js("/d.config:arrt[0]".clone()), env.clone())
+    assert td_subarr0.1.clone() == "" && td_subarr0.0.recovery == 0.125f32
+    // maybeLexicalCast<size_t>: overflow (result_out_of_range) leaves 0 and is accepted.
+    let td_ovf = bps_tdp_strict(plx_js("/d.config:arrt[18446744073709551616]".clone()), env.clone())
+    assert td_ovf.1.clone() == "" && td_ovf.0.recovery == 0.125f32 && td_ovf.0.factors_t.len() == 0u64
+    let td_ovf2 = bps_tdp_strict(plx_js("/d.config:arrt[99999999999999999999999999]".clone()), env.clone())
+    assert td_ovf2.1.clone() == "" && td_ovf2.0.recovery == 0.125f32
+    // In-range u64 max is out of range for the 2-element array; syntactic index errors stay errors.
+    let td_oor = bps_tdp_strict(plx_js("/d.config:arrt[18446744073709551615]".clone()), env.clone())
+    assert td_oor.1.clone() == "Error loading asset /d.config:arrt[18446744073709551615]"
+    let td_empty = bps_tdp_strict(plx_js("/d.config:arrt[]".clone()), env.clone())
+    assert td_empty.1.clone() == "Error loading asset /d.config:arrt[]"
+    let td_nondig = bps_tdp_strict(plx_js("/d.config:arrt.foo".clone()), env.clone())
+    assert td_nondig.1.clone() == "Error loading asset /d.config:arrt.foo"
+    // Directives: only non-empty '?'-separated fragments count; messages are rendered from
+    // parsed components (kept entries joined by a single '?').
     let td_dir = bps_tdp_strict(plx_js("/d.config?x".clone()), env.clone())
     assert td_dir.1.clone() == "Path '/d.config?x' cannot contain directives"
     let td_dir2 = bps_tdp_strict(plx_js("/d.config:r?x".clone()), env.clone())
     assert td_dir2.1.clone() == "Path '/d.config:r?x' cannot contain directives"
+    let td_dir3 = bps_tdp_strict(plx_js("/d.config:r??x".clone()), env.clone())
+    assert td_dir3.1.clone() == "Path '/d.config:r?x' cannot contain directives"
+    let td_dir4 = bps_tdp_strict(plx_js("/d.config:?x".clone()), env.clone())
+    assert td_dir4.1.clone() == "Path '/d.config?x' cannot contain directives"
+    let td_dir5 = bps_tdp_strict(plx_js("/d.config:a??b?".clone()), env.clone())
+    assert td_dir5.1.clone() == "Path '/d.config:a?b' cannot contain directives"
+    let td_dir6 = bps_tdp_strict(plx_js("/d.config??".clone()), env.clone())
+    assert td_dir6.1.clone() == "No such key in Json::get(\"damageFactors\")"
+    let td_dir7 = bps_tdp_strict(plx_js("/d.config??x".clone()), env.clone())
+    assert td_dir7.1.clone() == "Path '/d.config?x' cannot contain directives"
+    let td_dirx = bps_tdp_strict(plx_js("/x.config?a".clone()), env.clone())
+    assert td_dirx.1.clone() == "Path '/x.config?a' cannot contain directives"
     let td_ds = bps_tdp_strict(plx_js("/a//b".clone()), env.clone())
     assert td_ds.1.clone() == "Path '/a//b' contains consecutive //, not allowed"
     let td_dot = bps_tdp_strict(plx_js("/a/./b".clone()), env.clone())
@@ -69038,12 +69139,28 @@ test "bloodbound.E211 biome item creation and plants" {
     assert td_miss.1.clone() == "Error loading asset /x.config"
     let td_misssub = bps_tdp_strict(plx_js("/x.config:r".clone()), env.clone())
     assert td_misssub.1.clone() == "Error loading asset /x.config:r"
+    // Trailing ':' leaves no sub-path and no directives: formatted path has no colon.
+    let td_misscolon = bps_tdp_strict(plx_js("/x.config:".clone()), env.clone())
+    assert td_misscolon.1.clone() == "Error loading asset /x.config"
+    let td_misscolonq = bps_tdp_strict(plx_js("/x.config:?".clone()), env.clone())
+    assert td_misscolonq.1.clone() == "Error loading asset /x.config"
+    // A single character after ':' with no '?' is a sub-path (StarAssetPath.cpp:45-48).
+    let td_misscol1 = bps_tdp_strict(plx_js("/x.config:r?".clone()), env.clone())
+    assert td_misscol1.1.clone() == "Error loading asset /x.config:r"
     // Plant builders: damageTable default asset, inline object, asset string, health override.
     let g4s = std.json.Value.parse("{\"images\":[],\"damageTable\":{\"damageFactors\":{},\"damageRecovery\":2},\"health\":7}")?
     let gv4 = Vec.new<BpsGrassDef>()
     gv4.push(BpsGrassDef { name: "g4".clone(), directory: "/grass/g4".clone(), settings: g4s.clone(), tile_damage: tdp_default() })
     gv4.push(BpsGrassDef { name: "g5".clone(), directory: "/grass/g5".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":\"/tdp.config\"}")?, tile_damage: tdp_default() })
     gv4.push(BpsGrassDef { name: "g6".clone(), directory: "/grass/g6".clone(), settings: std.json.Value.parse("{\"images\":[],\"health\":7}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g7".clone(), directory: "/grass/g7".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":{},\"health\":\"bad\"}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g8".clone(), directory: "/grass/g8".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":{}}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g9".clone(), directory: "/grass/g9".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":\"/missing.config\",\"health\":\"bad\"}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g10".clone(), directory: "/grass/g10".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":\"/badt.config\",\"health\":\"bad\"}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g11".clone(), directory: "/grass/g11".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":\"/badt.config\"}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g12".clone(), directory: "/grass/g12".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":{\"damageFactors\":{},\"damageRecovery\":3},\"health\":null}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g13".clone(), directory: "/grass/g13".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":{\"damageFactors\":{},\"damageRecovery\":3},\"health\":false}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g14".clone(), directory: "/grass/g14".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":\"/missing.config\",\"health\":5}")?, tile_damage: tdp_default() })
     let env4 = bps_env_new(true, BpsDb { grasses: gv4.clone(), bushes: Vec.new<BpsBushDef>(), stems: Vec.new<BpsStemDef>(), foliages: Vec.new<BpsFoliageDef>() }, av.clone())
     let bg4 = bps_build_grass(env4.clone(), "g4".clone(), 0.0f32)
     assert bg4.1.clone() == "" && bg4.0.images.len() == 0u64 && bg4.0.ceiling == false && bg4.0.ephemeral == true
@@ -69053,7 +69170,26 @@ test "bloodbound.E211 biome item creation and plants" {
     assert bg5.1.clone() == "" && bg5.0.tile_damage.recovery == 2.0f32 && bg5.0.tile_damage.req_harvest == 1u64 && bg5.0.tile_damage.total_health == 1.0f32
     assert bg5.0.tile_damage.factors_t.len() == 2u64 && bg5.0.tile_damage.factors_v[0u64] == 0.75f32 && bg5.0.tile_damage.factors_v[1u64] == 0.25f32
     let bg6 = bps_build_grass(env4.clone(), "g6".clone(), 0.0f32)
-    assert bg6.1.clone() == "" && bg6.0.tile_damage.recovery == 0.0f32 && bg6.0.tile_damage.req_harvest == 1u64 && bg6.0.tile_damage.total_health == 7.0f32
+    assert bg6.1.clone() == "" && bg6.0.tile_damage.recovery == 0.25f32 && bg6.0.tile_damage.req_harvest == 1u64 && bg6.0.tile_damage.total_health == 7.0f32
+    // Argument evaluation: raw damageTable get, then health conversion, then table parse
+    // (StarPlantDatabase.cpp:210-212,245-247,283-285,335-337; StarJson.cpp:477-481,181-192).
+    // Invalid health wins over any table error, inline or asset path, even a missing asset.
+    let bg7 = bps_build_grass(env4.clone(), "g7".clone(), 0.0f32)
+    assert bg7.1.clone() == "Improper conversion to double from string"
+    let bg8 = bps_build_grass(env4.clone(), "g8".clone(), 0.0f32)
+    assert bg8.1.clone() == "No such key in Json::get(\"damageFactors\")"
+    let bg9 = bps_build_grass(env4.clone(), "g9".clone(), 0.0f32)
+    assert bg9.1.clone() == "Improper conversion to double from string"
+    let bg10 = bps_build_grass(env4.clone(), "g10".clone(), 0.0f32)
+    assert bg10.1.clone() == "Improper conversion to double from string"
+    let bg11 = bps_build_grass(env4.clone(), "g11".clone(), 0.0f32)
+    assert bg11.1.clone() == "No such key in Json::get(\"damageRecovery\")"
+    let bg12 = bps_build_grass(env4.clone(), "g12".clone(), 0.0f32)
+    assert bg12.1.clone() == "" && bg12.0.tile_damage.recovery == 3.0f32 && bg12.0.tile_damage.total_health == 1.0f32
+    let bg13 = bps_build_grass(env4.clone(), "g13".clone(), 0.0f32)
+    assert bg13.1.clone() == "Improper conversion to double from bool"
+    let bg14 = bps_build_grass(env4.clone(), "g14".clone(), 0.0f32)
+    assert bg14.1.clone() == "Error loading asset /missing.config"
     // buildBushVariant: shapes map mods per name (missing mod -> []), descriptions default.
     let bb = bps_build_bush(env.clone(), "b1".clone(), 0.0f32 - 0.3662562966346741f32, "m2".clone(), 0.14517679810523987f32)
     assert bb.1.clone() == ""
@@ -69065,7 +69201,7 @@ test "bloodbound.E211 biome item creation and plants" {
     assert b1.base_hue == (0.0f32 - 0.3662562966346741f32) && b1.mod_hue == 0.14517679810523987f32
     assert star_json_equal(b1.descriptions.clone(), std.json.Value.parse("{\"description\":\"b1 with m2\"}")?)
     assert b1.ceiling && b1.ephemeral == false
-    assert b1.tile_damage.recovery == 0.0f32 && b1.tile_damage.req_harvest == 1u64 && b1.tile_damage.total_health == 1.0f32 && b1.tile_damage.max_effect == 1.5f32
+    assert b1.tile_damage.recovery == 0.5f32 && b1.tile_damage.req_harvest == 1u64 && b1.tile_damage.total_health == 1.0f32 && b1.tile_damage.max_effect == 1.5f32
     let bb0 = bps_build_bush(env.clone(), "b1".clone(), 0.0f32, "".clone(), 0.0f32)
     assert bb0.1.clone() == "" && bb0.0.mod_name.clone() == "" && bb0.0.shapes.len() == 2u64 && bb0.0.shapes[0u64].clone().mods.len() == 0u64 && bb0.0.shapes[1u64].clone().mods.len() == 0u64
     assert star_json_equal(bb0.0.descriptions.clone(), std.json.Value.parse("{\"description\":\"b1 with \"}")?)
@@ -69099,7 +69235,7 @@ test "bloodbound.E211 biome item creation and plants" {
     assert t1.stem_hue == 1.5f32 && t1.foliage_hue == (0.0f32 - 2.5f32)
     assert star_json_equal(t1.descriptions.clone(), std.json.Value.parse("{\"stemDescription\":\"sdesc\",\"description\":\"x with y\"}")?)
     assert t1.ceiling && t1.ephemeral
-    assert t1.tile_damage.recovery == 0.0f32 && t1.tile_damage.req_harvest == 1u64 && t1.tile_damage.total_health == 1.0f32 && t1.tile_damage.max_effect == 1.5f32
+    assert t1.tile_damage.recovery == 0.75f32 && t1.tile_damage.req_harvest == 1u64 && t1.tile_damage.total_health == 1.0f32 && t1.tile_damage.max_effect == 1.5f32
     assert star_json_equal(t1.stem_drop.clone(), std.json.Value.parse("{\"d\":1}")?)
     assert star_json_equal(t1.foliage_drop.clone(), std.json.Value.parse("{}")?)
     let btz = bps_build_tree(env.clone(), "x".clone(), 0.0f32, "zz".clone(), 0.0f32)
@@ -69266,7 +69402,7 @@ test "bloodbound.E211 biome item creation and plants" {
     assert rg.kind == 0i64 && rg.grass.name.clone() == "g1" && rg.grass.directory.clone() == "/grass/g1" && rg.grass.hue_shift == 0.25f32
     assert rg.grass.images.len() == 2u64 && rg.grass.ceiling && rg.grass.ephemeral == false
     assert star_json_equal(rg.grass.descriptions.clone(), g1.descriptions.clone())
-    assert rg.grass.tile_damage.req_harvest == 1u64 && rg.grass.tile_damage.recovery == 0.0f32 && rg.grass.tile_damage.total_health == 1.0f32 && rg.grass.tile_damage.max_effect == 1.5f32 && rg.grass.tile_damage.factors_t.len() == 0u64
+    assert rg.grass.tile_damage.req_harvest == 1u64 && rg.grass.tile_damage.recovery == 0.25f32 && rg.grass.tile_damage.total_health == 1.0f32 && rg.grass.tile_damage.max_effect == 1.5f32 && rg.grass.tile_damage.factors_t.len() == 0u64
     let ij_b = bps_item_to_json(ib.clone())
     assert ij_b.1.clone() == ""
     let ri_b = bps_item_from_json(ij_b.0.clone(), env.clone())
