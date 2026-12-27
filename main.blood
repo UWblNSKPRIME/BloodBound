@@ -56526,3 +56526,651 @@ test "bloodbound.E202 liquidsdatabase" {
     if zit is .Some(e) { assert eth_is_right(e.clone()) && (eth_right_val(e.clone()) ?? -1i64) == 0i64 } else { assert false }
     assert liqdb_liquid_settings(zdb.clone(), 1i64) is .None
 }
+
+// ----- E203/M04b6: TenantDatabase (OpenStarbound/source/game/StarTenantDatabase.hpp:12-70, .cpp:6-101) -----
+// TenantNpcSpawnable{species, type, Maybe<float> level, Maybe<Json> overrides};
+// TenantMonsterSpawnable{type, level, overrides}; TenantSpawnable = MVariant (tagged struct kind 0 = npc,
+// 1 = monster); TenantRent{Vec2F periodRange, pool}; Tenant{name, priority, colonyTagCriteria, tenants,
+// rent, config}.
+// Injected: scanned tenant files with pre-loaded assets->json result (None = load failed), colony tags.
+// Deferred: Root, scanExtension("tenant")/queueJsons (unordered set upstream -> Blood keeps injected file
+// order, first file wins on duplicate names), Mutex, HashTtlCache (10s TTL +-1s smear, cleanup from
+// Root::update; tntdb_get_tenant re-parses each call), Lua bindings, "(Type) " exception prefixes and stack
+// traces in log/wrap texts (house style carries inner text only), STAR_DEBUG starAssert abort for spawn != "npc".
+// colonyTagCriteria: entry.second.toUInt() then assigned to unsigned -> mod 2^32 (cpp:72). Upstream iterates the
+// StringMap in FlatHashMap order (unspecified which bad entry throws first); Blood parses in document order.
+priv struct TntSpawnableM {
+    kind: i64, species: Vec<str>, npc_type: str, monster_type: str,
+    level: Option<f32>, overrides: Option<std.json.Value>
+}
+priv struct TntRentM { period_range: (f32, f32), pool: str }
+priv struct TenantM {
+    name: str, priority: f32, colony_tag_criteria: Vec<(str, u64)>,
+    tenants: Vec<TntSpawnableM>, rent: Option<TntRentM>, config: std.json.Value
+}
+priv struct TntDbM {
+    files: Vec<(str, Option<std.json.Value>)>, paths: Vec<(str, str)>
+}
+priv fn tnt_spawnable_empty() -> TntSpawnableM {
+    TntSpawnableM { kind: 0i64, species: Vec.new<str>(), npc_type: "".clone(), monster_type: "".clone(), level: .None, overrides: .None }
+}
+priv fn tnt_tenant_empty() -> TenantM {
+    TenantM { name: "".clone(), priority: 0.0f32, colony_tag_criteria: Vec.new<(str, u64)>(), tenants: Vec.new<TntSpawnableM>(), rent: .None, config: std.json.Value.Null }
+}
+/// Json::opt(key) (StarJson.cpp:526-532): ptr(key) throws on non-object; missing or null -> Nothing;
+/// any non-null value -> Some(value).
+priv fn tnt_key_opt_json(cfg: std.json.Value, key: str) -> (Option<std.json.Value>, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (.None, e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (.None, "".clone()) }
+    let v = g ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (.None, "".clone()) }
+    (.Some(v.clone()), "".clone())
+}
+/// Json::optFloat(key) (StarJson.cpp:540-547): missing/null -> Nothing; present non-null converts via toFloat.
+priv fn tnt_key_opt_f32(cfg: std.json.Value, key: str) -> (Option<f32>, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (.None, e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (.None, "".clone()) }
+    let v = g ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (.None, "".clone()) }
+    let f = liq_to_f32(v.clone())
+    if f.1 != "" { return (.None, f.1.clone()) }
+    (.Some(f.0.clone()), "".clone())
+}
+/// Json::getObject(key) required (StarJson.cpp:460-462).
+priv fn tnt_key_obj_req(cfg: std.json.Value, key: str) -> (std.json.Value, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (std.json.Value.Null, g.1.clone()) }
+    let o = spt_to_object(g.0 ?? std.json.Value.Null)
+    if o.1 != "" { return (std.json.Value.Null, o.1.clone()) }
+    (o.0 ?? std.json.Value.Null, "".clone())
+}
+/// (unsigned)toUInt(): u64 -> u32 truncation, mod 2^32 (cpp:72).
+priv fn tnt_to_u32(u: u64) -> u64 { u % 4294967296u64 }
+/// species: array -> each element toString(); otherwise single toString() (cpp:84-87).
+priv fn tnt_species_from_json(v: std.json.Value) -> (Vec<str>, str) {
+    let out: Vec<str> = Vec.new<str>()
+    if v is .List { .. } {
+        let n = star_json_size(v.clone()) ?? 0u64
+        let i = 0u64
+        while i < n {
+            let s = spt_to_string(star_json_at(v.clone(), i) ?? std.json.Value.Null)
+            if s.1 != "" { return (out.clone(), s.1.clone()) }
+            out.push(s.0.clone())
+            i = i + 1u64
+        }
+        return (out.clone(), "".clone())
+    }
+    let s = spt_to_string(v.clone())
+    if s.1 != "" { return (out.clone(), s.1.clone()) }
+    out.push(s.0.clone())
+    (out.clone(), "".clone())
+}
+/// One element of "tenants" (cpp:75-91): spawn=getString; "monster" -> type, level, overrides;
+/// any other spawn (release starAssert(spawn=="npc") no-op) -> species, type, level, overrides.
+priv fn tnt_spawnable_from_json(j: std.json.Value) -> (TntSpawnableM, str) {
+    let empty = tnt_spawnable_empty()
+    let sp = liq_key_str_req(j.clone(), "spawn".clone())
+    if sp.1 != "" { return (empty.clone(), sp.1.clone()) }
+    if sp.0.clone() == "monster" {
+        let ty = liq_key_str_req(j.clone(), "type".clone())
+        if ty.1 != "" { return (empty.clone(), ty.1.clone()) }
+        let lv = tnt_key_opt_f32(j.clone(), "level".clone())
+        if lv.1 != "" { return (empty.clone(), lv.1.clone()) }
+        let ov = tnt_key_opt_json(j.clone(), "overrides".clone())
+        if ov.1 != "" { return (empty.clone(), ov.1.clone()) }
+        let m = TntSpawnableM { kind: 1i64, species: Vec.new<str>(), npc_type: "".clone(), monster_type: ty.0.clone(), level: lv.0.clone(), overrides: ov.0.clone() }
+        return (m.clone(), "".clone())
+    }
+    let spj = spt_key_get(j.clone(), "species".clone())
+    if spj.1 != "" { return (empty.clone(), spj.1.clone()) }
+    let species = tnt_species_from_json(spj.0 ?? std.json.Value.Null)
+    if species.1 != "" { return (empty.clone(), species.1.clone()) }
+    let nty = liq_key_str_req(j.clone(), "type".clone())
+    if nty.1 != "" { return (empty.clone(), nty.1.clone()) }
+    let nlv = tnt_key_opt_f32(j.clone(), "level".clone())
+    if nlv.1 != "" { return (empty.clone(), nlv.1.clone()) }
+    let nov = tnt_key_opt_json(j.clone(), "overrides".clone())
+    if nov.1 != "" { return (empty.clone(), nov.1.clone()) }
+    let n = TntSpawnableM { kind: 0i64, species: species.0.clone(), npc_type: nty.0.clone(), monster_type: "".clone(), level: nlv.0.clone(), overrides: nov.0.clone() }
+    (n.clone(), "".clone())
+}
+/// rent lambda (cpp:94): periodRange via jsonToVec2F, then pool=getString required.
+priv fn tnt_rent_from_json(j: std.json.Value) -> (TntRentM, str) {
+    let zero = TntRentM { period_range: (0.0f32, 0.0f32), pool: "".clone() }
+    let pr = spt_key_get(j.clone(), "periodRange".clone())
+    if pr.1 != "" { return (zero.clone(), pr.1.clone()) }
+    let v2 = spt_vec2f(pr.0 ?? std.json.Value.Null)
+    if v2.1 != "" { return (zero.clone(), v2.1.clone()) }
+    let pool = liq_key_str_req(j.clone(), "pool".clone())
+    if pool.1 != "" { return (zero.clone(), pool.1.clone()) }
+    let r = TntRentM { period_range: v2.0.clone(), pool: pool.0.clone() }
+    (r.clone(), "".clone())
+}
+/// readTenant body (cpp:63-97) without the try/catch wrapper; exact read order:
+/// name, priority (f32), colonyTagCriteria, tenants, rent.
+priv fn tnt_parse_tenant(cfg: std.json.Value) -> (TenantM, str) {
+    let empty = tnt_tenant_empty()
+    let nm = liq_key_str_req(cfg.clone(), "name".clone())
+    if nm.1 != "" { return (empty.clone(), nm.1.clone()) }
+    let pri = liq_key_f32_req(cfg.clone(), "priority".clone())
+    if pri.1 != "" { return (empty.clone(), pri.1.clone()) }
+    let ct = tnt_key_obj_req(cfg.clone(), "colonyTagCriteria".clone())
+    if ct.1 != "" { return (empty.clone(), ct.1.clone()) }
+    let crit: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let cobj = ct.0.clone()
+    if cobj is .Object { keys, values } {
+        let ci = 0u64
+        while ci < keys.len() {
+            let u = spt_to_uint(values[ci].clone())
+            if u.1 != "" { return (empty.clone(), u.1.clone()) }
+            crit.push((keys[ci].clone(), tnt_to_u32(u.0.clone())))
+            ci = ci + 1u64
+        }
+    }
+    let tn = spt_key_get(cfg.clone(), "tenants".clone())
+    if tn.1 != "" { return (empty.clone(), tn.1.clone()) }
+    let ta = spt_to_array(tn.0 ?? std.json.Value.Null)
+    if ta.1 != "" { return (empty.clone(), ta.1.clone()) }
+    let tarr = ta.0 ?? std.json.Value.Null
+    let tnants: Vec<TntSpawnableM> = Vec.new<TntSpawnableM>()
+    let tcount = star_json_size(tarr.clone()) ?? 0u64
+    let ti = 0u64
+    while ti < tcount {
+        let sp = tnt_spawnable_from_json(star_json_at(tarr.clone(), ti) ?? std.json.Value.Null)
+        if sp.1 != "" { return (empty.clone(), sp.1.clone()) }
+        tnants.push(sp.0.clone())
+        ti = ti + 1u64
+    }
+    let rent_opt: Option<TntRentM> = .None
+    let rt = tnt_key_opt_json(cfg.clone(), "rent".clone())
+    if rt.1 != "" { return (empty.clone(), rt.1.clone()) }
+    if rt.0 is .Some(rv) {
+        let rr = tnt_rent_from_json(rv.clone())
+        if rr.1 != "" { return (empty.clone(), rr.1.clone()) }
+        rent_opt = .Some(rr.0.clone())
+    }
+    let t = TenantM { name: nm.0.clone(), priority: pri.0.clone(), colony_tag_criteria: crit.clone(), tenants: tnants.clone(), rent: rent_opt.clone(), config: cfg.clone() }
+    (t.clone(), "".clone())
+}
+/// readTenant (cpp:62-101): any parse error wrapped as "Error loading tenant '<path>': <inner>".
+priv fn tnt_from_json(path: str, cfg: std.json.Value) -> (TenantM, str) {
+    let r = tnt_parse_tenant(cfg.clone())
+    if r.1 != "" {
+        let outer = "Error loading tenant '".clone()
+        outer.push(path.clone())
+        outer.push("'".clone())
+        return (tnt_tenant_empty(), spt_wrap(outer.clone(), r.1.clone()))
+    }
+    (r.0.clone(), "".clone())
+}
+/// colonyTags.value(tag, 0) (StarMap.hpp:52): missing tag counts as 0.
+priv fn tnt_tag_count(tags: Vec<(str, u64)>, tag: str) -> u64 {
+    let i = 0u64
+    while i < tags.len() {
+        let p = tags[i].clone()
+        if p.0.clone() == tag.clone() { return p.1.clone() }
+        i = i + 1u64
+    }
+    0u64
+}
+/// Tenant::criteriaSatisfied (cpp:6-13): every criterion count must be present (unsigned compare).
+priv fn tnt_criteria_satisfied(t: TenantM, colony_tags: Vec<(str, u64)>) -> bool {
+    let i = 0u64
+    while i < t.colony_tag_criteria.len() {
+        let e = t.colony_tag_criteria[i].clone()
+        if tnt_tag_count(colony_tags.clone(), e.0.clone()) < e.1.clone() { return false }
+        i = i + 1u64
+    }
+    true
+}
+/// Byte-wise lexicographic str comparison (std::map<String,String> key order, StarMap.hpp:98).
+priv fn tnt_str_less(a: str, b: str) -> bool {
+    let ba = bytes_of_str(a.clone())
+    let bb = bytes_of_str(b.clone())
+    let n = imin(ba.len().to_i64(), bb.len().to_i64()).to_u64()
+    let i = 0u64
+    while i < n {
+        let x = ba[i].clone()
+        let y = bb[i].clone()
+        if x < y { return true }
+        if x > y { return false }
+        i = i + 1u64
+    }
+    ba.len() < bb.len()
+}
+priv fn tntdb_empty() -> TntDbM {
+    TntDbM { files: Vec.new<(str, Option<std.json.Value>)>(), paths: Vec.new<(str, str)>() }
+}
+/// std::map insert: paths kept sorted ascending by tenant name.
+priv fn tntdb_paths_insert(paths0: Vec<(str, str)>, name: str, file: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let inserted = false
+    let i = 0u64
+    while i < paths0.len() {
+        let p = paths0[i].clone()
+        if inserted == false && tnt_str_less(name.clone(), p.0.clone()) {
+            out.push((name.clone(), file.clone()))
+            inserted = true
+        }
+        out.push(p.clone())
+        i = i + 1u64
+    }
+    if inserted == false { out.push((name.clone(), file.clone())) }
+    out.clone()
+}
+/// m_paths.maybe(name) (cpp:43).
+priv fn tntdb_path(db: TntDbM, name: str) -> Option<str> {
+    let i = 0u64
+    while i < db.paths.len() {
+        let p = db.paths[i].clone()
+        if p.0.clone() == name.clone() { return .Some(p.1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// m_paths.keys() ascending (cpp:53).
+priv fn tntdb_names(db: TntDbM) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < db.paths.len() {
+        let p = db.paths[i].clone()
+        out.push(p.0.clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+/// Injected assets->json(path): the pre-loaded config of the file registered under this path.
+priv fn tntdb_file_cfg(db: TntDbM, path: str) -> Option<std.json.Value> {
+    let i = 0u64
+    while i < db.files.len() {
+        let p = db.files[i].clone()
+        if p.0.clone() == path.clone() { return p.1.clone() }
+        i = i + 1u64
+    }
+    .None
+}
+/// One ctor iteration (cpp:20-29): reads only getString("name"); duplicate -> log line, first wins;
+/// any error -> log line, file skipped. Returns (db, log line or "").
+priv fn tntdb_add_file(db: TntDbM, file: str, cfg: Option<std.json.Value>) -> (TntDbM, str) {
+    let outer = "Error loading tenant file ".clone()
+    outer.push(file.clone())
+    if cfg is .None {
+        let e = "asset json unavailable (deferred Assets::json)".clone()
+        return (db.clone(), spt_wrap(outer.clone(), e.clone()))
+    }
+    let c = cfg ?? std.json.Value.Null
+    let nm = liq_key_str_req(c.clone(), "name".clone())
+    if nm.1 != "" { return (db.clone(), spt_wrap(outer.clone(), nm.1.clone())) }
+    let dup = tntdb_path(db.clone(), nm.0.clone())
+    if dup is .Some(old) {
+        let msg = "Tenant ".clone()
+        msg.push(nm.0.clone())
+        msg.push(" defined twice, second time from ".clone())
+        msg.push(file.clone())
+        return (db.clone(), msg.clone())
+    }
+    let paths1 = tntdb_paths_insert(db.paths.clone(), nm.0.clone(), file.clone())
+    let db1 = TntDbM { files: db.files.clone(), paths: paths1.clone() }
+    (db1.clone(), "".clone())
+}
+/// TenantDatabase ctor (cpp:15-31): one tntdb_add_file per scanned file; logs collected in file order.
+priv fn tntdb_new(files: Vec<(str, Option<std.json.Value>)>) -> (TntDbM, Vec<str>) {
+    let db = tntdb_empty()
+    let logs: Vec<str> = Vec.new<str>()
+    let f = 0u64
+    while f < files.len() {
+        let ft = files[f].clone()
+        let files2: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+        let k = 0u64
+        while k < db.files.len() { files2.push(db.files[k].clone()); k = k + 1u64 }
+        files2.push(ft.clone())
+        let db_in = TntDbM { files: files2.clone(), paths: db.paths.clone() }
+        let r = tntdb_add_file(db_in, ft.0.clone(), ft.1.clone())
+        db = r.0.clone()
+        if r.1 != "" { logs.push(r.1.clone()) }
+        f = f + 1u64
+    }
+    (db.clone(), logs.clone())
+}
+/// getTenant (cpp:38-46): miss -> "No such tenant named '<name>'" (not wrapped); hit -> readTenant.
+/// The HashTtlCache is deferred: every call re-parses.
+priv fn tntdb_get_tenant(db: TntDbM, name: str) -> (Option<TenantM>, str) {
+    let p = tntdb_path(db.clone(), name.clone())
+    if p is .None {
+        let e = "No such tenant named '".clone()
+        e.push(name.clone())
+        e.push("'".clone())
+        return (.None, e.clone())
+    }
+    let path = p ?? ""
+    let cfg = tntdb_file_cfg(db.clone(), path.clone())
+    let t = tnt_from_json(path.clone(), cfg ?? std.json.Value.Null)
+    if t.1 != "" { return (.None, t.1.clone()) }
+    (.Some(t.0.clone()), "".clone())
+}
+/// getMatchingTenants (cpp:48-60): every registered tenant is parsed in ascending name order before
+/// filtering; the first parse error aborts the whole call (empty list + error).
+priv fn tntdb_matching_tenants(db: TntDbM, colony_tags: Vec<(str, u64)>) -> (Vec<TenantM>, str) {
+    let out: Vec<TenantM> = Vec.new<TenantM>()
+    let names = tntdb_names(db.clone())
+    let i = 0u64
+    while i < names.len() {
+        let g = tntdb_get_tenant(db.clone(), names[i].clone())
+        if g.1 != "" { return (Vec.new<TenantM>(), g.1.clone()) }
+        if g.0 is .Some(tv) {
+            if tnt_criteria_satisfied(tv.clone(), colony_tags.clone()) { out.push(tv.clone()) }
+        }
+        i = i + 1u64
+    }
+    (out.clone(), "".clone())
+}
+/// E203 test helper: minimal valid tenant (name "t", priority 1, empty criteria, no tenants)
+/// with optional extra object fields appended before the closing brace.
+priv fn e203_tenant(extra: str) -> std.json.Value {
+    let s = "{\"name\":\"t\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[]".clone()
+    if extra != "" {
+        s.push(",".clone())
+        s.push(extra.clone())
+    }
+    s.push("}".clone())
+    star_json_parse_value(s.clone()) ?? std.json.Value.Null
+}
+/// E203 test helper: build a tag multiset from parallel arrays of names/values.
+priv fn e203_tags1(k: str, v: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    out.push((k.clone(), v.clone()))
+    out.clone()
+}
+priv fn e203_tags2(k1: str, v1: u64, k2: str, v2: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    out.push((k1.clone(), v1.clone()))
+    out.push((k2.clone(), v2.clone()))
+    out.clone()
+}
+/// E203 test helper: parse a JSON string into std.json.Value (Null on parse failure).
+priv fn e203_j(js: str) -> std.json.Value { star_json_parse_value(js.clone()) ?? std.json.Value.Null }
+/// E203 test helper: parse a tenant config, return TenantM (valid inputs only).
+priv fn e203_t(js: str) -> TenantM {
+    let r = tnt_from_json("crit.tenant".clone(), e203_j(js.clone()))
+    r.0.clone()
+}
+/// E203 test helper: readTenant error text for a JSON config string under path "/t.tenant".
+priv fn e203_err(js: str) -> str {
+    let r = tnt_from_json("/t.tenant".clone(), e203_j(js.clone()))
+    r.1.clone()
+}
+/// E203 test helper: spawnable parse of one tenant element JSON string.
+priv fn e203_sp(js: str) -> (TntSpawnableM, str) { tnt_spawnable_from_json(e203_j(js.clone())) }
+/// E203 test helper: db file entry with parsed config / failed asset load.
+priv fn e203_file(f: str, js: str) -> (str, Option<std.json.Value>) { (f.clone(), .Some(e203_j(js.clone()))) }
+priv fn e203_file_none(f: str) -> (str, Option<std.json.Value>) { (f.clone(), .None) }
+test "bloodbound.E203 tenantdatabase" {
+    let ok_tags = Vec.new<(str, u64)>()
+    // ---- 1. Tenant::criteriaSatisfied (cpp:6-13) ----
+    let c_empty = e203_t("{\"name\":\"a\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[]}".clone())
+    assert tnt_criteria_satisfied(c_empty.clone(), ok_tags.clone()) == true
+    let c_ld = e203_t("{\"name\":\"a\",\"priority\":1,\"colonyTagCriteria\":{\"light\":1,\"door\":1},\"tenants\":[]}".clone())
+    let t_ldh: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    t_ldh.push(("light".clone(), 1u64)); t_ldh.push(("door".clone(), 1u64)); t_ldh.push(("human".clone(), 5u64))
+    assert tnt_criteria_satisfied(c_ld.clone(), t_ldh.clone()) == true
+    let c_h5 = e203_t("{\"name\":\"a\",\"priority\":1,\"colonyTagCriteria\":{\"human\":5},\"tenants\":[]}".clone())
+    assert tnt_criteria_satisfied(c_h5.clone(), e203_tags1("human".clone(), 4u64)) == false
+    assert tnt_criteria_satisfied(c_h5.clone(), ok_tags.clone()) == false
+    let c_hc = e203_t("{\"name\":\"a\",\"priority\":1,\"colonyTagCriteria\":{\"human\":1,\"cooking\":2},\"tenants\":[]}".clone())
+    assert tnt_criteria_satisfied(c_hc.clone(), e203_tags1("human".clone(), 5u64)) == false
+    let c_l0 = e203_t("{\"name\":\"a\",\"priority\":1,\"colonyTagCriteria\":{\"light\":0},\"tenants\":[]}".clone())
+    assert tnt_criteria_satisfied(c_l0.clone(), ok_tags.clone()) == true
+    let c_L = e203_t("{\"name\":\"a\",\"priority\":1,\"colonyTagCriteria\":{\"Light\":1},\"tenants\":[]}".clone())
+    assert tnt_criteria_satisfied(c_L.clone(), e203_tags1("light".clone(), 1u64)) == false
+    let c_max = e203_t("{\"name\":\"a\",\"priority\":1,\"colonyTagCriteria\":{\"human\":4294967295},\"tenants\":[]}".clone())
+    assert tnt_criteria_satisfied(c_max.clone(), e203_tags1("human".clone(), 4294967294u64)) == false
+    assert tnt_criteria_satisfied(c_max.clone(), e203_tags1("human".clone(), 4294967295u64)) == true
+    assert tnt_criteria_satisfied(c_max.clone(), e203_tags1("human".clone(), 4294967295u64 + 4294967296u64)) == true
+
+    // ---- 2. chefmerchantwithpig.tenant fixture (real asset, inline) ----
+    let fix_s = "{\"name\":\"chefmerchantwithpig\",\"priority\":2,\"colonyTagCriteria\":{\"light\":1,\"door\":1,\"human\":5,\"cooking\":2,\"storage\":5},\"tenants\":[{\"spawn\":\"npc\",\"species\":\"human\",\"type\":\"chefmerchant\"},{\"spawn\":\"monster\",\"type\":\"piglett\",\"overrides\":{\"anchorName\":\"colonydeed\"}}],\"rent\":{\"periodRange\":[10.0,10.0],\"pool\":\"food\"}}"
+    let fix_cfg = e203_j(fix_s.clone())
+    let fr = tnt_from_json("/tenants/chefmerchantwithpig.tenant".clone(), fix_cfg.clone())
+    assert fr.1 == ""
+    let ft = fr.0.clone()
+    assert ft.name == "chefmerchantwithpig" && ft.priority == 2.0f32
+    assert ft.colony_tag_criteria.len() == 5u64
+    let fc0 = ft.colony_tag_criteria[0u64].clone()
+    let fc1 = ft.colony_tag_criteria[1u64].clone()
+    let fc2 = ft.colony_tag_criteria[2u64].clone()
+    let fc3 = ft.colony_tag_criteria[3u64].clone()
+    let fc4 = ft.colony_tag_criteria[4u64].clone()
+    assert fc0.0 == "light" && fc0.1 == 1u64 && fc1.0 == "door" && fc1.1 == 1u64 && fc2.0 == "human" && fc2.1 == 5u64
+    assert fc3.0 == "cooking" && fc3.1 == 2u64 && fc4.0 == "storage" && fc4.1 == 5u64
+    assert ft.tenants.len() == 2u64
+    let fs0 = ft.tenants[0u64].clone()
+    assert fs0.kind == 0i64 && fs0.npc_type == "chefmerchant" && fs0.species.len() == 1u64 && fs0.species[0u64].clone() == "human"
+    assert fs0.level is .None && fs0.overrides is .None
+    let fs1 = ft.tenants[1u64].clone()
+    assert fs1.kind == 1i64 && fs1.monster_type == "piglett" && fs1.species.len() == 0u64 && fs1.npc_type == ""
+    assert fs1.level is .None
+    if fs1.overrides is .Some(ov) { assert std.json.Value.encode(ov) == "{\"anchorName\":\"colonydeed\"}" } else { assert false }
+    if ft.rent is .Some(rt) {
+        let pr = rt.period_range.clone()
+        assert pr.0 == 10.0f32 && pr.1 == 10.0f32 && rt.pool == "food"
+    } else { assert false }
+    assert std.json.Value.encode(ft.config.clone()) == std.json.Value.encode(fix_cfg.clone())
+    // matching with exact colony multiset
+    assert tnt_criteria_satisfied(ft.clone(), t_ldh.clone()) == false
+    let m_tags: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    m_tags.push(("light".clone(), 1u64)); m_tags.push(("door".clone(), 1u64)); m_tags.push(("human".clone(), 5u64)); m_tags.push(("cooking".clone(), 2u64)); m_tags.push(("storage".clone(), 5u64))
+    assert tnt_criteria_satisfied(ft.clone(), m_tags.clone()) == true
+    m_tags.push(("extra".clone(), 9u64))
+    assert tnt_criteria_satisfied(ft.clone(), m_tags.clone()) == true
+
+    // ---- 3. tnt_from_json success variants ----
+    let b0 = tnt_from_json("b0".clone(), e203_tenant("".clone()))
+    assert b0.1 == "" && b0.0.name == "t" && b0.0.priority == 1.0f32 && b0.0.tenants.len() == 0u64 && b0.0.rent is .None
+    let b1 = tnt_from_json("b1".clone(), e203_tenant("\"rent\":null".clone()))
+    assert b1.1 == "" && b1.0.rent is .None
+    let b2 = tnt_from_json("b2".clone(), e203_tenant("\"priority\":2".clone()))
+    assert b2.1 == "" && b2.0.name == "t"
+    let b3 = e203_t("{\"name\":\"x\",\"priority\":2.5,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":[0.1,2.5],\"pool\":\"p\",\"extra\":true}}".clone())
+    assert b3.priority == 2.5f32
+    if b3.rent is .Some(r3) {
+        let p3 = r3.period_range.clone()
+        assert p3.0 == 0.1f32 && p3.1 == 2.5f32 && r3.pool == "p"
+    } else { assert false }
+    // colonyTagCriteria value -> u32 truncation (cpp:72) and Float -> toUInt() truncation
+    let wcfg = e203_j("{\"name\":\"w\",\"priority\":1,\"colonyTagCriteria\":{\"a\":-1,\"b\":4294967296,\"c\":4294967297,\"e\":1.9},\"tenants\":[]}".clone())
+    let wr = tnt_from_json("w".clone(), wcfg.clone())
+    assert wr.1 == ""
+    let wc = wr.0.colony_tag_criteria.clone()
+    assert wc.len() == 4u64
+    assert wc[0u64].clone().0 == "a" && wc[0u64].clone().1 == 4294967295u64
+    assert wc[1u64].clone().0 == "b" && wc[1u64].clone().1 == 0u64
+    assert wc[2u64].clone().0 == "c" && wc[2u64].clone().1 == 1u64
+    assert wc[3u64].clone().0 == "e" && wc[3u64].clone().1 == 1u64
+
+    // ---- 4. tnt_spawnable_from_json success ----
+    let s0 = e203_sp("{\"spawn\":\"npc\",\"species\":\"human\",\"type\":\"chef\"}".clone())
+    assert s0.1 == "" && s0.0.kind == 0i64 && s0.0.species.len() == 1u64 && s0.0.species[0u64].clone() == "human" && s0.0.npc_type == "chef" && s0.0.level is .None && s0.0.overrides is .None
+    let s1 = e203_sp("{\"spawn\":\"npc\",\"species\":[\"human\",\"apex\"],\"type\":\"t\",\"level\":3}".clone())
+    assert s1.1 == "" && s1.0.species.len() == 2u64 && s1.0.species[0u64].clone() == "human" && s1.0.species[1u64].clone() == "apex"
+    if s1.0.level is .Some(l1) { assert l1 == 3.0f32 } else { assert false }
+    let s2 = e203_sp("{\"spawn\":\"npc\",\"species\":[],\"type\":\"t\",\"level\":null,\"overrides\":null}".clone())
+    assert s2.1 == "" && s2.0.species.len() == 0u64 && s2.0.level is .None && s2.0.overrides is .None
+    let s3 = e203_sp("{\"spawn\":\"npc\",\"species\":\"h\",\"type\":\"t\",\"level\":0.1,\"overrides\":5}".clone())
+    if s3.0.level is .Some(l3) { assert l3 == 0.1f32 } else { assert false }
+    if s3.0.overrides is .Some(ov3) { assert std.json.Value.encode(ov3) == "5" } else { assert false }
+    // monster ignores species entirely (even a non-string)
+    let m0 = e203_sp("{\"spawn\":\"monster\",\"type\":\"m\",\"species\":5}".clone())
+    assert m0.1 == "" && m0.0.kind == 1i64 && m0.0.monster_type == "m" && m0.0.species.len() == 0u64 && m0.0.level is .None && m0.0.overrides is .None
+    let m1 = e203_sp("{\"spawn\":\"monster\",\"type\":\"m\",\"level\":3.5,\"overrides\":{\"a\":1}}".clone())
+    if m1.0.level is .Some(lm) { assert lm == 3.5f32 } else { assert false }
+    if m1.0.overrides is .Some(ovm) { assert std.json.Value.encode(ovm) == "{\"a\":1}" } else { assert false }
+    // release starAssert(spawn=="npc") is a no-op: any other spawn string takes the NPC branch
+    let n0 = e203_sp("{\"spawn\":\"NPC\",\"species\":\"h\",\"type\":\"t\"}".clone())
+    assert n0.1 == "" && n0.0.kind == 0i64 && n0.0.npc_type == "t"
+    let n1 = e203_sp("{\"spawn\":\"foo\",\"species\":[\"h\"],\"type\":\"t\"}".clone())
+    assert n1.1 == "" && n1.0.kind == 0i64
+    let n2 = e203_sp("{\"spawn\":\"\",\"species\":\"h\",\"type\":\"t\"}".clone())
+    assert n2.1 == "" && n2.0.kind == 0i64
+
+    // ---- 5. tnt_spawnable_from_json errors (order: spawn -> [species] -> type -> level -> overrides) ----
+    let sp_cases: Vec<str> = Vec.new<str>()
+    let sp_expect: Vec<str> = Vec.new<str>()
+    sp_cases.push("{}".clone()); sp_expect.push("No such key in Json::get(\"spawn\")".clone())
+    sp_cases.push("{\"spawn\":5}".clone()); sp_expect.push("Cannot convert from int to string".clone())
+    sp_cases.push("{\"spawn\":null}".clone()); sp_expect.push("Cannot convert from null to string".clone())
+    sp_cases.push("5".clone()); sp_expect.push("Cannot call get with key on Json type int, must be Object type".clone())
+    sp_cases.push("{\"spawn\":\"monster\"}".clone()); sp_expect.push("No such key in Json::get(\"type\")".clone())
+    sp_cases.push("{\"spawn\":\"monster\",\"type\":5}".clone()); sp_expect.push("Cannot convert from int to string".clone())
+    sp_cases.push("{\"spawn\":\"monster\",\"type\":\"m\",\"level\":\"x\"}".clone()); sp_expect.push("Improper conversion to double from string".clone())
+    sp_cases.push("{\"spawn\":\"monster\",\"type\":\"m\",\"level\":\"x\",\"overrides\":5}".clone()); sp_expect.push("Improper conversion to double from string".clone())
+    sp_cases.push("{\"spawn\":\"monster\",\"type\":\"m\",\"level\":null}".clone()); sp_expect.push("".clone())
+    sp_cases.push("{\"spawn\":\"npc\"}".clone()); sp_expect.push("No such key in Json::get(\"species\")".clone())
+    sp_cases.push("{\"spawn\":\"npc\",\"species\":\"human\"}".clone()); sp_expect.push("No such key in Json::get(\"type\")".clone())
+    sp_cases.push("{\"spawn\":\"npc\",\"species\":5,\"type\":\"t\"}".clone()); sp_expect.push("Cannot convert from int to string".clone())
+    sp_cases.push("{\"spawn\":\"npc\",\"species\":null,\"type\":\"t\"}".clone()); sp_expect.push("Cannot convert from null to string".clone())
+    sp_cases.push("{\"spawn\":\"npc\",\"species\":{},\"type\":\"t\"}".clone()); sp_expect.push("Cannot convert from object to string".clone())
+    sp_cases.push("{\"spawn\":\"npc\",\"species\":[\"human\",5],\"type\":\"t\"}".clone()); sp_expect.push("Cannot convert from int to string".clone())
+    sp_cases.push("{\"spawn\":\"npc\",\"species\":\"human\",\"type\":5,\"level\":\"x\"}".clone()); sp_expect.push("Cannot convert from int to string".clone())
+    sp_cases.push("{\"spawn\":\"npc\",\"species\":\"human\",\"type\":\"t\",\"level\":\"x\",\"overrides\":5}".clone()); sp_expect.push("Improper conversion to double from string".clone())
+    sp_cases.push("{\"spawn\":\"NPC\",\"species\":5,\"type\":\"t\"}".clone()); sp_expect.push("Cannot convert from int to string".clone())
+    let si = 0u64
+    while si < sp_cases.len() {
+        let sr = e203_sp(sp_cases[si].clone())
+        assert sr.1 == sp_expect[si].clone()
+        si = si + 1u64
+    }
+
+    // ---- 6. tnt_from_json errors (wrapped "Error loading tenant '/t.tenant': <inner>"), exact read order ----
+    let tp: Vec<str> = Vec.new<str>()
+    let te: Vec<str> = Vec.new<str>()
+    // config receiver
+    tp.push("[]".clone()); te.push("Cannot call get with key on Json type array, must be Object type".clone())
+    tp.push("5".clone()); te.push("Cannot call get with key on Json type int, must be Object type".clone())
+    tp.push("\"x\"".clone()); te.push("Cannot call get with key on Json type string, must be Object type".clone())
+    tp.push("null".clone()); te.push("Cannot call get with key on Json type null, must be Object type".clone())
+    // name
+    tp.push("{}".clone()); te.push("No such key in Json::get(\"name\")".clone())
+    tp.push("{\"name\":5}".clone()); te.push("Cannot convert from int to string".clone())
+    tp.push("{\"name\":null}".clone()); te.push("Cannot convert from null to string".clone())
+    // priority
+    tp.push("{\"name\":\"x\"}".clone()); te.push("No such key in Json::get(\"priority\")".clone())
+    tp.push("{\"name\":\"x\",\"priority\":\"high\"}".clone()); te.push("Improper conversion to double from string".clone())
+    tp.push("{\"name\":\"x\",\"priority\":true}".clone()); te.push("Improper conversion to double from bool".clone())
+    tp.push("{\"name\":\"x\",\"priority\":null}".clone()); te.push("Improper conversion to double from null".clone())
+    // colonyTagCriteria
+    tp.push("{\"name\":\"x\",\"priority\":1}".clone()); te.push("No such key in Json::get(\"colonyTagCriteria\")".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":5}".clone()); te.push("Improper conversion to JsonObject from int".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":null}".clone()); te.push("Improper conversion to JsonObject from null".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":[]}".clone()); te.push("Improper conversion to JsonObject from array".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{\"a\":\"x\"}}".clone()); te.push("Improper conversion to unsigned int from string".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{\"a\":true}}".clone()); te.push("Improper conversion to unsigned int from bool".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{\"a\":null}}".clone()); te.push("Improper conversion to unsigned int from null".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{\"a\":[]}}".clone()); te.push("Improper conversion to unsigned int from array".clone())
+    // tenants
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{}}".clone()); te.push("No such key in Json::get(\"tenants\")".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":{}}".clone()); te.push("Improper conversion to JsonArray from object".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":null}".clone()); te.push("Improper conversion to JsonArray from null".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":5}".clone()); te.push("Improper conversion to JsonArray from int".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[5]}".clone()); te.push("Cannot call get with key on Json type int, must be Object type".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[{}]}".clone()); te.push("No such key in Json::get(\"spawn\")".clone())
+    // rent
+    let tv_ok = "\"tenants\":[{\"spawn\":\"monster\",\"type\":\"m\"}]"
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":5}".clone()); te.push("Cannot call get with key on Json type int, must be Object type".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":[]}".clone()); te.push("Cannot call get with key on Json type array, must be Object type".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":\"x\"}".clone()); te.push("Cannot call get with key on Json type string, must be Object type".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{}}".clone()); te.push("No such key in Json::get(\"periodRange\")".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":[1]}}".clone()); te.push("Json not an array of size 2 in jsonToVec2F".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":[1,2,3]}}".clone()); te.push("Json not an array of size 2 in jsonToVec2F".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":\"x\"}}".clone()); te.push("Json not an array of size 2 in jsonToVec2F".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":null}}".clone()); te.push("Json not an array of size 2 in jsonToVec2F".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":[1,\"x\"]}}".clone()); te.push("Improper conversion to double from string".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":[1,null]}}".clone()); te.push("Improper conversion to double from null".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":[1,2]}}".clone()); te.push("No such key in Json::get(\"pool\")".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[],\"rent\":{\"periodRange\":[1,2],\"pool\":5}}".clone()); te.push("Cannot convert from int to string".clone())
+    // ordering: name before priority; criteria before tenants; tenants before rent
+    tp.push("{\"name\":5,\"priority\":\"x\"}".clone()); te.push("Cannot convert from int to string".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":5,\"tenants\":5}".clone()); te.push("Improper conversion to JsonObject from int".clone())
+    tp.push("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":5,\"rent\":5}".clone()); te.push("Improper conversion to JsonArray from int".clone())
+    let ti2 = 0u64
+    while ti2 < tp.len() {
+        let want = "Error loading tenant '/t.tenant': ".clone()
+        want.push(te[ti2].clone())
+        assert e203_err(tp[ti2].clone()) == want.clone()
+        ti2 = ti2 + 1u64
+    }
+    // tenants array with a valid element + rent optional missing/null/valid via tnt_from_json
+    let okr = tnt_from_json("ok".clone(), e203_j("{\"name\":\"x\",\"priority\":1,\"colonyTagCriteria\":{},\"tenants\":[{\"spawn\":\"monster\",\"type\":\"m\"}]}".clone()))
+    assert okr.1 == "" && okr.0.tenants.len() == 1u64 && okr.0.rent is .None
+
+    // ---- 7. database: tntdb_new / names / duplicates / logs ----
+    let A = "{\"name\":\"alpha\",\"priority\":1,\"colonyTagCriteria\":{\"light\":1},\"tenants\":[]}"
+    let B = "{\"name\":\"beta\",\"priority\":2,\"colonyTagCriteria\":{},\"tenants\":[{\"spawn\":\"monster\",\"type\":\"m\"}]}"
+    let f_dup: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    f_dup.push(e203_file("f2".clone(), A.clone())); f_dup.push(e203_file("f1".clone(), A.clone()))
+    let d_dup = tntdb_new(f_dup.clone())
+    let dup_names = tntdb_names(d_dup.0.clone())
+    assert dup_names.len() == 1u64 && dup_names[0u64].clone() == "alpha"
+    if tntdb_path(d_dup.0.clone(), "alpha".clone()) is .Some(p) { assert p == "f2" } else { assert false }
+    assert d_dup.1.len() == 1u64 && d_dup.1[0u64].clone() == "Tenant alpha defined twice, second time from f1"
+    // sorted by name, not file order
+    let f_ba: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    f_ba.push(e203_file("fb".clone(), B.clone())); f_ba.push(e203_file("fa".clone(), A.clone()))
+    let d_ba = tntdb_new(f_ba.clone())
+    assert d_ba.1.len() == 0u64
+    let ba_names = tntdb_names(d_ba.0.clone())
+    assert ba_names.len() == 2u64 && ba_names[0u64].clone() == "alpha" && ba_names[1u64].clone() == "beta"
+    // ctor logs for bad files, each file independent
+    let f_bad: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    f_bad.push(e203_file("f_empty".clone(), "{}".clone()))
+    f_bad.push(e203_file("f_name5".clone(), "{\"name\":5}".clone()))
+    f_bad.push(e203_file("f_arr".clone(), "[]".clone()))
+    f_bad.push(e203_file_none("f_none".clone()))
+    f_bad.push(e203_file("f_good".clone(), "{\"name\":\"a\"}".clone()))
+    let d_bad = tntdb_new(f_bad.clone())
+    assert d_bad.1.len() == 4u64
+    assert d_bad.1[0u64].clone() == "Error loading tenant file f_empty: No such key in Json::get(\"name\")"
+    assert d_bad.1[1u64].clone() == "Error loading tenant file f_name5: Cannot convert from int to string"
+    assert d_bad.1[2u64].clone() == "Error loading tenant file f_arr: Cannot call get with key on Json type array, must be Object type"
+    assert d_bad.1[3u64].clone() == "Error loading tenant file f_none: asset json unavailable (deferred Assets::json)"
+    let bad_names = tntdb_names(d_bad.0.clone())
+    assert bad_names.len() == 1u64 && bad_names[0u64].clone() == "a"
+    // getTenant: missing / case-sensitive / parse error wrapped / hit
+    let g0 = tntdb_get_tenant(d_dup.0.clone(), "missing".clone())
+    assert g0.1 == "No such tenant named 'missing'" && g0.0 is .None
+    let g1 = tntdb_get_tenant(d_dup.0.clone(), "Alpha".clone())
+    assert g1.1 == "No such tenant named 'Alpha'" && g1.0 is .None
+    let g2 = tntdb_get_tenant(d_bad.0.clone(), "a".clone())
+    assert g2.1 == "Error loading tenant 'f_good': No such key in Json::get(\"priority\")" && g2.0 is .None
+    let g3 = tntdb_get_tenant(d_dup.0.clone(), "alpha".clone())
+    assert g3.1 == ""
+    if g3.0 is .Some(tv) { assert tv.name == "alpha" && tv.priority == 1.0f32 && tv.tenants.len() == 0u64 } else { assert false }
+    // getMatchingTenants: sorted name order, criteria filter, extra tags ignored
+    let mt0 = tntdb_matching_tenants(d_ba.0.clone(), ok_tags.clone())
+    assert mt0.1 == "" && mt0.0.len() == 1u64 && mt0.0[0u64].clone().name == "beta"
+    let mt1 = tntdb_matching_tenants(d_ba.0.clone(), e203_tags1("light".clone(), 1u64))
+    assert mt1.1 == "" && mt1.0.len() == 2u64 && mt1.0[0u64].clone().name == "alpha" && mt1.0[1u64].clone().name == "beta"
+    let mt2 = tntdb_matching_tenants(d_ba.0.clone(), e203_tags2("light".clone(), 1u64, "door".clone(), 2u64))
+    assert mt2.1 == "" && mt2.0.len() == 2u64
+    let mt_empty = tntdb_matching_tenants(tntdb_empty(), ok_tags.clone())
+    assert mt_empty.1 == "" && mt_empty.0.len() == 0u64
+    // a broken registered tenant aborts the whole call even though alpha would not match
+    let f_ab: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    f_ab.push(e203_file("f_alpha".clone(), "{\"name\":\"alpha\",\"priority\":1,\"colonyTagCriteria\":{\"zzz\":9},\"tenants\":[]}".clone()))
+    f_ab.push(e203_file("f_beta".clone(), "{\"name\":\"beta\"}".clone()))
+    let d_ab = tntdb_new(f_ab.clone())
+    assert d_ab.1.len() == 0u64
+    let mt_ab = tntdb_matching_tenants(d_ab.0.clone(), e203_tags1("light".clone(), 1u64))
+    assert mt_ab.1 == "Error loading tenant 'f_beta': No such key in Json::get(\"priority\")" && mt_ab.0.len() == 0u64
+}
