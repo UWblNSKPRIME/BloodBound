@@ -60077,3 +60077,1231 @@ test "bloodbound.E206 modstorage" {
     // limits exposed
     assert mst_max_size() == 4194304u64 && mst_write_delay() == 2000.0
 }
+
+// ===== E207/M13f: LruCache/HashLruCache + TerrainSelector (OpenStarbound/source/core/StarLruCache.hpp:1-146, game/StarTerrainDatabase.hpp:1-63, .cpp:1-155, game/terrain/Star*Selector.*) =====
+// Generic LRU (LruCacheBase, StarLruCache.hpp:8-146): the str->i64 model already exists in E128 as LruCacheS / lru_*.
+// HashLruCache<Vec2I, float> used by CacheSelector is modelled separately as TlrCache with full (i64,i64) key equality:
+// lookup semantics are identical to a hash map even on hash collisions (collision still requires key equality).
+// TlrCache implements ptr (hit -> promote + value, miss -> None), set (replace+promote or append, NEVER trims),
+// remove (bool), removeWhere (predicate modelled as value equality, same modelling as E128 lru_remove_where),
+// clear (keeps limit), keys/values (copies oldest->newest, no promotion), get (trim to maxSize-1 BEFORE lookup,
+// miss -> producer once + append, hit -> toBack). setMaxSize clamps to >= 1 and trims oldest even for the same limit.
+// TerrainSelectorParameters: worldWidth (unsigned, default 0), baseHeight (uninitialized in the upstream default
+// ctor; 0.0f32 placeholder here - never rely on it), seed (upstream default ctor draws Random::randu64(); injected
+// as the argument of tlr_params_default), commonality (1.0f32 default). JSON ctor reads worldWidth, baseHeight,
+// seed, commonality in that order; toJson emits them in that order.
+// Terrain selectors are built into a TlrTree arena (nodes: Vec<TlrSel>); child links are indices (-1 = none) because
+// Blood structs cannot contain themselves by value. TlrSel.kind: 1 constant, 2 flatSurface, 3 perlin, 4 max,
+// 5 minmax, 6 mix, 7 rotate, 8 cache. Errors are returned as text ("") instead of TerrainException/JsonException/
+// MapException. Upstream asset scanning (Root::singleton().assets(), scanExtension/queueJsons) is injected via the
+// TlrDb registry entries.
+priv struct TlrParams { world_width: u64, base_height: f32, seed: u64, commonality: f32 }
+priv struct TlrCp { kx: i64, ky: i64, v: f32 }
+priv struct TlrK { x: i64, y: i64 }
+priv struct TlrCache { entries: Vec<TlrCp>, max_size: u64 }
+priv struct TlrSel {
+    kind: i64,
+    type: str,
+    config: std.json.Value,
+    params: TlrParams,
+    value: f32,
+    adjustment: f32,
+    flip: f32,
+    surface_level: f32,
+    func: PerlinF,
+    x_inf: f32,
+    y_inf: f32,
+    children: Vec<i64>,
+    rotation: f32,
+    center_x: f32,
+    center_y: f32,
+    cache: TlrCache
+}
+priv struct TlrTree { nodes: Vec<TlrSel> }
+priv struct TlrEntry { name: str, kind: str, stype: str, config: std.json.Value }
+priv struct TlrDb { entries: Vec<TlrEntry> }
+/// LruCacheBase ctor: maxSize clamped to at least 1, default 256 for LruCache/HashLruCache members.
+priv fn tlr_cache_new(max_size0: u64) -> TlrCache {
+    let mx = if max_size0 < 1u64 { 1u64 } else { max_size0.clone() }
+    TlrCache { entries: Vec.new<TlrCp>(), max_size: mx }
+}
+priv fn tlr_cache_drop_front(es: Vec<TlrCp>) -> Vec<TlrCp> {
+    let out = Vec.new<TlrCp>()
+    let i = 1u64
+    while i < es.len() { out.push(es[i].clone()); i = i + 1u64 }
+    out
+}
+/// Trim oldest (front) entries until occupancy <= lim. Upstream removes oldest first while size > lim.
+priv fn tlr_cache_trim(es: Vec<TlrCp>, lim: u64) -> Vec<TlrCp> {
+    let cur = es.clone()
+    while cur.len() > lim.clone() { cur = tlr_cache_drop_front(cur.clone()) }
+    cur
+}
+/// setMaxSize (hpp:66-69): clamp to >= 1, then trim oldest to the new limit even when the limit is unchanged.
+priv fn tlr_cache_set_max_size(c0: TlrCache, sz: u64) -> TlrCache {
+    let c = c0.clone()
+    let mx = if sz < 1u64 { 1u64 } else { sz.clone() }
+    c.max_size = mx.clone()
+    c.entries = tlr_cache_trim(c.entries.clone(), mx.clone())
+    c
+}
+priv fn tlr_cache_index_of(es: Vec<TlrCp>, kx: i64, ky: i64) -> i64 {
+    let i = 0u64
+    while i < es.len() {
+        let e = es[i].clone()
+        if e.kx == kx && e.ky == ky { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+/// toBack(pos): remove the entry at pos and append it at the back (newest).
+priv fn tlr_cache_touch(es: Vec<TlrCp>, pos: i64) -> Vec<TlrCp> {
+    let out = Vec.new<TlrCp>()
+    let i = 0u64
+    while i < es.len() {
+        if i != pos.to_u64() { out.push(es[i].clone()) }
+        i = i + 1u64
+    }
+    out.push(es[pos.to_u64()].clone())
+    out
+}
+/// ptr (hpp:76-78): miss -> (unchanged, None); hit -> promote to back + value.
+priv fn tlr_cache_ptr(c0: TlrCache, kx: i64, ky: i64) -> (TlrCache, Option<f32>) {
+    let pos = tlr_cache_index_of(c0.entries.clone(), kx.clone(), ky.clone())
+    if pos < 0i64 { return (c0.clone(), Option<f32>.None) }
+    let v = c0.entries[pos.to_u64()].clone().v
+    let c = c0.clone()
+    c.entries = tlr_cache_touch(c.entries.clone(), pos.clone())
+    (c, .Some(v.clone()))
+}
+/// set (hpp:81-82): existing key -> replace value and move to back; missing key -> append. Never trims.
+priv fn tlr_cache_set(c0: TlrCache, kx: i64, ky: i64, v: f32) -> TlrCache {
+    let c = c0.clone()
+    let pos = tlr_cache_index_of(c.entries.clone(), kx.clone(), ky.clone())
+    if pos >= 0i64 {
+        let out = Vec.new<TlrCp>()
+        let i = 0u64
+        while i < c.entries.len() {
+            if i != pos.to_u64() { out.push(c.entries[i].clone()) }
+            i = i + 1u64
+        }
+        out.push(TlrCp { kx: kx.clone(), ky: ky.clone(), v: v.clone() })
+        c.entries = out
+    } else {
+        let out2 = c.entries.clone()
+        out2.push(TlrCp { kx: kx.clone(), ky: ky.clone(), v: v.clone() })
+        c.entries = out2
+    }
+    c
+}
+/// remove (hpp:84-86): true if the key was found and removed.
+priv fn tlr_cache_remove(c0: TlrCache, kx: i64, ky: i64) -> (TlrCache, bool) {
+    let pos = tlr_cache_index_of(c0.entries.clone(), kx.clone(), ky.clone())
+    if pos < 0i64 { return (c0.clone(), false) }
+    let out = Vec.new<TlrCp>()
+    let i = 0u64
+    while i < c0.entries.len() {
+        if i != pos.to_u64() { out.push(c0.entries[i].clone()) }
+        i = i + 1u64
+    }
+    let c = c0.clone()
+    c.entries = out
+    (c, true)
+}
+/// removeWhere (hpp:120-124): modelled with an equality filter on values (predicate not first-class here).
+priv fn tlr_cache_remove_where(c0: TlrCache, drop_v: f32) -> TlrCache {
+    let out = Vec.new<TlrCp>()
+    let i = 0u64
+    while i < c0.entries.len() {
+        if c0.entries[i].clone().v != drop_v.clone() { out.push(c0.entries[i].clone()) }
+        i = i + 1u64
+    }
+    let c = c0.clone()
+    c.entries = out
+    c
+}
+/// clear (hpp:142-144): drop all entries, keep the limit.
+priv fn tlr_cache_clear(c0: TlrCache) -> TlrCache { let c = c0.clone(); c.entries = Vec.new<TlrCp>(); c }
+/// keys()/values() (hpp:72-73): copies in oldest->newest order, no recency change.
+priv fn tlr_cache_keys(c: TlrCache) -> Vec<TlrK> {
+    let out = Vec.new<TlrK>()
+    let i = 0u64
+    while i < c.entries.len() {
+        let e = c.entries[i].clone()
+        out.push(TlrK { x: e.kx.clone(), y: e.ky.clone() })
+        i = i + 1u64
+    }
+    out
+}
+priv fn tlr_cache_values(c: TlrCache) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    let i = 0u64
+    while i < c.entries.len() { out.push(c.entries[i].clone().v); i = i + 1u64 }
+    out
+}
+priv fn tlr_cache_current_size(c: TlrCache) -> u64 { c.entries.len() }
+priv fn tlr_cache_max_size(c: TlrCache) -> u64 { c.max_size.clone() }
+/// get (hpp:128-139) with a precomputed producer result: trim to maxSize-1 BEFORE lookup; hit -> toBack +
+/// stored value; miss -> append producer value and return it. Capacity 1 recomputes on every get.
+priv fn tlr_cache_get(c0: TlrCache, kx: i64, ky: i64, produced: f32) -> (TlrCache, f32) {
+    let c = c0.clone()
+    c.entries = tlr_cache_trim(c.entries.clone(), c.max_size.clone() - 1u64)
+    let pos = tlr_cache_index_of(c.entries.clone(), kx.clone(), ky.clone())
+    if pos >= 0i64 {
+        let v = c.entries[pos.to_u64()].clone().v
+        c.entries = tlr_cache_touch(c.entries.clone(), pos.clone())
+        return (c, v.clone())
+    }
+    let out = c.entries.clone()
+    out.push(TlrCp { kx: kx.clone(), ky: ky.clone(), v: produced.clone() })
+    c.entries = out
+    (c, produced.clone())
+}
+/// TerrainSelectorParameters() (cpp:22-26): seed = Random::randu64() (injected), worldWidth = 0, commonality = 1.0f.
+/// baseHeight is left uninitialized upstream; 0.0f32 is only a placeholder here.
+priv fn tlr_params_default(seed: u64) -> TlrParams {
+    TlrParams { world_width: 0u64, base_height: 0.0f32, seed: seed.clone(), commonality: 1.0f32 }
+}
+priv fn tlr_params_zero() -> TlrParams {
+    TlrParams { world_width: 0u64, base_height: 0.0f32, seed: 0u64, commonality: 0.0f32 }
+}
+/// TerrainSelectorParameters(Json) (cpp:28-33): worldWidth getUInt, baseHeight getFloat, seed getUInt,
+/// commonality getFloat - required, in that order.
+priv fn tlr_params_from_json(v: std.json.Value) -> (TlrParams, str) {
+    let w = tlr_cfg_uint_req(v.clone(), "worldWidth".clone())
+    if w.1 != "" { return (tlr_params_zero(), w.1.clone()) }
+    let b = tlr_cfg_float_req(v.clone(), "baseHeight".clone())
+    if b.1 != "" { return (tlr_params_zero(), b.1.clone()) }
+    let s = tlr_cfg_uint_req(v.clone(), "seed".clone())
+    if s.1 != "" { return (tlr_params_zero(), s.1.clone()) }
+    let c = tlr_cfg_float_req(v.clone(), "commonality".clone())
+    if c.1 != "" { return (tlr_params_zero(), c.1.clone()) }
+    (TlrParams { world_width: w.0.clone(), base_height: b.0.clone(), seed: s.0.clone(), commonality: c.0.clone() }, "".clone())
+}
+/// toJson (cpp:35-39): worldWidth, baseHeight, seed, commonality.
+priv fn tlr_params_to_json(p: TlrParams) -> std.json.Value {
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "worldWidth".clone(), std.json.Value.from_u64(p.world_width.clone()))
+    o = jp_obj_set(o.clone(), "baseHeight".clone(), std.json.Value.from_f64(p.base_height.to_f64()))
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "commonality".clone(), std.json.Value.from_f64(p.commonality.to_f64()))
+    o.clone()
+}
+/// withSeed / withCommonality (cpp:41-51): copy and replace one field, no normalization.
+priv fn tlr_params_with_seed(p: TlrParams, seed: u64) -> TlrParams {
+    TlrParams { world_width: p.world_width.clone(), base_height: p.base_height.clone(), seed: seed.clone(), commonality: p.commonality.clone() }
+}
+priv fn tlr_params_with_commonality(p: TlrParams, commonality: f32) -> TlrParams {
+    TlrParams { world_width: p.world_width.clone(), base_height: p.base_height.clone(), seed: p.seed.clone(), commonality: commonality.clone() }
+}
+/// Required get(key) (StarJson.cpp:429,1026-1028): non-object -> "Cannot call get with key on Json type <t>,
+/// must be Object type"; missing -> "No such key in Json::get(\"<key>\")".
+priv fn tlr_cfg_get(cfg: std.json.Value, key: str) -> (std.json.Value, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone(); e.push(star_json_type_name(cfg.clone())); e.push(", must be Object type".clone())
+        return (std.json.Value.Null, e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None {
+        let e = "No such key in Json::get(\"".clone(); e.push(key.clone()); e.push("\")".clone())
+        return (std.json.Value.Null, e.clone())
+    }
+    (g ?? std.json.Value.Null, "".clone())
+}
+/// getFloat(key) (StarJson.cpp:190-192 + 458-462): missing key or non-object throws; toDouble -> toFloat.
+priv fn tlr_cfg_float_req(cfg: std.json.Value, key: str) -> (f32, str) {
+    let g = tlr_cfg_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0.0f32, g.1.clone()) }
+    let d = spt_to_double(g.0.clone())
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+/// getFloat(key, def): default when the key is missing OR null; present non-number still throws.
+priv fn tlr_cfg_float_def(cfg: std.json.Value, key: str, def: f32) -> (f32, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (0.0f32, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    let d = spt_to_double(v.clone())
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+/// getBool(key, def): default when missing OR null; present non-bool -> "Improper conversion to bool from <t>".
+priv fn tlr_cfg_bool_def(cfg: std.json.Value, key: str, def: bool) -> (bool, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (false, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    let b = star_json_opt_bool(v.clone())
+    if b is .Some(x) { return (x.clone(), "".clone()) }
+    let e = "Improper conversion to bool from ".clone(); e.push(star_json_type_name(v.clone()))
+    (false, e.clone())
+}
+/// getUInt(key): required; missing -> key error, non-number -> "Improper conversion to unsigned int from <t>".
+priv fn tlr_cfg_uint_req(cfg: std.json.Value, key: str) -> (u64, str) {
+    let g = tlr_cfg_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0u64, g.1.clone()) }
+    spt_to_uint(g.0.clone())
+}
+/// getUInt(key, def): default when missing OR null; present non-number still throws.
+priv fn tlr_cfg_uint_def(cfg: std.json.Value, key: str, def: u64) -> (u64, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (0u64, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_uint(v.clone())
+}
+/// getString(key): required; missing -> key error, non-string -> "Cannot convert from <t> to string".
+priv fn tlr_cfg_string_req(cfg: std.json.Value, key: str) -> (str, str) {
+    let g = tlr_cfg_get(cfg.clone(), key.clone())
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    spt_to_string(g.0.clone())
+}
+/// getArray(key): required; missing -> key error, non-array -> "Improper conversion to JsonArray from <t>".
+priv fn tlr_cfg_array_req(cfg: std.json.Value, key: str) -> (std.json.Value, str) {
+    let g = tlr_cfg_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (std.json.Value.Null, g.1.clone()) }
+    let a = spt_to_array(g.0.clone())
+    if a.1 != "" { return (std.json.Value.Null, a.1.clone()) }
+    (a.0 ?? std.json.Value.Null, "".clone())
+}
+/// parameters.seed += seedBias wraps uint64 (MaxSelector.cpp:15 / MinMaxSelector.cpp:15 / CacheSelector.cpp:11).
+@overflow(wrap)
+priv fn tlr_seed_add(a: u64, b: u64) -> u64 { a + b }
+/// PerlinF ctor takes `unsigned octaves`: float -> unsigned truncates toward zero (2.9 -> 2). Values below 0
+/// become 0 (negative float->unsigned is UB in C++; saturating here); huge values clamp to u32 max.
+priv fn tlr_octaves(v: f32) -> i64 {
+    if v <= 0.0f32 { return 0i64 }
+    if v >= 4294967295.0f32 { return 4294967295i64 }
+    v.to_i64()
+}
+/// TerrainSelector base (hpp:44-55): type, config, parameters stored verbatim; kind-specific fields start zeroed.
+priv fn tlr_blank(kind: i64, typ: str, config: std.json.Value, params: TlrParams) -> TlrSel {
+    TlrSel {
+        kind: kind, type: typ.clone(), config: config.clone(), params: params.clone(),
+        value: 0.0f32, adjustment: 0.0f32, flip: 1.0f32, surface_level: 0.0f32,
+        func: perlinf_default(), x_inf: 1.0f32, y_inf: 1.0f32,
+        children: Vec.new<i64>(), rotation: 0.0f32, center_x: 0.0f32, center_y: 0.0f32,
+        cache: tlr_cache_new(1u64)
+    }
+}
+priv fn tlr_tree_empty() -> TlrTree { TlrTree { nodes: Vec.new<TlrSel>() } }
+/// Append a node; returns (tree, index of the appended node). Children are always appended before their parent.
+priv fn tlr_add(tree: TlrTree, node: TlrSel) -> (TlrTree, i64) {
+    let t = tree.clone()
+    t.nodes.push(node.clone())
+    (t, t.nodes.len().to_i64() - 1i64)
+}
+priv fn tlr_tree_set(tree0: TlrTree, idx: i64, node: TlrSel) -> TlrTree {
+    let out = Vec.new<TlrSel>()
+    let i = 0u64
+    while i < tree0.nodes.len() {
+        if i == idx.to_u64() { out.push(node.clone()) } else { out.push(tree0.nodes[i].clone()) }
+        i = i + 1u64
+    }
+    TlrTree { nodes: out }
+}
+/// Shared child parser for max/minmax (StarMaxSelector.cpp:11-18, StarMinMaxSelector.cpp:11-18): required
+/// "sources" array; per child: type = getString("type"), seedBias = getUInt("seedBias", 0), parameters.seed +=
+/// seedBias (wrapping), then recursive createSelectorType(sourceType, sourceConfig, sourceParameters).
+priv fn tlr_read_sources(tree0: TlrTree, config: std.json.Value, params: TlrParams) -> (TlrTree, Vec<i64>, str) {
+    let arr = tlr_cfg_array_req(config.clone(), "sources".clone())
+    if arr.1 != "" { return (tree0.clone(), Vec.new<i64>(), arr.1.clone()) }
+    let n = star_json_size(arr.0.clone()) ?? 0u64
+    let t1 = tree0.clone()
+    let ch = Vec.new<i64>()
+    let i = 0u64
+    while i < n {
+        let sc = star_json_at(arr.0.clone(), i.clone()) ?? std.json.Value.Null
+        let st = tlr_cfg_string_req(sc.clone(), "type".clone())
+        if st.1 != "" { return (t1.clone(), ch.clone(), st.1.clone()) }
+        let sb = tlr_cfg_uint_def(sc.clone(), "seedBias".clone(), 0u64)
+        if sb.1 != "" { return (t1.clone(), ch.clone(), sb.1.clone()) }
+        let sp = tlr_params_with_seed(params.clone(), tlr_seed_add(params.seed.clone(), sb.0.clone()))
+        let r = tlr_create_type(t1.clone(), st.0.clone(), sc.clone(), sp.clone())
+        if r.2 != "" { return (t1.clone(), ch.clone(), r.2.clone()) }
+        t1 = r.0.clone()
+        ch.push(r.1.clone())
+        i = i + 1u64
+    }
+    (t1.clone(), ch.clone(), "".clone())
+}
+/// Mix child reader (StarMixSelector.cpp:11-14): sourceConfig = config.get(key); type = sourceConfig.getString("type");
+/// recursive createSelectorType(type, sourceConfig, parameters).
+priv fn tlr_read_mix_child(tree0: TlrTree, config: std.json.Value, key: str, params: TlrParams) -> (TlrTree, i64, str) {
+    let g = tlr_cfg_get(config.clone(), key.clone())
+    if g.1 != "" { return (tree0.clone(), -1i64, g.1.clone()) }
+    let sv = g.0.clone()
+    let st = tlr_cfg_string_req(sv.clone(), "type".clone())
+    if st.1 != "" { return (tree0.clone(), -1i64, st.1.clone()) }
+    tlr_create_type(tree0.clone(), st.0.clone(), sv.clone(), params.clone())
+}
+/// createSelectorType (StarTerrainDatabase.cpp:124-153). Dispatch order: wormcave, karstcave, constant, max,
+/// minmax, islandSurface, flatSurface, displacement, rotate, mix, perlin, ridgeblocks, cache, else unknown.
+/// wormcave/karstcave/islandSurface/displacement/ridgeblocks are deferred to E212-E214 and return a marker error.
+priv fn tlr_create_type(tree0: TlrTree, typ: str, config: std.json.Value, params: TlrParams) -> (TlrTree, i64, str) {
+    if typ == "constant" {
+        // StarConstantSelector.cpp:7-9: value = getFloat("value").
+        let val = tlr_cfg_float_req(config.clone(), "value".clone())
+        if val.1 != "" { return (tree0.clone(), -1i64, val.1.clone()) }
+        let n = tlr_blank(1i64, typ.clone(), config.clone(), params.clone())
+        n.value = val.0.clone()
+        let r = tlr_add(tree0, n.clone())
+        return (r.0, r.1, "".clone())
+    }
+    if typ == "flatSurface" {
+        // StarFlatSurfaceSelector.cpp:7-11: surfaceLevel = baseHeight; adjustment = getFloat("adjustment", 0);
+        // flip = getBool("flip", false) ? -1 : 1.
+        let adj = tlr_cfg_float_def(config.clone(), "adjustment".clone(), 0.0f32)
+        if adj.1 != "" { return (tree0.clone(), -1i64, adj.1.clone()) }
+        let fl = tlr_cfg_bool_def(config.clone(), "flip".clone(), false)
+        if fl.1 != "" { return (tree0.clone(), -1i64, fl.1.clone()) }
+        let n = tlr_blank(2i64, typ.clone(), config.clone(), params.clone())
+        n.surface_level = params.base_height.clone()
+        n.adjustment = adj.0.clone()
+        if fl.0 { n.flip = 0.0f32 - 1.0f32 } else { n.flip = 1.0f32 }
+        let r = tlr_add(tree0, n.clone())
+        return (r.0, r.1, "".clone())
+    }
+    if typ == "perlin" {
+        // StarPerlinSelector.cpp:9-27: RandomSource random(parameters.seed); function = PerlinTypeNames.getLeft(
+        // getString("function")); octaves/freq/amp = getFloat; bias 0.0 / alpha 2.0 / beta 2.0 = getFloat(...,def);
+        // function = PerlinF(type, octaves, freq, amp, bias, alpha, beta, random.randu64()); x/yInfluence = 1.0.
+        let fnm = tlr_cfg_string_req(config.clone(), "function".clone())
+        if fnm.1 != "" { return (tree0.clone(), -1i64, fnm.1.clone()) }
+        let tl = perlin_type_from_name_lower(fnm.0.clone())
+        if tl.1 != "" { return (tree0.clone(), -1i64, tl.1.clone()) }
+        let oct = tlr_cfg_float_req(config.clone(), "octaves".clone())
+        if oct.1 != "" { return (tree0.clone(), -1i64, oct.1.clone()) }
+        let fr = tlr_cfg_float_req(config.clone(), "freq".clone())
+        if fr.1 != "" { return (tree0.clone(), -1i64, fr.1.clone()) }
+        let am = tlr_cfg_float_req(config.clone(), "amp".clone())
+        if am.1 != "" { return (tree0.clone(), -1i64, am.1.clone()) }
+        let bi = tlr_cfg_float_def(config.clone(), "bias".clone(), 0.0f32)
+        if bi.1 != "" { return (tree0.clone(), -1i64, bi.1.clone()) }
+        let al = tlr_cfg_float_def(config.clone(), "alpha".clone(), 2.0f32)
+        if al.1 != "" { return (tree0.clone(), -1i64, al.1.clone()) }
+        let be = tlr_cfg_float_def(config.clone(), "beta".clone(), 2.0f32)
+        if be.1 != "" { return (tree0.clone(), -1i64, be.1.clone()) }
+        let rst = rs_randu64(rs_new(params.seed.clone()))
+        let n = tlr_blank(3i64, typ.clone(), config.clone(), params.clone())
+        n.func = perlin_new_f32(tl.0.clone(), tlr_octaves(oct.0.clone()), fr.0.clone(), am.0.clone(), bi.0.clone(), al.0.clone(), be.0.clone(), rst.0.clone())
+        let xi = tlr_cfg_float_def(config.clone(), "xInfluence".clone(), 1.0f32)
+        if xi.1 != "" { return (tree0.clone(), -1i64, xi.1.clone()) }
+        let yi = tlr_cfg_float_def(config.clone(), "yInfluence".clone(), 1.0f32)
+        if yi.1 != "" { return (tree0.clone(), -1i64, yi.1.clone()) }
+        n.x_inf = xi.0.clone()
+        n.y_inf = yi.0.clone()
+        let r = tlr_add(tree0, n.clone())
+        return (r.0, r.1, "".clone())
+    }
+    if typ == "max" || typ == "minmax" {
+        // StarMaxSelector.cpp:10-19 / StarMinMaxSelector.cpp:10-19.
+        let src = tlr_read_sources(tree0.clone(), config.clone(), params.clone())
+        if src.2 != "" { return (tree0.clone(), -1i64, src.2.clone()) }
+        let kk = if typ == "max" { 4i64 } else { 5i64 }
+        let n = tlr_blank(kk.clone(), typ.clone(), config.clone(), params.clone())
+        n.children = src.1.clone()
+        let r = tlr_add(src.0.clone(), n.clone())
+        return (r.0, r.1, "".clone())
+    }
+    if typ == "mix" {
+        // StarMixSelector.cpp:6-17: children from mixSource, aSource, bSource in order, same parameters.
+        let rm = tlr_read_mix_child(tree0.clone(), config.clone(), "mixSource".clone(), params.clone())
+        if rm.2 != "" { return (tree0.clone(), -1i64, rm.2.clone()) }
+        let ra = tlr_read_mix_child(rm.0.clone(), config.clone(), "aSource".clone(), params.clone())
+        if ra.2 != "" { return (tree0.clone(), -1i64, ra.2.clone()) }
+        let rb = tlr_read_mix_child(ra.0.clone(), config.clone(), "bSource".clone(), params.clone())
+        if rb.2 != "" { return (tree0.clone(), -1i64, rb.2.clone()) }
+        let n = tlr_blank(6i64, typ.clone(), config.clone(), params.clone())
+        let ch = Vec.new<i64>()
+        ch.push(rm.1.clone()); ch.push(ra.1.clone()); ch.push(rb.1.clone())
+        n.children = ch
+        let r = tlr_add(rb.0.clone(), n.clone())
+        return (r.0, r.1, "".clone())
+    }
+    if typ == "rotate" {
+        // StarRotateSelector.cpp:9-20: RandomSource unused; rotation = getFloat("rotation");
+        // rotationCenter = Vec2F(worldWidth / 2 (unsigned division), 0); child from source/type.
+        let rot = tlr_cfg_float_req(config.clone(), "rotation".clone())
+        if rot.1 != "" { return (tree0.clone(), -1i64, rot.1.clone()) }
+        let g = tlr_cfg_get(config.clone(), "source".clone())
+        if g.1 != "" { return (tree0.clone(), -1i64, g.1.clone()) }
+        let sv = g.0.clone()
+        let st = tlr_cfg_string_req(sv.clone(), "type".clone())
+        if st.1 != "" { return (tree0.clone(), -1i64, st.1.clone()) }
+        let cr = tlr_create_type(tree0.clone(), st.0.clone(), sv.clone(), params.clone())
+        if cr.2 != "" { return (tree0.clone(), -1i64, cr.2.clone()) }
+        let n = tlr_blank(7i64, typ.clone(), config.clone(), params.clone())
+        n.rotation = rot.0.clone()
+        n.center_x = (params.world_width.clone() / 2u64).to_f32()
+        n.center_y = 0.0f32
+        let ch = Vec.new<i64>()
+        ch.push(cr.1.clone())
+        n.children = ch
+        let r = tlr_add(cr.0.clone(), n.clone())
+        return (r.0, r.1, "".clone())
+    }
+    if typ == "cache" {
+        // StarCacheSelector.cpp:7-16: source = get("source"); sourceType = source.getString("type");
+        // seedBias = source.getUInt("seedBias", 0); sourceParameters.seed += seedBias;
+        // m_source = database->createSelectorType(type, sourceConfig, sourceParameters) -- UPSTREAM BUG: the
+        // member `type` ("cache") is passed instead of sourceType, so the recursive call re-enters CacheSelector.
+        // Then m_cache.setMaxSize(config.getUInt("lruCacheSize", 20000)) on a default 256-entry cache.
+        let g = tlr_cfg_get(config.clone(), "source".clone())
+        if g.1 != "" { return (tree0.clone(), -1i64, g.1.clone()) }
+        let sv = g.0.clone()
+        let st = tlr_cfg_string_req(sv.clone(), "type".clone())
+        if st.1 != "" { return (tree0.clone(), -1i64, st.1.clone()) }
+        let sb = tlr_cfg_uint_def(sv.clone(), "seedBias".clone(), 0u64)
+        if sb.1 != "" { return (tree0.clone(), -1i64, sb.1.clone()) }
+        let sp = tlr_params_with_seed(params.clone(), tlr_seed_add(params.seed.clone(), sb.0.clone()))
+        let cr = tlr_create_type(tree0.clone(), typ.clone(), sv.clone(), sp.clone())
+        if cr.2 != "" { return (tree0.clone(), -1i64, cr.2.clone()) }
+        let lsz = tlr_cfg_uint_def(config.clone(), "lruCacheSize".clone(), 20000u64)
+        if lsz.1 != "" { return (tree0.clone(), -1i64, lsz.1.clone()) }
+        let n = tlr_blank(8i64, typ.clone(), config.clone(), params.clone())
+        let ch = Vec.new<i64>()
+        ch.push(cr.1.clone())
+        n.children = ch
+        n.cache = tlr_cache_set_max_size(tlr_cache_new(256u64), lsz.0.clone())
+        let r = tlr_add(cr.0.clone(), n.clone())
+        return (r.0, r.1, "".clone())
+    }
+    if typ == "wormcave" || typ == "karstcave" || typ == "islandSurface" || typ == "displacement" || typ == "ridgeblocks" {
+        let e = "Deferred terrain selector type '".clone(); e.push(typ.clone()); e.push("' (not implemented in E207)".clone())
+        return (tree0.clone(), -1i64, e.clone())
+    }
+    let e = "Unknown terrain selector type '".clone(); e.push(typ.clone()); e.push("'".clone())
+    (tree0.clone(), -1i64, e.clone())
+}
+/// TerrainSelector::get (x, y). Returns (updated tree, value, error). Cache nodes own a mutable LRU state inside
+/// the tree, so the tree is threaded through every call.
+priv fn tlr_get(tree: TlrTree, idx: i64, x: i64, y: i64) -> (TlrTree, f32, str) {
+    if idx < 0i64 || idx.to_u64() >= tree.nodes.len() { return (tree.clone(), 0.0f32, "Invalid terrain selector node".clone()) }
+    let nd = tree.nodes[idx.to_u64()].clone()
+    if nd.kind == 1i64 {
+        // ConstantSelector::get (cpp:11-13).
+        return (tree.clone(), nd.value.clone(), "".clone())
+    }
+    if nd.kind == 2i64 {
+        // FlatSurfaceSelector::get (cpp:13-15): flip * (surfaceLevel - (y - adjustment)).
+        let yy = y.to_f32()
+        return (tree.clone(), nd.flip.clone() * (nd.surface_level.clone() - (yy - nd.adjustment.clone())), "".clone())
+    }
+    if nd.kind == 3i64 {
+        // PerlinSelector::get (cpp:22-24): function.get(x * xInfluence, y * yInfluence). Perlin::get throws
+        // PerlinException("::get called on uninitialized Perlin") for PerlinType::Uninitialized (hpp:275-287).
+        if nd.func.typ == 0i64 { return (tree.clone(), 0.0f32, "::get called on uninitialized Perlin".clone()) }
+        let xx = x.to_f32() * nd.x_inf.clone()
+        let yy = y.to_f32() * nd.y_inf.clone()
+        return (tree.clone(), perlinf_get2(nd.func.clone(), xx, yy), "".clone())
+    }
+    if nd.kind == 4i64 {
+        // MaxSelector::get (cpp:21-25): fold from lowest<float>().
+        let cur = tree.clone()
+        let v = 0.0f32 - 3.4028235e38f32
+        let i = 0u64
+        while i < nd.children.len() {
+            let r = tlr_get(cur.clone(), nd.children[i].clone(), x.clone(), y.clone())
+            if r.2 != "" { return (r.0.clone(), 0.0f32, r.2.clone()) }
+            cur = r.0.clone()
+            v = fmax32(v.clone(), r.1.clone())
+            i = i + 1u64
+        }
+        return (cur.clone(), v.clone(), "".clone())
+    }
+    if nd.kind == 5i64 {
+        // MinMaxSelector::get (cpp:21-30): start 0; max when either operand is positive, else min.
+        let cur = tree.clone()
+        let v = 0.0f32
+        let i = 0u64
+        while i < nd.children.len() {
+            let r = tlr_get(cur.clone(), nd.children[i].clone(), x.clone(), y.clone())
+            if r.2 != "" { return (r.0.clone(), 0.0f32, r.2.clone()) }
+            cur = r.0.clone()
+            let sv = r.1.clone()
+            if v > 0.0f32 || sv > 0.0f32 { v = fmax32(v.clone(), sv.clone()) } else { v = fmin32(v.clone(), sv.clone()) }
+            i = i + 1u64
+        }
+        return (cur.clone(), v.clone(), "".clone())
+    }
+    if nd.kind == 6i64 {
+        // MixSelector::get (cpp:19-27): f = clamp(mix, -1, 1); -1 -> A only, 1 -> B only, else lerp(f*0.5+0.5, A, B).
+        let rm = tlr_get(tree.clone(), nd.children[0u64].clone(), x.clone(), y.clone())
+        if rm.2 != "" { return (rm.0.clone(), 0.0f32, rm.2.clone()) }
+        let f = clamp_f32(rm.1.clone(), 0.0f32 - 1.0f32, 1.0f32)
+        if f == 0.0f32 - 1.0f32 {
+            let ra = tlr_get(rm.0.clone(), nd.children[1u64].clone(), x.clone(), y.clone())
+            return (ra.0.clone(), ra.1.clone(), ra.2.clone())
+        }
+        if f == 1.0f32 {
+            let rb = tlr_get(rm.0.clone(), nd.children[2u64].clone(), x.clone(), y.clone())
+            return (rb.0.clone(), rb.1.clone(), rb.2.clone())
+        }
+        let ra = tlr_get(rm.0.clone(), nd.children[1u64].clone(), x.clone(), y.clone())
+        if ra.2 != "" { return (ra.0.clone(), 0.0f32, ra.2.clone()) }
+        let rb = tlr_get(ra.0.clone(), nd.children[2u64].clone(), x.clone(), y.clone())
+        if rb.2 != "" { return (rb.0.clone(), 0.0f32, rb.2.clone()) }
+        return (rb.0.clone(), lerp_f32(f.clone() * 0.5f32 + 0.5f32, ra.1.clone(), rb.1.clone()), "".clone())
+    }
+    if nd.kind == 7i64 {
+        // RotateSelector::get (cpp:22-25): pos = (Vec2F(x, y) - rotationCenter).rotate(rotation) + rotationCenter;
+        // Vec2::rotate (StarVector.hpp:665-671): (x*cos(a) - y*sin(a), x*sin(a) + y*cos(a)); delegation to
+        // get(int, int) truncates the float components toward zero.
+        let dx = x.to_f32() - nd.center_x.clone()
+        let dy = y.to_f32() - nd.center_y.clone()
+        let co = nd.rotation.clone().cos()
+        let si = nd.rotation.clone().sin()
+        let rx = dx.clone() * co.clone() - dy.clone() * si.clone() + nd.center_x.clone()
+        let ry = dx.clone() * si.clone() + dy.clone() * co.clone() + nd.center_y.clone()
+        return tlr_get(tree.clone(), nd.children[0u64].clone(), rx.to_i64(), ry.to_i64())
+    }
+    if nd.kind == 8i64 {
+        // CacheSelector::get (cpp:18-22): m_cache.get(Vec2I(x, y), producer = m_source->get(key[0], key[1])).
+        // get() trims to capacity-1 BEFORE lookup; hit promotes to back; miss calls the producer once (with the
+        // tree already trimmed), appends the produced value, returns it. A producer error leaves the cache trimmed
+        // and does not insert.
+        let c = nd.cache.clone()
+        c.entries = tlr_cache_trim(c.entries.clone(), c.max_size.clone() - 1u64)
+        let pos = tlr_cache_index_of(c.entries.clone(), x.clone(), y.clone())
+        if pos >= 0i64 {
+            let val = c.entries[pos.to_u64()].clone().v
+            c.entries = tlr_cache_touch(c.entries.clone(), pos.clone())
+            let n1 = nd.clone()
+            n1.cache = c.clone()
+            return (tlr_tree_set(tree.clone(), idx.clone(), n1.clone()), val.clone(), "".clone())
+        }
+        let n2 = nd.clone()
+        n2.cache = c.clone()
+        let t2 = tlr_tree_set(tree.clone(), idx.clone(), n2.clone())
+        let r = tlr_get(t2.clone(), nd.children[0u64].clone(), x.clone(), y.clone())
+        if r.2 != "" { return (r.0.clone(), 0.0f32, r.2.clone()) }
+        let n3 = r.0.clone().nodes[idx.to_u64()].clone()
+        let c3 = n3.cache.clone()
+        c3.entries.push(TlrCp { kx: x.clone(), ky: y.clone(), v: r.1.clone() })
+        n3.cache = c3.clone()
+        return (tlr_tree_set(r.0.clone(), idx.clone(), n3.clone()), r.1.clone(), "".clone())
+    }
+    (tree.clone(), 0.0f32, "Invalid terrain selector kind".clone())
+}
+/// storeSelector (cpp:106-113): null for absent (root < 0), else object {type, config, parameters} in that order.
+priv fn tlr_store_selector(tree: TlrTree, root: i64) -> std.json.Value {
+    if root < 0i64 || root.to_u64() >= tree.nodes.len() { return std.json.Value.Null }
+    let nd = tree.nodes[root.to_u64()].clone()
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "type".clone(), std.json.Value.Str { value: nd.type.clone() })
+    o = jp_obj_set(o.clone(), "config".clone(), nd.config.clone())
+    o = jp_obj_set(o.clone(), "parameters".clone(), tlr_params_to_json(nd.params.clone()))
+    o.clone()
+}
+/// loadSelector (cpp:115-122): null -> absent (-1); else type = store.getString("type"), config = store.get("config"),
+/// parameters = TerrainSelectorParameters(store.get("parameters")). Upstream argument evaluation order is
+/// unspecified; here it is fixed left-to-right (type, config, parameters).
+priv fn tlr_load_selector(store: std.json.Value) -> (TlrTree, i64, str) {
+    let empty = tlr_tree_empty()
+    if star_json_is_null(store.clone()) { return (empty.clone(), -1i64, "".clone()) }
+    let ty = tlr_cfg_string_req(store.clone(), "type".clone())
+    if ty.1 != "" { return (empty.clone(), -1i64, ty.1.clone()) }
+    let cf = tlr_cfg_get(store.clone(), "config".clone())
+    if cf.1 != "" { return (empty.clone(), -1i64, cf.1.clone()) }
+    let pr = tlr_cfg_get(store.clone(), "parameters".clone())
+    if pr.1 != "" { return (empty.clone(), -1i64, pr.1.clone()) }
+    let pa = tlr_params_from_json(pr.0.clone())
+    if pa.1 != "" { return (empty.clone(), -1i64, pa.1.clone()) }
+    tlr_create_type(empty.clone(), ty.0.clone(), cf.0.clone(), pa.0.clone())
+}
+/// TerrainDatabase ctor (cpp:57-77) registry without asset I/O: entries are injected via tlr_db_register.
+priv fn tlr_db_new() -> TlrDb { TlrDb { entries: Vec.new<TlrEntry>() } }
+/// scanFiles loop (cpp:60-77). kind is the asset extension. Reads name first; for composed "terrain" selectors
+/// also reads type before the duplicate check. stype = config type for "terrain", else the kind itself.
+/// Duplicate errors: "Duplicate composed terrain generator name '<name>'" (terrain) / "Duplicate terrain
+/// generator name '<name>'" (others).
+priv fn tlr_db_register(db0: TlrDb, kind: str, config: std.json.Value) -> (TlrDb, str) {
+    let nm = tlr_cfg_string_req(config.clone(), "name".clone())
+    if nm.1 != "" { return (db0.clone(), nm.1.clone()) }
+    let st0 = kind.clone()
+    if kind == "terrain" {
+        let ty = tlr_cfg_string_req(config.clone(), "type".clone())
+        if ty.1 != "" { return (db0.clone(), ty.1.clone()) }
+        st0 = ty.0.clone()
+    }
+    let i = 0u64
+    while i < db0.entries.len() {
+        if db0.entries[i].clone().name == nm.0 {
+            let e = if kind == "terrain" { "Duplicate composed terrain generator name '".clone() } else { "Duplicate terrain generator name '".clone() }
+            e.push(nm.0.clone()); e.push("'".clone())
+            return (db0.clone(), e.clone())
+        }
+        i = i + 1u64
+    }
+    let db = db0.clone()
+    db.entries.push(TlrEntry { name: nm.0.clone(), kind: kind.clone(), stype: st0.clone(), config: config.clone() })
+    (db.clone(), "".clone())
+}
+/// selectorConfig (cpp:79-84): missing -> "No such terrain selector '<name>'".
+priv fn tlr_db_selector_config(db: TlrDb, name: str) -> (TlrEntry, str) {
+    let i = 0u64
+    while i < db.entries.len() {
+        let e = db.entries[i].clone()
+        if e.name == name { return (e.clone(), "".clone()) }
+        i = i + 1u64
+    }
+    let msg = "No such terrain selector '".clone(); msg.push(name.clone()); msg.push("'".clone())
+    (TlrEntry { name: "".clone(), kind: "".clone(), stype: "".clone(), config: std.json.Value.Null }, msg.clone())
+}
+/// createNamedSelector (cpp:86-91): selectorConfig + createSelectorType(config.type, config.parameters, parameters).
+priv fn tlr_db_create_named(db: TlrDb, name: str, params: TlrParams) -> (TlrTree, i64, str) {
+    let e = tlr_db_selector_config(db.clone(), name.clone())
+    if e.1 != "" { return (tlr_tree_empty(), -1i64, e.1.clone()) }
+    tlr_create_type(tlr_tree_empty(), e.0.stype.clone(), e.0.config.clone(), params.clone())
+}
+/// constantSelector(value) (cpp:102-104): createSelectorType("constant", {"value": value}, default parameters).
+/// The default seed (upstream Random::randu64()) is injected as the argument.
+priv fn tlr_constant_selector(seed: u64, value: f32) -> (TlrTree, i64, str) {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("value".clone(), std.json.Value.from_f64(value.to_f64()))
+    let cfg: std.json.Value = ob.finish()
+    tlr_create_type(tlr_tree_empty(), "constant".clone(), cfg.clone(), tlr_params_default(seed.clone()))
+}
+/// E207 test helpers: f32 -> Json value helpers for building selector configs without string interpolation.
+priv fn tlr_test_const_cfg(v: f32) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("type".clone(), std.json.Value.Str { value: "constant".clone() })
+    ob.push("value".clone(), std.json.Value.from_f64(v.to_f64()))
+    ob.finish()
+}
+priv fn tlr_test_mix_cfg(mixv: f32, a: f32, b: f32) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("mixSource".clone(), tlr_test_const_cfg(mixv.clone()))
+    ob.push("aSource".clone(), tlr_test_const_cfg(a.clone()))
+    ob.push("bSource".clone(), tlr_test_const_cfg(b.clone()))
+    ob.finish()
+}
+/// Ordered "x:y|x:y" dump of TlrCache keys (oldest -> newest).
+priv fn tlr_keys_str(c: TlrCache) -> str {
+    let ks = tlr_cache_keys(c.clone())
+    let s = "".clone()
+    let i = 0u64
+    while i < ks.len() {
+        if i > 0u64 { s.push("|".clone()) }
+        s.push(num_i64_str(ks[i].clone().x))
+        s.push(":".clone())
+        s.push(num_i64_str(ks[i].clone().y))
+        i = i + 1u64
+    }
+    s
+}
+/// Ordered "k,k,k" dump of E128 lru_keys.
+priv fn lru_keys_str(c: LruCacheS) -> str {
+    let ks = lru_keys(c.clone())
+    let s = "".clone()
+    let i = 0u64
+    while i < ks.len() {
+        if i > 0u64 { s.push(",".clone()) }
+        s.push(ks[i].clone())
+        i = i + 1u64
+    }
+    s
+}
+test "bloodbound.E207 terrain selectors" {
+    // ===== 1. E128 lru_* (str -> i64) and TlrCache (Vec2I -> f32) LRU contract (StarLruCache.hpp:62-144) =====
+    // E128 trace: capacity 2, set A=10, B=20 -> ptr(A) -> 10 and order [B,A]
+    let l0 = lru_new(2u64)
+    let l1 = lru_set(l0.clone(), "A".clone(), 10i64)
+    let l2 = lru_set(l1.clone(), "B".clone(), 20i64)
+    assert lru_keys_str(l2.clone()) == "A,B"
+    let lp = lru_ptr(l2.clone(), "A".clone())
+    assert lp.1 == .Some(10i64)
+    assert lru_keys_str(lp.0.clone()) == "B,A"
+    // get(A) hit on [B,A]: trim to 1 drops B -> [A]; hit -> toBack [A]; producer ignored
+    let lg = lru_get(lp.0.clone(), "A".clone(), 99i64)
+    assert lg.1 == 10i64 && lru_keys_str(lg.0.clone()) == "A"
+    // from [A,B], get(A, 11): trim to 1 drops A -> [B], miss -> append 11 -> [B,A]
+    let lg2 = lru_get(l2.clone(), "A".clone(), 11i64)
+    assert lg2.1 == 11i64 && lru_keys_str(lg2.0.clone()) == "B,A"
+    // keys/values never promote
+    let lk2 = lru_keys(l2.clone())
+    let lv2 = lru_values(l2.clone())
+    assert lk2.len() == 2u64 && lv2[0u64] == 10i64 && lv2[1u64] == 20i64 && lru_keys_str(l2.clone()) == "A,B"
+    // capacity 0 clamps to 1; capacity 1 recomputes every get; set never trims
+    let le0 = lru_new(0u64)
+    assert lru_max_size(le0.clone()) == 1u64
+    let le1 = lru_get(le0.clone(), "A".clone(), 1i64)
+    let le2 = lru_get(le1.0.clone(), "A".clone(), 2i64)
+    assert le1.1 == 1i64 && le2.1 == 2i64 && lru_current_size(le2.0.clone()) == 1u64
+    let leb = lru_set(le2.0.clone(), "B".clone(), 20i64)
+    let lec = lru_set(leb.clone(), "C".clone(), 30i64)
+    assert lru_current_size(lec.clone()) == 3u64 && lru_max_size(lec.clone()) == 1u64
+    // setMaxSize(1) trims oldest -> [C]; same-limit call trims again
+    let lex = lru_set_max_size(lec.clone(), 1u64)
+    assert lru_keys_str(lex.clone()) == "C" && lru_max_size(lex.clone()) == 1u64
+    let lex2 = lru_set_max_size(lec.clone(), 1u64)
+    assert lru_keys_str(lex2.clone()) == "C" && lru_keys_str(lec.clone()) == "A,B,C"
+    // remove missing false / present true; removeWhere value-equality; clear keeps limit
+    let lrm0 = lru_remove(l2.clone(), "Z".clone())
+    assert lrm0.1 == false && lru_current_size(lrm0.0.clone()) == 2u64
+    let lrm1 = lru_remove(l2.clone(), "B".clone())
+    assert lrm1.1 == true && lru_keys_str(lrm1.0.clone()) == "A"
+    let lrw = lru_remove_where(l2.clone(), 10i64)
+    assert lru_keys_str(lrw.clone()) == "B"
+    let lcl = lru_clear(l2.clone())
+    assert lru_current_size(lcl.clone()) == 0u64 && lru_max_size(lcl.clone()) == 2u64
+
+    // TlrCache: capacity 2, set (1,1)=10, (2,2)=20 -> ptr(1,1) == Some(10), order [2:2,1:1]
+    let c0 = tlr_cache_new(2u64)
+    assert tlr_cache_max_size(c0.clone()) == 2u64 && tlr_cache_current_size(c0.clone()) == 0u64
+    let c1 = tlr_cache_set(c0.clone(), 1i64, 1i64, 10.0f32)
+    let c2 = tlr_cache_set(c1.clone(), 2i64, 2i64, 20.0f32)
+    assert tlr_keys_str(c2.clone()) == "1:1|2:2"
+    let pp = tlr_cache_ptr(c2.clone(), 1i64, 1i64)
+    assert pp.1 == .Some(10.0f32) && tlr_keys_str(pp.0.clone()) == "2:2|1:1"
+    // ptr miss: unchanged + None
+    let pm = tlr_cache_ptr(pp.0.clone(), 9i64, 9i64)
+    assert pm.1 == Option<f32>.None && tlr_keys_str(pm.0.clone()) == "2:2|1:1"
+    // get hit on [2:2,1:1]: trim to 1 drops (2,2) -> [1:1], hit -> [1:1], produced ignored
+    let g1 = tlr_cache_get(pp.0.clone(), 1i64, 1i64, 99.0f32)
+    assert g1.1 == 10.0f32 && tlr_keys_str(g1.0.clone()) == "1:1" && tlr_cache_current_size(g1.0.clone()) == 1u64
+    // from [1:1,2:2] get(1,1,11): trim to 1 drops (1,1) -> [2:2], miss -> append 11 -> [2:2,1:1]
+    let ga = tlr_cache_get(c2.clone(), 1i64, 1i64, 11.0f32)
+    assert ga.1 == 11.0f32 && tlr_keys_str(ga.0.clone()) == "2:2|1:1"
+    // keys/values copies do not promote; values in order
+    let ck = tlr_cache_keys(c2.clone())
+    let cv = tlr_cache_values(c2.clone())
+    assert ck.len() == 2u64 && cv.len() == 2u64 && cv[0u64] == 10.0f32 && cv[1u64] == 20.0f32
+    assert ck[0u64].x == 1i64 && ck[0u64].y == 1i64 && ck[1u64].x == 2i64 && ck[1u64].y == 2i64
+    assert tlr_keys_str(c2.clone()) == "1:1|2:2"
+    // equal-key semantics: (1,1) and (1,2) and (2,1) are distinct
+    let c3 = tlr_cache_set(c2.clone(), 1i64, 2i64, 30.0f32)
+    let c4 = tlr_cache_set(c3.clone(), 2i64, 1i64, 40.0f32)
+    assert tlr_cache_current_size(c4.clone()) == 4u64
+    assert tlr_cache_ptr(c4.clone(), 1i64, 2i64).1 == .Some(30.0f32)
+    assert tlr_cache_ptr(c4.clone(), 2i64, 1i64).1 == .Some(40.0f32)
+    assert tlr_cache_ptr(c4.clone(), 1i64, 1i64).1 == .Some(10.0f32)
+    // capacity 0 clamps to 1; two gets recompute 1 then 2
+    let z0 = tlr_cache_new(0u64)
+    assert tlr_cache_max_size(z0.clone()) == 1u64
+    let z1 = tlr_cache_get(z0.clone(), 5i64, 5i64, 1.0f32)
+    let z2 = tlr_cache_get(z1.0.clone(), 5i64, 5i64, 2.0f32)
+    assert z1.1 == 1.0f32 && z2.1 == 2.0f32 && tlr_cache_current_size(z2.0.clone()) == 1u64
+    assert tlr_keys_str(z2.0.clone()) == "5:5"
+    // set appends / replaces+promotes and never trims: occupancy 3 over capacity 1
+    let s1 = tlr_cache_set(z2.0.clone(), 6i64, 6i64, 20.0f32)
+    let s2 = tlr_cache_set(s1.clone(), 7i64, 7i64, 30.0f32)
+    assert tlr_cache_current_size(s2.clone()) == 3u64 && tlr_cache_max_size(s2.clone()) == 1u64 && tlr_keys_str(s2.clone()) == "5:5|6:6|7:7"
+    let s3 = tlr_cache_set(s2.clone(), 6i64, 6i64, 21.0f32)
+    assert tlr_cache_current_size(s3.clone()) == 3u64 && tlr_keys_str(s3.clone()) == "5:5|7:7|6:6"
+    assert tlr_cache_values(s3.clone())[2u64] == 21.0f32
+    // setMaxSize(1) trims oldest -> [7:7]; the same-limit call on s2 also trims (even for the same limit)
+    let m1 = tlr_cache_set_max_size(s2.clone(), 1u64)
+    assert tlr_keys_str(m1.clone()) == "7:7" && tlr_cache_current_size(m1.clone()) == 1u64 && tlr_cache_max_size(m1.clone()) == 1u64
+    let m1b = tlr_cache_set_max_size(s2.clone(), 1u64)
+    assert tlr_keys_str(m1b.clone()) == "7:7" && tlr_cache_current_size(m1b.clone()) == 1u64
+    // setMaxSize(0) clamps to 1; setMaxSize(5) keeps the limit and occupancy
+    let m0 = tlr_cache_set_max_size(s2.clone(), 0u64)
+    assert tlr_cache_max_size(m0.clone()) == 1u64 && tlr_keys_str(m0.clone()) == "7:7"
+    let m5 = tlr_cache_set_max_size(s2.clone(), 5u64)
+    assert tlr_cache_max_size(m5.clone()) == 5u64 && tlr_cache_current_size(m5.clone()) == 3u64
+    // remove: missing -> false + unchanged; hit -> true, order kept
+    let rm0 = tlr_cache_remove(s2.clone(), 9i64, 9i64)
+    assert rm0.1 == false && tlr_cache_current_size(rm0.0.clone()) == 3u64
+    let rm1 = tlr_cache_remove(s2.clone(), 6i64, 6i64)
+    assert rm1.1 == true && tlr_keys_str(rm1.0.clone()) == "5:5|7:7"
+    // removeWhere by value equality drops (6,6)=20
+    let rw = tlr_cache_remove_where(s2.clone(), 20.0f32)
+    assert tlr_keys_str(rw.clone()) == "5:5|7:7"
+    // clear drops entries but keeps the limit
+    let cl = tlr_cache_clear(s2.clone())
+    assert tlr_cache_current_size(cl.clone()) == 0u64 && tlr_cache_max_size(cl.clone()) == 1u64
+
+    // ===== 2. TerrainSelectorParameters (StarTerrainDatabase.cpp:22-51) =====
+    let pj = std.json.Value.parse("{\"worldWidth\":101,\"baseHeight\":12.5,\"seed\":42,\"commonality\":0.25}")?
+    let pr = tlr_params_from_json(pj.clone())
+    assert pr.1 == "" && pr.0.world_width == 101u64 && pr.0.seed == 42u64 && pr.0.base_height == 12.5f32 && pr.0.commonality == 0.25f32
+    let pto = tlr_params_to_json(pr.0.clone())
+    assert star_json_type_name(pto.clone()) == "object" && (star_json_size(pto.clone()) ?? 0u64) == 4u64
+    assert star_json_get_key(pto.clone(), "worldWidth".clone()) is .Some(_)
+    assert std.json.Value.encode(pto.clone()) == "{\"worldWidth\":101,\"baseHeight\":12.5,\"seed\":42,\"commonality\":0.25}"
+    let pr2 = tlr_params_from_json(pto.clone())
+    assert pr2.1 == "" && pr2.0.world_width == 101u64 && pr2.0.base_height == 12.5f32 && pr2.0.seed == 42u64 && pr2.0.commonality == 0.25f32
+    // withSeed / withCommonality copy; the original stays untouched
+    let ws = tlr_params_with_seed(pr.0.clone(), 9u64)
+    assert ws.seed == 9u64 && pr.0.seed == 42u64 && ws.world_width == 101u64 && ws.base_height == 12.5f32 && ws.commonality == 0.25f32
+    let wc = tlr_params_with_commonality(pr.0.clone(), 0.0f32 - 0.5f32)
+    assert wc.commonality == 0.0f32 - 0.5f32 && pr.0.commonality == 0.25f32 && wc.seed == 42u64 && wc.world_width == 101u64
+    // default ctor: injected seed, width 0, commonality 1; baseHeight placeholder 0
+    let pd = tlr_params_default(77u64)
+    assert pd.seed == 77u64 && pd.world_width == 0u64 && pd.commonality == 1.0f32 && pd.base_height == 0.0f32
+    // missing worldWidth (and seed): width reported first
+    let pe1 = tlr_params_from_json(std.json.Value.parse("{}")?)
+    assert pe1.1 == "No such key in Json::get(\"worldWidth\")"
+    let pe2 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":1}")?)
+    assert pe2.1 == "No such key in Json::get(\"baseHeight\")"
+    let pe3 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":1,\"baseHeight\":1}")?)
+    assert pe3.1 == "No such key in Json::get(\"seed\")"
+    let pe4 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":1,\"baseHeight\":1,\"seed\":2}")?)
+    assert pe4.1 == "No such key in Json::get(\"commonality\")"
+    // null required float: Improper conversion to double from null
+    let pn1 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":1,\"baseHeight\":null,\"seed\":2,\"commonality\":1}")?)
+    assert pn1.1 == "Improper conversion to double from null"
+    // bool for seed: Improper conversion to unsigned int from bool
+    let pn2 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":1,\"baseHeight\":1,\"seed\":true,\"commonality\":1}")?)
+    assert pn2.1 == "Improper conversion to unsigned int from bool"
+    // non-object parameters value
+    let pn3 = tlr_params_from_json(std.json.Value.parse("[]")?)
+    assert pn3.1 == "Cannot call get with key on Json type array, must be Object type"
+
+    // ===== 3. constant / flatSurface (StarConstantSelector.cpp:5-14, StarFlatSurfaceSelector.cpp:5-16) =====
+    let pseed5 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":0,\"baseHeight\":12.5,\"seed\":5,\"commonality\":1}")?)
+    assert pseed5.1 == ""
+    let fp = pseed5.0.clone()
+    let cf = tlr_create_type(tlr_tree_empty(), "constant".clone(), std.json.Value.parse("{\"value\":-2.5}")?, fp.clone())
+    assert cf.2 == "" && cf.1 == 0i64 && cf.0.clone().nodes.len() == 1u64
+    let cfn = cf.0.clone().nodes[0u64].clone()
+    assert cfn.kind == 1i64 && cfn.type == "constant" && cfn.value == 0.0f32 - 2.5f32
+    assert cfn.params.seed == 5u64 && cfn.params.base_height == 12.5f32 && cfn.params.world_width == 0u64
+    let cfv = tlr_get(cf.0.clone(), 0i64, 0i64 - 7i64, 42i64)
+    assert cfv.2 == "" && cfv.1 == 0.0f32 - 2.5f32
+    // constant missing value / wrong type
+    let cfm = tlr_create_type(tlr_tree_empty(), "constant".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert cfm.2 == "No such key in Json::get(\"value\")" && cfm.1 == -1i64
+    let cft = tlr_create_type(tlr_tree_empty(), "constant".clone(), std.json.Value.parse("{\"value\":\"x\"}")?, fp.clone())
+    assert cft.2 == "Improper conversion to double from string"
+    // flatSurface: surfaceLevel = baseHeight 12.5, adjustment 1.5 -> y=13,14,15 => 1,0,-1
+    let f1 = tlr_create_type(tlr_tree_empty(), "flatSurface".clone(), std.json.Value.parse("{\"adjustment\":1.5}")?, fp.clone())
+    assert f1.2 == "" && f1.1 == 0i64 && f1.0.clone().nodes[0u64].clone().kind == 2i64
+    let f1n = f1.0.clone().nodes[0u64].clone()
+    assert f1n.surface_level == 12.5f32 && f1n.adjustment == 1.5f32 && f1n.flip == 1.0f32 && f1n.type == "flatSurface"
+    assert tlr_get(f1.0.clone(), 0i64, 0i64, 13i64).1 == 1.0f32
+    assert tlr_get(f1.0.clone(), 0i64, 0i64, 14i64).1 == 0.0f32
+    assert tlr_get(f1.0.clone(), 0i64, 0i64, 15i64).1 == 0.0f32 - 1.0f32
+    assert tlr_get(f1.0.clone(), 0i64, 55i64, 14i64).1 == 0.0f32
+    // flip=true stores -1 and reverses the signs
+    let f2 = tlr_create_type(tlr_tree_empty(), "flatSurface".clone(), std.json.Value.parse("{\"adjustment\":1.5,\"flip\":true}")?, fp.clone())
+    assert f2.2 == "" && f2.0.clone().nodes[0u64].clone().flip == 0.0f32 - 1.0f32
+    assert tlr_get(f2.0.clone(), 0i64, 0i64, 13i64).1 == 0.0f32 - 1.0f32
+    assert tlr_get(f2.0.clone(), 0i64, 0i64, 15i64).1 == 1.0f32
+    // defaults: adjustment missing -> 0; flip null -> false (default) -> flip == 1
+    let f3 = tlr_create_type(tlr_tree_empty(), "flatSurface".clone(), std.json.Value.parse("{\"flip\":null}")?, fp.clone())
+    assert f3.2 == "" && f3.0.clone().nodes[0u64].clone().adjustment == 0.0f32 && f3.0.clone().nodes[0u64].clone().flip == 1.0f32
+    assert tlr_get(f3.0.clone(), 0i64, 0i64, 12i64).1 == 0.5f32
+    assert tlr_get(f3.0.clone(), 0i64, 0i64, 13i64).1 == 0.0f32 - 0.5f32
+    // present wrong types still throw
+    let f4 = tlr_create_type(tlr_tree_empty(), "flatSurface".clone(), std.json.Value.parse("{\"flip\":\"yes\"}")?, fp.clone())
+    assert f4.2 == "Improper conversion to bool from string" && f4.1 == -1i64 && f4.0.clone().nodes.len() == 0u64
+    let f5 = tlr_create_type(tlr_tree_empty(), "flatSurface".clone(), std.json.Value.parse("{\"adjustment\":\"x\"}")?, fp.clone())
+    assert f5.2 == "Improper conversion to double from string" && f5.1 == -1i64
+
+    // ===== 4. storeSelector / loadSelector / constantSelector (StarTerrainDatabase.cpp:102-122) =====
+    let st = tlr_store_selector(cf.0.clone(), cf.1.clone())
+    assert star_json_type_name(st.clone()) == "object" && (star_json_size(st.clone()) ?? 0u64) == 3u64
+    assert star_json_get_key(st.clone(), "type".clone()) is .Some(_)
+    assert star_json_get_key(st.clone(), "config".clone()) is .Some(_)
+    assert star_json_get_key(st.clone(), "parameters".clone()) is .Some(_)
+    assert std.json.Value.encode(st.clone()) == "{\"type\":\"constant\",\"config\":{\"value\":-2.5},\"parameters\":{\"worldWidth\":0,\"baseHeight\":12.5,\"seed\":5,\"commonality\":1.0}}"
+    let ly = tlr_load_selector(st.clone())
+    assert ly.2 == "" && ly.1 == 0i64 && ly.0.clone().nodes.len() == 1u64
+    let lyn = ly.0.clone().nodes[0u64].clone()
+    assert lyn.kind == 1i64 && lyn.type == "constant" && lyn.value == 0.0f32 - 2.5f32
+    assert lyn.params.seed == 5u64 && lyn.params.base_height == 12.5f32 && lyn.params.world_width == 0u64 && lyn.params.commonality == 1.0f32
+    assert tlr_get(ly.0.clone(), ly.1.clone(), 1i64, 2i64).1 == 0.0f32 - 2.5f32
+    // null -> absent (-1), absent -> store Null
+    let ln0 = tlr_load_selector(std.json.Value.Null)
+    assert ln0.2 == "" && ln0.1 == -1i64 && ln0.0.clone().nodes.len() == 0u64
+    let sn0 = tlr_store_selector(tlr_tree_empty(), -1i64)
+    assert star_json_is_null(sn0.clone())
+    // load non-object + missing keys, left-to-right order: type, config, parameters
+    let le1 = tlr_load_selector(std.json.Value.parse("[]")?)
+    assert le1.2 == "Cannot call get with key on Json type array, must be Object type" && le1.1 == -1i64
+    let le2 = tlr_load_selector(std.json.Value.parse("{}")?)
+    assert le2.2 == "No such key in Json::get(\"type\")"
+    let le3 = tlr_load_selector(std.json.Value.parse("{\"type\":\"constant\"}")?)
+    assert le3.2 == "No such key in Json::get(\"config\")"
+    let le4 = tlr_load_selector(std.json.Value.parse("{\"type\":\"constant\",\"config\":{}}")?)
+    assert le4.2 == "No such key in Json::get(\"parameters\")"
+    let le5 = tlr_load_selector(std.json.Value.parse("{\"type\":\"constant\",\"config\":{\"value\":1},\"parameters\":{}}")?)
+    assert le5.2 == "No such key in Json::get(\"worldWidth\")"
+    let le6 = tlr_load_selector(std.json.Value.parse("{\"type\":\"nope\",\"config\":{},\"parameters\":{\"worldWidth\":0,\"baseHeight\":0,\"seed\":0,\"commonality\":1}}")?)
+    assert le6.2 == "Unknown terrain selector type 'nope'"
+    // constantSelector(seed, value): type "constant", config {value}, default parameters with injected seed
+    let cs = tlr_constant_selector(9u64, 0.0f32 - 2.5f32)
+    assert cs.2 == "" && cs.1 == 0i64 && cs.0.clone().nodes.len() == 1u64
+    let csn = cs.0.clone().nodes[0u64].clone()
+    assert csn.type == "constant" && csn.config.clone() is .Object { .. }
+    assert star_json_get_key(csn.config.clone(), "value".clone()) is .Some(_)
+    assert csn.params.seed == 9u64 && csn.params.world_width == 0u64 && csn.params.commonality == 1.0f32
+    assert tlr_get(cs.0.clone(), cs.1.clone(), 3i64, 0i64 - 4i64).1 == 0.0f32 - 2.5f32
+    // unknown type / non-object config / invalid node index
+    let ut = tlr_create_type(tlr_tree_empty(), "bogus".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert ut.2 == "Unknown terrain selector type 'bogus'" && ut.1 == -1i64 && ut.0.clone().nodes.len() == 0u64
+    let nt = tlr_create_type(tlr_tree_empty(), "constant".clone(), std.json.Value.parse("[]")?, fp.clone())
+    assert nt.2 == "Cannot call get with key on Json type array, must be Object type"
+    let ig = tlr_get(tlr_tree_empty(), 0i64, 0i64, 0i64)
+    assert ig.2 == "Invalid terrain selector node" && ig.1 == 0.0f32
+
+    // ===== 5. perlin selector (StarPerlinSelector.cpp:6-28) =====
+    let pfixture = std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":1,\"freq\":1,\"amp\":2,\"bias\":0.25}")?
+    let p0 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), pfixture.clone(), fp.clone())
+    assert p0.2 == "" && p0.1 == 0i64 && p0.0.clone().nodes.len() == 1u64
+    let pn = p0.0.clone().nodes[0u64].clone()
+    assert pn.kind == 3i64 && pn.type == "perlin"
+    assert pn.func.typ == 1i64 && pn.func.octaves == 1i64 && pn.func.freq == 1.0f32 && pn.func.amp == 2.0f32
+    assert pn.func.bias == 0.25f32 && pn.func.alpha == 2.0f32 && pn.func.beta == 2.0f32
+    assert pn.func.offset == 1.0f32 && pn.func.gain == 2.0f32
+    assert pn.x_inf == 1.0f32 && pn.y_inf == 1.0f32
+    // seed = first randu64 draw of RandomSource(parameters.seed)
+    let draw0 = rs_randu64(rs_new(5u64))
+    assert pn.func.seed == draw0.0
+    // (0,0) with one octave: noise(0,0)=0 -> 0*amp + bias = 0.25
+    let pv0 = tlr_get(p0.0.clone(), 0i64, 0i64, 0i64)
+    assert pv0.2 == "" && pv0.1 == 0.25f32
+    // influences: xInfluence 0.5, yInfluence -2; get(6,-4) samples noise(3, 8)
+    let pcfg2 = std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":1,\"freq\":1,\"amp\":2,\"bias\":0.25,\"xInfluence\":0.5,\"yInfluence\":-2}")?
+    let p1 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), pcfg2.clone(), fp.clone())
+    assert p1.2 == "" && p1.0.clone().nodes[0u64].clone().x_inf == 0.5f32 && p1.0.clone().nodes[0u64].clone().y_inf == 0.0f32 - 2.0f32
+    assert p1.0.clone().nodes[0u64].clone().func.seed == draw0.0
+    let pv1 = tlr_get(p1.0.clone(), 0i64, 6i64, 0i64 - 4i64)
+    let expv = perlinf_get2(p1.0.clone().nodes[0u64].clone().func.clone(), 3.0f32, 8.0f32)
+    assert pv1.2 == "" && pv1.1 == expv
+    // missing function fails before missing octaves
+    let pm1 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"octaves\":2}")?, fp.clone())
+    assert pm1.2 == "No such key in Json::get(\"function\")"
+    // unknown function fails before missing octaves too
+    let pm2 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"nope\"}")?, fp.clone())
+    assert pm2.2 == "Key 'nope' not found in Map::get()"
+    // function missing -> enum ok, then octaves / freq / amp in order
+    let pm3 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"perlin\"}")?, fp.clone())
+    assert pm3.2 == "No such key in Json::get(\"octaves\")"
+    let pm4 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":1}")?, fp.clone())
+    assert pm4.2 == "No such key in Json::get(\"freq\")"
+    let pm5 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":1,\"freq\":1}")?, fp.clone())
+    assert pm5.2 == "No such key in Json::get(\"amp\")"
+    let pm6 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":1,\"freq\":1,\"amp\":\"x\"}")?, fp.clone())
+    assert pm6.2 == "Improper conversion to double from string"
+    let pm7 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":1,\"freq\":1,\"amp\":2,\"bias\":\"x\"}")?, fp.clone())
+    assert pm7.2 == "Improper conversion to double from string"
+    // case-insensitive function names: PERLIN -> perlin (typ 1), Billow -> 3, RIDGEDMULTI -> 2 (Blood enum codes)
+    let pk1 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"PERLIN\",\"octaves\":1,\"freq\":1,\"amp\":2}")?, fp.clone())
+    assert pk1.2 == "" && pk1.0.clone().nodes[0u64].clone().func.typ == 1i64
+    let pk2 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"Billow\",\"octaves\":1,\"freq\":1,\"amp\":2}")?, fp.clone())
+    assert pk2.2 == "" && pk2.0.clone().nodes[0u64].clone().func.typ == 3i64
+    let pk3 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"RIDGEDMULTI\",\"octaves\":1,\"freq\":1,\"amp\":2}")?, fp.clone())
+    assert pk3.2 == "" && pk3.0.clone().nodes[0u64].clone().func.typ == 2i64
+    // uninitialized perlin constructs, but get() throws
+    let pu = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"uninitialized\",\"octaves\":1,\"freq\":1,\"amp\":2}")?, fp.clone())
+    assert pu.2 == "" && pu.0.clone().nodes[0u64].clone().func.typ == 0i64
+    let puv = tlr_get(pu.0.clone(), 0i64, 1i64, 1i64)
+    assert puv.2 == "::get called on uninitialized Perlin" && puv.1 == 0.0f32
+    // fractional octaves 2.9 -> 2 (float -> unsigned truncation); 0 octaves -> bias
+    let pf2 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":2.9,\"freq\":1,\"amp\":2}")?, fp.clone())
+    assert pf2.2 == "" && pf2.0.clone().nodes[0u64].clone().func.octaves == 2i64
+    let pt0 = tlr_create_type(tlr_tree_empty(), "perlin".clone(), std.json.Value.parse("{\"function\":\"perlin\",\"octaves\":0,\"freq\":1,\"amp\":1,\"bias\":0.75}")?, fp.clone())
+    assert pt0.2 == "" && pt0.0.clone().nodes[0u64].clone().func.octaves == 0i64
+    let pt0v = tlr_get(pt0.0.clone(), 0i64, 3i64, 0i64 - 2i64)
+    assert pt0v.2 == "" && pt0v.1 == 0.75f32
+
+    // ===== 6. max / minmax / mix / seedBias (StarMaxSelector.cpp, StarMinMaxSelector.cpp, StarMixSelector.cpp) =====
+    let mcfg = std.json.Value.parse("{\"sources\":[{\"type\":\"constant\",\"value\":-3},{\"type\":\"constant\",\"value\":-8},{\"type\":\"constant\",\"value\":0}]}")?
+    let mx = tlr_create_type(tlr_tree_empty(), "max".clone(), mcfg.clone(), fp.clone())
+    assert mx.2 == "" && mx.1 == 3i64 && mx.0.clone().nodes.len() == 4u64
+    assert mx.0.clone().nodes[3u64].clone().kind == 4i64 && mx.0.clone().nodes[3u64].clone().type == "max"
+    assert mx.0.clone().nodes[3u64].clone().children.len() == 3u64
+    assert mx.0.clone().nodes[3u64].clone().children[0u64].clone() == 0i64
+    assert mx.0.clone().nodes[3u64].clone().children[1u64].clone() == 1i64
+    assert mx.0.clone().nodes[3u64].clone().children[2u64].clone() == 2i64
+    let mxv = tlr_get(mx.0.clone(), 3i64, 0i64, 0i64)
+    assert mxv.2 == "" && mxv.1 == 0.0f32
+    // empty max folds from -FLT_MAX
+    let mx0 = tlr_create_type(tlr_tree_empty(), "max".clone(), std.json.Value.parse("{\"sources\":[]}")?, fp.clone())
+    assert mx0.2 == "" && mx0.1 == 0i64 && mx0.0.clone().nodes[0u64].clone().children.len() == 0u64
+    let mx0v = tlr_get(mx0.0.clone(), 0i64, 0i64, 0i64)
+    assert mx0v.2 == "" && mx0v.1 == 0.0f32 - 3.4028235e38f32
+    // minmax([-3,-8,0]) = -8; with +2 = 2; empty = 0
+    let mn = tlr_create_type(tlr_tree_empty(), "minmax".clone(), mcfg.clone(), fp.clone())
+    assert mn.2 == "" && mn.1 == 3i64 && mn.0.clone().nodes[3u64].clone().kind == 5i64 && mn.0.clone().nodes[3u64].clone().type == "minmax"
+    assert tlr_get(mn.0.clone(), 3i64, 0i64, 0i64).1 == 0.0f32 - 8.0f32
+    let mcfg2 = std.json.Value.parse("{\"sources\":[{\"type\":\"constant\",\"value\":-3},{\"type\":\"constant\",\"value\":-8},{\"type\":\"constant\",\"value\":2}]}")?
+    let mn2 = tlr_create_type(tlr_tree_empty(), "minmax".clone(), mcfg2.clone(), fp.clone())
+    assert mn2.2 == "" && tlr_get(mn2.0.clone(), 3i64, 0i64, 0i64).1 == 2.0f32
+    let mn0 = tlr_create_type(tlr_tree_empty(), "minmax".clone(), std.json.Value.parse("{\"sources\":[]}")?, fp.clone())
+    assert mn0.2 == "" && tlr_get(mn0.0.clone(), 0i64, 0i64, 0i64).1 == 0.0f32
+    // sources errors
+    let mse1 = tlr_create_type(tlr_tree_empty(), "max".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert mse1.2 == "No such key in Json::get(\"sources\")"
+    let mse2 = tlr_create_type(tlr_tree_empty(), "max".clone(), std.json.Value.parse("{\"sources\":5}")?, fp.clone())
+    assert mse2.2 == "Improper conversion to JsonArray from int"
+    let mse3 = tlr_create_type(tlr_tree_empty(), "max".clone(), std.json.Value.parse("{\"sources\":[{}]}")?, fp.clone())
+    assert mse3.2 == "No such key in Json::get(\"type\")"
+    let mse4 = tlr_create_type(tlr_tree_empty(), "max".clone(), std.json.Value.parse("{\"sources\":[{\"type\":\"bogus\"}]}")?, fp.clone())
+    assert mse4.2 == "Unknown terrain selector type 'bogus'"
+    assert mse4.1 == -1i64
+    // seedBias wraps: child seed = u64::MAX + 2 = 1; parent parameters stay untouched
+    let pbig = tlr_params_with_seed(fp.clone(), 18446744073709551615u64)
+    let sbcfg = std.json.Value.parse("{\"sources\":[{\"type\":\"perlin\",\"seedBias\":2,\"function\":\"perlin\",\"octaves\":1,\"freq\":1,\"amp\":2}]}")?
+    let sb = tlr_create_type(tlr_tree_empty(), "max".clone(), sbcfg.clone(), pbig.clone())
+    assert sb.2 == "" && sb.0.clone().nodes.len() == 2u64 && sb.0.clone().nodes[1u64].clone().kind == 4i64
+    let sbd = rs_randu64(rs_new(1u64))
+    assert sb.0.clone().nodes[0u64].clone().params.seed == 1u64
+    assert sb.0.clone().nodes[0u64].clone().func.seed == sbd.0
+    assert sb.0.clone().nodes[1u64].clone().params.seed == 18446744073709551615u64
+    // mix A=2 B=10: mix -2,0,0.5,2 -> 2,6,8,10
+    let mixa = tlr_create_type(tlr_tree_empty(), "mix".clone(), tlr_test_mix_cfg(0.0f32 - 2.0f32, 2.0f32, 10.0f32), fp.clone())
+    assert mixa.2 == "" && mixa.1 == 3i64 && mixa.0.clone().nodes.len() == 4u64 && mixa.0.clone().nodes[3u64].clone().kind == 6i64
+    assert mixa.0.clone().nodes[3u64].clone().children[0u64].clone() == 0i64
+    assert mixa.0.clone().nodes[3u64].clone().children[1u64].clone() == 1i64
+    assert mixa.0.clone().nodes[3u64].clone().children[2u64].clone() == 2i64
+    assert tlr_get(mixa.0.clone(), 3i64, 0i64, 0i64).1 == 2.0f32
+    let mixb = tlr_create_type(tlr_tree_empty(), "mix".clone(), tlr_test_mix_cfg(0.0f32, 2.0f32, 10.0f32), fp.clone())
+    assert mixb.2 == "" && tlr_get(mixb.0.clone(), 3i64, 0i64, 0i64).1 == 6.0f32
+    let mixc = tlr_create_type(tlr_tree_empty(), "mix".clone(), tlr_test_mix_cfg(0.5f32, 2.0f32, 10.0f32), fp.clone())
+    assert mixc.2 == "" && tlr_get(mixc.0.clone(), 3i64, 0i64, 0i64).1 == 8.0f32
+    let mixd = tlr_create_type(tlr_tree_empty(), "mix".clone(), tlr_test_mix_cfg(2.0f32, 2.0f32, 10.0f32), fp.clone())
+    assert mixd.2 == "" && tlr_get(mixd.0.clone(), 3i64, 0i64, 0i64).1 == 10.0f32
+    // endpoint spies: at mix <= -1 the B child is never evaluated; at mix >= 1 the A child is never evaluated
+    let mxe = std.json.Value.parse("{\"mixSource\":{\"type\":\"constant\",\"value\":-5},\"aSource\":{\"type\":\"constant\",\"value\":2},\"bSource\":{\"type\":\"perlin\",\"function\":\"uninitialized\",\"octaves\":1,\"freq\":1,\"amp\":1}}")?
+    let me1 = tlr_create_type(tlr_tree_empty(), "mix".clone(), mxe.clone(), fp.clone())
+    assert me1.2 == ""
+    let me1v = tlr_get(me1.0.clone(), me1.1.clone(), 0i64, 0i64)
+    assert me1v.2 == "" && me1v.1 == 2.0f32
+    let mxe2 = std.json.Value.parse("{\"mixSource\":{\"type\":\"constant\",\"value\":5},\"aSource\":{\"type\":\"perlin\",\"function\":\"uninitialized\",\"octaves\":1,\"freq\":1,\"amp\":1},\"bSource\":{\"type\":\"constant\",\"value\":10}}")?
+    let me2 = tlr_create_type(tlr_tree_empty(), "mix".clone(), mxe2.clone(), fp.clone())
+    assert me2.2 == ""
+    let me2v = tlr_get(me2.0.clone(), me2.1.clone(), 0i64, 0i64)
+    assert me2v.2 == "" && me2v.1 == 10.0f32
+    // a non-endpoint mix DOES evaluate the uninitialized A child and propagates its error
+    let mxe3 = std.json.Value.parse("{\"mixSource\":{\"type\":\"constant\",\"value\":0},\"aSource\":{\"type\":\"perlin\",\"function\":\"uninitialized\",\"octaves\":1,\"freq\":1,\"amp\":1},\"bSource\":{\"type\":\"constant\",\"value\":10}}")?
+    let me3 = tlr_create_type(tlr_tree_empty(), "mix".clone(), mxe3.clone(), fp.clone())
+    let me3v = tlr_get(me3.0.clone(), me3.1.clone(), 0i64, 0i64)
+    assert me3v.2 == "::get called on uninitialized Perlin"
+    // mix child errors: missing aSource, child missing type
+    let mce1 = tlr_create_type(tlr_tree_empty(), "mix".clone(), std.json.Value.parse("{\"mixSource\":{\"type\":\"constant\",\"value\":0},\"bSource\":{\"type\":\"constant\",\"value\":1}}")?, fp.clone())
+    assert mce1.2 == "No such key in Json::get(\"aSource\")"
+    let mce2 = tlr_create_type(tlr_tree_empty(), "mix".clone(), std.json.Value.parse("{\"mixSource\":{},\"aSource\":{\"type\":\"constant\",\"value\":0},\"bSource\":{\"type\":\"constant\",\"value\":1}}")?, fp.clone())
+    assert mce2.2 == "No such key in Json::get(\"type\")"
+
+    // ===== 7. cache (upstream dispatch bug), rotate, registry =====
+    // cache wrapping a constant child reproduces the upstream bug: the recursive call re-enters "cache" with the
+    // child's config, which has no "source" key
+    let cc = tlr_create_type(tlr_tree_empty(), "cache".clone(), std.json.Value.parse("{\"source\":{\"type\":\"constant\",\"value\":4}}")?, fp.clone())
+    assert cc.2 == "No such key in Json::get(\"source\")" && cc.1 == -1i64 && cc.0.clone().nodes.len() == 0u64
+    // cache with source lacking type fails before the recursion
+    let cc2 = tlr_create_type(tlr_tree_empty(), "cache".clone(), std.json.Value.parse("{\"source\":{}}")?, fp.clone())
+    assert cc2.2 == "No such key in Json::get(\"type\")"
+    let cc3 = tlr_create_type(tlr_tree_empty(), "cache".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert cc3.2 == "No such key in Json::get(\"source\")"
+    // rotate: rotation 1.5707964 (pi/2), worldWidth 0 -> center (0,0)
+    let rcfg = std.json.Value.parse("{\"rotation\":1.5707964,\"source\":{\"type\":\"constant\",\"value\":5}}")?
+    let rp0 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":0,\"baseHeight\":0,\"seed\":3,\"commonality\":1}")?)
+    assert rp0.1 == ""
+    let rt = tlr_create_type(tlr_tree_empty(), "rotate".clone(), rcfg.clone(), rp0.0.clone())
+    assert rt.2 == "" && rt.1 == 1i64 && rt.0.clone().nodes.len() == 2u64
+    let rnd = rt.0.clone().nodes[1u64].clone()
+    assert rnd.kind == 7i64 && rnd.type == "rotate" && rnd.rotation == 1.5707964f32
+    assert rnd.center_x == 0.0f32 && rnd.center_y == 0.0f32 && rnd.children[0u64].clone() == 0i64
+    assert rnd.params.seed == 3u64
+    assert tlr_get(rt.0.clone(), 1i64, 100i64, 50i64).1 == 5.0f32
+    // truncation on delegation: (10,0) -> cos(pi/2) ~ -4.37e-8 -> rx ~ -4.37e-7 -> 0, ry = 10 -> child sees (0,10);
+    // (0,10) -> rx = -10, ry ~ -4.37e-7 -> 0 -> child sees (-10,0)
+    let rcl = std.json.Value.parse("{\"rotation\":1.5707964,\"source\":{\"type\":\"perlin\",\"function\":\"perlin\",\"octaves\":1,\"freq\":0.25,\"amp\":2}}")?
+    let rt2 = tlr_create_type(tlr_tree_empty(), "rotate".clone(), rcl.clone(), rp0.0.clone())
+    assert rt2.2 == "" && rt2.1 == 1i64 && rt2.0.clone().nodes.len() == 2u64
+    let rpch = rt2.0.clone().nodes[0u64].clone()
+    assert rpch.kind == 3i64 && rpch.x_inf == 1.0f32 && rpch.y_inf == 1.0f32
+    let rdraw = rs_randu64(rs_new(3u64))
+    assert rpch.func.seed == rdraw.0
+    let rco = 1.5707964f32.cos()
+    let rsi = 1.5707964f32.sin()
+    assert rco > 0.0f32 - 0.0001f32 && rco < 0.0001f32 && rsi > 0.9999f32 && rsi < 1.0001f32
+    // (10, 0)
+    let rx1 = 10.0f32 * rco - 0.0f32 * rsi
+    let ry1 = 10.0f32 * rsi + 0.0f32 * rco
+    assert rx1.to_i64() == 0i64 && ry1.to_i64() == 10i64
+    let rv1 = tlr_get(rt2.0.clone(), 1i64, 10i64, 0i64)
+    assert rv1.2 == "" && rv1.1 == perlinf_get2(rpch.func.clone(), 0.0f32, 10.0f32)
+    // (0, 10)
+    let rx2 = 0.0f32 * rco - 10.0f32 * rsi
+    let ry2 = 0.0f32 * rsi + 10.0f32 * rco
+    assert rx2.to_i64() == 0i64 - 10i64 && ry2.to_i64() == 0i64
+    let rv2 = tlr_get(rt2.0.clone(), 1i64, 0i64, 10i64)
+    assert rv2.2 == "" && rv2.1 == perlinf_get2(rpch.func.clone(), 0.0f32 - 10.0f32, 0.0f32)
+    // center = (worldWidth / 2 using unsigned division, 0): worldWidth 11 -> 5
+    let rp11 = tlr_params_from_json(std.json.Value.parse("{\"worldWidth\":11,\"baseHeight\":0,\"seed\":3,\"commonality\":1}")?)
+    let rt3 = tlr_create_type(tlr_tree_empty(), "rotate".clone(), rcl.clone(), rp11.0.clone())
+    assert rt3.2 == "" && rt3.0.clone().nodes[1u64].clone().center_x == 5.0f32 && rt3.0.clone().nodes[1u64].clone().center_y == 0.0f32
+    // (10, 0) about (5, 0): dx=5, dy=0 -> rx = 5*cos + 5 rounds to 5.0f32 (5 - 2.2e-7), ry = 5*sin = 5
+    let rxf = 5.0f32 * rco - 0.0f32 * rsi + 5.0f32
+    let ryf = 5.0f32 * rsi + 0.0f32 * rco + 0.0f32
+    assert rxf.to_i64() == 5i64 && ryf.to_i64() == 5i64
+    let rv3 = tlr_get(rt3.0.clone(), 1i64, 10i64, 0i64)
+    assert rv3.2 == "" && rv3.1 == perlinf_get2(rt3.0.clone().nodes[0u64].clone().func.clone(), 5.0f32, 5.0f32)
+    // rotate errors: missing rotation / missing source / source missing type / child unknown
+    let re1 = tlr_create_type(tlr_tree_empty(), "rotate".clone(), std.json.Value.parse("{}")?, rp0.0.clone())
+    assert re1.2 == "No such key in Json::get(\"rotation\")"
+    let re2 = tlr_create_type(tlr_tree_empty(), "rotate".clone(), std.json.Value.parse("{\"rotation\":0}")?, rp0.0.clone())
+    assert re2.2 == "No such key in Json::get(\"source\")"
+    let re3 = tlr_create_type(tlr_tree_empty(), "rotate".clone(), std.json.Value.parse("{\"rotation\":0,\"source\":{}}")?, rp0.0.clone())
+    assert re3.2 == "No such key in Json::get(\"type\")"
+    let re4 = tlr_create_type(tlr_tree_empty(), "rotate".clone(), std.json.Value.parse("{\"rotation\":0,\"source\":{\"type\":\"bogus\"}}")?, rp0.0.clone())
+    assert re4.2 == "Unknown terrain selector type 'bogus'"
+
+    // registry (StarTerrainDatabase.cpp:57-100)
+    let db0 = tlr_db_new()
+    assert db0.clone().entries.len() == 0u64
+    let rg1 = tlr_db_register(db0.clone(), "terrain".clone(), std.json.Value.parse("{\"name\":\"nt\",\"type\":\"max\",\"sources\":[]}")?)
+    assert rg1.1 == "" && rg1.0.clone().entries.len() == 1u64
+    let ee = rg1.0.clone().entries[0u64].clone()
+    assert ee.name == "nt" && ee.kind == "terrain" && ee.stype == "max" && star_json_type_name(ee.config.clone()) == "object"
+    // duplicate composed terrain generator name
+    let rg2 = tlr_db_register(rg1.0.clone(), "terrain".clone(), std.json.Value.parse("{\"name\":\"nt\",\"type\":\"constant\",\"value\":1}")?)
+    assert rg2.1 == "Duplicate composed terrain generator name 'nt'" && rg2.0.clone().entries.len() == 1u64
+    // extension kind: stype = kind; duplicate generator name across kinds (one map)
+    let rg3 = tlr_db_register(rg1.0.clone(), "perlin".clone(), std.json.Value.parse("{\"name\":\"gp\"}")?)
+    assert rg3.1 == "" && rg3.0.clone().entries.len() == 2u64
+    assert rg3.0.clone().entries[1u64].clone().kind == "perlin" && rg3.0.clone().entries[1u64].clone().stype == "perlin"
+    let rg4 = tlr_db_register(rg3.0.clone(), "constant".clone(), std.json.Value.parse("{\"name\":\"gp\"}")?)
+    assert rg4.1 == "Duplicate terrain generator name 'gp'"
+    let rg4b = tlr_db_register(rg3.0.clone(), "terrain".clone(), std.json.Value.parse("{\"name\":\"gp\",\"type\":\"constant\",\"value\":1}")?)
+    assert rg4b.1 == "Duplicate composed terrain generator name 'gp'"
+    // terrain registration needs type; every registration needs name
+    let rg5 = tlr_db_register(db0.clone(), "terrain".clone(), std.json.Value.parse("{\"name\":\"x\"}")?)
+    assert rg5.1 == "No such key in Json::get(\"type\")" && rg5.0.clone().entries.len() == 0u64
+    let rg6 = tlr_db_register(db0.clone(), "constant".clone(), std.json.Value.parse("{}")?)
+    assert rg6.1 == "No such key in Json::get(\"name\")"
+    let rg7 = tlr_db_register(db0.clone(), "terrain".clone(), std.json.Value.parse("{}")?)
+    assert rg7.1 == "No such key in Json::get(\"name\")"
+    // selectorConfig + createNamedSelector
+    let sc = tlr_db_selector_config(rg3.0.clone(), "nt".clone())
+    assert sc.1 == "" && sc.0.name == "nt" && sc.0.stype == "max" && sc.0.kind == "terrain"
+    let scm = tlr_db_selector_config(rg3.0.clone(), "nope".clone())
+    assert scm.1 == "No such terrain selector 'nope'" && scm.0.name == ""
+    let crn = tlr_db_create_named(rg3.0.clone(), "nt".clone(), fp.clone())
+    assert crn.2 == "" && crn.1 == 0i64 && crn.0.clone().nodes[0u64].clone().kind == 4i64 && crn.0.clone().nodes[0u64].clone().type == "max"
+    assert crn.0.clone().nodes[0u64].clone().params.seed == 5u64
+    assert tlr_get(crn.0.clone(), crn.1.clone(), 0i64, 0i64).1 == 0.0f32 - 3.4028235e38f32
+    // extension-kind registration forwards the stored config to the factory: "perlin" config {name} lacks function
+    let crg = tlr_db_create_named(rg3.0.clone(), "gp".clone(), fp.clone())
+    assert crg.2 == "No such key in Json::get(\"function\")" && crg.1 == -1i64
+    let crm = tlr_db_create_named(rg3.0.clone(), "nope".clone(), fp.clone())
+    assert crm.2 == "No such terrain selector 'nope'" && crm.1 == -1i64 && crm.0.clone().nodes.len() == 0u64
+    // composed terrain entry creates through its type with the given parameters
+    let rg8 = tlr_db_register(rg3.0.clone(), "terrain".clone(), std.json.Value.parse("{\"name\":\"pc\",\"type\":\"constant\",\"value\":7.5}")?)
+    assert rg8.1 == ""
+    let crp = tlr_db_create_named(rg8.0.clone(), "pc".clone(), fp.clone())
+    assert crp.2 == "" && crp.1 == 0i64 && crp.0.clone().nodes[0u64].clone().value == 7.5f32 && crp.0.clone().nodes[0u64].clone().params.seed == 5u64
+    assert tlr_get(crp.0.clone(), crp.1.clone(), 0i64, 0i64).1 == 7.5f32
+
+    // deferred selector types (E212-E214): explicit markers, not silent unknowns
+    let d1 = tlr_create_type(tlr_tree_empty(), "wormcave".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert d1.2 == "Deferred terrain selector type 'wormcave' (not implemented in E207)" && d1.1 == -1i64
+    let d2 = tlr_create_type(tlr_tree_empty(), "karstcave".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert d2.2 == "Deferred terrain selector type 'karstcave' (not implemented in E207)"
+    let d3 = tlr_create_type(tlr_tree_empty(), "islandSurface".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert d3.2 == "Deferred terrain selector type 'islandSurface' (not implemented in E207)"
+    let d4 = tlr_create_type(tlr_tree_empty(), "displacement".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert d4.2 == "Deferred terrain selector type 'displacement' (not implemented in E207)"
+    let d5 = tlr_create_type(tlr_tree_empty(), "ridgeblocks".clone(), std.json.Value.parse("{}")?, fp.clone())
+    assert d5.2 == "Deferred terrain selector type 'ridgeblocks' (not implemented in E207)"
+    // deferred types inside children are reported through the same path
+    let d6 = tlr_create_type(tlr_tree_empty(), "max".clone(), std.json.Value.parse("{\"sources\":[{\"type\":\"ridgeblocks\"}]}")?, fp.clone())
+    assert d6.2 == "Deferred terrain selector type 'ridgeblocks' (not implemented in E207)" && d6.1 == -1i64
+}
