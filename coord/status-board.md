@@ -1,6 +1,6 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-27T17:45:50Z
+Обновлено (UTC): 2026-12-27T18:01:11Z
 Ветка: `main` · HEAD: `d96fa7d` (E210-T2 fix: seed wrap, exact int64 JSON, fmt ties-to-even; wiki m13i) поверх `eb7bacd` (coord), `e06b2f5` (E210/M13i + E209-T2 fix), `c463e04` (coord), `c473a8d` (E216/E218 fixes), `58cb0f2` (E209/M13h), `dd78d71` (E208/M13g).
 Канонический реестр: `coord/tasks.json` (39 задач E198–E232). Этот файл — проекция.
 
@@ -21,9 +21,11 @@
 
 | Агент | Провайдер / модель | Задача | Отчёт |
 |---|---|---|---|
-| codex-ver-06 | codex / gpt-6.3-astra (medium) | E210-T2 r2: повторная верификация E210/M13i по d96fa7d | `coord/reports/E210-T2--codex-ver-06--r2.md` (ожидается) |
+| codex-ver-06 | codex / gpt-6.3-astra (medium) | E210-T2 r3: реверификация E210/M13i (Б4) по ветке после d96fa7d | `coord/reports/E210-T2--codex-ver-06--r3.md` (ожидается) |
 
 ## Принятые отчёты (ждут follow-up)
+
+- E210-T2 r2 (codex-ver-06, отчёт `coord/reports/E210-T2--codex-ver-06--r2.md`): REJECT для d96fa7d — Б1/Б2 закрыты, Б3 на контрпримерах исправлен, но Б4: `cand < hi` отбрасывал перенос → `0.01f` печаталось `0.0099999998`. Исправлено: `cand <= hi` в `plx_fmt_f32` (main.blood:65627), тест 66678-66735 расширен, wiki m13i обновлена; ждёт r3.
 
 - E210-T2 (codex-ver-06, r1): REJECT для e06b2f5 — 3 блокера: seed UINT64_MAX+1 без `@overflow(wrap)` (trap), целые JSON через f64 теряют младшие биты (repeat/frameNumber), fmt округляет половины от нуля вместо ties-to-even. Исправлено в d96fa7d: `plx_seed_add` (65905-65906, вызов 65939), `star_json_opt_int` as_i64-first (7631-7641), `plx_fmt_is_tie`/`plx_fmt_pick_upper` (65563-65593); тест `bloodbound.E210 parallax verification fixes b1 b2 b3` (66678-66712); wiki m13i обновлена. Ждёт r2 (`coord/reports/E210-T2--codex-ver-06--r1.md`).
 - E209-T2 r2 (codex-ver-05): ACCEPT для e06b2f5; E209 закрыт, редакционные правки wiki m13h внесены в eb7bacd.
