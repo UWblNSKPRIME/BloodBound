@@ -59212,3 +59212,868 @@ test "bloodbound.E205 forceregions" {
     let tss = pfr_dsr_strset(dsr_new(ds_w_str_vlq(ds_w_vlq_u(Vec.new<u8>(), 2u64), "a".clone()).clone()))
     assert tss.1 is .None && tss.0.clone().pos == 0u64
 }
+
+// ===== E206/M04b9: ModStorage (OpenStarbound/source/game/StarModStorage.hpp:11-61, .cpp:8-166) =====
+// Persistent per-mod key/value JSON store. Upstream is a Thread + mutex + condition variable; here the
+// worker is a deterministic state machine driven from tests: phase 0 = exited, 1 = blocked in the
+// indefinite wait, 2 = blocked in the 2000 ms timed wait (deadline = wait_start_ms + 2000, anchored when
+// the worker enters the timed wait, not when the value was set). now_ms is the injected clock.
+// Injected I/O (MstIo): reads = per-mod first-load outcome (absent = File::isFile false probe; present +
+// read_ok = file text; present + !read_ok = read error text), dir_exists (File::isDirectory), mkdir_error
+// (File::makeDirectory failure text), write_errors = per-mod overwriteFileWithRename failure text.
+// Values are std.json.Value stored in an ordered object (insertion order; upstream JsonObject is a hash
+// map -> key order unspecified there). Errors are returned as text ("") instead of exceptions.
+priv struct MstModData {
+    data: std.json.Value,
+    sizes: Vec<(str, u64)>,
+    total_size: u64,
+    dirty: bool
+}
+priv struct MstRead {
+    present: bool,
+    read_ok: bool,
+    text: str,
+    err: str
+}
+priv struct MstIo {
+    reads: Vec<(str, MstRead)>,
+    dir_exists: bool,
+    mkdir_error: Option<str>,
+    write_errors: Vec<(str, str)>
+}
+priv struct MstStore {
+    directory: str,
+    mods: Vec<(str, MstModData)>,
+    pending: bool,
+    stop: bool,
+    phase: i64,
+    now_ms: f64,
+    wait_start_ms: f64,
+    deadline_ms: f64,
+    logs: Vec<str>,
+    writes: Vec<(str, str)>,
+    mkdir_count: u64,
+    io: MstIo
+}
+/// MaxModDataSize = 4 * 1024 * 1024 (hpp:22).
+priv fn mst_max_size() -> u64 { 4194304u64 }
+/// WriteDelayMillis = 2000 (hpp:24).
+priv fn mst_write_delay() -> f64 { 2000.0 }
+priv fn mst_io_new() -> MstIo {
+    MstIo { reads: Vec.new<(str, MstRead)>(), dir_exists: false, mkdir_error: Option<str>.None, write_errors: Vec.new<(str, str)>() }
+}
+/// File::isFile probe returns false: no read, no log, starts empty.
+priv fn mst_read_missing() -> MstRead { MstRead { present: false, read_ok: false, text: "".clone(), err: "".clone() } }
+/// Probe true and File::readFileString returns the given text.
+priv fn mst_read_text(t: str) -> MstRead { MstRead { present: true, read_ok: true, text: t.clone(), err: "".clone() } }
+/// Probe true but File::readFileString throws (err = outputException(e, false) text).
+priv fn mst_read_error(e: str) -> MstRead { MstRead { present: true, read_ok: false, text: "".clone(), err: e.clone() } }
+/// ModStorage::ModStorage (cpp:8-10): store directory, start worker thread. The worker blocks immediately
+/// in the indefinite wait because m_stop and m_pending are both false.
+priv fn mst_new(directory: str, io: MstIo) -> MstStore {
+    MstStore { directory: directory.clone(), mods: Vec.new<(str, MstModData)>(), pending: false, stop: false, phase: 1i64, now_ms: 0.0, wait_start_ms: 0.0, deadline_ms: 0.0, logs: Vec.new<str>(), writes: Vec.new<(str, str)>(), mkdir_count: 0u64, io: io.clone() }
+}
+/// String::utf8Size().
+priv fn mst_str_utf8_size(s: str) -> u64 { bytes_of_str(s.clone()).len() }
+/// Json::repr() (compact text) utf8Size().
+priv fn mst_repr_utf8_size(v: std.json.Value) -> u64 { mst_str_utf8_size(std.json.Value.encode(v.clone())) }
+/// filePath stem (cpp:153-165): ASCII alnum, '-' and '_' kept; every other UTF-8 byte escaped as %XX with
+/// uppercase hex; empty id -> "%".
+priv fn mst_escape_stem(mod: str) -> str {
+    let b = bytes_of_str(mod.clone())
+    let out = std.buf.new<u8>()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8 {
+            out.push(c.clone())
+        } else {
+            out.push(37u8)
+            let hi = c / 16u8
+            let lo = c % 16u8
+            if hi < 10u8 { out.push(48u8 + hi.clone()) } else { out.push(55u8 + hi.clone()) }
+            if lo < 10u8 { out.push(48u8 + lo.clone()) } else { out.push(55u8 + lo.clone()) }
+        }
+        i = i + 1u64
+    }
+    if out.len() == 0u64 { out.push(37u8) }
+    let r: std.Result<str, std.Malformed> = try { .Ok(std.text.from_utf8_slice(out.view_of())?) } catch { e => .Err(e) }
+    if r is .Ok(v) { return v }
+    "%".clone()
+}
+/// File::relativeTo (StarFile_windows.cpp:135-153): one trailing '\' or '/' (or '/.' '\') is removed from
+/// the directory, then '\' + child. The child is always the escaped stem + ".json" here, so the original's
+/// absolute / drive-letter / "./" branches are unreachable for this call site.
+priv fn mst_relative_to(directory: str, child: str) -> str {
+    let d = directory.clone()
+    let b = bytes_of_str(d.clone())
+    let n = b.len()
+    if n >= 1u64 && (b[n - 1u64] == 92u8 || b[n - 1u64] == 47u8) {
+        d = sj_slice_str(d.clone(), 0u64, n - 1u64)
+    } else if n >= 2u64 && b[n - 1u64] == 46u8 && (b[n - 2u64] == 92u8 || b[n - 2u64] == 47u8) {
+        d = sj_slice_str(d.clone(), 0u64, n - 2u64)
+    }
+    let r = d.clone()
+    r.push("\\".clone())
+    r.push(child.clone())
+    r.clone()
+}
+priv fn mst_file_path(directory: str, mod: str) -> str {
+    let file = mst_escape_stem(mod.clone())
+    file.push(".json".clone())
+    mst_relative_to(directory.clone(), file.clone())
+}
+priv fn mst_find_mod(mods: Vec<(str, MstModData)>, mod: str) -> Option<u64> {
+    let i = 0u64
+    while i < mods.len() {
+        if mods[i].0.clone() == mod.clone() { return .Some(i.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// StringMap<size_t>::maybe.
+priv fn mst_size_get(sizes: Vec<(str, u64)>, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < sizes.len() {
+        if sizes[i].0.clone() == key.clone() { return .Some(sizes[i].1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// StringMap<size_t> operator[]: replace in place, else append.
+priv fn mst_size_set(sizes: Vec<(str, u64)>, key: str, size: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let replaced = false
+    let i = 0u64
+    while i < sizes.len() {
+        let e = sizes[i].clone()
+        if e.0.clone() == key.clone() { out.push((key.clone(), size.clone())); replaced = true } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if replaced == false { out.push((key.clone(), size.clone())) }
+    out.clone()
+}
+/// StringMap<size_t>::erase.
+priv fn mst_size_remove(sizes: Vec<(str, u64)>, key: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let i = 0u64
+    while i < sizes.len() {
+        let e = sizes[i].clone()
+        if e.0.clone() != key.clone() { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn mst_read_lookup(reads: Vec<(str, MstRead)>, mod: str) -> Option<MstRead> {
+    let i = 0u64
+    while i < reads.len() {
+        let e = reads[i].clone()
+        if e.0.clone() == mod.clone() { return .Some(e.1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn mst_write_error_lookup(errs: Vec<(str, str)>, mod: str) -> Option<str> {
+    let i = 0u64
+    while i < errs.len() {
+        let e = errs[i].clone()
+        if e.0.clone() == mod.clone() { return .Some(e.1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// ModStorage::load (cpp:86-106). Cache hit returns the entry untouched. First access: File::isFile probe
+/// (injected outcome; absent = missing), read file text, Json::parseJson(...).toObject(); any failure
+/// logs once and the entry starts empty (and stays cached clean, so later file changes are invisible).
+/// Sizes are rebuilt for every loaded key, explicit nulls included; oversized valid objects still load.
+priv fn mst_load(st0: MstStore, mod: str) -> MstStore {
+    let found = mst_find_mod(st0.mods.clone(), mod.clone())
+    if found is .Some(_) { return st0.clone() }
+    let q = st0.clone()
+    let path = mst_file_path(q.directory.clone(), mod.clone())
+    let data = empty_json_obj()
+    let rd = mst_read_lookup(q.io.reads.clone(), mod.clone())
+    if rd is .Some(r0) {
+        let r = r0.clone()
+        if r.present {
+            let read_ok = r.read_ok.clone()
+            if read_ok {
+                let parsed = star_json_parse_json(r.text.clone())
+                if parsed is .Some(pv) {
+                    let obj = spt_to_object(pv.clone())
+                    if obj.1 != "" {
+                        let conv = obj.1.clone()
+                        q.logs.push("Could not read mod storage '${path}', starting empty: ${conv}")
+                    } else {
+                        data = obj.0 ?? empty_json_obj()
+                    }
+                } else {
+                    q.logs.push("Could not read mod storage '${path}', starting empty: Error parsing json (Blood std.json parser rejected input)")
+                }
+            } else {
+                let rerr = r.err.clone()
+                q.logs.push("Could not read mod storage '${path}', starting empty: ${rerr}")
+            }
+        }
+    }
+    let sizes: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let total: u64 = 0u64
+    if data.clone() is .Object { keys, values } {
+        let k = 0u64
+        while k < keys.len() {
+            let key = keys.get(k).clone()
+            let sz = mst_repr_utf8_size(values.get(k).clone()) + mst_str_utf8_size(key.clone()) + 4u64
+            sizes.push((key.clone(), sz.clone()))
+            total = total + sz
+            k = k + 1u64
+        }
+    }
+    q.mods.push((mod.clone(), MstModData { data: data.clone(), sizes: sizes.clone(), total_size: total.clone(), dirty: false }))
+    q.clone()
+}
+/// Replace one mod entry in the mods vector (value-style mutation helper).
+priv fn mst_store_mod(q0: MstStore, i: u64, md: MstModData) -> MstStore {
+    let q = q0.clone()
+    let nm: Vec<(str, MstModData)> = Vec.new<(str, MstModData)>()
+    let k = 0u64
+    while k < q.mods.len() {
+        if k == i { nm.push((q.mods[k].0.clone(), md.clone())) } else { nm.push(q.mods[k].clone()) }
+        k = k + 1u64
+    }
+    q.mods = nm.clone()
+    q.clone()
+}
+/// markDirty (cpp:78-84): always marks dirty; pending false -> true signals the wake variable. The signal
+/// is modeled by mst_worker_wake when the worker thread is scheduled to react.
+priv fn mst_mark_dirty(q0: MstStore, i: u64) -> MstStore {
+    let q = q0.clone()
+    let md = q.mods[i].1.clone()
+    md.dirty = true
+    let r = mst_store_mod(q.clone(), i.clone(), md.clone())
+    if r.pending == false { r.pending = true }
+    r.clone()
+}
+/// ModStorage::get (cpp:22-25): load(mod).data.value(key, Json()) -> exact key, default null (no insertion).
+priv fn mst_get(st: MstStore, mod: str, key: str) -> (MstStore, std.json.Value) {
+    let s = mst_load(st.clone(), mod.clone())
+    let idx = mst_find_mod(s.mods.clone(), mod.clone())
+    if idx is .Some(i) {
+        let md = s.mods[i].1.clone()
+        let v = star_json_get_key(md.data.clone(), key.clone())
+        if v is .Some(x) { return (s.clone(), x.clone()) }
+    }
+    (s.clone(), std.json.Value.Null)
+}
+/// ModStorage::set (cpp:27-53). Null value: missing key is a no-op; present key (incl. explicit null loaded
+/// from disk) is removed from data+sizes and totalSize is reduced. Non-null: equal existing value
+/// (Json::operator==) is a no-op before size accounting; cost = repr(v).utf8Size() + key.utf8Size() + 4;
+/// totalSize - previous + cost > 4194304 fails ("Mod storage of '<mod>' would exceed 4194304 bytes")
+/// before any map/total/dirty change; equality at the limit is accepted.
+priv fn mst_set(st: MstStore, mod: str, key: str, value: std.json.Value) -> (MstStore, str) {
+    let q = mst_load(st.clone(), mod.clone())
+    let idx = mst_find_mod(q.mods.clone(), mod.clone())
+    if idx is .None { return (q.clone(), "".clone()) }
+    let i = idx ?? 0u64
+    let md = q.mods[i].1.clone()
+    let previous_size = mst_size_get(md.sizes.clone(), key.clone())
+    if star_json_is_null(value.clone()) {
+        if previous_size is .None { return (q.clone(), "".clone()) }
+        let ps = previous_size ?? 0u64
+        md.total_size = md.total_size.clone() - ps.clone()
+        md.sizes = mst_size_remove(md.sizes.clone(), key.clone())
+        md.data = jp_obj_remove(md.data.clone(), key.clone())
+    } else {
+        let previous = star_json_get_key(md.data.clone(), key.clone())
+        let equal = false
+        if previous is .Some(pv) { equal = star_json_equal(pv.clone(), value.clone()) }
+        if equal { return (q.clone(), "".clone()) }
+        let cost = mst_repr_utf8_size(value.clone()) + mst_str_utf8_size(key.clone()) + 4u64
+        let ps0 = previous_size ?? 0u64
+        let new_total = md.total_size.clone() - ps0.clone() + cost.clone()
+        if new_total > mst_max_size() {
+            let lim = liq_u64_str(mst_max_size())
+            let e = "Mod storage of '${mod}' would exceed ${lim} bytes"
+            return (q.clone(), e.clone())
+        }
+        md.total_size = new_total.clone()
+        md.sizes = mst_size_set(md.sizes.clone(), key.clone(), cost.clone())
+        md.data = jp_obj_set(md.data.clone(), key.clone(), value.clone())
+    }
+    let r = mst_store_mod(q.clone(), i.clone(), md.clone())
+    (mst_mark_dirty(r.clone(), i.clone()), "".clone())
+}
+/// ModStorage::keys (cpp:55-61): keys of load(mod).data in object order; empty object -> empty list.
+priv fn mst_keys(st: MstStore, mod: str) -> (MstStore, Vec<str>) {
+    let s = mst_load(st.clone(), mod.clone())
+    let out: Vec<str> = Vec.new<str>()
+    let idx = mst_find_mod(s.mods.clone(), mod.clone())
+    if idx is .Some(i) {
+        let md = s.mods[i].1.clone()
+        if md.data.clone() is .Object { keys, .. } {
+            let k = 0u64
+            while k < keys.len() { out.push(keys.get(k).clone()); k = k + 1u64 }
+        }
+    }
+    (s.clone(), out.clone())
+}
+/// ModStorage::clear (cpp:63-71): empty object is a no-op (no dirty); otherwise data+sizes cleared,
+/// totalSize 0, dirty + pending signal.
+priv fn mst_clear(st: MstStore, mod: str) -> MstStore {
+    let q = mst_load(st.clone(), mod.clone())
+    let idx = mst_find_mod(q.mods.clone(), mod.clone())
+    if idx is .None { return q.clone() }
+    let i = idx ?? 0u64
+    let md = q.mods[i].1.clone()
+    let empty = false
+    if md.data.clone() is .Object { keys, .. } { if keys.len() == 0u64 { empty = true } }
+    if empty { return q.clone() }
+    md.data = empty_json_obj()
+    md.sizes = Vec.new<(str, u64)>()
+    md.total_size = 0u64
+    let r = mst_store_mod(q.clone(), i.clone(), md.clone())
+    mst_mark_dirty(r.clone(), i.clone())
+}
+/// ModStorage::writeDirty (cpp:129-150): under the lock collect dirty mods and clear their dirty flag,
+/// serialize each with Json(data).repr() (std.json encode); then outside the lock, per pending item:
+/// ensure directory (single-level makeDirectory when File::isDirectory is false), write file. A failure
+/// (mkdir or write) for one item is logged as "Could not write mod storage of '<mod>': <err>" and the
+/// loop continues; failed snapshots are not requeued. Clean entries are skipped.
+priv fn mst_write_dirty(st: MstStore) -> MstStore {
+    let q = st.clone()
+    let pending: Vec<(str, str)> = Vec.new<(str, str)>()
+    let k = 0u64
+    while k < q.mods.len() {
+        let mod = q.mods[k].0.clone()
+        let md = q.mods[k].1.clone()
+        if md.dirty {
+            md.dirty = false
+            let json = std.json.Value.encode(md.data.clone())
+            q = mst_store_mod(q.clone(), k.clone(), md.clone())
+            pending.push((mod.clone(), json.clone()))
+        }
+        k = k + 1u64
+    }
+    let j = 0u64
+    while j < pending.len() {
+        let mod = pending[j].0.clone()
+        let json = pending[j].1.clone()
+        let attempt_write = true
+        if q.io.dir_exists == false {
+            let me = q.io.mkdir_error.clone()
+            if me is .Some(ee0) {
+                let ee = ee0.clone()
+                q.logs.push("Could not write mod storage of '${mod}': ${ee}")
+                attempt_write = false
+            } else {
+                q.io.dir_exists = true
+                q.mkdir_count = q.mkdir_count.clone() + 1u64
+            }
+        }
+        if attempt_write {
+            let we = mst_write_error_lookup(q.io.write_errors.clone(), mod.clone())
+            if we is .Some(ee0) {
+                let ee = ee0.clone()
+                q.logs.push("Could not write mod storage of '${mod}': ${ee}")
+            } else {
+                q.writes.push((mod.clone(), json.clone()))
+            }
+        }
+        j = j + 1u64
+    }
+    q.clone()
+}
+/// ModStorage::flush (cpp:74-76): synchronous writeDirty sweep; m_pending is left untouched; no load.
+priv fn mst_flush(st: MstStore) -> MstStore { mst_write_dirty(st.clone()) }
+/// Worker resumes after the wake signal: with pending work it enters the 2000 ms timed wait anchored at
+/// the current clock (wait start may differ from the set time); otherwise it just waits again.
+priv fn mst_worker_wake(st: MstStore) -> MstStore {
+    let q = st.clone()
+    if q.phase == 1i64 && q.pending {
+        q.phase = 2i64
+        q.wait_start_ms = q.now_ms.clone()
+        q.deadline_ms = q.now_ms.clone() + mst_write_delay()
+    }
+    q.clone()
+}
+/// Timed wait return (ideal timer: returns at now >= deadline; a stop signal ends it early): stop breaks
+/// the loop (worker exits); else pending=false, writeDirty, then back to the indefinite wait. Calling it
+/// before the deadline with stop false is a no-op (timer still blocked).
+priv fn mst_worker_timer(st: MstStore) -> MstStore {
+    let q = st.clone()
+    if q.phase != 2i64 { return q.clone() }
+    if q.stop { q.phase = 0i64; return q.clone() }
+    if q.now_ms.clone() < q.deadline_ms.clone() { return q.clone() }
+    q.pending = false
+    let w = mst_write_dirty(q.clone())
+    w.phase = 1i64
+    w.clone()
+}
+/// Destructor (cpp:12-20): stop=true + signal (the worker exits whichever wait it is in), join, then a
+/// final synchronous writeDirty drains remaining dirty data without waiting for the deadline.
+priv fn mst_shutdown(st: MstStore) -> MstStore {
+    let q = st.clone()
+    q.stop = true
+    if q.phase != 0i64 { q.phase = 0i64 }
+    mst_write_dirty(q.clone())
+}
+/// Test helper: n ASCII 'x' bytes (binary chunk doubling).
+priv fn mst_xs(n: u64) -> str {
+    let out = "".clone()
+    let chunk = "x".clone()
+    let left = n.clone()
+    while left > 0u64 {
+        if left % 2u64 == 1u64 { out.push(chunk.clone()) }
+        left = left / 2u64
+        if left > 0u64 {
+            let grown = chunk.clone()
+            grown.push(chunk.clone())
+            chunk = grown
+        }
+    }
+    out.clone()
+}
+/// Test helper: store with io (reads/dir/write errors) ready to use.
+priv fn mst_for(reads: Vec<(str, MstRead)>) -> MstStore {
+    let io = mst_io_new()
+    io.reads = reads.clone()
+    mst_new("s/mods".clone(), io.clone())
+}
+
+test "bloodbound.E206 modstorage" {
+    // ===== A. missing mod basics (cpp:22-25, 55-76, 86-106, 129-150) =====
+    let s = mst_new("s/mods".clone(), mst_io_new())
+    // worker thread starts blocked in the indefinite wait; store empty
+    assert s.phase == 1i64 && s.pending == false && s.stop == false && s.mods.len() == 0u64
+    assert s.mkdir_count == 0u64 && s.logs.len() == 0u64 && s.writes.len() == 0u64 && s.io.dir_exists == false
+    // get on a missing mod: one probe (false), no read, starts empty, returns null
+    let g1 = mst_get(s.clone(), "m".clone(), "".clone())
+    assert star_json_is_null(g1.1.clone()) && g1.0.clone().mods.len() == 1u64
+    assert g1.0.clone().logs.len() == 0u64 && g1.0.clone().writes.len() == 0u64
+    s = g1.0.clone()
+    assert s.mods[0u64].0.clone() == "m"
+    let md0 = s.mods[0u64].1.clone()
+    assert star_json_type_name(md0.data.clone()) == "object" && md0.total_size == 0u64 && md0.dirty == false && md0.sizes.len() == 0u64
+    // keys -> [] and the entry is not re-probed/re-loaded
+    let k1 = mst_keys(s.clone(), "m".clone())
+    assert k1.1.len() == 0u64 && k1.0.clone().mods.len() == 1u64 && k1.0.clone().logs.len() == 0u64
+    s = k1.0.clone()
+    // missing key get returns null, still cached
+    let g2 = mst_get(s.clone(), "m".clone(), "k".clone())
+    assert star_json_is_null(g2.1.clone()) && g2.0.clone().mods.len() == 1u64 && g2.0.clone().logs.len() == 0u64
+    s = g2.0.clone()
+    // flush on a clean store: no mkdir, no write
+    s = mst_flush(s.clone())
+    assert s.writes.len() == 0u64 && s.mkdir_count == 0u64 && s.io.dir_exists == false
+    // set empty key to 1: cost = repr(1)=1 + key 0 + 4 = 5
+    let r1 = mst_set(s.clone(), "m".clone(), "".clone(), std.json.Value.from_i64(1))
+    assert r1.1 == ""
+    s = r1.0.clone()
+    let md1 = s.mods[0u64].1.clone()
+    assert md1.total_size == 5u64 && md1.dirty == true && s.pending == true && s.phase == 1i64
+    assert md1.sizes.len() == 1u64 && mst_size_get(md1.sizes.clone(), "".clone()) == .Some(5u64)
+    let curved = star_json_get_key(md1.data.clone(), "".clone())
+    assert curved is .Some(_)
+    // keys -> [""]
+    let k2 = mst_keys(s.clone(), "m".clone())
+    assert k2.1.len() == 1u64 && k2.1[0u64].clone() == ""
+    s = k2.0.clone()
+    // flush writes the compact object and creates the directory once
+    s = mst_flush(s.clone())
+    let w0 = s.writes[0u64].clone()
+    assert s.writes.len() == 1u64 && w0.0.clone() == "m" && w0.1.clone() == "{\"\":1}"
+    assert s.mods[0u64].1.clone().dirty == false && s.mkdir_count == 1u64 && s.io.dir_exists == true && s.logs.len() == 0u64
+    // repeated identical set is a no-op before accounting: stays clean, total unchanged
+    let r3 = mst_set(s.clone(), "m".clone(), "".clone(), std.json.Value.from_i64(1))
+    assert r3.1 == ""
+    s = r3.0.clone()
+    assert s.mods[0u64].1.clone().dirty == false && s.mods[0u64].1.clone().total_size == 5u64
+    s = mst_flush(s.clone())
+    assert s.writes.len() == 1u64
+    // delete with null removes data/sizes and reduces total
+    let r4 = mst_set(s.clone(), "m".clone(), "".clone(), std.json.Value.Null)
+    assert r4.1 == ""
+    s = r4.0.clone()
+    let md4 = s.mods[0u64].1.clone()
+    assert md4.total_size == 0u64 && md4.sizes.len() == 0u64 && md4.dirty == true && s.pending == true
+    assert star_json_type_name(md4.data.clone()) == "object" && (star_json_size(md4.data.clone()) ?? 9u64) == 0u64
+    s = mst_flush(s.clone())
+    assert s.writes.len() == 2u64 && s.writes[1u64].clone().1.clone() == "{}"
+    // repeated delete on a missing key is a no-op
+    let r5 = mst_set(s.clone(), "m".clone(), "".clone(), std.json.Value.Null)
+    assert r5.1 == "" && r5.0.clone().mods[0u64].1.clone().dirty == false && r5.0.clone().mods[0u64].1.clone().total_size == 0u64
+    // deleting a never-present non-empty key is a no-op too
+    let r6 = mst_set(r5.0.clone(), "m".clone(), "nope".clone(), std.json.Value.Null)
+    assert r6.1 == "" && r6.0.clone().mods[0u64].1.clone().dirty == false && r6.0.clone().writes.len() == 2u64
+
+    // ===== B. budget boundaries (cpp:42-49) =====
+    // cost = value.repr().utf8Size() + key.utf8Size() + 4; limit 4194304 inclusive
+    let xs_296 = mst_xs(4194296u64)
+    assert mst_str_utf8_size(xs_296.clone()) == 4194296u64
+    let b1 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "k".clone(), std.json.Value.Str { value: xs_296.clone() })
+    assert b1.1 == "" && b1.0.clone().mods[0u64].1.clone().total_size == 4194303u64
+    let xs_297 = mst_xs(4194297u64)
+    let b2 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "k".clone(), std.json.Value.Str { value: xs_297.clone() })
+    assert b2.1 == "" && b2.0.clone().mods[0u64].1.clone().total_size == 4194304u64
+    let b2f = mst_flush(b2.0.clone())
+    assert b2f.writes.len() == 1u64 && mst_str_utf8_size(b2f.writes[0u64].clone().1.clone()) == 4194305u64
+    let xs_298 = mst_xs(4194298u64)
+    let b3 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "k".clone(), std.json.Value.Str { value: xs_298.clone() })
+    assert b3.1 == "Mod storage of 'm' would exceed 4194304 bytes"
+    assert b3.0.clone().mods[0u64].1.clone().total_size == 0u64 && b3.0.clone().mods[0u64].1.clone().sizes.len() == 0u64
+    assert b3.0.clone().mods[0u64].1.clone().dirty == false && b3.0.clone().pending == false
+    assert (star_json_size(b3.0.clone().mods[0u64].1.clone().data.clone()) ?? 9u64) == 0u64 && b3.0.clone().writes.len() == 0u64 && b3.0.clone().logs.len() == 0u64
+    // one-byte quote key: cost uses the raw key size (1) but output escapes it to 2 bytes -> file is limit+1
+    let q1 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "\"".clone(), std.json.Value.Str { value: xs_297.clone() })
+    assert q1.1 == "" && q1.0.clone().mods[0u64].1.clone().total_size == 4194304u64
+    let q1f = mst_flush(q1.0.clone())
+    let qw = q1f.writes[0u64].clone().1.clone()
+    assert mst_str_utf8_size(qw.clone()) == 4194306u64
+    assert sj_slice_str(qw.clone(), 0u64, 7u64) == "{\"\\\"\":\"".clone()
+    // two keys a,b of 2097145 x: each costs 2097152, both fit exactly; c=0 costs 6 and fails
+    let half = mst_xs(2097145u64)
+    let t0 = mst_new("s/mods".clone(), mst_io_new())
+    let t1 = mst_set(t0.clone(), "m".clone(), "a".clone(), std.json.Value.Str { value: half.clone() })
+    let t2 = mst_set(t1.0.clone(), "m".clone(), "b".clone(), std.json.Value.Str { value: half.clone() })
+    assert t1.1 == "" && t2.1 == "" && t2.0.clone().mods[0u64].1.clone().total_size == 4194304u64
+    let t3 = mst_set(t2.0.clone(), "m".clone(), "c".clone(), std.json.Value.from_i64(0))
+    assert t3.1 == "Mod storage of 'm' would exceed 4194304 bytes" && t3.0.clone().mods[0u64].1.clone().total_size == 4194304u64
+    // deleting b frees 2097152, retry c succeeds; key order a,c
+    let t4 = mst_set(t3.0.clone(), "m".clone(), "b".clone(), std.json.Value.Null)
+    assert t4.1 == "" && t4.0.clone().mods[0u64].1.clone().total_size == 2097152u64
+    let t5 = mst_set(t4.0.clone(), "m".clone(), "c".clone(), std.json.Value.from_i64(0))
+    assert t5.1 == "" && t5.0.clone().mods[0u64].1.clone().total_size == 2097158u64
+    let tk = mst_keys(t5.0.clone(), "m".clone())
+    assert tk.1.len() == 2u64 && tk.1[0u64].clone() == "a" && tk.1[1u64].clone() == "c"
+    // mod budgets are independent: other mod accepts the same two halves and rejects c on its own
+    let u1 = mst_set(t2.0.clone(), "other".clone(), "a".clone(), std.json.Value.Str { value: half.clone() })
+    let u2 = mst_set(u1.0.clone(), "other".clone(), "b".clone(), std.json.Value.Str { value: half.clone() })
+    assert u1.1 == "" && u2.1 == "" && u2.0.clone().mods[1u64].0.clone() == "other"
+    assert u2.0.clone().mods[1u64].1.clone().total_size == 4194304u64
+    let u3 = mst_set(u2.0.clone(), "other".clone(), "c".clone(), std.json.Value.from_i64(0))
+    assert u3.1 == "Mod storage of 'other' would exceed 4194304 bytes" && u3.0.clone().mods[1u64].1.clone().total_size == 4194304u64
+    // replacing an existing key at the limit with an equal-cost value keeps the total; new key fails
+    let u4 = mst_set(u2.0.clone(), "other".clone(), "c".clone(), std.json.Value.from_i64(0))
+    assert u4.1 != "" && u2.0.clone().mods[0u64].1.clone().total_size == 4194304u64
+    // a string value larger than the whole budget on a fresh mod fails with the mod id in the message
+    let big = mst_xs(4194300u64)
+    let w1 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "big mod".clone(), "k".clone(), std.json.Value.Str { value: big.clone() })
+    assert w1.1 == "Mod storage of 'big mod' would exceed 4194304 bytes"
+
+    // ===== C. preloaded data (cpp:86-106) =====
+    // {"k":null}: loaded null is listed, reads null, can be deleted -> {}
+    let rn1: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rn1.push(("m".clone(), mst_read_text("{\"k\":null}".clone())))
+    let p1 = mst_get(mst_for(rn1.clone()), "m".clone(), "k".clone())
+    assert star_json_is_null(p1.1.clone()) && p1.0.clone().mods.len() == 1u64 && p1.0.clone().logs.len() == 0u64
+    let pm1 = p1.0.clone().mods[0u64].1.clone()
+    // size = repr(null) 4 + key "k" 1 + 4 = 9
+    assert pm1.total_size == 9u64 && mst_size_get(pm1.sizes.clone(), "k".clone()) == .Some(9u64) && pm1.dirty == false
+    let pk1 = mst_keys(p1.0.clone(), "m".clone())
+    assert pk1.1.len() == 1u64 && pk1.1[0u64].clone() == "k" && pk1.0.clone().logs.len() == 0u64
+    assert star_json_is_null(mst_get(pk1.0.clone(), "m".clone(), "missing".clone()).1.clone())
+    let pd1 = mst_set(pk1.0.clone(), "m".clone(), "k".clone(), std.json.Value.Null)
+    assert pd1.1 == "" && pd1.0.clone().mods[0u64].1.clone().total_size == 0u64 && pd1.0.clone().mods[0u64].1.clone().dirty == true
+    let pd1f = mst_flush(pd1.0.clone())
+    assert pd1f.writes.len() == 1u64 && pd1f.writes[0u64].clone().1.clone() == "{}"
+    // oversized valid object loads, is counted without rejection; equal set no-op; over-budget changes fail
+    let big_pre = mst_xs(4194298u64)
+    let rn2: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    let big_text = "{\"k\":\"".clone()
+    big_text.push(big_pre.clone())
+    big_text.push("\"}".clone())
+    rn2.push(("m".clone(), mst_read_text(big_text.clone())))
+    let p2 = mst_get(mst_for(rn2.clone()), "m".clone(), "k".clone())
+    assert p2.1.clone() is .Str { .. } && (p2.1.clone().as_str() ?? "") == big_pre.clone()
+    assert p2.0.clone().logs.len() == 0u64
+    let pm2 = p2.0.clone().mods[0u64].1.clone()
+    // size = (4194298 + 2) + 1 + 4 = 4194305 (strictly greater than the limit, still cached)
+    assert pm2.total_size == 4194305u64 && pm2.dirty == false
+    // same-value set: no-op, stays clean and pending untouched
+    let pe1 = mst_set(p2.0.clone(), "m".clone(), "k".clone(), std.json.Value.Str { value: big_pre.clone() })
+    assert pe1.1 == "" && pe1.0.clone().mods[0u64].1.clone().dirty == false && pe1.0.clone().pending == false && pe1.0.clone().mods[0u64].1.clone().total_size == 4194305u64
+    // a different still-oversized value fails (total - prev + larger > limit)
+    let bigger_pre = mst_xs(4194299u64)
+    let pf1 = mst_set(p2.0.clone(), "m".clone(), "k".clone(), std.json.Value.Str { value: bigger_pre.clone() })
+    assert pf1.1 == "Mod storage of 'm' would exceed 4194304 bytes" && pf1.0.clone().mods[0u64].1.clone().total_size == 4194305u64
+    assert pf1.0.clone().mods[0u64].1.clone().dirty == false && pf1.0.clone().pending == false
+    // adding another key while over budget fails
+    let pf2 = mst_set(p2.0.clone(), "m".clone(), "z".clone(), std.json.Value.from_i64(1))
+    assert pf2.1 == "Mod storage of 'm' would exceed 4194304 bytes" && pf2.0.clone().mods[0u64].1.clone().total_size == 4194305u64
+    assert (star_json_size(pf2.0.clone().mods[0u64].1.clone().data.clone()) ?? 0u64) == 1u64
+    // replacing k with 1 brings the total down to 6 and succeeds
+    let po1 = mst_set(p2.0.clone(), "m".clone(), "k".clone(), std.json.Value.from_i64(1))
+    assert po1.1 == "" && po1.0.clone().mods[0u64].1.clone().total_size == 6u64 && po1.0.clone().mods[0u64].1.clone().dirty == true
+    let po2 = mst_set(po1.0.clone(), "m".clone(), "z".clone(), std.json.Value.from_i64(2))
+    assert po2.1 == "" && po2.0.clone().mods[0u64].1.clone().total_size == 12u64
+    // cross-type numeric equality: loaded {"a":1} accepts 1.0 as equal (no-op), 2 differs
+    let rn3: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rn3.push(("m".clone(), mst_read_text("{\"a\":1}".clone())))
+    let p3 = mst_get(mst_for(rn3.clone()), "m".clone(), "a".clone())
+    assert p3.1.clone().as_i64() == .Some(1i64) && p3.0.clone().mods[0u64].1.clone().total_size == 6u64
+    let pe3 = mst_set(p3.0.clone(), "m".clone(), "a".clone(), std.json.Value.from_f64(1.0))
+    assert pe3.1 == "" && pe3.0.clone().mods[0u64].1.clone().dirty == false
+    let pn3 = mst_set(p3.0.clone(), "m".clone(), "a".clone(), std.json.Value.from_i64(2))
+    assert pn3.1 == "" && pn3.0.clone().mods[0u64].1.clone().dirty == true && pn3.0.clone().mods[0u64].1.clone().total_size == 6u64
+    let pk3 = mst_keys(pn3.0.clone(), "m".clone())
+    assert pk3.1.len() == 1u64 && pk3.1[0u64].clone() == "a"
+    // corrupt / failed loads: one log, starts empty, cached clean, later file changes invisible
+    let path_m = "Could not read mod storage 's/mods\\m.json', starting empty: ".clone()
+    // top-level array -> toObject conversion error text
+    let rca: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rca.push(("m".clone(), mst_read_text("[]".clone())))
+    let ca1 = mst_get(mst_for(rca.clone()), "m".clone(), "x".clone())
+    assert star_json_is_null(ca1.1.clone()) && ca1.0.clone().logs.len() == 1u64
+    assert ca1.0.clone().logs[0u64].clone() == "${path_m}Improper conversion to JsonObject from array"
+    assert ca1.0.clone().mods.len() == 1u64 && ca1.0.clone().mods[0u64].1.clone().total_size == 0u64
+    let ca2 = mst_keys(ca1.0.clone(), "m".clone())
+    assert ca2.1.len() == 0u64 && ca2.0.clone().logs.len() == 1u64 && ca2.0.clone().mods.len() == 1u64
+    // clear on an empty (even corrupt-loaded) object is a no-op, flush writes nothing
+    let ca3 = mst_flush(mst_clear(ca2.0.clone(), "m".clone()))
+    assert ca3.writes.len() == 0u64 && ca3.mkdir_count == 0u64 && ca3.logs.len() == 1u64
+    // malformed json -> single log; Blood parser diagnostic text is generic (documented divergence)
+    let rcm: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rcm.push(("m".clone(), mst_read_text("{\"a\":1,".clone())))
+    let cm1 = mst_get(mst_for(rcm.clone()), "m".clone(), "a".clone())
+    assert star_json_is_null(cm1.1.clone()) && cm1.0.clone().logs.len() == 1u64
+    assert cm1.0.clone().logs[0u64].clone() == "${path_m}Error parsing json (Blood std.json parser rejected input)"
+    let cm2 = mst_flush(mst_clear(cm1.0.clone(), "m".clone()))
+    assert cm2.writes.len() == 0u64 && cm2.logs.len() == 1u64
+    // trailing garbage {}x -> parse failure log as well
+    let rct: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rct.push(("m".clone(), mst_read_text("{}x".clone())))
+    let ct1 = mst_get(mst_for(rct.clone()), "m".clone(), "k".clone())
+    assert star_json_is_null(ct1.1.clone()) && ct1.0.clone().logs.len() == 1u64
+    assert ct1.0.clone().logs[0u64].clone() == "${path_m}Error parsing json (Blood std.json parser rejected input)"
+    // read error after positive probe: injected error text is appended verbatim
+    let rce: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rce.push(("m".clone(), mst_read_error("disk exploded".clone())))
+    let ce1 = mst_get(mst_for(rce.clone()), "m".clone(), "k".clone())
+    assert star_json_is_null(ce1.1.clone()) && ce1.0.clone().logs.len() == 1u64
+    assert ce1.0.clone().logs[0u64].clone() == "${path_m}disk exploded"
+    let ce2 = mst_flush(mst_clear(ce1.0.clone(), "m".clone()))
+    assert ce2.writes.len() == 0u64 && ce2.logs.len() == 1u64
+    // explicit missing probe behaves like an absent entry: no log, starts empty
+    let rcn: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rcn.push(("m".clone(), mst_read_missing()))
+    let cn1 = mst_get(mst_for(rcn.clone()), "m".clone(), "k".clone())
+    assert star_json_is_null(cn1.1.clone()) && cn1.0.clone().logs.len() == 0u64 && cn1.0.clone().mods.len() == 1u64
+    // cache is permanent per instance: a later fake file for an already loaded mod is never read again
+    let l1 = mst_get(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "k".clone())
+    assert star_json_is_null(l1.1.clone()) && l1.0.clone().mods.len() == 1u64
+    let lm = l1.0.clone()
+    lm.io.reads.push(("m".clone(), mst_read_text("{\"k\":7}".clone())))
+    let l2 = mst_get(lm.clone(), "m".clone(), "k".clone())
+    assert star_json_is_null(l2.1.clone()) && l2.0.clone().mods.len() == 1u64 && l2.0.clone().logs.len() == 0u64
+    // a different mod still loads from the same io table
+    let rn4: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rn4.push(("m2".clone(), mst_read_text("{\"k\":7}".clone())))
+    let l3 = mst_get(mst_for(rn4.clone()), "m2".clone(), "k".clone())
+    assert l3.1.clone().as_i64() == .Some(7i64) && l3.0.clone().mods.len() == 1u64
+
+    // ===== D. worker scheduling (cpp:12-20, 74-84, 108-150) =====
+    let sw = mst_new("s/mods".clone(), mst_io_new())
+    sw.now_ms = 10000.0
+    let t1 = mst_set(sw.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(1))
+    assert t1.1 == "" && t1.0.clone().pending == true && t1.0.clone().phase == 1i64
+    // worker wakes on the signal and enters the 2000 ms timed wait anchored at 10000
+    let w1 = mst_worker_wake(t1.0.clone())
+    assert w1.clone().phase == 2i64 && w1.clone().wait_start_ms == 10000.0 && w1.clone().deadline_ms == 12000.0
+    // mutations at 11999 join the same batch (no signal: pending already true, deadline unchanged)
+    let w2 = w1.clone()
+    w2.now_ms = 11999.0
+    let t2a = mst_set(w2.clone(), "m1".clone(), "b".clone(), std.json.Value.from_i64(2))
+    let t2b = mst_set(t2a.0.clone(), "m2".clone(), "c".clone(), std.json.Value.from_i64(3))
+    assert t2a.1 == "" && t2b.1 == ""
+    let w3 = t2b.0.clone()
+    assert w3.pending == true && w3.phase == 2i64 && w3.deadline_ms == 12000.0 && w3.wait_start_ms == 10000.0
+    let idle_wake = mst_worker_wake(mst_new("s/mods".clone(), mst_io_new()))
+    assert idle_wake.clone().phase == 1i64 && idle_wake.clone().pending == false
+    // 11999: timer still blocked -> no writes
+    let e0 = mst_worker_timer(w3.clone())
+    assert e0.clone().writes.len() == 0u64 && e0.clone().pending == true && e0.clone().phase == 2i64
+    // 12000: eligible exactly; batch has the latest values of both mods; worker returns to indefinite wait
+    let w4 = e0.clone()
+    w4.now_ms = 12000.0
+    let e1 = mst_worker_timer(w4.clone())
+    assert e1.clone().writes.len() == 2u64 && e1.clone().pending == false && e1.clone().phase == 1i64
+    let ew1 = e1.clone().writes[0u64].clone()
+    let ew2 = e1.clone().writes[1u64].clone()
+    assert ew1.0.clone() == "m1" && ew1.1.clone() == "{\"a\":1,\"b\":2}"
+    assert ew2.0.clone() == "m2" && ew2.1.clone() == "{\"c\":3}"
+    assert e1.clone().logs.len() == 0u64 && e1.clone().mkdir_count == 1u64
+    // 12001: no duplicate write (pending false, phase 1 -> no-op)
+    let w5 = e1.clone()
+    w5.now_ms = 12001.0
+    let e2 = mst_worker_timer(w5.clone())
+    assert e2.clone().writes.len() == 2u64 && e2.clone().phase == 1i64 && e2.clone().pending == false
+    // first set at 9990 but the wait starts at 10000: deadline follows wait start
+    let sw2 = mst_new("s/mods".clone(), mst_io_new())
+    sw2.now_ms = 9990.0
+    let q_early = mst_set(sw2.clone(), "m".clone(), "k".clone(), std.json.Value.from_i64(1))
+    assert q_early.1 == "" && q_early.0.clone().phase == 1i64 && q_early.0.clone().pending == true
+    let q_late_wake = q_early.0.clone()
+    q_late_wake.now_ms = 10000.0
+    let q_ww = mst_worker_wake(q_late_wake.clone())
+    assert q_ww.clone().wait_start_ms == 10000.0 && q_ww.clone().deadline_ms == 12000.0
+    let q_w11990 = q_ww.clone()
+    q_w11990.now_ms = 11990.0
+    assert mst_worker_timer(q_w11990.clone()).clone().writes.len() == 0u64
+    let q_w12000 = q_ww.clone()
+    q_w12000.now_ms = 12000.0
+    assert mst_worker_timer(q_w12000.clone()).clone().writes.len() == 1u64
+    // flush at 10500 writes immediately, m_pending stays true; a new value at 11999 is written at 12000
+    let sw3 = mst_new("s/mods".clone(), mst_io_new())
+    sw3.now_ms = 10000.0
+    let f1a = mst_set(sw3.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(1))
+    let f1w = mst_worker_wake(f1a.0.clone())
+    f1w.now_ms = 10500.0
+    let f1f = mst_flush(f1w.clone())
+    assert f1f.clone().writes.len() == 1u64 && f1f.clone().writes[0u64].clone().1.clone() == "{\"a\":1}"
+    assert f1f.clone().pending == true && f1f.clone().phase == 2i64 && f1f.clone().deadline_ms == 12000.0
+    let f1m = f1f.clone()
+    f1m.now_ms = 11999.0
+    let f1n = mst_set(f1m.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(9))
+    assert f1n.1 == "" && f1n.0.clone().mods[0u64].1.clone().dirty == true && f1n.0.clone().pending == true
+    let f1t = f1n.0.clone()
+    f1t.now_ms = 12000.0
+    let f1r = mst_worker_timer(f1t.clone())
+    assert f1r.clone().writes.len() == 2u64 && f1r.clone().writes[1u64].clone().1.clone() == "{\"a\":9}"
+    // flushing a clean store does not rewrite it
+    assert mst_flush(f1r.clone()).clone().writes.len() == 2u64
+    // shutdown at 10500 (mid timed wait) drains without waiting for 12000
+    let sw4 = mst_new("s/mods".clone(), mst_io_new())
+    sw4.now_ms = 10000.0
+    let g1a = mst_set(sw4.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(1))
+    let g1w = mst_worker_wake(g1a.0.clone())
+    g1w.now_ms = 10500.0
+    let g1s = mst_shutdown(g1w.clone())
+    assert g1s.clone().stop == true && g1s.clone().phase == 0i64 && g1s.clone().writes.len() == 1u64
+    assert g1s.clone().writes[0u64].clone().1.clone() == "{\"a\":1}" && g1s.clone().mods[0u64].1.clone().dirty == false
+    assert g1s.clone().pending == true
+    // timer after shutdown: worker already exited -> no-op
+    let g1t = g1s.clone()
+    g1t.now_ms = 12000.0
+    let g1tt = mst_worker_timer(g1t.clone())
+    assert g1tt.clone().writes.len() == 1u64 && g1tt.clone().phase == 0i64
+    // shutdown while blocked in the indefinite wait (dirty data from a flush-less write after timer? no:
+    // pending already drained) — dirtiness can only remain if marked after the flush, then shutdown drains
+    let g2 = mst_set(mst_shutdown(mst_new("s/mods".clone(), mst_io_new())), "m".clone(), "k".clone(), std.json.Value.from_i64(4))
+    assert g2.1 == "" && g2.0.clone().stop == true && g2.0.clone().phase == 0i64 && g2.0.clone().pending == true
+    let g2s = mst_shutdown(g2.0.clone())
+    assert g2s.clone().writes.len() == 1u64 && g2s.clone().writes[0u64].clone().1.clone() == "{\"k\":4}" && g2s.clone().phase == 0i64
+    // shutdown on a fresh idle store: no writes
+    let g3 = mst_shutdown(mst_new("s/mods".clone(), mst_io_new()))
+    assert g3.clone().writes.len() == 0u64 && g3.clone().phase == 0i64 && g3.clone().stop == true
+    // clear non-empty mod: zeroes total/sizes, marks dirty, next flush writes {}
+    let c1 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "k".clone(), std.json.Value.from_i64(1))
+    let c2 = mst_clear(c1.0.clone(), "m".clone())
+    assert c2.clone().mods[0u64].1.clone().total_size == 0u64 && c2.clone().mods[0u64].1.clone().sizes.len() == 0u64 && c2.clone().mods[0u64].1.clone().dirty == true
+    let c3 = mst_flush(c2.clone())
+    assert c3.clone().writes.len() == 1u64 && c3.clone().writes[0u64].clone().1.clone() == "{}"
+    let c4 = mst_clear(c3.clone(), "m".clone())
+    assert c4.clone().mods[0u64].1.clone().dirty == false && mst_flush(c4.clone()).clone().writes.len() == 1u64
+
+    // ===== E. mod id -> filename (cpp:153-166), dotted keys, directory handling, write errors =====
+    assert mst_escape_stem("".clone()) == "%"
+    assert mst_escape_stem("%".clone()) == "%25"
+    assert mst_escape_stem("a b".clone()) == "a%20b"
+    assert mst_escape_stem("a_b".clone()) == "a_b"
+    assert mst_escape_stem("../escape".clone()) == "%2E%2E%2Fescape"
+    assert mst_escape_stem("é".clone()) == "%C3%A9"
+    assert mst_escape_stem("azAZ09-_".clone()) == "azAZ09-_"
+    assert mst_escape_stem("a/b\\c".clone()) == "a%2Fb%5Cc"
+    assert mst_escape_stem("~!*".clone()) == "%7E%21%2A"
+    assert mst_file_path("s/mods".clone(), "a b".clone()) == "s/mods\\a%20b.json"
+    assert mst_file_path("d".clone(), "".clone()) == "d\\%.json"
+    assert mst_file_path("d".clone(), "%".clone()) == "d\\%25.json"
+    assert mst_file_path("d".clone(), "../escape".clone()) == "d\\%2E%2E%2Fescape.json"
+    assert mst_file_path("d".clone(), "é".clone()) == "d\\%C3%A9.json"
+    // relativeTo trims one trailing separator (or "/." "\.")
+    assert mst_file_path("d/".clone(), "x".clone()) == "d\\x.json"
+    assert mst_file_path("d\\".clone(), "x".clone()) == "d\\x.json"
+    assert mst_file_path("d/.".clone(), "x".clone()) == "d\\x.json"
+    assert mst_file_path("d\\.".clone(), "x".clone()) == "d\\x.json"
+    assert mst_file_path("".clone(), "x".clone()) == "\\x.json"
+    // a path-looking id stays a single escaped stem; the log prints the escaped path
+    let rp: Vec<(str, MstRead)> = Vec.new<(str, MstRead)>()
+    rp.push(("../evil".clone(), mst_read_error("nope".clone())))
+    let pe = mst_get(mst_for(rp.clone()), "../evil".clone(), "k".clone())
+    assert pe.0.clone().logs.len() == 1u64
+    assert pe.0.clone().logs[0u64].clone() == "Could not read mod storage 's/mods\\%2E%2E%2Fevil.json', starting empty: nope".clone()
+    // dotted key is literal, not a path
+    let dk1 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "a.b".clone(), std.json.Value.from_i64(5))
+    assert dk1.1 == ""
+    let dk2 = mst_flush(dk1.0.clone())
+    assert dk2.clone().writes[0u64].clone().1.clone() == "{\"a.b\":5}"
+    let dk3 = mst_get(dk2.clone(), "m".clone(), "a.b".clone())
+    assert dk3.1.clone().as_i64() == .Some(5i64)
+    let dk4 = mst_keys(dk3.0.clone(), "m".clone())
+    assert dk4.1.len() == 1u64 && dk4.1[0u64].clone() == "a.b"
+    // non-ASCII / quote keys are escaped on output; inserted key order preserved
+    let ek1 = mst_set(mst_new("s/mods".clone(), mst_io_new()), "m".clone(), "q\"\\".clone(), std.json.Value.Str { value: "é".clone() })
+    let ek2 = mst_set(ek1.0.clone(), "m".clone(), "z".clone(), std.json.Value.from_i64(1))
+    let ek3 = mst_set(ek2.0.clone(), "m".clone(), "q\"\\".clone(), std.json.Value.Str { value: "e".clone() })
+    assert ek1.1 == "" && ek2.1 == "" && ek3.1 == ""
+    let ekf = mst_flush(ek3.0.clone())
+    assert ekf.clone().writes[0u64].clone().1.clone() == "{\"q\\\"\\\\\":\"e\",\"z\":1}"
+    let ekk = mst_keys(ekf.clone(), "m".clone())
+    assert ekk.1.len() == 2u64 && ekk.1[0u64].clone() == "q\"\\" && ekk.1[1u64].clone() == "z"
+    // write errors: one failed item is logged, the other still written; failed snapshot not requeued
+    let wio = mst_io_new()
+    wio.dir_exists = true
+    wio.write_errors.push(("m1".clone(), "rename failed".clone()))
+    let we0 = mst_new("s/mods".clone(), wio.clone())
+    let wa = mst_set(we0.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(1))
+    let wb = mst_set(wa.0.clone(), "m2".clone(), "b".clone(), std.json.Value.from_i64(2))
+    let wf1 = mst_flush(wb.0.clone())
+    assert wf1.clone().writes.len() == 1u64 && wf1.clone().writes[0u64].clone().0.clone() == "m2"
+    assert wf1.clone().logs.len() == 1u64 && wf1.clone().logs[0u64].clone() == "Could not write mod storage of 'm1': rename failed"
+    assert wf1.clone().mods[0u64].1.clone().dirty == false && wf1.clone().mods[1u64].1.clone().dirty == false
+    assert wf1.clone().pending == true && wf1.clone().mkdir_count == 0u64
+    // clean retry does not rewrite anything
+    let wf2 = mst_flush(wf1.clone())
+    assert wf2.clone().writes.len() == 1u64 && wf2.clone().logs.len() == 1u64
+    // equal-value retry is a no-op -> still nothing written
+    let we1 = mst_set(wf2.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(1))
+    assert we1.1 == "" && we1.0.clone().mods[0u64].1.clone().dirty == false
+    let wf3 = mst_flush(we1.0.clone())
+    assert wf3.clone().writes.len() == 1u64 && wf3.clone().logs.len() == 1u64
+    // an actual mutation makes it dirty again; with the injected error removed the write succeeds
+    let we2 = mst_set(wf3.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(5))
+    assert we2.1 == "" && we2.0.clone().mods[0u64].1.clone().dirty == true
+    let we2r = we2.0.clone()
+    we2r.io.write_errors = Vec.new<(str, str)>()
+    let wf4 = mst_flush(we2r.clone())
+    assert wf4.clone().writes.len() == 2u64 && wf4.clone().writes[1u64].clone().0.clone() == "m1" && wf4.clone().writes[1u64].clone().1.clone() == "{\"a\":5}"
+    assert wf4.clone().logs.len() == 1u64
+    // write failure while the directory is missing: the mkdir succeeds first (counted once), then the write fails
+    let wio2 = mst_io_new()
+    wio2.write_errors.push(("m".clone(), "disk full".clone()))
+    let wg0 = mst_set(mst_new("s/mods".clone(), wio2.clone()), "m".clone(), "a".clone(), std.json.Value.from_i64(1))
+    let wg1 = mst_flush(wg0.0.clone())
+    assert wg1.clone().mkdir_count == 1u64 && wg1.clone().io.dir_exists == true && wg1.clone().writes.len() == 0u64
+    assert wg1.clone().logs.len() == 1u64 && wg1.clone().logs[0u64].clone() == "Could not write mod storage of 'm': disk full"
+    // mkdir failure: logged per item, directory stays missing, next item retries mkdir and also fails
+    let mio = mst_io_new()
+    mio.mkdir_error = .Some("mkdir denied".clone())
+    let mh0 = mst_new("s/mods".clone(), mio.clone())
+    let mh1 = mst_set(mh0.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(1))
+    let mh2 = mst_set(mh1.0.clone(), "m2".clone(), "b".clone(), std.json.Value.from_i64(2))
+    let mhf = mst_flush(mh2.0.clone())
+    assert mhf.clone().writes.len() == 0u64 && mhf.clone().mkdir_count == 0u64 && mhf.clone().io.dir_exists == false
+    assert mhf.clone().logs.len() == 2u64
+    assert mhf.clone().logs[0u64].clone() == "Could not write mod storage of 'm1': mkdir denied"
+    assert mhf.clone().logs[1u64].clone() == "Could not write mod storage of 'm2': mkdir denied"
+    // after mkdir_error is cleared, flush with no dirty mods still writes nothing (failed snapshots not requeued)
+    let mhr = mhf.clone()
+    mhr.io.mkdir_error = Option<str>.None
+    let mhf2 = mst_flush(mhr.clone())
+    assert mhf2.clone().writes.len() == 0u64 && mhf2.clone().mkdir_count == 0u64 && mhf2.clone().logs.len() == 2u64
+    // but a new mutation makes it dirty and then writes after creating the directory
+    let mh3 = mst_set(mhf2.clone(), "m1".clone(), "a".clone(), std.json.Value.from_i64(3))
+    let mhf3 = mst_flush(mh3.0.clone())
+    assert mhf3.clone().writes.len() == 1u64 && mhf3.clone().mkdir_count == 1u64 && mhf3.clone().io.dir_exists == true
+    assert mhf3.clone().writes[0u64].clone().0.clone() == "m1" && mhf3.clone().writes[0u64].clone().1.clone() == "{\"a\":3}"
+    // limits exposed
+    assert mst_max_size() == 4194304u64 && mst_write_delay() == 2000.0
+}
