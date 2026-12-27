@@ -64368,3 +64368,787 @@ test "bloodbound.E218 PNG limits reject excessive expansion and dimensions" {
     assert live_png(huge) is .None
     assert live_png(Vec.new<u8>()) is .None
 }
+
+
+// ===== E209/M13h: AmbientTrackGroup + AmbientNoisesDescription + AmbientManager (OpenStarbound/source/game/StarAmbient.hpp:1-69, .cpp:1-174) =====
+// AmbientTrackGroup / AmbientNoisesDescription are plain values (StringList tracks; day/night groups; int trackLoops=-1).
+// JSON constructors return the exact Json conversion messages as text ("" = ok):
+//   non-object root or non-object day/night value -> "Cannot call get with key on Json type <t>, must be Object type"
+//   present non-array tracks (incl. null)          -> "Improper conversion to JsonArray from <t>"
+//   non-string track entry                         -> "Cannot convert from <t> to string"
+//   present non-number loops (incl. null handled as absent by optInt) -> "Improper conversion to int from <t>"
+// Paths: relativeTo(directory, track) = track when it starts with '/', else directory-of-source + track verbatim
+// (apath_relative_to, StarAssetPath.cpp:8-25,97-103,129-136). loops: toInt() = double truncated toward zero for
+// Number values, then narrowed to C++ int (i32) and stored in the i64 field.
+// toJson: group {"tracks":[...]}; description {"day":group,"night":group,"loops":int} (object order not a layout).
+// AmbientManager is a value model. Injected collaborators:
+//   AmbSvc    - assets()->tryAudio(name) + AudioInstance ownership, driven by ready/pending/broken asset name lists:
+//               ready -> new instance (fresh MixiInst from the E166 model), pending/unknown -> None (queued, not
+//               ready yet), broken (cached null) -> error "Error loading asset <name>" (StarAssets.cpp:911,934).
+//               svc.lookups logs every tryAudio call in order; svc.created keeps created instances; svc.stops logs stop ids.
+//   now: f64  - Time::monotonicTime() seconds; timestep: f64 - GlobalTimestep (float in upstream, cast here).
+//   rng       - Random::randValueFrom stream (injected RandSrc via rs_new(rng_seed)); singleton Random not modelled.
+//               Nonempty-list sampling uses Random::randInt(n-1) and draws even for n == 1. The rare randUInt tail
+//               overshoot (randu64() == UINT64_MAX) is clamped to the last valid index instead of upstream UB.
+// AudioInstance ops reuse MixiInst: setVolume(target, ramp) is ignored once stopping; ramp <= 0 jumps, otherwise
+// velocity = rateOfChangeFromRampTime(ramp) (10000 if ramp < 1/10000 else 1/ramp); stop(ramp) targets volume 0 (and
+// pitch 0 on immediate stop) and marks stopping; finished() reads the finished flag (owner sets it via amb_svc_finish).
+// The targetValue >= 0 starAssert of AudioInstance::setVolume is a caller precondition here (not enforced).
+// Destructor (~AmbientManager -> cancelAll) is the explicit amb_mgr_destroy hook.
+// Deferred: real Root/assets worker + missingAudio placeholder logging, audio decode/mixer device, WorldClient sample
+// lists, Lua playAltMusic/stopAltMusic routing, logging.
+priv struct AmbTrackGroup { tracks: Vec<str> }
+priv struct AmbNoises { day: AmbTrackGroup, night: AmbTrackGroup, loops: i64 }
+priv fn amb_tg_empty() -> AmbTrackGroup { AmbTrackGroup { tracks: Vec.new<str>() } }
+priv fn amb_tg_new(tracks: Vec<str>) -> AmbTrackGroup { AmbTrackGroup { tracks: tracks.clone() } }
+priv fn amb_noises_default() -> AmbNoises { AmbNoises { day: amb_tg_empty(), night: amb_tg_empty(), loops: -1i64 } }
+priv fn amb_noises_new(day: AmbTrackGroup, night: AmbTrackGroup, loops: i64) -> AmbNoises { AmbNoises { day: day.clone(), night: night.clone(), loops: loops.clone() } }
+
+/// AmbientTrackGroup(Json const& config, String const& directory = "") : StarAmbient.cpp:18-21.
+/// config.get("tracks", JsonArray()): ptr() throws on non-object root; present null stays null and fails toArray()
+/// ("Improper conversion to JsonArray from null"); jsonToStringList checks array first, then each element toString.
+priv fn amb_tg_from_json(cfg: std.json.Value, directory: str) -> (AmbTrackGroup, str) {
+    let out = Vec.new<str>()
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (amb_tg_empty(), e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), "tracks".clone())
+    if g.is_some() {
+        let tv = g ?? std.json.Value.Null
+        if tv is .List { items } {
+            let i = 0u64
+            while i < items.len() {
+                let el = items.get(i).clone()
+                if el is .Str { .. } {
+                    out.push(apath_relative_to(directory.clone(), el.as_str() ?? "".clone()))
+                } else {
+                    let e = "Cannot convert from ".clone()
+                    e.push(star_json_type_name(el.clone()))
+                    e.push(" to string".clone())
+                    return (amb_tg_empty(), e.clone())
+                }
+                i = i + 1u64
+            }
+        } else {
+            let e = "Improper conversion to JsonArray from ".clone()
+            e.push(star_json_type_name(tv.clone()))
+            return (amb_tg_empty(), e.clone())
+        }
+    }
+    (AmbTrackGroup { tracks: out.clone() }, "".clone())
+}
+/// AmbientTrackGroup::toJson (StarAmbient.cpp:23-25): {"tracks":[...]} keeping order, duplicates and spelling.
+priv fn amb_tg_to_json(g: AmbTrackGroup) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < g.tracks.len() {
+        items.push(std.json.Value.Str { value: g.tracks[i.clone()].clone() })
+        i = i + 1u64
+    }
+    jp_obj_set(aps_empty_obj(), "tracks".clone(), std.json.Value.List { items: items })
+}
+/// AmbientNoisesDescription(Json const& config, String const& directory = "") : StarAmbient.cpp:27-39.
+/// Reads day, night (config.opt: missing/null -> absent, any other value goes through the group ctor), then loops
+/// (config.optInt: missing/null -> absent keeps -1; non-number -> toInt message; number truncated, narrowed to i32).
+/// The first error aborts. Unknown keys ignored.
+priv fn amb_noises_from_json(cfg: std.json.Value, directory: str) -> (AmbNoises, str) {
+    let out = amb_noises_default()
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (out.clone(), e.clone())
+    }
+    let dg = star_json_opt_key(cfg.clone(), "day".clone())
+    if dg.is_some() {
+        let r = amb_tg_from_json(dg ?? std.json.Value.Null, directory.clone())
+        if r.1.clone() != "" { return (out.clone(), r.1.clone()) }
+        out.day = r.0.clone()
+    }
+    let ng = star_json_opt_key(cfg.clone(), "night".clone())
+    if ng.is_some() {
+        let r2 = amb_tg_from_json(ng ?? std.json.Value.Null, directory.clone())
+        if r2.1.clone() != "" { return (out.clone(), r2.1.clone()) }
+        out.night = r2.0.clone()
+    }
+    let lg = star_json_opt_key(cfg.clone(), "loops".clone())
+    if lg.is_some() {
+        let lv = lg ?? std.json.Value.Null
+        if (lv is .Number { .. }) == false {
+            let e = "Improper conversion to int from ".clone()
+            e.push(star_json_type_name(lv.clone()))
+            return (out.clone(), e.clone())
+        }
+        let li = star_json_opt_int(lv.clone())
+        if li is .Some(n) { out.loops = n.clone().to_i32().to_i64() }
+    }
+    (out.clone(), "".clone())
+}
+/// AmbientNoisesDescription::toJson (StarAmbient.cpp:41-43): day, night, loops always emitted.
+priv fn amb_noises_to_json(d: AmbNoises) -> std.json.Value {
+    let o = jp_obj_set(aps_empty_obj(), "day".clone(), amb_tg_to_json(d.day.clone()))
+    let o2 = jp_obj_set(o.clone(), "night".clone(), amb_tg_to_json(d.night.clone()))
+    jp_obj_set(o2.clone(), "loops".clone(), std.json.Value.from_i64(d.loops.clone()))
+}
+
+// --- injected audio/asset service (tryAudio + AudioInstance ownership) ---
+priv struct AmbAudioInst { id: u64, name: str, inst: MixiInst }
+priv struct AmbSvc {
+    ready: Vec<str>,
+    pending: Vec<str>,
+    broken: Vec<str>,
+    next_id: u64,
+    created: Vec<AmbAudioInst>,
+    lookups: Vec<str>,
+    stops: Vec<u64>
+}
+priv fn amb_svc_new() -> AmbSvc {
+    AmbSvc { ready: Vec.new<str>(), pending: Vec.new<str>(), broken: Vec.new<str>(), next_id: 1u64, created: Vec.new<AmbAudioInst>(), lookups: Vec.new<str>(), stops: Vec.new<u64>() }
+}
+priv fn amb_svc_ready(svc0: AmbSvc, name: str) -> AmbSvc { let s = svc0.clone(); s.ready.push(name.clone()); s.clone() }
+priv fn amb_svc_pending(svc0: AmbSvc, name: str) -> AmbSvc { let s = svc0.clone(); s.pending.push(name.clone()); s.clone() }
+priv fn amb_svc_broken(svc0: AmbSvc, name: str) -> AmbSvc { let s = svc0.clone(); s.broken.push(name.clone()); s.clone() }
+priv fn amb_list_contains(v: Vec<str>, s: str) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i.clone()].clone() == s.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// assets->tryAudio(name): appends the lookup name; ready -> new AudioInstance (fresh MixiInst; group Effects,
+/// volume 1, loops 0, not stopping, not finished); broken (cached null) -> "Error loading asset <name>";
+/// otherwise None (queued / unknown asset, not ready this tick).
+priv fn amb_svc_try_audio(svc0: AmbSvc, name: str) -> (AmbSvc, Option<u64>, str) {
+    let s = svc0.clone()
+    s.lookups.push(name.clone())
+    if amb_list_contains(s.ready.clone(), name.clone()) {
+        let id = s.next_id.clone()
+        s.next_id = id.clone() + 1u64
+        s.created.push(AmbAudioInst { id: id.clone(), name: name.clone(), inst: mixi_new() })
+        return (s.clone(), .Some(id.clone()), "".clone())
+    }
+    if amb_list_contains(s.broken.clone(), name.clone()) {
+        let e = "Error loading asset ".clone()
+        e.push(name.clone())
+        return (s.clone(), Option<u64>.None, e.clone())
+    }
+    (s.clone(), Option<u64>.None, "".clone())
+}
+priv fn amb_svc_find(svc: AmbSvc, id: u64) -> Option<AmbAudioInst> {
+    let i = 0u64
+    while i < svc.created.len() {
+        let it = svc.created[i.clone()].clone()
+        if it.id == id.clone() { return .Some(it.clone()) }
+        i = i + 1u64
+    }
+    Option<AmbAudioInst>.None
+}
+priv fn amb_svc_replace(svc0: AmbSvc, id: u64, inst: MixiInst) -> AmbSvc {
+    let s = svc0.clone()
+    let out = Vec.new<AmbAudioInst>()
+    let i = 0u64
+    while i < s.created.len() {
+        let it = s.created[i.clone()].clone()
+        if it.id == id.clone() {
+            out.push(AmbAudioInst { id: it.id.clone(), name: it.name.clone(), inst: inst.clone() })
+        } else {
+            out.push(it.clone())
+        }
+        i = i + 1u64
+    }
+    s.created = out.clone()
+    s.clone()
+}
+priv fn amb_svc_is_finished(svc: AmbSvc, id: u64) -> bool {
+    if amb_svc_find(svc.clone(), id.clone()) is .Some(it) { return it.inst.finished.clone() }
+    false
+}
+priv fn amb_svc_set_loops(svc: AmbSvc, id: u64, loops: i64) -> AmbSvc {
+    if amb_svc_find(svc.clone(), id.clone()) is .Some(it) {
+        return amb_svc_replace(svc.clone(), id.clone(), mixi_set_loops(it.inst.clone(), loops.clone()))
+    }
+    svc.clone()
+}
+priv fn amb_svc_set_volume(svc: AmbSvc, id: u64, target: f64, ramp: f64) -> AmbSvc {
+    if amb_svc_find(svc.clone(), id.clone()) is .Some(it) {
+        return amb_svc_replace(svc.clone(), id.clone(), mixi_set_volume(it.inst.clone(), target.clone(), ramp.clone()))
+    }
+    svc.clone()
+}
+priv fn amb_svc_stop(svc0: AmbSvc, id: u64, ramp: f64) -> AmbSvc {
+    let s = svc0.clone()
+    if amb_svc_find(s.clone(), id.clone()) is .Some(it) {
+        s = amb_svc_replace(s.clone(), id.clone(), mixi_stop(it.inst.clone(), ramp.clone()))
+        s.stops.push(id.clone())
+    }
+    s.clone()
+}
+/// Hook: the mixer marks an instance finished (EOF / read failure / stopping at zero volume).
+priv fn amb_svc_finish(svc: AmbSvc, id: u64) -> AmbSvc {
+    if amb_svc_find(svc.clone(), id.clone()) is .Some(it) {
+        let ni = it.inst.clone()
+        ni.finished = true
+        return amb_svc_replace(svc.clone(), id.clone(), ni.clone())
+    }
+    svc.clone()
+}
+
+// --- manager value model ---
+priv struct AmbMgr {
+    current_track: Option<u64>,
+    weather_track: Option<u64>,
+    current_track_name: str,
+    weather_track_name: str,
+    track_fade_in_time: f32,
+    track_switch_grace: f32,
+    track_grace_timestamp: f64,
+    recent_tracks: Vec<str>,
+    volume: f32,
+    delay: f32,
+    duration: f32,
+    volume_changed: bool,
+    rng: RandSrc
+}
+/// Default state (StarAmbient.hpp:54-66): empty handles/names/history/timings, m_volume = 1.0, loops fallback -1.
+priv fn amb_mgr_new(rng_seed: u64) -> AmbMgr {
+    AmbMgr { current_track: Option<u64>.None, weather_track: Option<u64>.None, current_track_name: "".clone(), weather_track_name: "".clone(), track_fade_in_time: 0.0f32, track_switch_grace: 0.0f32, track_grace_timestamp: 0.0, recent_tracks: Vec.new<str>(), volume: 1.0f32, delay: 0.0f32, duration: 0.0f32, volume_changed: false, rng: rs_new(rng_seed.clone()) }
+}
+priv fn amb_set_track_switch_grace(m0: AmbMgr, grace: f32) -> AmbMgr { let m = m0.clone(); m.track_switch_grace = grace.clone(); m.clone() }
+priv fn amb_set_track_fade_in_time(m0: AmbMgr, fade_in_time: f32) -> AmbMgr { let m = m0.clone(); m.track_fade_in_time = fade_in_time.clone(); m.clone() }
+/// setVolume (StarAmbient.cpp:165-172): same target is a no-op even with different timings; otherwise stores
+/// target/delay/duration and flags the request. No immediate audio command.
+priv fn amb_set_volume(m0: AmbMgr, volume: f32, delay: f32, duration: f32) -> AmbMgr {
+    if m0.volume.clone() == volume.clone() { return m0.clone() }
+    let m = m0.clone()
+    m.volume = volume.clone()
+    m.delay = delay.clone()
+    m.duration = duration.clone()
+    m.volume_changed = true
+    m.clone()
+}
+/// Deque pop front of recent tracks (oldest player entry removed).
+priv fn amb_deque_pop_front(q: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    if q.len() == 0u64 { return out.clone() }
+    let i = 1u64
+    while i < q.len() {
+        out.push(q[i.clone()].clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+/// Random::randValueFrom (StarRandom.hpp:194-207): empty list -> empty name with NO draw; nonempty list always
+/// draws randInt(n-1) (singleton included) and returns tracks[index].
+priv fn amb_rand_value_from(tracks: Vec<str>, r: RandSrc) -> (str, RandSrc) {
+    if tracks.len() == 0u64 { return ("".clone(), r.clone()) }
+    let hi = tracks.len().to_i64() - 1i64
+    let r2 = rs_randint_range(r.clone(), 0i64, hi.clone())
+    let idx = r2.0.clone()
+    if idx < 0i64 { idx = 0i64 }
+    if idx > hi.clone() { idx = hi.clone() }
+    (tracks[idx.to_u64()].clone(), r2.1.clone())
+}
+/// updateAmbient (StarAmbient.cpp:57-117). Returns (manager, service, new ambient instance id or None, error).
+/// Asset service is touched first in upstream (Root::singleton().assets()); here it is the injected svc (errors
+/// only from tryAudio on a cached-null asset). Order: drop finished handle silently; day/night list (null
+/// description -> empty); surviving handle: finished again or name not in list -> if grace <= now - graceTimestamp
+/// stop(fadeInTime) and clear (equality switches), else live match refreshes graceTimestamp = now; no handle ->
+/// clear name; for n > 0 pop history front while floor(history.size / 2) >= n, then loop: draw by list position
+/// (duplicates kept), accept empty or name absent from history, on collision pop one oldest entry (not necessarily
+/// the colliding name) and draw again; nonempty candidate -> single tryAudio; ready -> append requested name to
+/// history, setLoops(current ? trackLoops : -1), setVolume(0), setVolume(m_volume, fadeInTime), clear
+/// delay/duration/pending, return new handle (start path skips the volume tail). Tail: pending and delay > 0 ->
+/// delay -= GlobalTimestep (no command even when it reaches <= 0); else clear pending and, with a handle,
+/// setVolume(m_volume, duration). No handle still consumes the request.
+priv fn amb_update_ambient(m0: AmbMgr, s0: AmbSvc, current: Option<AmbNoises>, day_time: bool, timestep: f64, now: f64) -> (AmbMgr, AmbSvc, Option<u64>, str) {
+    let m = m0.clone()
+    let s = s0.clone()
+    let ct = m.current_track.clone()
+    if ct is .Some(id) {
+        if amb_svc_is_finished(s.clone(), id.clone()) { m.current_track = Option<u64>.None }
+    }
+    let tracks = Vec.new<str>()
+    if current is .Some(cur) {
+        if day_time.clone() { tracks = cur.day.tracks.clone() } else { tracks = cur.night.tracks.clone() }
+    }
+    let ct2 = m.current_track.clone()
+    if ct2 is .Some(id) {
+        if amb_svc_is_finished(s.clone(), id.clone()) || !amb_list_contains(tracks.clone(), m.current_track_name.clone()) {
+            if m.track_switch_grace.to_f64() <= now.clone() - m.track_grace_timestamp.clone() {
+                s = amb_svc_stop(s.clone(), id.clone(), m.track_fade_in_time.to_f64())
+                m.current_track = Option<u64>.None
+            }
+        } else {
+            m.track_grace_timestamp = now.clone()
+        }
+    }
+    if m.current_track is .None {
+        m.current_track_name = "".clone()
+        if tracks.len() > 0u64 {
+            let trimmed = false
+            while trimmed.clone() == false {
+                if (m.recent_tracks.len() / 2u64) < tracks.len() { trimmed = true } else {
+                    m.recent_tracks = amb_deque_pop_front(m.recent_tracks.clone())
+                }
+            }
+            let picked = false
+            while picked.clone() == false {
+                let pick = amb_rand_value_from(tracks.clone(), m.rng.clone())
+                m.rng = pick.1.clone()
+                m.current_track_name = pick.0.clone()
+                if m.current_track_name.len() == 0u64 || !amb_list_contains(m.recent_tracks.clone(), m.current_track_name.clone()) {
+                    picked = true
+                } else {
+                    m.recent_tracks = amb_deque_pop_front(m.recent_tracks.clone())
+                }
+            }
+        }
+        if m.current_track_name.len() > 0u64 {
+            let r = amb_svc_try_audio(s.clone(), m.current_track_name.clone())
+            s = r.0.clone()
+            let rerr = r.2.clone()
+            if rerr != "" { return (m.clone(), s.clone(), Option<u64>.None, rerr.clone()) }
+            let rid = r.1.clone()
+            if rid is .Some(aid) {
+                m.recent_tracks.push(m.current_track_name.clone())
+                let loops = -1i64
+                if current is .Some(cur2) { loops = cur2.loops.clone() }
+                s = amb_svc_set_loops(s.clone(), aid.clone(), loops.clone())
+                s = amb_svc_set_volume(s.clone(), aid.clone(), 0.0, 0.0)
+                s = amb_svc_set_volume(s.clone(), aid.clone(), m.volume.to_f64(), m.track_fade_in_time.to_f64())
+                m.delay = 0.0f32
+                m.duration = 0.0f32
+                m.volume_changed = false
+                m.current_track = .Some(aid.clone())
+                return (m.clone(), s.clone(), .Some(aid.clone()), "".clone())
+            }
+        }
+    }
+    if m.volume_changed {
+        if m.delay.clone() > 0.0f32 {
+            m.delay = m.delay.clone() - timestep.clone().to_f32()
+        } else {
+            m.volume_changed = false
+            let ct3 = m.current_track.clone()
+            if ct3 is .Some(id) {
+                s = amb_svc_set_volume(s.clone(), id.clone(), m.volume.to_f64(), m.duration.to_f64())
+            }
+        }
+    }
+    (m.clone(), s.clone(), Option<u64>.None, "".clone())
+}
+/// updateWeather (StarAmbient.cpp:119-152). Drop finished handle without stop; tracks = current->tracks or empty;
+/// surviving handle whose name is absent -> stop(10.0) and clear immediately (no grace); no handle -> draw
+/// randValueFrom(tracks) (empty list: empty name, no draw) and, if nonempty, single tryAudio; ready -> setLoops(-1),
+/// setVolume(0), setVolume(1, fadeInTime). Never touches ambient volume/delay/duration/history/grace.
+priv fn amb_update_weather(m0: AmbMgr, s0: AmbSvc, current: Option<AmbTrackGroup>) -> (AmbMgr, AmbSvc, Option<u64>, str) {
+    let m = m0.clone()
+    let s = s0.clone()
+    let wt = m.weather_track.clone()
+    if wt is .Some(id) {
+        if amb_svc_is_finished(s.clone(), id.clone()) { m.weather_track = Option<u64>.None }
+    }
+    let tracks = Vec.new<str>()
+    if current is .Some(cur) { tracks = cur.tracks.clone() }
+    let wt2 = m.weather_track.clone()
+    if wt2 is .Some(id) {
+        if !amb_list_contains(tracks.clone(), m.weather_track_name.clone()) {
+            s = amb_svc_stop(s.clone(), id.clone(), 10.0)
+            m.weather_track = Option<u64>.None
+        }
+    }
+    if m.weather_track is .None {
+        let pick = amb_rand_value_from(tracks.clone(), m.rng.clone())
+        m.rng = pick.1.clone()
+        m.weather_track_name = pick.0.clone()
+        if m.weather_track_name.len() > 0u64 {
+            let r = amb_svc_try_audio(s.clone(), m.weather_track_name.clone())
+            s = r.0.clone()
+            let rerr = r.2.clone()
+            if rerr != "" { return (m.clone(), s.clone(), Option<u64>.None, rerr.clone()) }
+            let rid = r.1.clone()
+            if rid is .Some(aid) {
+                s = amb_svc_set_loops(s.clone(), aid.clone(), -1i64)
+                s = amb_svc_set_volume(s.clone(), aid.clone(), 0.0, 0.0)
+                s = amb_svc_set_volume(s.clone(), aid.clone(), 1.0, m.track_fade_in_time.to_f64())
+                m.weather_track = .Some(aid.clone())
+                return (m.clone(), s.clone(), .Some(aid.clone()), "".clone())
+            }
+        }
+    }
+    (m.clone(), s.clone(), Option<u64>.None, "".clone())
+}
+/// cancelAll (StarAmbient.cpp:154-163): stop() weather at 0 ramp, then ambient; clear handles only. Names,
+/// history, grace timestamp, target volume, timings and the pending flag survive.
+priv fn amb_cancel_all(m0: AmbMgr, s0: AmbSvc) -> (AmbMgr, AmbSvc) {
+    let m = m0.clone()
+    let s = s0.clone()
+    let wt = m.weather_track.clone()
+    if wt is .Some(id) {
+        s = amb_svc_stop(s.clone(), id.clone(), 0.0)
+        m.weather_track = Option<u64>.None
+    }
+    let ct = m.current_track.clone()
+    if ct is .Some(id) {
+        s = amb_svc_stop(s.clone(), id.clone(), 0.0)
+        m.current_track = Option<u64>.None
+    }
+    (m.clone(), s.clone())
+}
+/// Explicit destructor hook (~AmbientManager calls cancelAll()).
+priv fn amb_mgr_destroy(m0: AmbMgr, s0: AmbSvc) -> (AmbMgr, AmbSvc) {
+    amb_cancel_all(m0.clone(), s0.clone())
+}
+
+test "bloodbound.E209 ambient json" {
+    let dir = "/zone/test.biome:query?ignored/".clone()
+    let d0 = amb_noises_from_json(std.json.Value.parse("{}")?, dir.clone())
+    assert d0.1.clone() == "" && d0.0.day.tracks.len() == 0u64 && d0.0.night.tracks.len() == 0u64 && d0.0.loops == -1i64
+    assert star_json_equal(amb_noises_to_json(d0.0.clone()), std.json.Value.parse("{\"day\":{\"tracks\":[]},\"night\":{\"tracks\":[]},\"loops\":-1}")?)
+    let d1 = amb_noises_from_json(std.json.Value.parse("{\"day\":null,\"night\":null,\"loops\":null,\"extra\":42}")?, dir.clone())
+    assert d1.1.clone() == "" && d1.0.loops == -1i64 && d1.0.day.tracks.len() == 0u64
+    assert star_json_equal(amb_noises_to_json(d1.0.clone()), amb_noises_to_json(d0.0.clone()))
+    // relative tracks get directory-of-source prefix (up to ':' or '?'); absolute pass through; duplicates/empty kept
+    let d2 = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"a.ogg\",\"/b.ogg\",\"a.ogg\",\"\",\"../d.ogg\"]},\"night\":{},\"loops\":-2.75}")?, dir.clone())
+    assert d2.1.clone() == "" && d2.0.loops == -2i64 && d2.0.night.tracks.len() == 0u64 && d2.0.day.tracks.len() == 5u64
+    assert d2.0.day.tracks[0u64].clone() == "/zone/a.ogg" && d2.0.day.tracks[1u64].clone() == "/b.ogg" && d2.0.day.tracks[2u64].clone() == "/zone/a.ogg" && d2.0.day.tracks[3u64].clone() == "/zone/" && d2.0.day.tracks[4u64].clone() == "/zone/../d.ogg"
+    // group with default source and with "/zone" (directory('/zone') == "/")
+    let g0 = amb_tg_from_json(std.json.Value.parse("{\"tracks\":[\"a.ogg\",\"\"]}")?, "".clone())
+    assert g0.1.clone() == "" && g0.0.tracks[0u64].clone() == "a.ogg" && g0.0.tracks[1u64].clone() == ""
+    let g1 = amb_tg_from_json(std.json.Value.parse("{\"tracks\":[\"a.ogg\",\"\"]}")?, "/zone".clone())
+    assert g1.1.clone() == "" && g1.0.tracks[0u64].clone() == "/a.ogg" && g1.0.tracks[1u64].clone() == "/"
+    let gv = Vec.new<str>()
+    gv.push("a.ogg".clone())
+    gv.push("".clone())
+    let g2 = amb_tg_new(gv.clone())
+    assert g2.tracks.len() == 2u64 && g2.tracks[0u64].clone() == "a.ogg" && g2.tracks[1u64].clone() == ""
+    assert star_json_equal(amb_tg_to_json(g0.0.clone()), std.json.Value.parse("{\"tracks\":[\"a.ogg\",\"\"]}")?)
+    let dn = amb_noises_new(g1.0.clone(), amb_tg_empty(), 3i64)
+    assert dn.loops == 3i64 && dn.day.tracks.len() == 2u64 && dn.night.tracks.len() == 0u64 && dn.day.tracks[1u64].clone() == "/"
+}
+
+test "bloodbound.E209 ambient json errors" {
+    let e_null = amb_noises_from_json(std.json.Value.parse("null")?, "".clone())
+    assert e_null.1.clone() == "Cannot call get with key on Json type null, must be Object type"
+    let e_arr = amb_noises_from_json(std.json.Value.parse("[]")?, "".clone())
+    assert e_arr.1.clone() == "Cannot call get with key on Json type array, must be Object type"
+    let e_day = amb_noises_from_json(std.json.Value.parse("{\"day\":false,\"night\":[],\"loops\":\"bad\"}")?, "".clone())
+    assert e_day.1.clone() == "Cannot call get with key on Json type bool, must be Object type"
+    let e_tn = amb_tg_from_json(std.json.Value.parse("{\"tracks\":null}")?, "".clone())
+    assert e_tn.1.clone() == "Improper conversion to JsonArray from null"
+    let e_ts = amb_tg_from_json(std.json.Value.parse("{\"tracks\":\"x\"}")?, "".clone())
+    assert e_ts.1.clone() == "Improper conversion to JsonArray from string"
+    let e_te = amb_tg_from_json(std.json.Value.parse("{\"tracks\":[\"x\",null,1]}")?, "".clone())
+    assert e_te.1.clone() == "Cannot convert from null to string"
+    let e_te2 = amb_tg_from_json(std.json.Value.parse("{\"tracks\":[1]}")?, "".clone())
+    assert e_te2.1.clone() == "Cannot convert from int to string"
+    let e_gr = amb_tg_from_json(std.json.Value.parse("[]")?, "".clone())
+    assert e_gr.1.clone() == "Cannot call get with key on Json type array, must be Object type"
+    let e_n = amb_noises_from_json(std.json.Value.parse("{\"day\":{},\"night\":{\"tracks\":[true]}}")?, "".clone())
+    assert e_n.1.clone() == "Cannot convert from bool to string"
+    let e_lb = amb_noises_from_json(std.json.Value.parse("{\"loops\":true}")?, "".clone())
+    assert e_lb.1.clone() == "Improper conversion to int from bool"
+    let e_ls = amb_noises_from_json(std.json.Value.parse("{\"loops\":\"0\"}")?, "".clone())
+    assert e_ls.1.clone() == "Improper conversion to int from string"
+    let e_ln = amb_noises_from_json(std.json.Value.parse("{\"loops\":[]}")?, "".clone())
+    assert e_ln.1.clone() == "Improper conversion to int from array"
+    let l0 = amb_noises_from_json(std.json.Value.parse("{\"loops\":0}")?, "".clone())
+    assert l0.1.clone() == "" && l0.0.loops == 0i64
+    let l1 = amb_noises_from_json(std.json.Value.parse("{\"loops\":0.99}")?, "".clone())
+    assert l1.0.loops == 0i64
+    let l2 = amb_noises_from_json(std.json.Value.parse("{\"loops\":-0.99}")?, "".clone())
+    assert l2.0.loops == 0i64
+    let l3 = amb_noises_from_json(std.json.Value.parse("{\"loops\":-1.99}")?, "".clone())
+    assert l3.0.loops == -1i64
+    let l4 = amb_noises_from_json(std.json.Value.parse("{\"loops\":2147483647}")?, "".clone())
+    assert l4.0.loops == 2147483647i64
+    let l5 = amb_noises_from_json(std.json.Value.parse("{\"loops\":-2147483648}")?, "".clone())
+    assert l5.0.loops == -2147483648i64
+}
+
+test "bloodbound.E209 ambient manager start and grace" {
+    let s0 = amb_svc_new()
+    let s1 = amb_svc_ready(s0.clone(), "/a.ogg".clone())
+    let s2 = amb_svc_ready(s1.clone(), "/b.ogg".clone())
+    let d = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\"]},\"night\":{\"tracks\":[\"/b.ogg\"]},\"loops\":0}")?, "".clone())
+    assert d.1.clone() == "" && d.0.loops == 0i64
+    let m = amb_mgr_new(4294967297u64)
+    assert m.volume.clone() == 1.0f32 && m.track_fade_in_time.clone() == 0.0f32 && m.track_switch_grace.clone() == 0.0f32 && m.track_grace_timestamp.clone() == 0.0 && m.volume_changed.clone() == false && m.current_track.is_none() && m.weather_track.is_none()
+    // dayTime true -> day list [A]: tryAudio, history append, setLoops(0), setVolume(0), setVolume(1, 0)
+    let u1 = amb_update_ambient(m.clone(), s2.clone(), .Some(d.0.clone()), true, 0.016, 10.0)
+    assert u1.3.clone() == "" && u1.2.is_some()
+    let aid = u1.2 ?? 0u64
+    assert u1.1.lookups.len() == 1u64 && u1.1.lookups[0u64].clone() == "/a.ogg"
+    assert u1.0.recent_tracks.len() == 1u64 && u1.0.recent_tracks[0u64].clone() == "/a.ogg" && u1.0.current_track_name.clone() == "/a.ogg"
+    assert u1.1.created.len() == 1u64 && u1.0.track_grace_timestamp.clone() == 0.0
+    let i1 = amb_svc_find(u1.1.clone(), aid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert i1.name.clone() == "/a.ogg" && i1.inst.loops.clone() == 0i64 && i1.inst.volume.value.clone() == 1.0 && i1.inst.volume.target.clone() == 1.0 && i1.inst.volume.velocity.clone() == 0.0 && i1.inst.stopping.clone() == false
+    // omitted flag selects night on a fresh manager -> B
+    let u2 = amb_update_ambient(m.clone(), s2.clone(), .Some(d.0.clone()), false, 0.016, 10.0)
+    assert u2.3.clone() == "" && u2.1.lookups.len() == 1u64 && u2.1.lookups[0u64].clone() == "/b.ogg" && u2.0.current_track_name.clone() == "/b.ogg"
+    assert u2.2.is_some() && u2.1.created.len() == 1u64
+    // matching tick refreshes grace to now, no lookup/new instance, keeps handle
+    let u3 = amb_update_ambient(u1.0.clone(), u1.1.clone(), .Some(d.0.clone()), true, 0.016, 12.5)
+    assert u3.3.clone() == "" && u3.2.is_none() && u3.1.lookups.len() == 1u64 && u3.1.created.len() == 1u64 && u3.0.recent_tracks.len() == 1u64
+    assert u3.0.track_grace_timestamp.clone() == 12.5 && u3.0.current_track.is_some()
+    // retention is by exact name: different loops do not retune playback
+    let dl = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\"]},\"loops\":7}")?, "".clone()).0.clone()
+    let u4 = amb_update_ambient(u3.0.clone(), u3.1.clone(), .Some(dl.clone()), true, 0.016, 13.0)
+    assert u4.3.clone() == "" && u4.2.is_none() && u4.1.created.len() == 1u64 && u4.1.lookups.len() == 1u64 && u4.0.track_grace_timestamp.clone() == 13.0
+    let i4 = amb_svc_find(u4.1.clone(), aid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert i4.inst.loops.clone() == 0i64 && i4.inst.stopping.clone() == false
+    // grace threshold: A last matched at 100, grace 2.0, fade 0.5, new list [B]
+    let m5 = amb_set_track_fade_in_time(amb_set_track_switch_grace(amb_mgr_new(4294967297u64), 2.0f32), 0.5f32)
+    let da = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\"]},\"loops\":0}")?, "".clone()).0.clone()
+    let db = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/b.ogg\"]},\"loops\":0}")?, "".clone()).0.clone()
+    let v1 = amb_update_ambient(m5.clone(), s2.clone(), .Some(da.clone()), true, 0.016, 100.0)
+    assert v1.2.is_some() && v1.0.track_grace_timestamp.clone() == 0.0
+    let v2 = amb_update_ambient(v1.0.clone(), v1.1.clone(), .Some(da.clone()), true, 0.016, 100.0)
+    assert v2.2.is_none() && v2.0.track_grace_timestamp.clone() == 100.0
+    // 101.5: 2.0 <= 1.5 false -> retain A, no stop, no lookup
+    let v3 = amb_update_ambient(v2.0.clone(), v2.1.clone(), .Some(db.clone()), true, 0.016, 101.5)
+    assert v3.3.clone() == "" && v3.2.is_none() && v3.1.lookups.len() == 1u64 && v3.1.stops.len() == 0u64 && v3.0.current_track_name.clone() == "/a.ogg" && v3.0.current_track.is_some()
+    // 102: equality switches -> stop(A, 0.5) then start B with fade-in 0.5
+    let v4 = amb_update_ambient(v3.0.clone(), v3.1.clone(), .Some(db.clone()), true, 0.016, 102.0)
+    assert v4.3.clone() == "" && v4.2.is_some() && v4.1.lookups.len() == 2u64 && v4.1.lookups[1u64].clone() == "/b.ogg" && v4.1.stops.len() == 1u64 && v4.1.stops[0u64] == aid
+    assert v4.0.recent_tracks.len() == 2u64 && v4.0.recent_tracks[0u64].clone() == "/a.ogg" && v4.0.recent_tracks[1u64].clone() == "/b.ogg" && v4.0.current_track_name.clone() == "/b.ogg"
+    let gone = amb_svc_find(v4.1.clone(), aid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert gone.inst.stopping.clone() == true && gone.inst.volume.target.clone() == 0.0 && gone.inst.volume.velocity.clone() == 2.0 && gone.inst.volume.value.clone() == 0.0
+    let nbid = v4.2 ?? 0u64
+    let nb = amb_svc_find(v4.1.clone(), nbid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert nb.name.clone() == "/b.ogg" && nb.inst.loops.clone() == 0i64 && nb.inst.volume.value.clone() == 0.0 && nb.inst.volume.target.clone() == 1.0 && nb.inst.volume.velocity.clone() == 2.0
+    // finished handle is dropped on the first check without stop; new track starts even before grace threshold
+    let f1 = amb_update_ambient(m5.clone(), s2.clone(), .Some(da.clone()), true, 0.016, 100.0)
+    let faid = f1.2 ?? 0u64
+    let f2s = amb_svc_finish(f1.1.clone(), faid.clone())
+    let f3 = amb_update_ambient(f1.0.clone(), f2s.clone(), .Some(da.clone()), true, 0.016, 100.5)
+    assert f3.3.clone() == "" && f3.2.is_some() && f3.1.lookups.len() == 2u64 && f3.1.stops.len() == 0u64 && f3.1.created.len() == 2u64
+    let f3id = f3.2 ?? 0u64
+    assert f3id != faid && f3.0.recent_tracks.len() == 1u64 && f3.0.recent_tracks[0u64].clone() == "/a.ogg"
+    let oldf = amb_svc_find(f3.1.clone(), faid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert oldf.inst.finished.clone() == true && oldf.inst.stopping.clone() == false
+    // mismatch right after startup compares against initial timestamp 0: 2.0 <= 100 - 0 -> immediate stop/switch
+    let g1 = amb_update_ambient(m5.clone(), s2.clone(), .Some(da.clone()), true, 0.016, 100.0)
+    let g2 = amb_update_ambient(g1.0.clone(), g1.1.clone(), .Some(db.clone()), true, 0.016, 100.0)
+    assert g2.3.clone() == "" && g2.2.is_some() && g2.1.stops.len() == 1u64 && g2.1.lookups.len() == 2u64
+}
+
+test "bloodbound.E209 ambient history and pending" {
+    let s0 = amb_svc_new()
+    let s1 = amb_svc_ready(s0.clone(), "/a.ogg".clone())
+    let s2 = amb_svc_ready(s1.clone(), "/b.ogg".clone())
+    let ab = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\",\"/b.ogg\"]}}")?, "".clone()).0.clone()
+    // seed 6: three consecutive max=1 draws all index 0 (candidate A)
+    // history [X, A], candidates [A, B]: no pretrim; draw A -> collision pops X; draw A -> collision pops A; draw A accepted
+    let m6 = amb_mgr_new(6u64)
+    let mx = m6.clone()
+    mx.current_track_name = "/a.ogg".clone()
+    mx.recent_tracks.push("/x.ogg".clone())
+    mx.recent_tracks.push("/a.ogg".clone())
+    let h1 = amb_update_ambient(mx.clone(), s2.clone(), .Some(ab.clone()), true, 0.016, 10.0)
+    assert h1.3.clone() == "" && h1.2.is_some() && h1.0.current_track_name.clone() == "/a.ogg"
+    assert h1.0.recent_tracks.len() == 1u64 && h1.0.recent_tracks[0u64].clone() == "/a.ogg"
+    // pretrim + singleton: history [X, A], candidates [A]: floor(2/2)=1 >= 1 pops X, floor(1/2)=0 < 1 stops;
+    // draw A -> collides -> pops A; draw A (empty history) accepted; history [A]
+    let m2 = amb_mgr_new(4294967297u64)
+    let ms = m2.clone()
+    ms.current_track_name = "/a.ogg".clone()
+    ms.recent_tracks.push("/x.ogg".clone())
+    ms.recent_tracks.push("/a.ogg".clone())
+    let sa = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\"]}}")?, "".clone()).0.clone()
+    let hs = amb_update_ambient(ms.clone(), s2.clone(), .Some(sa.clone()), true, 0.016, 10.0)
+    assert hs.2.is_some() && hs.0.recent_tracks.len() == 1u64 && hs.0.recent_tracks[0u64].clone() == "/a.ogg" && hs.0.current_track_name.clone() == "/a.ogg"
+    // empty draw in ["", A]: seed 6 first draw index 0 -> empty name: no lookup, no history append, no start
+    let emp = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"\",\"/a.ogg\"]}}")?, "".clone()).0.clone()
+    let he = amb_update_ambient(amb_mgr_new(6u64), s2.clone(), .Some(emp.clone()), true, 0.016, 10.0)
+    assert he.3.clone() == "" && he.2.is_none() && he.0.current_track_name.clone() == "" && he.1.lookups.len() == 0u64 && he.1.created.len() == 0u64 && he.0.recent_tracks.len() == 0u64
+    // pending candidate: one lookup, no fallback, no history append; next tick draws anew (seed 7: 0,1 -> A then B)
+    let sp = amb_svc_pending(s0.clone(), "/a.ogg".clone())
+    let spa = amb_svc_ready(sp.clone(), "/b.ogg".clone())
+    let p1 = amb_update_ambient(amb_mgr_new(7u64), spa.clone(), .Some(ab.clone()), true, 0.016, 10.0)
+    assert p1.3.clone() == "" && p1.2.is_none() && p1.0.current_track_name.clone() == "/a.ogg" && p1.1.lookups.len() == 1u64 && p1.1.lookups[0u64].clone() == "/a.ogg" && p1.1.created.len() == 0u64 && p1.0.recent_tracks.len() == 0u64
+    let p2 = amb_update_ambient(p1.0.clone(), p1.1.clone(), .Some(ab.clone()), true, 0.016, 11.0)
+    assert p2.3.clone() == "" && p2.2.is_some() && p2.0.current_track_name.clone() == "/b.ogg" && p2.1.lookups.len() == 2u64 && p2.1.lookups[1u64].clone() == "/b.ogg" && p2.0.recent_tracks.len() == 1u64 && p2.0.recent_tracks[0u64].clone() == "/b.ogg"
+    // ready placeholder can start (it is just a ready asset in the service)
+    let ph = amb_svc_ready(s0.clone(), "/ph.ogg".clone())
+    let phg = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/ph.ogg\"]}}")?, "".clone()).0.clone()
+    let hp = amb_update_ambient(amb_mgr_new(1u64), ph.clone(), .Some(phg.clone()), true, 0.016, 10.0)
+    assert hp.2.is_some() && hp.0.current_track_name.clone() == "/ph.ogg" && hp.1.created.len() == 1u64
+    // cached-null asset: tryAudio throws "Error loading asset <name>"; name/history changes before the lookup persist
+    let sb = amb_svc_broken(s0.clone(), "/bad.ogg".clone())
+    let badg = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/bad.ogg\"]}}")?, "".clone()).0.clone()
+    let hb = amb_update_ambient(amb_mgr_new(1u64), sb.clone(), .Some(badg.clone()), true, 0.016, 10.0)
+    assert hb.3.clone() == "Error loading asset /bad.ogg" && hb.2.is_none() && hb.0.current_track_name.clone() == "/bad.ogg" && hb.0.current_track.is_none() && hb.1.lookups.len() == 1u64 && hb.1.created.len() == 0u64 && hb.0.recent_tracks.len() == 0u64
+}
+
+test "bloodbound.E209 ambient volume" {
+    let s0 = amb_svc_new()
+    let s2 = amb_svc_ready(amb_svc_ready(s0.clone(), "/a.ogg".clone()), "/b.ogg".clone())
+    let da = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\"]},\"loops\":0}")?, "".clone()).0.clone()
+    let m = amb_mgr_new(4294967297u64)
+    // setVolume: same target ignores new timings; different target stores volume/delay/duration and flags
+    let mv = amb_set_volume(m.clone(), 0.25f32, 0.5f32, 2.0f32)
+    assert mv.volume.clone() == 0.25f32 && mv.delay.clone() == 0.5f32 && mv.duration.clone() == 2.0f32 && mv.volume_changed.clone() == true
+    let same = amb_set_volume(mv.clone(), 0.25f32, 9.0f32, 9.0f32)
+    assert same.delay.clone() == 0.5f32 && same.duration.clone() == 2.0f32 && same.volume_changed.clone() == true
+    // pending with delay > 0 counts down by timestep and applies nothing even when delay reaches 0
+    let c1 = amb_update_ambient(mv.clone(), s2.clone(), Option<AmbNoises>.None, false, 0.5, 10.0)
+    assert c1.3.clone() == "" && c1.2.is_none() && c1.0.delay.clone() == 0.0f32 && c1.0.volume_changed.clone() == true && c1.0.current_track.is_none() && c1.1.created.len() == 0u64
+    // delay 0: request cleared; no ambient handle -> no audio call, request consumed
+    let c2 = amb_update_ambient(c1.0.clone(), c1.1.clone(), Option<AmbNoises>.None, false, 0.5, 10.5)
+    assert c2.3.clone() == "" && c2.2.is_none() && c2.0.volume_changed.clone() == false && c2.1.created.len() == 0u64 && c2.1.stops.len() == 0u64
+    // no handle/no description: name cleared, nothing drawn or looked up
+    let c3 = amb_update_ambient(c2.0.clone(), c2.1.clone(), Option<AmbNoises>.None, false, 0.5, 11.0)
+    assert c3.0.current_track_name.clone() == "" && c3.1.lookups.len() == 0u64 && c3.0.recent_tracks.len() == 0u64
+    // start with pending request: start path sets volume (0 then target/fadeIn), clears delay/duration/pending, skips tail
+    let mf = amb_set_track_fade_in_time(mv.clone(), 0.5f32)
+    let st = amb_update_ambient(mf.clone(), s2.clone(), .Some(da.clone()), true, 0.016, 10.0)
+    assert st.3.clone() == "" && st.2.is_some() && st.1.created.len() == 1u64
+    assert st.0.delay.clone() == 0.0f32 && st.0.duration.clone() == 0.0f32 && st.0.volume_changed.clone() == false && st.0.volume.clone() == 0.25f32
+    let stid = st.2 ?? 0u64
+    let si = amb_svc_find(st.1.clone(), stid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert si.inst.volume.value.clone() == 0.0 && si.inst.volume.target.clone() == 0.25 && si.inst.volume.velocity.clone() == 2.0
+    // pending volume on a retained track: first tick counts down, second tick applies setVolume(volume, duration)
+    let pv = amb_set_volume(st.0.clone(), 0.5f32, 0.5f32, 2.0f32)
+    let t1 = amb_update_ambient(pv.clone(), st.1.clone(), .Some(da.clone()), true, 0.5, 11.0)
+    assert t1.3.clone() == "" && t1.2.is_none() && t1.0.delay.clone() == 0.0f32 && t1.0.volume_changed.clone() == true
+    let ti1 = amb_svc_find(t1.1.clone(), stid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert ti1.inst.volume.target.clone() == 0.25 && ti1.inst.volume.velocity.clone() == 2.0
+    let t2 = amb_update_ambient(t1.0.clone(), t1.1.clone(), .Some(da.clone()), true, 0.5, 11.5)
+    assert t2.3.clone() == "" && t2.2.is_none() && t2.0.volume_changed.clone() == false && t2.0.current_track.is_some()
+    let ti2 = amb_svc_find(t2.1.clone(), stid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert ti2.inst.volume.target.clone() == 0.5 && ti2.inst.volume.velocity.clone() == 0.5 && ti2.inst.volume.value.clone() == 0.0
+    // next tick without a new request issues no command
+    let t3 = amb_update_ambient(t2.0.clone(), t2.1.clone(), .Some(da.clone()), true, 0.5, 12.0)
+    let ti3 = amb_svc_find(t3.1.clone(), stid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert t3.3.clone() == "" && ti3.inst.volume.target.clone() == 0.5 && ti3.inst.volume.velocity.clone() == 0.5
+    // zero delay is due on the first non-start update
+    let pz = amb_set_volume(t2.0.clone(), 0.75f32, 0.0f32, 1.0f32)
+    let z1 = amb_update_ambient(pz.clone(), t2.1.clone(), .Some(da.clone()), true, 0.016, 12.5)
+    assert z1.3.clone() == "" && z1.0.volume_changed.clone() == false
+    let zi = amb_svc_find(z1.1.clone(), stid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert zi.inst.volume.target.clone() == 0.75 && zi.inst.volume.velocity.clone() == 1.0
+}
+
+test "bloodbound.E209 ambient weather and cancel" {
+    let s0 = amb_svc_new()
+    let s1 = amb_svc_ready(s0.clone(), "/a.ogg".clone())
+    let s2 = amb_svc_ready(s1.clone(), "/w.ogg".clone())
+    let s3 = amb_svc_ready(s2.clone(), "/z.ogg".clone())
+    let da = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\"]},\"loops\":0}")?, "".clone()).0.clone()
+    let rw = amb_tg_from_json(std.json.Value.parse("{\"tracks\":[\"/w.ogg\"]}")?, "".clone()).0.clone()
+    let rz = amb_tg_from_json(std.json.Value.parse("{\"tracks\":[\"/z.ogg\"]}")?, "".clone()).0.clone()
+    let m0 = amb_set_track_fade_in_time(amb_mgr_new(4294967297u64), 0.25f32)
+    // start ambient A, then request volume pending (delay 1.0) and verify weather never touches it
+    let st = amb_update_ambient(m0.clone(), s3.clone(), .Some(da.clone()), true, 0.016, 10.0)
+    let aid = st.2 ?? 0u64
+    let stp = amb_set_volume(st.0.clone(), 0.5f32, 1.0f32, 2.0f32)
+    // weather start: draw from [W], tryAudio, setLoops(-1), setVolume(0), setVolume(1, fadeIn)
+    let w1 = amb_update_weather(stp.clone(), st.1.clone(), .Some(rw.clone()))
+    assert w1.3.clone() == "" && w1.2.is_some() && w1.0.weather_track_name.clone() == "/w.ogg" && w1.1.lookups.len() == 2u64 && w1.1.lookups[1u64].clone() == "/w.ogg"
+    let wid = w1.2 ?? 0u64
+    assert wid != aid && w1.1.created.len() == 2u64
+    let wi = amb_svc_find(w1.1.clone(), wid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert wi.name.clone() == "/w.ogg" && wi.inst.loops.clone() == -1i64 && wi.inst.volume.value.clone() == 0.0 && wi.inst.volume.target.clone() == 1.0 && wi.inst.volume.velocity.clone() == 4.0
+    assert w1.0.volume.clone() == 0.5f32 && w1.0.delay.clone() == 1.0f32 && w1.0.duration.clone() == 2.0f32 && w1.0.volume_changed.clone() == true && w1.0.current_track.is_some() && w1.0.current_track_name.clone() == "/a.ogg" && w1.0.recent_tracks.len() == 1u64 && w1.0.track_grace_timestamp.clone() == 0.0
+    // weather retained tick: same name in list -> nothing new; name equality only (no history/grace use)
+    let w2 = amb_update_weather(w1.0.clone(), w1.1.clone(), .Some(rw.clone()))
+    assert w2.3.clone() == "" && w2.2.is_none() && w2.1.lookups.len() == 2u64 && w2.1.stops.len() == 0u64 && w2.0.weather_track.is_some()
+    // switch [W] -> [Z]: stop(10.0) then start Z in the same tick; ambient instance untouched
+    let w3 = amb_update_weather(w2.0.clone(), w2.1.clone(), .Some(rz.clone()))
+    assert w3.3.clone() == "" && w3.2.is_some() && w3.1.stops.len() == 1u64 && w3.1.stops[0u64] == wid
+    let zid = w3.2 ?? 0u64
+    assert zid != wid && zid != aid && w3.0.weather_track_name.clone() == "/z.ogg" && w3.1.lookups.len() == 3u64 && w3.1.lookups[2u64].clone() == "/z.ogg"
+    let wgone = amb_svc_find(w3.1.clone(), wid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert wgone.inst.stopping.clone() == true && wgone.inst.volume.target.clone() == 0.0 && wgone.inst.volume.velocity.clone() == 0.1 && wgone.inst.volume.value.clone() == 0.0
+    let zi2 = amb_svc_find(w3.1.clone(), zid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert zi2.name.clone() == "/z.ogg" && zi2.inst.loops.clone() == -1i64 && zi2.inst.volume.value.clone() == 0.0 && zi2.inst.volume.target.clone() == 1.0 && zi2.inst.volume.velocity.clone() == 4.0
+    let ai = amb_svc_find(w3.1.clone(), aid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert ai.inst.stopping.clone() == false && ai.inst.volume.target.clone() == 1.0 && ai.inst.volume.velocity.clone() == 4.0
+    // empty list with no handle: empty name, no lookup, no draw (seed 2 first max=1 draw would be index 1 -> B)
+    let we = amb_update_weather(amb_mgr_new(2u64), s3.clone(), Option<AmbTrackGroup>.None)
+    assert we.3.clone() == "" && we.2.is_none() && we.0.weather_track_name.clone() == "" && we.1.lookups.len() == 0u64 && we.1.created.len() == 0u64
+    let we2 = amb_update_weather(we.0.clone(), we.1.clone(), .Some(amb_tg_from_json(std.json.Value.parse("{\"tracks\":[\"/a.ogg\",\"/z.ogg\"]}")?, "".clone()).0.clone()))
+    assert we2.2.is_some() && we2.0.weather_track_name.clone() == "/z.ogg"
+    // finished weather handle is cleared without stop and re-selected (history not involved; same name again)
+    let wf0 = amb_update_weather(amb_mgr_new(1u64), s3.clone(), .Some(rw.clone()))
+    let wfid = wf0.2 ?? 0u64
+    let wf1 = amb_update_weather(wf0.0.clone(), amb_svc_finish(wf0.1.clone(), wfid.clone()), .Some(rw.clone()))
+    assert wf1.3.clone() == "" && wf1.2.is_some() && wf1.1.stops.len() == 0u64 && wf1.1.lookups.len() == 2u64 && wf1.1.created.len() == 2u64
+    let wfold = amb_svc_find(wf1.1.clone(), wfid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert wfold.inst.finished.clone() == true && wfold.inst.stopping.clone() == false
+    // broken weather asset propagates the load error with the drawn name kept
+    let wb = amb_update_weather(amb_mgr_new(1u64), amb_svc_broken(s0.clone(), "/wb.ogg".clone()), .Some(amb_tg_from_json(std.json.Value.parse("{\"tracks\":[\"/wb.ogg\"]}")?, "".clone()).0.clone()))
+    assert wb.3.clone() == "Error loading asset /wb.ogg" && wb.0.weather_track_name.clone() == "/wb.ogg" && wb.0.weather_track.is_none()
+    // cancelAll / destructor: weather stopped first then ambient at 0 ramp; state survives; handles cleared
+    let cc = amb_cancel_all(w3.0.clone(), w3.1.clone())
+    assert cc.0.weather_track.is_none() && cc.0.current_track.is_none() && cc.0.weather_track_name.clone() == "/z.ogg" && cc.0.current_track_name.clone() == "/a.ogg"
+    assert cc.0.recent_tracks.len() == 1u64 && cc.0.volume.clone() == 0.5f32 && cc.0.delay.clone() == 1.0f32 && cc.0.duration.clone() == 2.0f32 && cc.0.volume_changed.clone() == true
+    assert cc.1.stops.len() == 3u64 && cc.1.stops[1u64] == zid && cc.1.stops[2u64] == aid
+    let zstop = amb_svc_find(cc.1.clone(), zid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    let astop = amb_svc_find(cc.1.clone(), aid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert zstop.inst.stopping.clone() == true && zstop.inst.volume.value.clone() == 0.0 && zstop.inst.volume.target.clone() == 0.0 && zstop.inst.volume.velocity.clone() == 0.0
+    assert astop.inst.stopping.clone() == true && astop.inst.volume.value.clone() == 0.0 && astop.inst.volume.target.clone() == 0.0
+    let dd = amb_mgr_destroy(w3.0.clone(), w3.1.clone())
+    assert dd.0.weather_track.is_none() && dd.0.current_track.is_none() && dd.1.stops.len() == 3u64
+    let none = amb_cancel_all(amb_mgr_new(1u64), s0.clone())
+    assert none.1.stops.len() == 0u64 && none.1.created.len() == 0u64
+}
+
+test "bloodbound.E209 ambient audio service" {
+    let s = amb_svc_ready(amb_svc_new(), "/x.ogg".clone())
+    let r1 = amb_svc_try_audio(s.clone(), "/x.ogg".clone())
+    assert r1.2.clone() == "" && r1.1.is_some() && r1.1 == .Some(1u64) && r1.0.created.len() == 1u64 && r1.0.next_id == 2u64 && r1.0.lookups.len() == 1u64
+    let x0 = amb_svc_find(r1.0.clone(), 1u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert x0.name.clone() == "/x.ogg" && x0.inst.group.clone() == 0i64 && x0.inst.volume.value.clone() == 1.0 && x0.inst.volume.target.clone() == 1.0 && x0.inst.volume.velocity.clone() == 0.0 && x0.inst.loops.clone() == 0i64 && x0.inst.stopping.clone() == false && x0.inst.finished.clone() == false
+    // second ready lookup creates a fresh instance with the next id
+    let r2 = amb_svc_try_audio(r1.0.clone(), "/x.ogg".clone())
+    assert r2.1 == .Some(2u64) && r2.0.created.len() == 2u64 && r2.0.lookups.len() == 2u64
+    // unknown / pending -> None without error, lookup still logged
+    let r3 = amb_svc_try_audio(r2.0.clone(), "/unknown.ogg".clone())
+    assert r3.2.clone() == "" && r3.1.is_none() && r3.0.lookups.len() == 3u64 && r3.0.created.len() == 2u64
+    let sp = amb_svc_try_audio(amb_svc_pending(r2.0.clone(), "/p.ogg".clone()), "/p.ogg".clone())
+    assert sp.2.clone() == "" && sp.1.is_none() && sp.0.lookups.len() == 3u64 && sp.0.created.len() == 2u64
+    // cached null -> error text
+    let sb = amb_svc_try_audio(amb_svc_broken(r2.0.clone(), "/bad.ogg".clone()), "/bad.ogg".clone())
+    assert sb.2.clone() == "Error loading asset /bad.ogg" && sb.1.is_none() && sb.0.lookups.len() == 3u64 && sb.0.created.len() == 2u64
+    // AudioInstance model: ramp <= 0 jumps, ramp > 0 sets target/velocity via rateOfChangeFromRampTime
+    let a0 = amb_svc_set_volume(r2.0.clone(), 1u64, 0.0, 0.0)
+    let a0i = amb_svc_find(a0.clone(), 1u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert a0i.inst.volume.value.clone() == 0.0 && a0i.inst.volume.target.clone() == 0.0 && a0i.inst.volume.velocity.clone() == 0.0
+    let b0 = amb_svc_set_volume(a0.clone(), 1u64, 0.25, 0.5)
+    let b0i = amb_svc_find(b0.clone(), 1u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert b0i.inst.volume.value.clone() == 0.0 && b0i.inst.volume.target.clone() == 0.25 && b0i.inst.volume.velocity.clone() == 2.0
+    // ramp below 1/10000 -> velocity cap 10000
+    let c0 = amb_svc_set_volume(a0.clone(), 1u64, 0.25, 0.00005)
+    let c0i = amb_svc_find(c0.clone(), 1u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert c0i.inst.volume.velocity.clone() == 10000.0 && c0i.inst.volume.target.clone() == 0.25
+    // loops: any negative value kept as-is
+    let lp = amb_svc_set_loops(c0.clone(), 1u64, -2i64)
+    let lpi = amb_svc_find(lp.clone(), 1u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert lpi.inst.loops.clone() == -2i64
+    // stop(0): immediate zero, stopping; later setVolume ignored
+    let st0 = amb_svc_stop(lp.clone(), 1u64, 0.0)
+    let st0i = amb_svc_find(st0.clone(), 1u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert st0i.inst.stopping.clone() == true && st0i.inst.volume.value.clone() == 0.0 && st0i.inst.volume.target.clone() == 0.0 && st0i.inst.volume.velocity.clone() == 0.0 && st0i.inst.pitch_target.clone() == 0.0
+    assert st0.stops.len() == 1u64 && st0.stops[0u64] == 1u64
+    let ign = amb_svc_set_volume(st0.clone(), 1u64, 1.0, 0.0)
+    let igni = amb_svc_find(ign.clone(), 1u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert igni.inst.volume.value.clone() == 0.0 && igni.inst.volume.target.clone() == 0.0
+    // stop(2.0) with ramp: target 0, velocity 0.5, value unchanged (1.0 on a fresh instance)
+    let st2 = amb_svc_stop(ign.clone(), 2u64, 2.0)
+    let st2i = amb_svc_find(st2.clone(), 2u64) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert st2i.inst.stopping.clone() == true && st2i.inst.volume.target.clone() == 0.0 && st2i.inst.volume.velocity.clone() == 0.5 && st2i.inst.volume.value.clone() == 1.0
+    // finish flag and unknown-id no-ops
+    let fin = amb_svc_finish(st2.clone(), 2u64)
+    assert amb_svc_is_finished(fin.clone(), 2u64) == true && amb_svc_is_finished(fin.clone(), 1u64) == false && amb_svc_is_finished(fin.clone(), 99u64) == false
+    let noop = amb_svc_set_loops(amb_svc_stop(fin.clone(), 99u64, 0.0), 99u64, 5i64)
+    assert noop.stops.len() == 2u64 && noop.created.len() == 2u64 && amb_svc_find(noop.clone(), 99u64).is_none()
+    // ambient record of lookups: ready lookup followed by broken/unknown keeps order in svc.lookups
+    let s4 = amb_svc_ready(amb_svc_ready(amb_svc_new(), "/q.ogg".clone()), "/r.ogg".clone())
+    assert s4.ready.len() == 2u64 && s4.pending.len() == 0u64 && s4.broken.len() == 0u64
+}
