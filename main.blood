@@ -6674,9 +6674,7 @@ test "M17c descriptor and itemconfig" {
     let loaded = desc_load_store(store.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
     assert desc_equal(loaded.clone(), da.clone()) == true
 }
-pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("bloodbound M01 ok\n")?
-}
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } { live_args(std.os.args())? }
 
 
 /// M02: Vec2/Vec3 f64, ported subset of StarVector.hpp (922 lines).
@@ -8013,7 +8011,8 @@ priv fn sj_slice_str(s: str, lo: u64, hi: u64) -> str {
 priv fn sj_strip_comments(text: str) -> Option<str> {
     // Mirrors white() comment handling: outside strings, '//' eats to
     // end-of-line, '/*' eats to '*/' (unterminated -> None), a lone '/'
-    // -> None. Inside strings untouched. Replaced by a single space so
+    // -> None. Escape raw controls accepted by StarJsonParser.hpp:425-433.
+    // Comments are replaced by a single space so
     // adjacent tokens cannot fuse.
     let b = std.bytes.of_str(text)
     let n: u64 = b.len()
@@ -8023,6 +8022,13 @@ priv fn sj_strip_comments(text: str) -> Option<str> {
     while i < n {
         let c = b[i]
         if in_str {
+            if c > 0u8 && c < 32u8 {
+                let hex = std.bytes.of_str("0123456789abcdef")
+                out.push(92u8); out.push(117u8); out.push(48u8); out.push(48u8)
+                out.push(hex[c.to_u64() / 16u64]); out.push(hex[c.to_u64() % 16u64])
+                i += 1
+                continue
+            }
             out.push(c)
             if c == 92u8 && i + 1 < n { out.push(b[i + 1]); i += 2; continue }
             if c == 34u8 { in_str = false }
@@ -10917,7 +10923,7 @@ priv fn png_expand_pixels(rec: Vec<u8>, w: u64, h: u64, bd: u64, ct: u64, plte: 
         let f2 = 0u64
         let f3 = 0u64
         if bd < 8u64 {
-            let bitpos = p * bd
+            let bitpos = (p % w) * bd
             let byte = rec[(p / w) * row_stride + bitpos / 8u64].to_u64()
             let shift = 8u64 - bd - (bitpos % 8u64)
             let mask: u64 = if bd == 1u64 { 1u64 } else if bd == 2u64 { 3u64 } else { 15u64 }
@@ -63390,4 +63396,975 @@ test "bloodbound.E208 spawner 4" {
     let f12n = spn_facade_new(32.0, 32.0)
     let un12n = spn_uninit(sp12n.clone(), f12n.clone())
     assert un12n.0.has_facade == false && un12n.1.despawned.len() == 0u64
+}
+
+// E218: bounded SBAsset6 reads. See StarPackedAssetSource.cpp:71-86,159-166.
+priv fn lp_be64(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for j in 0u64..8u64 { v = (v << 8u64) | data[at+j].to_u64() }
+    v
+}
+
+priv fn lp_vlq(data: [u8], mut at: u64) -> Option<u64> {
+    let v = 0u64
+    let n = 0u64
+    while at < data.len() && n < 10u64 {
+        if v > (std.u64.MAX >> 7u64) { return .None }
+        let c = data[at]
+        at = at + 1u64
+        v = (v << 7u64) | (c & 127u8).to_u64()
+        if c < 128u8 { return .Some(v) }
+        n = n + 1u64
+    }
+    .None
+}
+
+priv fn lp_string(data: [u8], mut at: u64) -> Option<str> {
+    if lp_vlq(data, mut at) is .Some(n) {
+        if n > data.len() - at { return .None }
+        let start = at
+        at = at + n
+        return (try std.text.from_utf8_slice(data[start..at])).ok()
+    }
+    .None
+}
+
+// The top-level metadata map has no Json type prefix (StarJson.cpp:965-972).
+priv fn lp_json(data: [u8], mut at: u64, depth: u64) -> Option<std.json.Value> {
+    if at >= data.len() || depth > 64u64 { return .None }
+    let tag = 7u8
+    if depth > 0u64 { tag = data[at]; at = at + 1u64 }
+    if tag <= 1u8 { return .Some(std.json.Value.Null) }
+    if tag == 2u8 {
+        if data.len() - at < 8u64 { return .None }
+        let v = std.f64.from_bits(lp_be64(data, at))
+        at = at + 8u64
+        if !std.f64.is_finite(v) { return .None }
+        return .Some(std.json.Value.from_f64(v))
+    }
+    if tag == 3u8 {
+        if at >= data.len() { return .None }
+        let b = data[at] != 0u8
+        at = at + 1u64
+        return .Some(std.json.Value.Bool { value: b })
+    }
+    if tag == 4u8 {
+        if lp_vlq(data, mut at) is .Some(v) {
+            let half = (v >> 1u64).to_i64()
+            let integer = if (v & 1u64) == 0u64 { half } else { -half - 1i64 }
+            return .Some(std.json.Value.from_i64(integer))
+        }
+        return .None
+    }
+    if tag == 5u8 {
+        if lp_string(data, mut at) is .Some(s) { return .Some(std.json.Value.Str { value: s }) }
+        return .None
+    }
+    if lp_vlq(data, mut at) is .Some(count) {
+        if count > data.len() - at || count > 65536u64 { return .None }
+        if tag == 6u8 {
+            let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..count {
+                if lp_json(data, mut at, depth + 1u64) is .Some(item) { arr.push(item) } else { return .None }
+            }
+            return .Some(std.json.Value.List { items: move arr })
+        }
+        if tag == 7u8 {
+            let obj = std.json.object()
+            for i in 0u64..count {
+                if lp_string(data, mut at) is .Some(k) {
+                    if lp_json(data, mut at, depth + 1u64) is .Some(item) { obj.push(k, item) } else { return .None }
+                } else { return .None }
+            }
+            return .Some(obj.finish())
+        }
+    }
+    .None
+}
+
+priv struct LiveIndex {
+    path: str,
+    meta: str,
+    count: i64,
+    entries: std.Map<str, (u64, u64)>
+}
+
+priv fn live_empty(path: str) -> LiveIndex {
+    LiveIndex { path: path.clone(), meta: "{}", count: 0i64, entries: std.Map.new<str, (u64, u64)>() }
+}
+
+priv fn lp_index(data: [u8], limit: u64, path: str, keep: bool) -> Option<LiveIndex> {
+    if data.len() < 7u64 || data[0u64..5u64] != std.bytes.of_str("INDEX") { return .None }
+    let at = 5u64
+    if lp_json(data, mut at, 0u64) is .Some(meta) {
+        if lp_vlq(data, mut at) is .Some(count) {
+            if count > (data.len() - at) / 18u64 || count > 1000000u64 { return .None }
+            let cap = if keep { count } else { 0u64 }
+            let entries = std.Map.with_capacity<str, (u64, u64)>(cap)
+            for i in 0u64..count {
+                if lp_vlq(data, mut at) is .Some(n) {
+                    if n == 0u64 || n > data.len() - at || data[at] != 47u8 { return .None }
+                    let start = at
+                    at = at + n
+                    if data.len() - at < 16u64 { return .None }
+                    let pos = lp_be64(data, at)
+                    let len = lp_be64(data, at + 8u64)
+                    if pos < 16u64 || pos > limit || len > limit - pos { return .None }
+                    if keep {
+                        if (try std.text.from_utf8_slice(data[start..at])).ok() is .Some(s) {
+                            let key = std.text.ascii_lower_str(s)
+                            if !entries.contains_str(key) { entries.insert(move key, (pos, len)) }
+                        } else { return .None }
+                    }
+                    at = at + 16u64
+                } else { return .None }
+            }
+            return .Some(LiveIndex { path: path.clone(), meta: std.json.Value.encode(meta), count: count.to_i64(), entries: move entries })
+        }
+    }
+    .None
+}
+
+priv fn lp_load(path: str, keep: bool) -> (LiveIndex, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.len < 23u64 { return (live_empty(path), "Truncated SBAsset6 file") }
+    let head = std.sys.Fs.read_exact_at(fd, 0u64, 16u64)?
+    if head.view_of()[0u64..8u64] != std.bytes.of_str("SBAsset6") { return (live_empty(path), "Packed assets file format unrecognized!") }
+    let index = lp_be64(head.view_of(), 8u64)
+    if index < 16u64 || index > stat.len - 7u64 || stat.len - index > 134217728u64 { return (live_empty(path), "Invalid SBAsset6 index offset or size") }
+    let bytes = std.sys.Fs.read_exact_at(fd, index, stat.len - index)?
+    if lp_index(bytes.view_of(), index, path, keep) is .Some(entry) { return (move entry, "") }
+    (live_empty(path), "Malformed SBAsset6 index")
+}
+
+priv fn live_index(path: str) -> (LiveIndex, str) needs { std.sys.Host } {
+    lp_load(path, true) ?? (live_empty(path), "Cannot read SBAsset6 file")
+}
+
+priv fn lp_range(path: str, pos: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, pos, size)?
+}
+
+priv fn live_read(index: LiveIndex, query: str) -> (Vec<u8>, str) needs { std.sys.Host } {
+    if index.entries.lookup_str(std.text.ascii_lower_str(query)) is .Some(span) {
+        if span.1 > 268435456u64 { return (Vec.new<u8>(), "Asset exceeds 256 MiB") }
+        if (try lp_range(index.path, span.0, span.1)).ok() is .Some(bytes) { return (move bytes, "") }
+        return (Vec.new<u8>(), "Cannot read SBAsset6 asset")
+    }
+    (Vec.new<u8>(), "Asset not found")
+}
+
+priv fn live_pak(path: str, query: str) -> (str, i64, Vec<u8>, str) needs { std.sys.Host } {
+    let result = lp_load(path, query != "") ?? (live_empty(path), "Cannot read SBAsset6 file")
+    if result.1 != "" { return ("", 0i64, Vec.new<u8>(), result.1.clone()) }
+    if query == "" { return (result.0.meta.clone(), result.0.count, Vec.new<u8>(), "") }
+    let pair = live_read(result.0, query)
+    (result.0.meta.clone(), result.0.count, move pair.0, pair.1.clone())
+}
+
+test "bloodbound.E218 SBAsset6 index and range checks" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("INDEX")
+    b.push_byte(0u8)
+    b.push_byte(1u8)
+    b.push_byte(4u8)
+    b.push_str("/ABC")
+    b.push_u64_be(16u64)
+    b.push_u64_be(5u64)
+    let key = "/aBc"
+    let data = b.view_of()
+    for n in 0u64..data.len() { assert lp_index(data[0u64..n], 21u64, key, true) is .None }
+    assert lp_index(data, 20u64, key, true) is .None
+    if lp_index(data, 21u64, "test", true) is .Some(idx) {
+        assert idx.meta == "{}" && idx.count == 1i64
+        assert idx.entries.lookup_str(std.text.ascii_lower_str(key)) == .Some((16u64, 5u64))
+        assert idx.entries.lookup_str("/x") is .None
+    } else { assert false }
+}
+
+test "bloodbound.E218 SBAsset6 metadata nesting and malformed VLQs" {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded("0101610605040103010501780700023ff0000000000000")?
+    let at = 0u64
+    if lp_json(b.view_of(), mut at, 0u64) is .Some(v) {
+        assert std.json.Value.encode(v) == "{\"a\":[-1,true,\"x\",{},1.0]}"
+    } else { assert false }
+    let invalid = std.bytes.Bytes.new()
+    let _ = invalid.push_hex_decoded("82808080808080808000")?
+    at = 0u64
+    assert lp_vlq(invalid.view_of(), mut at) is .None
+    at = 0u64
+    assert lp_vlq(invalid.view_of()[0u64..2u64], mut at) is .None
+}
+
+
+
+
+// E218. Root::scanForAssetSources (StarRoot.cpp:630-663,686-745).
+// Inputs are already discovered, in scan order. The output indexes original paths.
+priv const LIVE_OPEN_VERSION: str = "0.1.16"
+priv struct LiveSource {
+    index: i64, named: bool, key: str, priority: f32,
+    deps: Vec<str>, optional_count: u64
+}
+
+priv fn live_dep_list(doc: std.json.Value, key: str) -> Option<Vec<str>> {
+    let field = star_json_get_key(doc, key)
+    if field is .None { return .Some(Vec.new<str>()) }
+    let val = field ?? std.json.Value.Null
+    if (val is .List { .. }) == false { return .None }
+    let names = gtype_json_str_list(val)
+    if names.len() != (star_json_size(val) ?? 0u64) { return .None }
+    .Some(names)
+}
+
+priv fn live_source(path: str, meta: str, idx: i64) -> (Option<LiveSource>, str) {
+    let doc = star_json_parse(meta) ?? std.json.Value.Null
+    if (doc is .Object { .. }) == false { return (.None, "expected metadata object") }
+    let name = star_json_get_key(doc, "name")
+    let named = name is .Some(_)
+    let key = path.clone()
+    if named {
+        let n = star_json_opt_string(name ?? std.json.Value.Null)
+        if n is .None { return (.None, "expected string name") }
+        key = n ?? ""
+    }
+    let priority = 0.0f32
+    let p = star_json_get_key(doc, "priority")
+    if p is .Some(pv) {
+        let num = star_json_opt_double(pv)
+        if num is .None { return (.None, "expected numeric priority") }
+        priority = (num ?? 0.0).to_f32()
+    }
+    let req = live_dep_list(doc, "requires")
+    if req is .None { return (.None, "expected string array requires") }
+    let inc = live_dep_list(doc, "includes")
+    if inc is .None { return (.None, "expected string array includes") }
+    if named && key == "opensb_base" {
+        let ver = star_json_key_str_or(doc, "version", "") ?? ""
+        if ver != LIVE_OPEN_VERSION {
+            let msg = apath_cat3("OpenStarbound assets version mismatch! OpenStarbound v", LIVE_OPEN_VERSION, ", but opensb.pak is v")
+            msg.push(ver)
+            return (.None, msg)
+        }
+    }
+    let deps = inc ?? Vec.new<str>()
+    let opt_count = deps.len()
+    let required = req ?? Vec.new<str>()
+    let i = 0u64
+    while i < required.len() { deps.push(required[i].clone()); i += 1u64 }
+    (.Some(LiveSource { index: idx, named: named, key: key, priority: priority, deps: deps, optional_count: opt_count }), "")
+}
+
+priv fn live_order(paths: Vec<str>, metas: Vec<str>) -> (Vec<i64>, str) {
+    if paths.len() != metas.len() { return (Vec.new<i64>(), "Source and metadata counts differ") }
+    let sources = Vec.new<LiveSource>()
+    let k = 0u64
+    while k < paths.len() {
+        let parsed = live_source(paths[k].clone(), metas[k].clone(), k.to_i64())
+        if parsed.0 is .Some(src) {
+            let slot = 0u64
+            while slot < sources.len() {
+                if src.named && sources[slot].named && sources[slot].key == src.key { break }
+                slot += 1u64
+            }
+            if slot == sources.len() { sources.push(src.clone()) }
+            else if sources[slot].priority <= src.priority { sources[slot] = src.clone() }
+        } else { return (Vec.new<i64>(), apath_cat3(paths[k].clone(), ": ", parsed.1)) }
+        k += 1u64
+    }
+    // Sort indices, keeping the dependency lists in place. Each DFS frame is
+    // represented by its parent's index and next edge, even for deep chains.
+    let roots = Vec.new<u64>()
+    let state = Vec.new<u8>()
+    let parent = Vec.new<u64>()
+    let cursor = Vec.new<u64>()
+    let n = sources.len()
+    let i = 0u64
+    while i < n {
+        roots.push(i)
+        state.push(0u8)
+        parent.push(n)
+        cursor.push(0u64)
+        let j = i
+        while j > 0u64 {
+            let prev = roots[j - 1u64]
+            if sources[prev].priority < sources[i].priority { break }
+            if sources[prev].priority == sources[i].priority && apath_str_cmp(sources[prev].key.clone(), sources[i].key.clone()) <= 0i64 { break }
+            roots[j] = prev
+            j -= 1u64
+        }
+        roots[j] = i
+        i += 1u64
+    }
+    let order = Vec.new<i64>()
+    let r = 0u64
+    while r < n {
+        let at = roots[r]
+        r += 1u64
+        if state[at] == 2u8 { continue }
+        while at < n {
+            state[at] = 1u8
+            let edge = cursor[at]
+            if edge == sources[at].deps.len() {
+                order.push(sources[at].index)
+                state[at] = 2u8
+                at = parent[at]
+                continue
+            }
+            cursor[at] = edge + 1u64
+            let dep = sources[at].deps[edge].clone()
+            let target = 0u64
+            while target < n {
+                if sources[target].named && sources[target].key == dep { break }
+                target += 1u64
+            }
+            if target == n {
+                if edge < sources[at].optional_count { continue }
+                let owner = if sources[at].named { sources[at].key.clone() } else { "<unnamed>" }
+                let msg = apath_cat3("Asset source '", owner, "' is missing dependency '")
+                msg.push(dep)
+                msg.push("'")
+                if dep == "base" { msg.push("\nThe base Starbound asset package could not be found. Check assets/packed.pak.") }
+                return (Vec.new<i64>(), msg)
+            }
+            if state[target] == 1u8 { return (Vec.new<i64>(), "Asset dependencies form a cycle") }
+            if state[target] == 0u8 { parent[target] = at; at = target }
+        }
+    }
+    (order, "")
+}
+
+test "bloodbound.E218 live_order includes before requires and dependencies before priority" {
+    let paths = vec_str3("early", "opensb", "base")
+    paths.push("late")
+    let metas = vec_str3("{\"name\":\"early\",\"priority\":-10000,\"includes\":[\"absent\",\"late\"],\"requires\":[\"opensb_base\",\"late\"]}", "{/*opensb*/\"name\":\"opensb_base\",\"version\":\"0.1.16\",\"priority\":-9999,// comment\n\"requires\":[\"base\"]}", "{\"name\":\"base\"}")
+    metas.push("{\"name\":\"late\",\"priority\":2}")
+    let result = live_order(paths, metas)
+    assert result.1 == "" && result.0.len() == 4u64
+    assert result.0[0] == 3i64 && result.0[1] == 2i64 && result.0[2] == 1i64 && result.0[3] == 0i64
+}
+
+test "bloodbound.E218 live_order duplicate replacement and unnamed fallback" {
+    let paths = vec_str3("a", "b", "c")
+    paths.push("z"); paths.push("y"); paths.push("d")
+    let metas = vec_str3("{\"name\":\"x\",\"requires\":[\"missing\"]}", "{\"name\":\"x\"}", "{\"name\":\"x\",\"priority\":-1}")
+    metas.push("{}"); metas.push("{}"); metas.push("{\"name\":\"first\",\"priority\":-1}")
+    let result = live_order(paths, metas)
+    assert result.1 == "" && result.0.len() == 4u64
+    assert result.0[0] == 5i64 && result.0[1] == 1i64 && result.0[2] == 4i64 && result.0[3] == 3i64
+}
+
+test "bloodbound.E218 live_order rejects cycles missing requirements and bad metadata" {
+    let cycle = live_order(vec_str2("a", "b"), vec_str2("{\"name\":\"a\",\"includes\":[\"b\"]}", "{\"name\":\"b\",\"requires\":[\"a\"]}"))
+    assert cycle.1 == "Asset dependencies form a cycle" && cycle.0.len() == 0u64
+    let bad = vec_str3("{\"name\":\"opensb_base\",\"version\":\"0.1.15\"}", "{\"requires\":[\"base\"]}", "{\"includes\":[1]}")
+    bad.push("{\"priority\":\"1\"}"); bad.push("{\"name\":false}"); bad.push("[]"); bad.push("{/*")
+    let i = 0u64
+    while i < bad.len() {
+        let result = live_order(vec_str1("bad"), vec_str1(bad[i].clone()))
+        assert result.1.len() > 0u64 && result.0.len() == 0u64
+        i += 1u64
+    }
+}
+
+
+// E218: filesystem discovery and ordered resource overlay.
+priv struct LiveAssets {
+    sources: Vec<LiveIndex>, order: Vec<i64>, dirs: Vec<bool>, names: Vec<str>
+}
+priv fn live_exists(path: str) -> bool needs { std.sys.Host } { std.sys.Fs.exists(path) ?? false }
+priv fn live_allowed(name: str) -> bool {
+    !starts_with_str(name, "_") && !starts_with_str(name, ".")
+}
+priv fn live_safe(query: str) -> bool {
+    let b = bytes_of_str(query)
+    if b.len() < 2u64 || b[0] != 47u8 { return false }
+    let start = 1u64
+    for i in 1u64..(b.len() + 1u64) {
+        if i == b.len() || b[i] == 47u8 {
+            if i == start || b[i-1u64] == 46u8 || b[i-1u64] == 32u8 { return false }
+            start = i + 1u64
+        } else if b[i] < 32u8 || b[i] == 92u8 || b[i] == 58u8 { return false }
+    }
+    true
+}
+priv fn live_scan(dir: str, workshop: bool, mut paths: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let children = std.sys.Fs.list(dir)?
+    for i in 0u64..children.len() {
+        let name = children[i].name.clone()
+        if live_allowed(name) {
+            let path = "$dir/$name"
+            if children[i].kind is .Dir {
+                if workshop {
+                    let pack = "$path/contents.pak"
+                    if live_exists(pack) { paths.push(move pack) }
+                } else { paths.push(move path) }
+            } else if children[i].kind is .File && ends_with_str(name, ".pak") { paths.push(move path) }
+        }
+    }
+}
+priv fn live_open(paths: Vec<str>, mut assets: LiveAssets) -> str needs { std.sys.Host } {
+    let metas = Vec.new<str>()
+    for i in 0u64..paths.len() {
+        let path = paths[i].clone()
+        let .Some(stat) = (try std.sys.Fs.stat(path)).ok() else { return "Missing source $path" }
+        let dir = stat.kind is .Dir
+        if dir {
+            let entry = live_empty(path)
+            let modern = "$path/_metadata"
+            let legacy = "$path/.metadata"
+            if live_exists(modern) || live_exists(legacy) {
+                let file = if live_exists(modern) { modern.clone() } else { legacy.clone() }
+                let .Some(raw) = (try std.sys.Fs.read_text(file)).ok() else { return "Cannot read $file" }
+                entry.meta = move raw
+            }
+            assets.sources.push(move entry)
+        } else {
+            let pair = live_index(path)
+            if pair.1 != "" { return "$path - ${pair.1}" }
+            assets.sources.push(move pair.0)
+        }
+        let meta = assets.sources[i].meta.clone()
+        let doc = star_json_parse(meta) ?? std.json.Value.Null
+        assets.names.push(star_json_opt_key_string(doc, "name") ?? path.clone())
+        metas.push(move meta)
+        assets.dirs.push(dir)
+    }
+    let result = live_order(paths, metas)
+    assets.order = move result.0
+    result.1.clone()
+}
+priv fn live_local(assets: LiveAssets, index: u64, query: str) -> (Vec<u8>, str) needs { std.sys.Host } {
+    if !live_safe(query) { return ([], "Invalid asset path") }
+    let path = assets.sources[index].path.clone()
+    if !assets.dirs[index] { return live_read(assets.sources[index], query) }
+    let file = "$path$query"
+    if !live_exists(file) { return ([], "Asset not found") }
+    let .Some(st) = (try std.sys.Fs.stat(file)).ok() else { return ([], "Cannot stat $file") }
+    if !(st.kind is .File) || st.len > 268435456u64 { return ([], "Invalid asset $file") }
+    if (try std.sys.Fs.read(file)).ok() is .Some(bytes) { return (move bytes, "") }
+    ([], "Cannot read $file")
+}
+priv fn live_asset(assets: LiveAssets, query: str) -> (Vec<u8>, str) needs { std.sys.Host } {
+    let i = assets.order.len()
+    while i > 0u64 {
+        i -= 1u64
+        let found = live_local(assets, assets.order[i].to_u64(), query)
+        if found.1 != "Asset not found" { return move found }
+    }
+    ([], "Asset not found $query")
+}
+priv fn live_merge(doc: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    if doc is .Object { .. } {
+        if patch is .Object { keys, values } {
+            let out = doc.clone()
+            for i in 0u64..keys.len() {
+                if values[i] is .Null { out = jp_obj_remove(out, keys[i]) }
+                else {
+                    let prev = star_json_get_key(out, keys[i]) ?? std.json.Value.Null
+                    out = jp_obj_set(out, keys[i], live_merge(prev, values[i]))
+                }
+            }
+            return out
+        }
+    }
+    patch.clone()
+}
+
+test "bloodbound.E218 filesystem safety and nulling merge" {
+    let multi = star_json_parse("{\"description\":\"line1\r\nline2\t//raw\"}") ?? std.json.Value.Null
+    assert star_json_opt_key_string(multi, "description") == .Some("line1\r\nline2\t//raw")
+    assert live_safe("/interface/title/starbound.png")
+    assert !live_safe("/../file") && !live_safe("//foo") && !live_safe("x") && !live_safe("/a/.. /x")
+    assert !live_safe("/a\\b") && !live_safe("/a:b") && !live_safe("/a/")
+    assert !live_allowed("_hidden") && !live_allowed(".git") && live_allowed("a")
+    let doc = star_json_parse_value("{\"obj\":{\"cut\":true,\"keep\":1}}") ?? std.json.Value.Null
+    let patch = star_json_parse_value("{\"obj\":{\"cut\":null,\"add\":2}}") ?? std.json.Value.Null
+    let out = live_merge(doc, patch)
+    assert star_json_opt_query_int(out, "obj.add") == .Some(2i64)
+    assert star_json_opt_query_int(out, "obj.keep") == .Some(1i64)
+    assert star_json_opt_query(out, "obj.cut") is .None
+}
+
+
+
+// E216a. Pure Blood VM for Assets::applyJsonPatches (StarAssets.cpp:1187-1198).
+// Boolean keys never occur in a JSON object or array. The transport key true
+// holds 1 (array), 2 (object), or 3 (null) only outside the mod's patch call.
+priv fn live_to_lua(v: std.json.Value, depth: u64) -> lua.Value fails { lua.Error } {
+    if depth > 96 { fail lua.Error.host("JSON nesting limit exceeded") }
+    if v is .Bool { value } { return .Bool(value) }
+    if v is .Number { .. } {
+        let .Some(n) = v.as_f64() else { fail lua.Error.host("invalid JSON number") }
+        return .Num(n)
+    }
+    if v is .Str { value } { return lua.Value.from_str(value) }
+    let entries = Vec.new<lua.Entry>()
+    let hint = 3i64
+    if v is .List { items } {
+        hint = 1
+        for i in 0..items.len() {
+            let item = live_to_lua(items[i], depth + 1)?
+            entries.push(lua.Entry { key: lua.Value.from_i64(i.to_i64() + 1), value: move item })
+        }
+    }
+    if v is .Object { keys, values } {
+        hint = 2
+        for i in 0..keys.len() {
+            let item = live_to_lua(values[i], depth + 1)?
+            entries.push(lua.Entry { key: lua.Value.from_str(keys[i]), value: move item })
+        }
+    }
+    entries.push(lua.Entry { key: .Bool(true), value: lua.Value.from_i64(hint) })
+    .Table(move entries)
+}
+
+priv fn live_from_lua(v: lua.Value) -> std.json.Value fails { lua.Error } {
+    let budget = 262144u64
+    live_lua_decode(v, 0, mut budget)?
+}
+
+priv fn live_lua_decode(v: lua.Value, depth: u64, mut budget: u64) -> std.json.Value fails { lua.Error } {
+    if depth > 96 { fail lua.Error.host("Lua nesting limit exceeded") }
+    if v is .Nil { return .Null }
+    if v is .Bool(b) { return .Bool { value: b } }
+    if v is .Num(n) {
+        if !std.f64.is_finite(n) { fail lua.Error.host("non-finite Lua number") }
+        if lua.Value.as_i64(v) is .Some(x) { return std.json.Value.from_i64(x) }
+        return std.json.Value.from_f64(n)
+    }
+    if v is .Str(_) {
+        let .Some(text) = lua.Value.to_str(v) else { fail lua.Error.host("Lua string is not UTF-8") }
+        return .Str { value: move text }
+    }
+    let .Table(entries) = v else { fail lua.Error.host("Lua function cannot be converted to JSON") }
+    let hint = 0i64
+    let count = 0u64
+    let highest = 0u64
+    let numeric = true
+    for e in entries {
+        if e.key is .Bool(true) { hint = lua.Value.as_i64(e.value) ?? 0; continue }
+        count += 1
+        if lua.Value.as_i64(e.key) is .Some(k) && k > 0 {
+            if k.to_u64() > highest { highest = k.to_u64() }
+        } else { numeric = false }
+    }
+    if hint == 3 { return .Null }
+    if numeric && (hint == 1 || (hint != 2 && count > 0 && count == highest)) {
+        if highest > budget { fail lua.Error.host("Lua array size limit exceeded") }
+        budget -= highest
+        let items = std.buf.new<std.json.Value>()
+        while items.len() < highest { items.push(std.json.Value.Null) }
+        for e in entries {
+            if e.key is .Bool(true) { continue }
+            let k = lua.Value.as_i64(e.key) ?? 0
+            items[k.to_u64() - 1] = live_lua_decode(e.value, depth + 1, mut budget)?
+        }
+        return .List { items: move items }
+    }
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for e in entries {
+        if e.key is .Bool(true) { continue }
+        let key = ""
+        if lua.Value.as_i64(e.key) is .Some(k) { key = num_i64_str(k) }
+        else if lua.Value.to_str(e.key) is .Some(s) { key = s.clone() }
+        else { fail lua.Error.host("invalid JSON key") }
+        keys.push(move key)
+        values.push(live_lua_decode(e.value, depth + 1, mut budget)?)
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+priv fn live_lua_sources() -> std.sync.Shared<std.sync.Mutex<Vec<RandSrc>>> {
+    std.sync.Shared.new_mutex(Vec.new<RandSrc>())
+}
+priv layer LivePatchHost(): lua.Host {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<RandSrc>>> = live_lua_sources()
+    fn print(_line: str) {}
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "_bb_json" && args.len() >= 3 {
+            let op = lua.Value.to_str(args[0]) ?? ""
+            let a = live_from_lua(args[1])?
+            if op == "query" && args.len() == 4 {
+                let .Some(path) = lua.Value.to_str(args[2]) else { fail lua.Error.host("invalid JSON query") }
+                let fallback = live_from_lua(args[3])?
+                let .Some(found) = star_json_query_or(a, path, fallback) else { fail lua.Error.host("invalid JSON query") }
+                return [live_to_lua(found, 0)?]
+            }
+            let b = live_from_lua(args[2])?
+            if op == "equal" { return [.Bool(star_json_equal(a,b))] }
+            if op == "merge" { return [live_to_lua(star_json_merge(a,b), 0)?] }
+        }
+        if name == "_bb_seed" && args.len() == 1 {
+            let .Some(seed) = lua.Value.as_i64(args[0]) else { fail lua.Error.host("expected integer seed") }
+            let id = std.sync.Shared.with_mutex(state) { mut rngs =>
+                if rngs.len() < 128 { rngs.push(rs_new(seed.to_u64())); rngs.len() } else { 0u64 }
+            }
+            if id == 0 { fail lua.Error.host("random source limit exceeded") }
+            return [.Num(id.to_f64())]
+        }
+        if name != "_bb_draw" || args.len() != 3 { fail lua.Error.host("invalid random callback") }
+        let id = lua.Value.as_i64(args[0]) ?? 0
+        let a = lua.Value.as_i64(args[1]) ?? -1
+        let lo = if args[2] is .Nil { 0i64 } else { a }
+        let hi = if args[2] is .Nil { a } else { lua.Value.as_i64(args[2]) ?? -1 }
+        if lo < 0 || hi < lo { fail lua.Error.host("invalid randUInt range") }
+        let val = std.sync.Shared.with_mutex(state) { mut rngs =>
+            if id > 0 && id.to_u64() <= rngs.len() {
+                let idx = id.to_u64() - 1
+                let draw = rs_randuint(rngs[idx], (hi - lo).to_u64())
+                rngs[idx] = draw.1
+                draw.0.to_f64() + lo.to_f64()
+            } else { -1.0 }
+        }
+        if val < 0.0 { fail lua.Error.host("invalid random source") }
+        [.Num(val)]
+    }
+}
+
+priv fn live_patch_prelude() -> str {
+    let code = ""
+    code.push("local function hint(t, kind)\n")
+    code.push("  local nils = {}\n")
+    code.push("  return setmetatable(t or {}, {__typehint=kind, __nils=nils, __newindex=function(self, k, v)\n")
+    code.push("    if v==nil then nils[k]=0 else nils[k]=nil end\n")
+    code.push("    rawset(self,k,v)\n")
+    code.push("  end})\n")
+    code.push("end\n")
+    code.push("function jarray(t) return hint(t,1) end\n")
+    code.push("function jobject(t) return hint(t,2) end\n")
+    code.push("function jremove(t,k)\n")
+    code.push("  local mt=getmetatable(t)\n")
+    code.push("  if mt and mt.__nils then mt.__nils[k]=nil end\n")
+    code.push("  rawset(t,k,nil)\n")
+    code.push("end\n")
+    code.push("function jsize(t)\n")
+    code.push("  local mt=getmetatable(t)\n")
+    code.push("  local list=mt and mt.__typehint==1\n")
+    code.push("  local high,count=0,0\n")
+    code.push("  local function add(k)\n")
+    code.push("    count=count+1\n")
+    code.push("    if type(k)=='number' and k>=0 and k%1==0 then high=math.max(high,k) else list=false end\n")
+    code.push("  end\n")
+    code.push("  if mt and mt.__nils then for k in pairs(mt.__nils) do add(k) end end\n")
+    code.push("  for k in pairs(t) do add(k) end\n")
+    code.push("  return list and high or count\n")
+    code.push("end\n")
+    code.push("function jresize(t,n)\n")
+    code.push("  assert(type(n)=='number' and n>=0 and n%1==0 and n<=262144,'invalid array size')\n")
+    code.push("  local mt=getmetatable(t)\n")
+    code.push("  local function trim(src)\n")
+    code.push("    local remove={}\n")
+    code.push("    for k in pairs(src) do if type(k)=='number' and k>n and k%1==0 then remove[#remove+1]=k end end\n")
+    code.push("    for _,k in ipairs(remove) do rawset(src,k,nil) end\n")
+    code.push("  end\n")
+    code.push("  if mt and mt.__nils then trim(mt.__nils) end\n")
+    code.push("  trim(t)\n")
+    code.push("  if n>0 then t[n]=t[n] end\n")
+    code.push("end\n")
+    code.push("local function import(v)\n")
+    code.push("  if type(v)~='table' then return v end\n")
+    code.push("  if v[true]==3 then return nil end\n")
+    code.push("  local t=hint({},v[true])\n")
+    code.push("  for k,w in pairs(v) do if k~=true then t[k]=import(w) end end\n")
+    code.push("  return t\n")
+    code.push("end\n")
+    code.push("local active={}\n")
+    code.push("local function export(v)\n")
+    code.push("  if type(v)~='table' then return v end\n")
+    code.push("  if active[v] then error('cyclic JSON table') end\n")
+    code.push("  active[v]=true\n")
+    code.push("  local mt=getmetatable(v)\n")
+    code.push("  local t={}\n")
+    code.push("  if type(mt)=='table' then\n")
+    code.push("    t[true]=mt.__typehint\n")
+    code.push("    if mt.__nils then for k in pairs(mt.__nils) do t[k]={[true]=3} end end\n")
+    code.push("  end\n")
+    code.push("  for k,w in pairs(v) do\n")
+    code.push("    if type(k)=='boolean' then error('invalid JSON key') end\n")
+    code.push("    t[k]=export(w)\n")
+    code.push("  end\n")
+    code.push("  active[v]=nil\n")
+    code.push("  return t\n")
+    code.push("end\n")
+    code.push("local seconds=_bb_time\n")
+    code.push("local seed,draw=_bb_seed,_bb_draw\n")
+    code.push("_bb_time,_bb_seed,_bb_draw=nil,nil,nil\n")
+    code.push("os={time=function() return seconds end}\n")
+    code.push("sb={makeRandomSource=function(value)\n")
+    code.push("  local id=seed(value or seconds)\n")
+    code.push("  return {randUInt=function(self,a,b) return draw(id,a,b) end}\n")
+    code.push("end}\n")
+    code.push("local json=_bb_json\n")
+    code.push("_bb_json=nil\n")
+    code.push("sb.jsonMerge=function(a,b) return import(json('merge',export(a),export(b))) end\n")
+    code.push("sb.jsonEqual=function(a,b) return json('equal',export(a),export(b)) end\n")
+    code.push("sb.jsonQuery=function(a,path,default) return import(json('query',export(a),path,export(default))) end\n")
+    code.push("function _bb_patch(doc,path)\n")
+    code.push("  local result=patch(import(doc),path)\n")
+    code.push("  return export(result)\n")
+    code.push("end\n")
+    code
+}
+
+priv fn live_lua_patch(doc: std.json.Value, path: str, source: [u8], seconds: i64) -> std.json.Value fails { lua.Error } {
+    let vm = lua.Vm.new()?
+    vm.set_global("_bb_time", lua.Value.from_i64(seconds))?
+    vm.register_fn("_bb_json")?
+    vm.register_fn("_bb_seed")?
+    vm.register_fn("_bb_draw")?
+    let _ = vm.eval(std.bytes.of_str(live_patch_prelude()))?
+    let input = live_to_lua(doc, 0)?
+    let output = provide { LivePatchHost() } {
+        let _ = vm.eval_with_host(source)?
+        vm.call_with_host("_bb_patch", [move input, lua.Value.from_str(path)])?
+    }
+    if output is .Nil { return doc.clone() }
+    live_from_lua(output)?
+}
+
+test "bloodbound.E216 live_lua_patch roundtrip nil arrays and paths" {
+    let doc = std.json.Value.parse("{\"a\":[true,null,{\"z\":null}],\"e\":[],\"f\":{}}")?
+    let same = live_lua_patch(doc, "/x", "function patch(t,p) assert(p=='/x'); return t end", 0)?
+    assert star_json_equal(same, doc)
+    let kept = live_lua_patch(doc, "/x", "function patch(t) t.a=nil; return nil end", 0)?
+    assert star_json_equal(kept, doc)
+    let changed = live_lua_patch(doc, "/x", "function patch(t) return jarray{jarray(),jobject(),t.a[3].z==nil,2.25} end", 0)?
+    assert star_json_equal(changed, std.json.Value.parse("[[],{},true,2.25]")?)
+}
+
+test "bloodbound.E216 live_lua_patch seeded random and errors" {
+    let r = rs_randuint(rs_new(17), 3000)
+    let r2 = rs_randuint(r.1, 5)
+    let out = live_lua_patch(std.json.Value.Null, "/x", "function patch() local r=sb.makeRandomSource(os.time()); return {r:randUInt(3000),r:randUInt(3,8)} end", 17)?
+    assert (star_json_at_i64_or(out, 0, -1) ?? -1) == r.0.to_i64()
+    assert (star_json_at_i64_or(out, 1, -1) ?? -1) == r2.0.to_i64() + 3
+    assert (try live_lua_patch(out, "/x", "function patch(t) t[1]=t; return t end", 0)) is .Err(_)
+    assert (try live_lua_patch(out, "/x", "function patch(t) error('bad patch') end", 0)) is .Err(_)
+}
+
+
+test "bloodbound.E216 live_lua_patch json helpers" {
+    let doc = std.json.Value.parse("{\"a\":[true,null,3,null],\"e\":[],\"f\":{}}")?
+    let out = live_lua_patch(doc, "/x", "function patch(t) local c=sb.jsonMerge(t,{f={x=4}}); assert(sb.jsonQuery(c,'f.x',0)==4); assert(sb.jsonEqual(t.e,c.e)); assert(jsize(c.a)==4); jresize(c.a,1); jresize(c.a,3); jremove(c,'e'); return c end", 0)?
+    assert star_json_equal(out,std.json.Value.parse("{\"a\":[true,null,null],\"f\":{\"x\":4}}")?)
+    assert (try live_lua_patch(doc, "/x", "function patch(t) t.a[300000]=1; return t end", 0)) is .Err(_)
+}
+
+
+priv fn live_fail(msg: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("BloodBound error - $msg\n")?
+    1u8
+}
+priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let steam = std.sys.Env.var("STARBOUND_HOME") ?? "D:/Steam/steamapps/common/Starbound"
+    let pack = ""
+    let opensb = if live_exists("assets/opensb/_metadata") { "assets/opensb" } else { "../OpenStarbound/assets/opensb" }
+    let mods = Vec.new<str>()
+    let workshop = ""
+    let local = false
+    let check = false
+    let clean = false
+    let query = ""
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1u64
+        if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out("BloodBound | Blood runtime preview\n  --check                 validate sources and title config\n  --steam DIR             Starbound installation\n  --pak FILE              explicit base package\n  --opensb DIR_OR_PAK      OpenStarbound resources\n  --mods DIR              additional mod directory (repeatable)\n  --steam-mods            include Steam installation mods\n  --workshop DIR          Steam workshop/content/211820\n  --clean                 skip automatic mods directory\n  --json /path            print merged JSON asset\n")?
+            return 0u8
+        } else if arg == "--check" { check = true }
+        else if arg == "--clean" { clean = true }
+        else if arg == "--steam-mods" { local = true }
+        else {
+            if i == args.len() { return live_fail("Unexpected or incomplete option $arg")? }
+            let value = args[i].clone()
+            i += 1u64
+            if arg == "--steam" { steam = value.clone() }
+            else if arg == "--pak" { pack = value.clone() }
+            else if arg == "--opensb" { opensb = value.clone() }
+            else if arg == "--mods" { mods.push(value.clone()) }
+            else if arg == "--workshop" { workshop = value.clone() }
+            else if arg == "--json" { query = value.clone(); check = true }
+            else { return live_fail("Unknown option $arg")? }
+        }
+    }
+    if pack == "" { pack = "$steam/assets/packed.pak" }
+    if !live_exists(pack) { return live_fail("Missing $pack. Use --steam DIR or --pak FILE.")? }
+    let paths = vec_str2(pack, opensb)
+    if !clean && live_exists("mods") { live_scan("mods", false, mut paths)? }
+    if local { live_scan("$steam/mods", false, mut paths)? }
+    if workshop != "" { live_scan(workshop, true, mut paths)? }
+    for k in 0u64..mods.len() { live_scan(mods[k], false, mut paths)? }
+    let assets = LiveAssets { sources: [], dirs: [], names: [], order: [] }
+    let issue = live_open(paths, mut assets)
+    if issue != "" { return live_fail(issue)? }
+    for k in 0u64..assets.order.len() {
+        let ix = assets.order[k].to_u64()
+        let name = assets.names[ix].clone()
+        let path = assets.sources[ix].path.clone()
+        let count = assets.sources[ix].count
+        let kind = if assets.dirs[ix] { "directory" } else { "$count entries" }
+        std.sys.Stdio.write_out("[$k] $name ($kind) $path\n")?
+    }
+    if !assets.names.contains("base") || !assets.names.contains("opensb_base") { return live_fail("Expected base and opensb_base sources")? }
+    let seconds = std.sys.Clock.wall().ns / 1000000000i64
+    let target = if query == "" { "/interface/windowconfig/title.config" } else { query.clone() }
+    let doc = live_json(assets, target, seconds)
+    if doc.1 != "" { return live_fail(doc.1)? }
+    if query != "" { std.sys.Stdio.write_out(std.json.Value.encode(doc.0))?; std.sys.Stdio.write_out("\n")? }
+    let n = assets.order.len()
+    std.sys.Stdio.write_out("OK $n sources, resolved $target\n")?
+    if check { return 0u8 }
+    live_present(assets, doc.0)?
+}
+
+priv fn live_json(assets: LiveAssets, query: str, seconds: i64) -> (std.json.Value, str) needs { std.sys.Host } {
+    let raw = live_asset(assets, query)
+    if raw.1 != "" { return (.Null, raw.1.clone()) }
+    let .Some(base) = star_json_parse_json(bytes_to_str(raw.0)) else { return (.Null, "Invalid JSON $query") }
+    let out = base.clone()
+    let seen = false
+    let suffixes = vec_str2(".patch", ".patch.lua")
+    for j in 0u64..10u64 { suffixes.push(".patch$j") }
+    for k in 0u64..assets.order.len() {
+        let ix = assets.order[k].to_u64()
+        if !seen { seen = live_local(assets, ix, query).1 == "" }
+        if seen {
+            for j in 0u64..suffixes.len() {
+                let suffix = suffixes[j].clone()
+                let file = "$query$suffix"
+                let patch = live_local(assets, ix, file)
+                if patch.1 == "Asset not found" { continue }
+                if patch.1 != "" { return (.Null, patch.1.clone()) }
+                let name = assets.names[ix]
+                if suffix == ".patch.lua" {
+                    let result = try live_lua_patch(out, query, patch.0.view_of(), seconds)
+                    if result is .Ok(value) { out = value.clone() }
+                    if result is .Err(e) { return (.Null, "$name $file - $e") }
+                } else {
+                    let .Some(value) = star_json_parse_json(bytes_to_str(patch.0)) else { return (.Null, "Invalid patch $name $file") }
+                    if value is .List { .. } {
+                        if star_json_patch(out, value) is .Some(updated) { out = updated.clone() }
+                    } else { out = live_merge(out, value) }
+                }
+            }
+        }
+    }
+    (move out, "")
+}
+priv fn live_present(assets: LiveAssets, doc: std.json.Value) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let logo = star_json_opt_query_string(doc, "backdropImages[0][1]") ?? ""
+    let bytes = live_asset(assets, logo)
+    if bytes.1 != "" { return live_fail(bytes.1)? }
+    std.sys.Stdio.write_out("Loaded $logo\n")?
+    0u8
+}
+
+
+// E218b. Bounded PNG input; StarImage.cpp:63-116, bottom-up RGB24/RGBA32.
+priv fn live_png(data: Vec<u8>) -> Option<StarImage> {
+    if data.len() < 45u64 || data.len() > 67108864u64 || !png_is_png(data) { return .None }
+    let src = data.view_of()
+    if png_read_u32be(data, 8u64) != 13u32 || src[12u64..16u64] != std.bytes.of_str("IHDR") { return .None }
+    let w = png_read_u32be(data, 16u64).to_u64()
+    let h = png_read_u32be(data, 20u64).to_u64()
+    if w == 0u64 || h == 0u64 || w > 32768u64 || h > 32768u64 || w*h > 16777216u64 { return .None }
+    let bd = data[24].to_u64()
+    let ct = data[25].to_u64()
+    if data[26] != 0u8 || data[27] != 0u8 || data[28] != 0u8 { return .None }
+    let channels = if ct == 0u64 || ct == 3u64 { 1u64 } else if ct == 2u64 { 3u64 } else if ct == 4u64 { 2u64 } else if ct == 6u64 { 4u64 } else { return .None }
+    if bd != 8u64 && bd != 16u64 && !(channels == 1u64 && (bd == 1u64 || bd == 2u64 || bd == 4u64)) { return .None }
+    if ct == 3u64 && bd == 16u64 { return .None }
+    let row = (w * channels * bd + 7u64) / 8u64
+    let bpp = (channels * bd + 7u64) / 8u64
+    let expected = (row + 1u64) * h
+    if expected > 67141632u64 { return .None }
+    let idat = Vec.new<u8>()
+    let plte = Vec.new<u8>()
+    let trns = Vec.new<u8>()
+    let off = 8u64
+    let ended = false
+    let stream = false
+    let closed = false
+    while off + 12u64 <= data.len() {
+        let n = png_read_u32be(data, off).to_u64()
+        let start = off + 8u64
+        let stop = start + n
+        if stop + 4u64 > data.len() { return .None }
+        let tag = png_read_u32be(data, off + 4u64)
+        let critical = (data[off + 4u64] & 32u8) == 0u8
+        if stream && tag != 0x49444154u32 { closed = true }
+        if std.hash.crc32(src[off + 4u64..stop]) != png_read_u32be(data, stop) {
+            if critical { return .None }
+        } else if tag == 0x49444154u32 { // IDAT
+            if closed || (ct == 3u64 && plte.len() == 0u64) { return .None }
+            stream = true
+            idat.push_bytes(src[start..stop])
+        } else if tag == 0x504c5445u32 { // PLTE
+            if stream || plte.len() > 0u64 || n == 0u64 || n > 768u64 || n % 3u64 != 0u64 || ct == 0u64 || ct == 4u64 { return .None }
+            if ct == 3u64 && n > 3u64 * (1u64 << bd) { return .None }
+            plte.push_bytes(src[start..stop])
+        } else if tag == 0x74524e53u32 { // tRNS
+            if stream || trns.len() > 0u64 || n == 0u64 || ct == 4u64 || ct == 6u64 { return .None }
+            if (ct == 3u64 && n > plte.len()/3u64) || (ct == 0u64 && n != 2u64) || (ct == 2u64 && n != 6u64) { return .None }
+            trns.push_bytes(src[start..stop])
+        } else if tag == 0x49454e44u32 { // IEND
+            if n != 0u64 { return .None }
+            ended = true
+            break
+        } else if critical && off != 8u64 { return .None }
+        off = stop + 4u64
+    }
+    if !ended || idat.len() == 0u64 { return .None }
+    let options = std.compress.deflate.Options { max_out: expected, size_hint: expected }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), options) ?? Vec.new<u8>()
+    if raw.len() != expected { return .None }
+    let rec = png_unfilter_stride(raw, w, h, bpp, row) ?? Vec.new<u8>()
+    if rec.len() != row*h { return .None }
+    let pf = if ct == 4u64 || ct == 6u64 || trns.len() > 0u64 { 1i64 } else { 0i64 }
+    let stride = if pf == 1i64 { w * 4u64 } else { w * 3u64 }
+    let pixels = if bd == 8u64 && (ct == 6u64 || (ct == 2u64 && pf == 0i64)) {
+        move rec
+    } else {
+        png_expand_pixels(rec, w, h, bd, ct, plte, trns, pf) ?? Vec.new<u8>()
+    }
+    if pixels.len() != stride*h { return .None }
+    let out = Vec.with_capacity_u8(stride*h)
+    for y in 0u64..h {
+        let begin = (h - y - 1u64)*stride
+        out.push_bytes(pixels.view_of()[begin..begin + stride])
+    }
+    .Some(StarImage { w: w, h: h, pf: pf, data: move out, fdata: Vec.new<f32>() })
+}
+
+
+
+
+test "bloodbound.E218 PNG packed rows and bottom-up orientation" {
+    let data = png_hex_bytes("89504e470d0a1a0a0000000d4948445200000005000000020100000000b8112bf00000000c49444154789c6358c1100000024c00f98e97037b0000000049454e44ae426082")
+    if live_png(data) is .Some(img) {
+        assert img.w == 5u64 && img.h == 2u64 && img.pf == 0i64
+        assert img.data.len() == 30u64
+        for i in 0u64..10u64 {
+            let v = if i % 2u64 == 0u64 { 0u8 } else { 255u8 }
+            for c in 0u64..3u64 { assert img.data[i*3u64+c] == v }
+        }
+    } else { assert false }
+    data[42u64] = 0u8
+    assert live_png(data) is .None
+}
+
+test "bloodbound.E218 PNG limits reject excessive expansion and dimensions" {
+    let extra = png_hex_bytes("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000010000060001fe8c67c80000000049454e44ae426082")
+    let huge = png_hex_bytes("89504e470d0a1a0a0000000d49484452000186a0000186a00806000000a8520bc80000000949444154789c630000000100015eff7df90000000049454e44ae426082")
+    assert live_png(extra) is .None
+    assert live_png(huge) is .None
+    assert live_png(Vec.new<u8>()) is .None
 }
