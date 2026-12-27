@@ -7621,6 +7621,10 @@ priv fn star_json_type_from_name(name: str) -> Option<str> {
     } else { .None }
 }
 priv fn star_json_is_null(v: std.json.Value) -> bool { v is .Null }
+/// Json(unsigned long long) stores int64 (StarJson.cpp:141-151,210-217): JSONInt prints
+/// the signed value of the same bits. Used for blockSeed and Perlin seed in toJson output.
+@overflow(wrap)
+priv fn star_json_u64_as_i64(v: u64) -> i64 { v.to_i64() }
 priv fn star_json_opt_double(v: std.json.Value) -> Option<f64> {
     if v is .Null { return .None }
     if v is .Number { .. } { return v.as_f64() }
@@ -53099,7 +53103,7 @@ priv fn perlinf_from_json_seed(cfg: std.json.Value, seed: u64) -> (PerlinF, str)
 /// alpha, beta, offset, gain, type; type is the lowercase EnumMap name.
 priv fn perlin_to_json(p: PerlinD) -> std.json.Value {
     let o = gtype_empty_obj()
-    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_i64(star_json_u64_as_i64(p.seed.clone())))
     o = jp_obj_set(o.clone(), "octaves".clone(), std.json.Value.from_i64(p.octaves.clone()))
     o = jp_obj_set(o.clone(), "frequency".clone(), std.json.Value.from_f64(p.freq.clone()))
     o = jp_obj_set(o.clone(), "amplitude".clone(), std.json.Value.from_f64(p.amp.clone()))
@@ -53113,7 +53117,7 @@ priv fn perlin_to_json(p: PerlinD) -> std.json.Value {
 }
 priv fn perlinf_to_json(p: PerlinF) -> std.json.Value {
     let o = gtype_empty_obj()
-    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_i64(star_json_u64_as_i64(p.seed.clone())))
     o = jp_obj_set(o.clone(), "octaves".clone(), std.json.Value.from_i64(p.octaves.clone()))
     o = jp_obj_set(o.clone(), "frequency".clone(), std.json.Value.from_f64(p.freq.to_f64()))
     o = jp_obj_set(o.clone(), "amplitude".clone(), std.json.Value.from_f64(p.amp.to_f64()))
@@ -60302,7 +60306,7 @@ priv fn tlr_params_to_json(p: TlrParams) -> std.json.Value {
     let o = gtype_empty_obj()
     o = jp_obj_set(o.clone(), "worldWidth".clone(), std.json.Value.from_u64(p.world_width.clone()))
     o = jp_obj_set(o.clone(), "baseHeight".clone(), std.json.Value.from_f64(p.base_height.to_f64()))
-    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_i64(star_json_u64_as_i64(p.seed.clone())))
     o = jp_obj_set(o.clone(), "commonality".clone(), std.json.Value.from_f64(p.commonality.to_f64()))
     o.clone()
 }
@@ -66793,6 +66797,15 @@ priv fn bps_kint_req(cfg: std.json.Value, key: str) -> (i64, str) {
     if g.1 != "" { return (0i64, g.1.clone()) }
     spt_to_int(g.0 ?? std.json.Value.Null)
 }
+/// JsonObject::get (std::map, StarMap.hpp:180-192): missing key throws Map::get message.
+priv fn bps_map_get(m: std.json.Value, key: str) -> (std.json.Value, str) {
+    let g = star_json_get_key(m.clone(), key.clone())
+    if g is .Some(v) { return (v.clone(), "".clone()) }
+    let e = "Key '".clone()
+    e.push(key.clone())
+    e.push("' not found in Map::get()".clone())
+    (std.json.Value.Null, e.clone())
+}
 /// Json::size() (StarJson.cpp:355-366): array/object size, else throws.
 priv fn bps_json_size(v: std.json.Value) -> (u64, str) {
     if v is .List { items } { return (items.len(), "".clone()) }
@@ -66855,13 +66868,231 @@ priv fn bps_bush_def_empty() -> BpsBushDef { BpsBushDef { name: "".clone(), dire
 priv fn bps_stem_def_empty() -> BpsStemDef { BpsStemDef { name: "".clone(), directory: "".clone(), settings: std.json.Value.Null, tile_damage: tdp_default() } }
 priv fn bps_foliage_def_empty() -> BpsFoliageDef { BpsFoliageDef { name: "".clone(), directory: "".clone(), settings: std.json.Value.Null } }
 
-/// Root::singleton().assets()->json(path) handoff (StarRoot.cpp:68-72; StarAssets.cpp:923-936).
+/// AssetPath::split (StarAssetPath.cpp:27-61): base stops at the first ':' or '?'; a
+/// sub-path follows ':' up to the first '?' (or the whole rest when no '?' follows), and is
+/// dropped when empty; directives start at the first '?' after the base / sub-path and keep
+/// the leading '?'. Returns (base, hasSub, sub, directives).
+priv fn bps_asset_split(path: str) -> (str, bool, str, str) {
+    let b = bytes_of_str(path.clone())
+    let n = b.len()
+    let cut = 0u64
+    while cut < n && b[cut] != 58u8 && b[cut] != 63u8 { cut = cut + 1u64 }
+    let base = slice_str(path.clone(), 0u64, cut.clone())
+    if cut >= n { return (base.clone(), false, "".clone(), "".clone()) }
+    let has_sub = false
+    let sub = "".clone()
+    let dstart = n.clone()
+    if b[cut] == 58u8 {
+        let beg = cut + 1u64
+        if beg != n {
+            let q = beg.clone()
+            while q < n && b[q] != 63u8 { q = q + 1u64 }
+            if q >= n {
+                has_sub = true
+                sub = slice_str(path.clone(), beg.clone(), n.clone())
+            } else {
+                if q > beg {
+                    has_sub = true
+                    sub = slice_str(path.clone(), beg.clone(), q.clone())
+                }
+                dstart = q.clone()
+            }
+        }
+    } else {
+        dstart = cut.clone()
+    }
+    let directives = "".clone()
+    if dstart < n { directives = slice_str(path.clone(), dstart.clone(), n.clone()) }
+    (base.clone(), has_sub.clone(), sub.clone(), directives.clone())
+}
+priv fn bps_path_err(base: str, suffix: str) -> str {
+    let e = "Path '".clone()
+    e.push(base.clone())
+    e.push("' ".clone())
+    e.push(suffix.clone())
+    e.clone()
+}
+/// validateBasePath (StarAssets.cpp:31-68): remote (/opensb_data;) base paths skip checks.
+priv fn bps_validate_base(base: str) -> str {
+    if starts_with_str(base.clone(), "/opensb_data;".clone()) { return "".clone() }
+    let b = bytes_of_str(base.clone())
+    let n = b.len()
+    if n == 0u64 || b[0u64] != 47u8 { return bps_path_err(base.clone(), "must be absolute".clone()) }
+    let first = true
+    let slashed = true
+    let dotted = false
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        let stop = false
+        if c == 47u8 {
+            if first == false {
+                if slashed { return bps_path_err(base.clone(), "contains consecutive //, not allowed".clone()) }
+                if dotted { return bps_path_err(base.clone(), "'.' and '..' not allowed".clone()) }
+            }
+            slashed = true
+            dotted = false
+        } else if c == 58u8 {
+            if slashed { return bps_path_err(base.clone(), "has ':' after directory".clone()) }
+            stop = true
+        } else if c == 63u8 {
+            if slashed { return bps_path_err(base.clone(), "has '?' after directory".clone()) }
+            stop = true
+        } else {
+            slashed = false
+            dotted = c == 46u8
+        }
+        if stop { i = n.clone() } else {
+            first = false
+            i = i + 1u64
+        }
+    }
+    if slashed { return bps_path_err(base.clone(), "cannot be a file".clone()) }
+    "".clone()
+}
+/// maybeLexicalCast<size_t> on an all-digit buffer: empty, non-digit or overflow fails.
+priv fn bps_parse_index(s: str) -> (bool, u64) {
+    let b = bytes_of_str(s.clone())
+    if b.len() == 0u64 { return (false, 0u64) }
+    let acc = 0u64
+    let i = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return (false, 0u64) }
+        let d = (b[i] - 48u8).to_u64()
+        if acc > 1844674407370955161u64 { return (false, 0u64) }
+        acc = acc * 10u64
+        if acc > 18446744073709551615u64 - d.clone() { return (false, 0u64) }
+        acc = acc + d.clone()
+        i = i + 1u64
+    }
+    (true, acc.clone())
+}
+/// Json::query = JsonPath::pathGet with parseQueryPath (StarJsonPath.cpp:37-73;
+/// StarJsonPath.hpp:134-166; StarJson.cpp:589-591). Segments: "[digits]" consumes '[' digits
+/// ']' plus one optional '.'; any other entry runs to the next '.' or '[' and consumes one
+/// trailing '.'. A leading '.' is a parse error.
+priv fn bps_path_get_query(doc: std.json.Value, path: str) -> (std.json.Value, str) {
+    let b = bytes_of_str(path.clone())
+    let n = b.len()
+    let pos = 0u64
+    let cur = doc.clone()
+    while pos < n {
+        let seg = "".clone()
+        if b[pos] == 46u8 {
+            let e = "Entry starts with '.' in query path \"".clone()
+            e.push(path.clone())
+            e.push("\"".clone())
+            return (std.json.Value.Null, e.clone())
+        } else if b[pos] == 91u8 {
+            pos = pos + 1u64
+            while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+                seg.push(slice_str(path.clone(), pos.clone(), pos + 1u64))
+                pos = pos + 1u64
+            }
+            if pos >= n || b[pos] != 93u8 {
+                let e = "Array has no trailing ']' or has invalid character in query path \"".clone()
+                e.push(path.clone())
+                e.push("\"".clone())
+                return (std.json.Value.Null, e.clone())
+            }
+            pos = pos + 1u64
+            if pos < n && b[pos] == 46u8 { pos = pos + 1u64 }
+        } else {
+            let st = pos.clone()
+            while pos < n && b[pos] != 46u8 && b[pos] != 91u8 { pos = pos + 1u64 }
+            seg = slice_str(path.clone(), st.clone(), pos.clone())
+            if pos < n && b[pos] == 46u8 { pos = pos + 1u64 }
+        }
+        if cur is .List { items } {
+            if seg == "-".clone() {
+                let e = "Tried to get key '-' in non-object type in pathGet(\"".clone()
+                e.push(path.clone())
+                e.push("\")".clone())
+                return (std.json.Value.Null, e.clone())
+            }
+            let ix = bps_parse_index(seg.clone())
+            if ix.0 == false {
+                let e = "Cannot parse '".clone()
+                e.push(seg.clone())
+                e.push("' as index in pathGet(\"".clone())
+                e.push(path.clone())
+                e.push("\")".clone())
+                return (std.json.Value.Null, e.clone())
+            }
+            if ix.1 < items.len() {
+                cur = items.get(ix.1).clone()
+            } else {
+                let e = "Index ".clone()
+                e.push(seg.clone())
+                e.push(" out of range in pathGet(\"".clone())
+                e.push(path.clone())
+                e.push("\")".clone())
+                return (std.json.Value.Null, e.clone())
+            }
+        } else if cur is .Object { .. } {
+            let g = star_json_get_key(cur.clone(), seg.clone())
+            if g is .Some(v) {
+                cur = v.clone()
+            } else {
+                let e = "No such key '".clone()
+                e.push(seg.clone())
+                e.push("' in pathGet(\"".clone())
+                e.push(path.clone())
+                e.push("\")".clone())
+                return (std.json.Value.Null, e.clone())
+            }
+        } else {
+            let e = "Tried to get key '".clone()
+            e.push(seg.clone())
+            e.push("' in non-object type in pathGet(\"".clone())
+            e.push(path.clone())
+            e.push("\")".clone())
+            return (std.json.Value.Null, e.clone())
+        }
+    }
+    (cur.clone(), "".clone())
+}
+/// Root::singleton().assets()->json(path) handoff (StarRoot.cpp:68-72; StarAssets.cpp:570-575,
+/// 923-943,1493-1508). validatePath(components, true, false) runs before any asset lookup;
+/// directives are rejected; a sub-path queries the base JSON and wraps failures as
+/// "Could not read JSON value <base:sub>"; a missing base reports "Error loading asset <path>".
 priv fn bps_asset_get(env: BpsEnv, path: str) -> (Option<std.json.Value>, str) {
     if env.ready == false { return (.None, "Root::singleton() called with no Root instance available".clone()) }
+    let sp = bps_asset_split(path.clone())
+    let base = sp.0.clone()
+    let has_sub = sp.1.clone()
+    let sub = sp.2.clone()
+    let directives = sp.3.clone()
+    let ve = bps_validate_base(base.clone())
+    if ve != "" { return (.None, ve.clone()) }
+    if directives != "".clone() {
+        let joined = base.clone()
+        if has_sub { joined.push(":".clone()); joined.push(sub.clone()) }
+        joined.push(directives.clone())
+        let e = "Path '".clone()
+        e.push(joined.clone())
+        e.push("' cannot contain directives".clone())
+        return (.None, e.clone())
+    }
     let i = 0u64
     while i < env.assets.len() {
         let a = env.assets[i].clone()
-        if a.path == path { return (.Some(a.value.clone()), "".clone()) }
+        if a.path == base {
+            if has_sub {
+                let g = bps_path_get_query(a.value.clone(), sub.clone())
+                if g.1 != "" {
+                    let e = "Could not read JSON value ".clone()
+                    e.push(base.clone())
+                    e.push(":".clone())
+                    e.push(sub.clone())
+                    e.push(": ".clone())
+                    e.push(g.1.clone())
+                    return (.None, e.clone())
+                }
+                return (.Some(g.0.clone()), "".clone())
+            }
+            return (.Some(a.value.clone()), "".clone())
+        }
         i = i + 1u64
     }
     let e = "Error loading asset ".clone()
@@ -66937,6 +67168,10 @@ priv fn bps_tdp_strict(cfg0: std.json.Value, env: BpsEnv) -> (TileDmgParams, str
         let i = 0u64
         while i < keys.len() {
             let kn = keys[i].clone()
+            // C++17: the right operand of the assignment is evaluated first, so the factor
+            // value is converted before TileDamageTypeNames.getLeft (StarTileDamage.cpp:75-76).
+            let dv = spt_to_double(values[i].clone())
+            if dv.1 != "" { return (tdp_default(), dv.1.clone()) }
             let tag = bps_tdt_from_name_ci(kn.clone())
             if tag is .None {
                 let e = "Key '".clone()
@@ -66944,8 +67179,6 @@ priv fn bps_tdp_strict(cfg0: std.json.Value, env: BpsEnv) -> (TileDmgParams, str
                 e.push("' not found in Map::get()".clone())
                 return (tdp_default(), e.clone())
             }
-            let dv = spt_to_double(values[i].clone())
-            if dv.1 != "" { return (tdp_default(), dv.1.clone()) }
             let f = dv.0.to_f32()
             let t = tag ?? 0u8
             let found = 0i64 - 1i64
@@ -66971,7 +67204,23 @@ priv fn bps_tdp_strict(cfg0: std.json.Value, env: BpsEnv) -> (TileDmgParams, str
     if met.1 != "" { return (tdp_default(), met.1.clone()) }
     let tot = plx_key_f32_def(cfg.clone(), "totalHealth".clone(), 1.0f32)
     if tot.1 != "" { return (tdp_default(), tot.1.clone()) }
-    (TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: rec.0.clone(), req_harvest: hrv.0.clone(), max_effect: met.0.clone(), total_health: tot.0.clone() }, "".clone())
+    // requiredHarvestLevel is uint32 in the original (StarTileDamage.hpp:76): low 32 bits.
+    (TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: rec.0.clone(), req_harvest: hrv.0 & 4294967295u64, max_effect: met.0.clone(), total_health: tot.0.clone() }, "".clone())
+}
+
+/// TileDamageParameters(settings.get("damageTable", defPath), settings.getFloat("health", 1.0f))
+/// (StarPlantDatabase.cpp:210-212,245-247,283-285,335-337). C++ leaves the argument
+/// evaluation order unspecified; documented choice: damageTable first, then health. The
+/// present health value (default 1.0 for missing or null) overrides totalHealth.
+priv fn bps_build_damage(settings: std.json.Value, def_path: str, env: BpsEnv) -> (TileDmgParams, str) {
+    let dg = spt_key_get_or(settings.clone(), "damageTable".clone(), plx_js(def_path.clone()))
+    if dg.1 != "" { return (tdp_default(), dg.1.clone()) }
+    let td = bps_tdp_strict(dg.0 ?? std.json.Value.Null, env.clone())
+    if td.1 != "" { return (tdp_default(), td.1.clone()) }
+    let hl = plx_key_f32_def(settings.clone(), "health".clone(), 1.0f32)
+    if hl.1 != "" { return (tdp_default(), hl.1.clone()) }
+    let p = td.0.clone()
+    (TileDmgParams { factors_t: p.factors_t.clone(), factors_v: p.factors_v.clone(), recovery: p.recovery.clone(), req_harvest: p.req_harvest.clone(), max_effect: p.max_effect.clone(), total_health: hl.0.clone() }, "".clone())
 }
 
 // --- E211 plant variant builders (StarPlantDatabase.cpp:155-330) ---
@@ -67018,7 +67267,9 @@ priv fn bps_build_grass(env: BpsEnv, name: str, hue: f32) -> (BpsGrass, str) {
     if de.1 != "" { return (bps_grass_default(), de.1.clone()) }
     let ep = plx_key_bool_def(settings.clone(), "ephemeral".clone(), true)
     if ep.1 != "" { return (bps_grass_default(), ep.1.clone()) }
-    (BpsGrass { name: name.clone(), directory: d.directory.clone(), images: il.0.clone(), hue_shift: hue.clone(), descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), tile_damage: d.tile_damage.clone() }, "".clone())
+    let td = bps_build_damage(settings.clone(), "/plants/grassDamage.config".clone(), env.clone())
+    if td.1 != "" { return (bps_grass_default(), td.1.clone()) }
+    (BpsGrass { name: name.clone(), directory: d.directory.clone(), images: il.0.clone(), hue_shift: hue.clone(), descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), tile_damage: td.0.clone() }, "".clone())
 }
 /// Json::opt(key) (StarJson.cpp:635-640): non-object throws keyed error; missing/null -> None.
 priv fn bps_key_opt(settings: std.json.Value, key: str) -> (Option<std.json.Value>, str) {
@@ -67074,15 +67325,15 @@ priv fn bps_build_bush(env: BpsEnv, bush_name: str, base_hue: f32, mod_name: str
         let so = spt_to_object(el.0.clone())
         if so.1 != "" { return (bps_bush_default(), so.1.clone()) }
         let sm = so.0 ?? std.json.Value.Null
-        let bg = spt_key_get(sm.clone(), "base".clone())
+        let bg = bps_map_get(sm.clone(), "base".clone())
         if bg.1 != "" { return (bps_bush_default(), bg.1.clone()) }
-        let bs = spt_to_string(bg.0 ?? std.json.Value.Null)
+        let bs = spt_to_string(bg.0.clone())
         if bs.1 != "" { return (bps_bush_default(), bs.1.clone()) }
         let mods = Vec.new<str>()
         if mod_name != "".clone() {
-            let mg = spt_key_get(sm.clone(), "mods".clone())
+            let mg = bps_map_get(sm.clone(), "mods".clone())
             if mg.1 != "" { return (bps_bush_default(), mg.1.clone()) }
-            let md = spt_key_get_or(mg.0 ?? std.json.Value.Null, mod_name.clone(), spt_empty_arr())
+            let md = spt_key_get_or(mg.0.clone(), mod_name.clone(), spt_empty_arr())
             if md.1 != "" { return (bps_bush_default(), md.1.clone()) }
             let ml = plx_str_list(md.0 ?? std.json.Value.Null)
             if ml.1 != "" { return (bps_bush_default(), ml.1.clone()) }
@@ -67097,7 +67348,9 @@ priv fn bps_build_bush(env: BpsEnv, bush_name: str, base_hue: f32, mod_name: str
     if de.1 != "" { return (bps_bush_default(), de.1.clone()) }
     let ep = plx_key_bool_def(settings.clone(), "ephemeral".clone(), true)
     if ep.1 != "" { return (bps_bush_default(), ep.1.clone()) }
-    (BpsBush { bush_name: bush_name.clone(), mod_name: mod_name.clone(), directory: d.directory.clone(), shapes: shapes.clone(), base_hue: base_hue.clone(), mod_hue: mod_hue.clone(), descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), tile_damage: d.tile_damage.clone() }, "".clone())
+    let td = bps_build_damage(settings.clone(), "/plants/bushDamage.config".clone(), env.clone())
+    if td.1 != "" { return (bps_bush_default(), td.1.clone()) }
+    (BpsBush { bush_name: bush_name.clone(), mod_name: mod_name.clone(), directory: d.directory.clone(), shapes: shapes.clone(), base_hue: base_hue.clone(), mod_hue: mod_hue.clone(), descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), tile_damage: td.0.clone() }, "".clone())
 }
 /// PlantDatabase::treeStemShape (StarPlantDatabase.cpp:155-157): Map::get + settings.get("shape").toString().
 priv fn bps_stem_shape(env: BpsEnv, name: str) -> (str, str) {
@@ -67154,7 +67407,9 @@ priv fn bps_build_tree(env: BpsEnv, stem_name: str, stem_hue: f32, foliage_name:
     if de.1 != "" { return (bps_tree_default(), de.1.clone()) }
     let ep = plx_key_bool_def(ss.clone(), "allowsBlockPlacement".clone(), false)
     if ep.1 != "" { return (bps_tree_default(), ep.1.clone()) }
-    (BpsTree { stem_name: stem_name.clone(), foliage_name: foliage_name.clone(), stem_dir: s.directory.clone(), stem_settings: ss.clone(), stem_hue: stem_hue.clone(), foliage_dir: f.directory.clone(), foliage_settings: fs.clone(), foliage_hue: foliage_hue.clone(), descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), stem_drop: sdp.0 ?? std.json.Value.Null, foliage_drop: fdp.0 ?? std.json.Value.Null, tile_damage: s.tile_damage.clone() }, "".clone())
+    let td = bps_build_damage(ss.clone(), "/plants/treeDamage.config".clone(), env.clone())
+    if td.1 != "" { return (bps_tree_default(), td.1.clone()) }
+    (BpsTree { stem_name: stem_name.clone(), foliage_name: foliage_name.clone(), stem_dir: s.directory.clone(), stem_settings: ss.clone(), stem_hue: stem_hue.clone(), foliage_dir: f.directory.clone(), foliage_settings: fs.clone(), foliage_hue: foliage_hue.clone(), descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), stem_drop: sdp.0 ?? std.json.Value.Null, foliage_drop: fdp.0 ?? std.json.Value.Null, tile_damage: td.0.clone() }, "".clone())
 }
 /// PlantDatabase::buildTreeVariant(stem, stemHue) (cpp:219-249): names stay "",
 /// foliage settings/drop default to {} (JsonObject), default description is stemName.
@@ -67176,7 +67431,9 @@ priv fn bps_build_tree_stem_only(env: BpsEnv, stem_name: str, stem_hue: f32) -> 
     if de.1 != "" { return (bps_tree_default(), de.1.clone()) }
     let ep = plx_key_bool_def(ss.clone(), "ephemeral".clone(), false)
     if ep.1 != "" { return (bps_tree_default(), ep.1.clone()) }
-    (BpsTree { stem_name: "".clone(), foliage_name: "".clone(), stem_dir: s.directory.clone(), stem_settings: ss.clone(), stem_hue: stem_hue.clone(), foliage_dir: "".clone(), foliage_settings: aps_empty_obj(), foliage_hue: 0.0f32, descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), stem_drop: sdp.0 ?? std.json.Value.Null, foliage_drop: aps_empty_obj(), tile_damage: s.tile_damage.clone() }, "".clone())
+    let td = bps_build_damage(ss.clone(), "/plants/treeDamage.config".clone(), env.clone())
+    if td.1 != "" { return (bps_tree_default(), td.1.clone()) }
+    (BpsTree { stem_name: "".clone(), foliage_name: "".clone(), stem_dir: s.directory.clone(), stem_settings: ss.clone(), stem_hue: stem_hue.clone(), foliage_dir: "".clone(), foliage_settings: aps_empty_obj(), foliage_hue: 0.0f32, descriptions: de.0.clone(), ceiling: ce.0.clone(), ephemeral: ep.0.clone(), stem_drop: sdp.0 ?? std.json.Value.Null, foliage_drop: aps_empty_obj(), tile_damage: td.0.clone() }, "".clone())
 }
 
 // --- E211 variant JSON (StarPlantDatabase.cpp:9-102) ---
@@ -67536,7 +67793,8 @@ priv fn bps_randf_range(r: RandSrc, lo: f32, hi: f32) -> (f32, RandSrc, str) {
 }
 /// randFrom / randValueFrom index: randUInt(n-1) = randu64 / (UINT64_MAX / n).
 /// Documented divergence: the upper tail is clamped to n-1 (original randUInt can
-/// return n only when randu64 == UINT64_MAX).
+/// return n when randu64 / (UINT64_MAX / n) >= n, e.g. for n = 2 both UINT64_MAX-1
+/// and UINT64_MAX).
 priv fn bps_rng_pick(r: RandSrc, n: u64) -> (Option<u64>, RandSrc) {
     if n == 0u64 { return (Option<u64>.None, r.clone()) }
     let denom = 18446744073709551615u64 / n
@@ -67869,9 +68127,9 @@ priv fn bps_create_item(config: std.json.Value, rnd0: RandSrc, biome_hue: f32, e
         return bps_create_ok(mutr.clone(), it.clone(), "".clone())
     }
     if color_name_eq(tp.0.clone(), "microdungeon".clone()) {
-        let mg = plx_key_arr_def(config.clone(), "microdungeons".clone(), spt_empty_arr())
+        let mg = spt_key_get_or(config.clone(), "microdungeons".clone(), spt_empty_arr())
         if mg.1 != "" { return bps_create_fail(mutr.clone(), mg.1.clone(), "".clone()) }
-        let ml = plx_str_list(mg.0.clone())
+        let ml = plx_str_list(mg.0 ?? std.json.Value.Null)
         if ml.1 != "" { return bps_create_fail(mutr.clone(), ml.1.clone(), "".clone()) }
         let it = bps_item_default()
         it.kind = 5i64
@@ -67887,11 +68145,13 @@ priv fn bps_create_item(config: std.json.Value, rnd0: RandSrc, biome_hue: f32, e
 // --- E211 BiomeItemDistribution (StarBiomePlacement.cpp:147-296) ---
 priv struct BpsWeighted { item: BpsItem, weight: PerlinF }
 priv struct BpsPlacement { item: BpsItem, x: i64, y: i64, priority: f32 }
-priv struct BpsDist { mode: i64, distribution: i64, priority: f32, block_prob: f32, block_seed: u64, random_items: Vec<BpsItem>, density: PerlinF, distortion: PerlinF, modulus: i64, modulus_offset: i64, weighted: Vec<BpsWeighted> }
+/// warns mirrors Logger::warn emitted by createItem (StarBiomePlacement.cpp:96-97): one entry
+/// per warning, in creation order.
+priv struct BpsDist { mode: i64, distribution: i64, priority: f32, block_prob: f32, block_seed: u64, random_items: Vec<BpsItem>, density: PerlinF, distortion: PerlinF, modulus: i64, modulus_offset: i64, weighted: Vec<BpsWeighted>, warns: Vec<str> }
 /// Default constructor (StarBiomePlacement.cpp:147-155): Floor/Random, modulus 1, offset 0,
 /// blockSeed 0, blockProbability/priority 0, empty lists, uninitialized Perlins.
 priv fn bps_dist_default() -> BpsDist {
-    BpsDist { mode: 0i64, distribution: 0i64, priority: 0.0f32, block_prob: 0.0f32, block_seed: 0u64, random_items: Vec.new<BpsItem>(), density: perlinf_default(), distortion: perlinf_default(), modulus: 1i64, modulus_offset: 0i64, weighted: Vec.new<BpsWeighted>() }
+    BpsDist { mode: 0i64, distribution: 0i64, priority: 0.0f32, block_prob: 0.0f32, block_seed: 0u64, random_items: Vec.new<BpsItem>(), density: perlinf_default(), distortion: perlinf_default(), modulus: 1i64, modulus_offset: 0i64, weighted: Vec.new<BpsWeighted>(), warns: Vec.new<str>() }
 }
 priv fn bps_str_payload(v: std.json.Value) -> (bool, str) {
     if v is .Str { value } { return (true, value.clone()) }
@@ -67900,6 +68160,7 @@ priv fn bps_str_payload(v: std.json.Value) -> (bool, str) {
 /// (int) conversion of a float to int32 like x86 cvttss2si: out-of-range (and NaN) gives
 /// INT_MIN. C++ leaves this undefined; documented platform behaviour choice.
 priv fn bps_trunc_i32(v: f32) -> i64 {
+    if v != v { return 0i64 - 2147483648i64 }
     if v >= 2147483648.0f32 { return 0i64 - 2147483648i64 }
     if v < 0.0f32 - 2147483648.0f32 { return 0i64 - 2147483648i64 }
     v.to_i64()
@@ -67919,7 +68180,7 @@ priv fn bps_dist_from_config(cfg: std.json.Value, seed: u64, biome_hue: f32, env
     d.priority = pr.0.clone()
     let vr = plx_key_i64_def(cfg.clone(), "variants".clone(), 1i64)
     if vr.1 != "" { return (bps_dist_default(), vr.1.clone()) }
-    let variants = vr.0.clone()
+    let variants = plx_wrap_i32(vr.0.clone())
     let cg = spt_key_get_or(cfg.clone(), "distribution".clone(), aps_empty_obj())
     if cg.1 != "" { return (bps_dist_default(), cg.1.clone()) }
     let dv = cg.0 ?? std.json.Value.Null
@@ -67943,16 +68204,23 @@ priv fn bps_dist_from_config(cfg: std.json.Value, seed: u64, biome_hue: f32, env
         d.block_seed = bs.0.clone()
         rnd0 = bs.1
         let items = Vec.new<BpsItem>()
+        let warns = Vec.new<str>()
         let i = 0i64
         while i < variants {
             let co = bps_create_item(cfg.clone(), rnd0.clone(), biome_hue.clone(), env.clone())
             rnd0 = co.rnd.clone()
-            if co.err != "" { return (bps_dist_default(), co.err.clone()) }
+            if co.warn != "".clone() { warns.push(co.warn.clone()) }
+            if co.err != "" {
+                let de = d.clone()
+                de.warns = warns.clone()
+                return (de.clone(), co.err.clone())
+            }
             let cit = co.item.clone()
             if cit is .Some(it) { items.push(it.clone()) }
             i = i + 1i64
         }
         d.random_items = items.clone()
+        d.warns = warns.clone()
         return (d.clone(), "".clone())
     }
     if d.distribution == 1i64 {
@@ -67986,11 +68254,17 @@ priv fn bps_dist_from_config(cfg: std.json.Value, seed: u64, biome_hue: f32, env
         d.density = perlin_new_f32(1i64, oct_s.clone(), 1.0f32 / dp.0.clone(), 1.0f32, doff.0.clone(), alpha.0.clone(), beta.0.clone(), s1.0.clone())
         d.distortion = perlin_new_f32(1i64, oct_s.clone(), 1.0f32 / m_s.to_f32(), mv.0.clone(), mv.0.clone() * 2.0f32, alpha.0.clone(), beta.0.clone(), s2.0.clone())
         let ws = Vec.new<BpsWeighted>()
+        let warns = Vec.new<str>()
         let i = 0i64
         while i < variants {
             let co = bps_create_item(cfg.clone(), rnd0.clone(), biome_hue.clone(), env.clone())
             rnd0 = co.rnd.clone()
-            if co.err != "" { return (bps_dist_default(), co.err.clone()) }
+            if co.warn != "".clone() { warns.push(co.warn.clone()) }
+            if co.err != "" {
+                let de = d.clone()
+                de.warns = warns.clone()
+                return (de.clone(), co.err.clone())
+            }
             let cit = co.item.clone()
             if cit is .Some(it) {
                 let sw = rs_randu64(rnd0)
@@ -68001,9 +68275,42 @@ priv fn bps_dist_from_config(cfg: std.json.Value, seed: u64, biome_hue: f32, env
             i = i + 1i64
         }
         d.weighted = ws.clone()
+        d.warns = warns.clone()
         return (d.clone(), "".clone())
     }
     (d.clone(), "".clone())
+}
+/// PerlinF(Json const&) (StarPerlin.hpp:187-203): seed getUInt required; octaves getInt(1)
+/// stored into int (int32 wrap); frequency/amplitude/bias/alpha/beta/offset/gain read as
+/// strict doubles with defaults 1,1,0,2,2,1,2; then type getString + EnumMap lookup. Reads
+/// happen in source order, so a wrong-typed early field wins over a missing type.
+priv fn bps_perlinf_store(cfg: std.json.Value) -> (PerlinF, str) {
+    let sr = perlin_json_req(cfg.clone(), "seed".clone())
+    if sr.1 != "" { return (perlinf_default(), sr.1.clone()) }
+    let su = spt_to_uint(sr.0 ?? std.json.Value.Null)
+    if su.1 != "" { return (perlinf_default(), su.1.clone()) }
+    let oc = plx_key_i64_def(cfg.clone(), "octaves".clone(), 1i64)
+    if oc.1 != "" { return (perlinf_default(), oc.1.clone()) }
+    let fr = plx_key_f32_def(cfg.clone(), "frequency".clone(), 1.0f32)
+    if fr.1 != "" { return (perlinf_default(), fr.1.clone()) }
+    let am = plx_key_f32_def(cfg.clone(), "amplitude".clone(), 1.0f32)
+    if am.1 != "" { return (perlinf_default(), am.1.clone()) }
+    let bi = plx_key_f32_def(cfg.clone(), "bias".clone(), 0.0f32)
+    if bi.1 != "" { return (perlinf_default(), bi.1.clone()) }
+    let al = plx_key_f32_def(cfg.clone(), "alpha".clone(), 2.0f32)
+    if al.1 != "" { return (perlinf_default(), al.1.clone()) }
+    let be = plx_key_f32_def(cfg.clone(), "beta".clone(), 2.0f32)
+    if be.1 != "" { return (perlinf_default(), be.1.clone()) }
+    let of = plx_key_f32_def(cfg.clone(), "offset".clone(), 1.0f32)
+    if of.1 != "" { return (perlinf_default(), of.1.clone()) }
+    let ga = plx_key_f32_def(cfg.clone(), "gain".clone(), 2.0f32)
+    if ga.1 != "" { return (perlinf_default(), ga.1.clone()) }
+    let tg = plx_key_str_req(cfg.clone(), "type".clone())
+    if tg.1 != "" { return (perlinf_default(), tg.1.clone()) }
+    let ty = perlin_type_from_name_lower(tg.0.clone())
+    if ty.1 != "" { return (perlinf_default(), ty.1.clone()) }
+    let oc32 = plx_wrap_i32(oc.0.clone())
+    (perlin_new_full_f32(ty.0.clone(), oc32.clone(), fr.0.clone(), am.0.clone(), bi.0.clone(), al.0.clone(), be.0.clone(), of.0.clone(), ga.0.clone(), su.0.clone()), "".clone())
 }
 /// BiomeItemDistribution(Json const& store) (StarBiomePlacement.cpp:215-229): all 11 keys
 /// required, read in declaration order, inactive fields included.
@@ -68038,11 +68345,11 @@ priv fn bps_dist_from_store(store: std.json.Value, env: BpsEnv) -> (BpsDist, str
     }
     let g1 = spt_key_get(store.clone(), "densityFunction".clone())
     if g1.1 != "" { return (bps_dist_default(), g1.1.clone()) }
-    let den = perlinf_from_json_full(g1.0 ?? std.json.Value.Null)
+    let den = bps_perlinf_store(g1.0 ?? std.json.Value.Null)
     if den.1 != "" { return (bps_dist_default(), den.1.clone()) }
     let g2 = spt_key_get(store.clone(), "modulusDistortion".clone())
     if g2.1 != "" { return (bps_dist_default(), g2.1.clone()) }
-    let dis = perlinf_from_json_full(g2.0 ?? std.json.Value.Null)
+    let dis = bps_perlinf_store(g2.0 ?? std.json.Value.Null)
     if dis.1 != "" { return (bps_dist_default(), dis.1.clone()) }
     let mo = bps_kint_req(store.clone(), "modulus".clone())
     if mo.1 != "" { return (bps_dist_default(), mo.1.clone()) }
@@ -68063,12 +68370,12 @@ priv fn bps_dist_from_store(store: std.json.Value, env: BpsEnv) -> (BpsDist, str
         if p1.1 != "" { return (bps_dist_default(), p1.1.clone()) }
         let it = bps_item_from_json(p0.0.clone(), env.clone())
         if it.1 != "" { return (bps_dist_default(), it.1.clone()) }
-        let pf = perlinf_from_json_full(p1.0.clone())
+        let pf = bps_perlinf_store(p1.0.clone())
         if pf.1 != "" { return (bps_dist_default(), pf.1.clone()) }
         ws.push(BpsWeighted { item: it.0.clone(), weight: pf.0.clone() })
         j = j + 1u64
     }
-    (BpsDist { mode: mm.0.clone(), distribution: dm.0.clone(), priority: pr.0.clone(), block_prob: bp.0.clone(), block_seed: bs.0.clone(), random_items: ritems.clone(), density: den.0.clone(), distortion: dis.0.clone(), modulus: plx_wrap_i32(mo.0.clone()), modulus_offset: plx_wrap_i32(of.0.clone()), weighted: ws.clone() }, "".clone())
+    (BpsDist { mode: mm.0.clone(), distribution: dm.0.clone(), priority: pr.0.clone(), block_prob: bp.0.clone(), block_seed: bs.0.clone(), random_items: ritems.clone(), density: den.0.clone(), distortion: dis.0.clone(), modulus: plx_wrap_i32(mo.0.clone()), modulus_offset: plx_wrap_i32(of.0.clone()), weighted: ws.clone(), warns: Vec.new<str>() }, "".clone())
 }
 /// toJson (StarBiomePlacement.cpp:231-247): all 11 keys in exact declaration order.
 priv fn bps_dist_to_json(d: BpsDist) -> (std.json.Value, str) {
@@ -68077,7 +68384,7 @@ priv fn bps_dist_to_json(d: BpsDist) -> (std.json.Value, str) {
     o = jp_obj_set(o.clone(), "distribution".clone(), plx_js(bps_dist_name(d.distribution.clone())))
     o = jp_obj_set(o.clone(), "priority".clone(), plx_jf(d.priority.clone()))
     o = jp_obj_set(o.clone(), "blockProbability".clone(), plx_jf(d.block_prob.clone()))
-    o = jp_obj_set(o.clone(), "blockSeed".clone(), std.json.Value.from_u64(d.block_seed.clone()))
+    o = jp_obj_set(o.clone(), "blockSeed".clone(), std.json.Value.from_i64(star_json_u64_as_i64(d.block_seed.clone())))
     let rvals = Vec.new<std.json.Value>()
     let i = 0u64
     while i < d.random_items.len() {
@@ -68275,7 +68582,8 @@ test "bloodbound.E211 biome placement parser and store" {
     exp.push(",\"blockProbability\":".clone())
     exp.push(bps_json_repr(plx_jf(0.5f32)))
     exp.push(",\"blockSeed\":".clone())
-    exp.push(bps_json_repr(std.json.Value.from_u64(16745781535191484885u64)))
+    // ``Json(unsigned long long)`` stores int64 (StarJson.cpp:141-151): printed signed.
+    exp.push(bps_json_repr(std.json.Value.from_i64(star_json_u64_as_i64(16745781535191484885u64))))
     exp.push(",\"randomItems\":[[\"microDungeon\",[\"A\"]],[\"microDungeon\",[\"A\"]],[\"microDungeon\",[\"A\"]]],\"densityFunction\":".clone())
     exp.push(pdef.clone())
     exp.push(",\"modulusDistortion\":".clone())
@@ -68364,6 +68672,36 @@ test "bloodbound.E211 biome placement parser and store" {
     assert s_items.1.clone() == "Improper conversion to JsonArray from string"
     let s_wrongk = bps_dist_from_store(std.json.Value.parse("{\"mode\":\"floor\",\"distribution\":\"periodic\",\"priority\":0,\"blockProbability\":0,\"blockSeed\":0,\"randomItems\":[],\"densityFunction\":{\"seed\":0,\"type\":\"perlin\"},\"modulusDistortion\":{\"seed\":0,\"type\":\"perlin\"},\"modulus\":1,\"modulusOffset\":0,\"weightedItems\":[{\"a\":1}]}")?, env.clone())
     assert s_wrongk.1.clone() == "Cannot call get with index on Json type object, must be Array type"
+    // PerlinF(Json) in the store is strict (StarPerlin.hpp:187-203): numerically wrong-typed
+    // fields throw in source order and octaves is stored into int (int32 wrap).
+    let bp_fr = std.json.Value.parse("{\"seed\":0,\"type\":\"perlin\",\"frequency\":\"x\"}")?
+    let s_dfr = bps_dist_from_store(jp_obj_set(tj.0.clone(), "densityFunction".clone(), bp_fr.clone()), env.clone())
+    assert s_dfr.1.clone() == "Improper conversion to double from string"
+    let s_dsr = bps_dist_from_store(jp_obj_set(tj.0.clone(), "modulusDistortion".clone(), bp_fr.clone()), env.clone())
+    assert s_dsr.1.clone() == "Improper conversion to double from string"
+    let s_wfr = bps_dist_from_store(jp_obj_set(sw.clone(), "weightedItems".clone(), std.json.Value.parse("[[[\"microDungeon\",[\"A\"]],{\"seed\":0,\"type\":\"perlin\",\"frequency\":\"x\"}]]")?), env.clone())
+    assert s_wfr.1.clone() == "Improper conversion to double from string"
+    // Wrong-typed frequency is hit before the missing type is looked up.
+    let bp_nt = std.json.Value.parse("{\"seed\":0,\"frequency\":\"x\"}")?
+    let s_nt = bps_dist_from_store(jp_obj_set(tj.0.clone(), "densityFunction".clone(), bp_nt.clone()), env.clone())
+    assert s_nt.1.clone() == "Improper conversion to double from string"
+    let bp_miss = std.json.Value.parse("{\"seed\":0}")?
+    let s_mtype = bps_dist_from_store(jp_obj_set(tj.0.clone(), "densityFunction".clone(), bp_miss.clone()), env.clone())
+    assert s_mtype.1.clone() == "No such key in Json::get(\"type\")"
+    let bp_oct = std.json.Value.parse("{\"seed\":0,\"type\":\"perlin\",\"octaves\":4294967296}")?
+    let s_oct = bps_dist_from_store(jp_obj_set(tj.0.clone(), "densityFunction".clone(), bp_oct.clone()), env.clone())
+    assert s_oct.1.clone() == "" && s_oct.0.density.octaves == 0i64 && s_oct.0.density.typ == 1i64
+    let bp_oct2 = std.json.Value.parse("{\"seed\":0,\"type\":\"perlin\",\"octaves\":4294967297}")?
+    let s_oct2 = bps_dist_from_store(jp_obj_set(jp_obj_set(tj.0.clone(), "densityFunction".clone(), bp_oct2.clone()), "modulusDistortion".clone(), bp_oct2.clone()), env.clone())
+    assert s_oct2.1.clone() == "" && s_oct2.0.density.octaves == 1i64 && s_oct2.0.distortion.octaves == 1i64
+    // variants getInt stored into int (StarBiomePlacement.cpp:159,189): 2^32 wraps to 0, so the
+    // loop never calls createItem and the missing item type is not reported.
+    let c_v0 = std.json.Value.parse("{\"variants\":4294967296,\"distribution\":{\"type\":\"random\",\"blockProbability\":1}}")?
+    let o_v0 = bps_dist_from_config(c_v0.clone(), 42u64, 0.0f32, env.clone())
+    assert o_v0.1.clone() == "" && o_v0.0.random_items.len() == 0u64 && o_v0.0.block_prob == 1.0f32 && o_v0.0.block_seed == 16745781535191484885u64
+    let c_vz = std.json.Value.parse("{\"variants\":0,\"type\":\"microdungeon\",\"microdungeons\":[\"A\"],\"distribution\":{\"type\":\"random\",\"blockProbability\":0.5}}")?
+    let o_vz = bps_dist_from_config(c_vz.clone(), 42u64, 0.0f32, env.clone())
+    assert o_vz.1.clone() == "" && o_vz.0.random_items.len() == 0u64 && o_vz.0.block_prob == 0.5f32
 }
 
 priv fn bps_placement_or_empty(o: Option<BpsPlacement>) -> BpsPlacement {
@@ -68434,7 +68772,11 @@ test "bloodbound.E211 biome placement periodic distribution" {
     let fv = Vec.new<BpsFoliageDef>()
     fv.push(BpsFoliageDef { name: "y".clone(), directory: "/foliage/y".clone(), settings: std.json.Value.parse("{\"shape\":\"s1\"}")? })
     fv.push(BpsFoliageDef { name: "z".clone(), directory: "/foliage/z".clone(), settings: std.json.Value.parse("{\"shape\":\"s2\"}")? })
-    let env = bps_env_new(true, BpsDb { grasses: gv.clone(), bushes: bv.clone(), stems: sv.clone(), foliages: fv.clone() }, Vec.new<BpsAsset>())
+    let pav = Vec.new<BpsAsset>()
+    pav.push(BpsAsset { path: "/plants/grassDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
+    pav.push(BpsAsset { path: "/plants/bushDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
+    pav.push(BpsAsset { path: "/plants/treeDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
+    let env = bps_env_new(true, BpsDb { grasses: gv.clone(), bushes: bv.clone(), stems: sv.clone(), foliages: fv.clone() }, pav.clone())
     // Periodic micro-dungeon fixture: offset 2, density seed word2, distortion seed word3, weight seeds word4/word5.
     let cfg1 = std.json.Value.parse("{\"mode\":\"floor\",\"type\":\"microdungeon\",\"microdungeons\":[\"A\"],\"variants\":2,\"distribution\":{\"type\":\"periodic\",\"modulus\":2}}")?
     let r1 = bps_dist_from_config(cfg1.clone(), 42u64, 0.0f32, env.clone())
@@ -68462,6 +68804,7 @@ test "bloodbound.E211 biome placement periodic distribution" {
     let rnp = bps_dist_from_config(cfg_tnp.clone(), 42u64, 0.0f32, env.clone())
     assert rnp.1.clone() == ""
     assert rnp.0.weighted.len() == 0u64 && rnp.0.modulus_offset == 2i64
+    assert rnp.0.warns.len() == 1u64 && rnp.0.warns[0u64].clone() == "Specified stemList and foliageList, but no matching pairs found."
     let rinit = rs_new(42u64)
     let u1 = rs_randu64(rinit.clone())
     let u2 = rs_randu64(u1.1.clone())
@@ -68480,7 +68823,7 @@ test "bloodbound.E211 biome placement periodic distribution" {
     let rwp = bps_dist_from_config(cfg_twp.clone(), 42u64, 0.0f32, env.clone())
     assert rwp.1.clone() == ""
     let dwp = rwp.0.clone()
-    assert dwp.modulus == 3i64 && dwp.modulus_offset == 3i64 && dwp.weighted.len() == 2u64
+    assert dwp.modulus == 3i64 && dwp.modulus_offset == 3i64 && dwp.weighted.len() == 2u64 && dwp.warns.len() == 0u64
     assert dwp.density.seed == 12090255336774328538u64 && dwp.distortion.seed == 13408215542790862671u64
     let tw0 = dwp.weighted[0u64].clone()
     let tw1 = dwp.weighted[1u64].clone()
@@ -68566,6 +68909,27 @@ test "bloodbound.E211 biome placement periodic distribution" {
     assert pm0.1.clone() == "" && pm0.0.modulus == 0i64
     let pm0_r = bps_item_to_place(pm0.0.clone(), 0i64, 0i64)
     assert pm0_r.1.clone() == "Division by zero: modulus is 0 in periodic biome item distribution" && pm0_r.0.is_none()
+    // Warnings from createItem are collected on the distribution in both distribution modes.
+    let c_rw = std.json.Value.parse("{\"type\":\"tree\",\"treeStemList\":[\"x\"],\"treeFoliageList\":[\"z\"],\"distribution\":{\"type\":\"random\",\"blockProbability\":1}}")?
+    let rw = bps_dist_from_config(c_rw.clone(), 42u64, 0.0f32, env.clone())
+    assert rw.1.clone() == "" && rw.0.random_items.len() == 0u64 && rw.0.warns.len() == 1u64 && rw.0.warns[0u64].clone() == "Specified stemList and foliageList, but no matching pairs found."
+    let c_rz = std.json.Value.parse("{\"type\":\"microdungeon\",\"microdungeons\":[\"A\"],\"distribution\":{\"type\":\"random\",\"blockProbability\":1}}")?
+    let rz = bps_dist_from_config(c_rz.clone(), 42u64, 0.0f32, env.clone())
+    assert rz.1.clone() == "" && rz.0.random_items.len() == 1u64 && rz.0.warns.len() == 0u64
+    // Warning emitted before a later error stays on the returned (partial) distribution.
+    let c_we = std.json.Value.parse("{\"type\":\"tree\",\"treeStemList\":[\"x\"],\"treeFoliageList\":[\"z\"],\"treeStemHueShiftMax\":\"x\",\"distribution\":{\"type\":\"random\",\"blockProbability\":1}}")?
+    let rwe = bps_dist_from_config(c_we.clone(), 42u64, 0.0f32, env.clone())
+    assert rwe.1.clone() == "Improper conversion to double from string" && rwe.0.warns.len() == 1u64 && rwe.0.warns[0u64].clone() == "Specified stemList and foliageList, but no matching pairs found."
+    let c_wp = std.json.Value.parse("{\"type\":\"tree\",\"treeStemList\":[\"x\"],\"treeFoliageList\":[\"z\"],\"treeStemHueShiftMax\":\"x\",\"distribution\":{\"type\":\"periodic\",\"modulus\":2}}")?
+    let rwp2 = bps_dist_from_config(c_wp.clone(), 42u64, 0.0f32, env.clone())
+    assert rwp2.1.clone() == "Improper conversion to double from string" && rwp2.0.warns.len() == 1u64 && rwp2.0.warns[0u64].clone() == "Specified stemList and foliageList, but no matching pairs found." && rwp2.0.distribution == 1i64
+    // Negative modulus: randInt(-modulus, modulus) = randInt(2, -2) -> bounds error.
+    let c_neg = std.json.Value.parse("{\"type\":\"microdungeon\",\"microdungeons\":[\"A\"],\"distribution\":{\"type\":\"periodic\",\"modulus\":-2}}")?
+    let rneg = bps_dist_from_config(c_neg.clone(), 42u64, 0.0f32, env.clone())
+    assert rneg.1.clone() == "Maximum bound in randInt must be >= minimum bound!"
+    // (int) float conversion: NaN -> INT_MIN (x86 cvttss2si choice).
+    assert bps_trunc_i32(std.f32.from_bits(2143289344u32)) == (0i64 - 2147483648i64)
+    assert bps_trunc_i32(3.9f32) == 3i64 && bps_trunc_i32(0.0f32 - 3.9f32) == (0i64 - 3i64)
 }
 
 
@@ -68583,6 +68947,8 @@ test "bloodbound.E211 biome item creation and plants" {
     bv.push(BpsBushDef { name: "b2".clone(), directory: "/bush/b2".clone(), settings: std.json.Value.parse("{\"shapes\":[{\"base\":\"b.png\"}]}")?, tile_damage: tdp_default() })
     bv.push(BpsBushDef { name: "b3".clone(), directory: "/bush/b3".clone(), settings: std.json.Value.parse("{\"mods\":null,\"shapes\":[{\"base\":\"b.png\"}]}")?, tile_damage: tdp_default() })
     bv.push(BpsBushDef { name: "b4".clone(), directory: "/bush/b4".clone(), settings: std.json.Value.parse("{\"mods\":\"x\",\"shapes\":[{\"base\":\"b.png\"}]}")?, tile_damage: tdp_default() })
+    bv.push(BpsBushDef { name: "b5".clone(), directory: "/bush/b5".clone(), settings: std.json.Value.parse("{\"shapes\":[{}]}")?, tile_damage: tdp_default() })
+    bv.push(BpsBushDef { name: "b6".clone(), directory: "/bush/b6".clone(), settings: std.json.Value.parse("{\"shapes\":[{\"base\":\"b.png\"}]}")?, tile_damage: tdp_default() })
     let sv = Vec.new<BpsStemDef>()
     sv.push(BpsStemDef { name: "x".clone(), directory: "/stem/x".clone(), settings: std.json.Value.parse("{\"shape\":\"s1\",\"dropConfig\":{\"d\":1},\"ceiling\":true,\"allowsBlockPlacement\":true,\"ephemeral\":true,\"stemDescription\":\"sdesc\"}")?, tile_damage: tdp_default() })
     let fv = Vec.new<BpsFoliageDef>()
@@ -68590,6 +68956,10 @@ test "bloodbound.E211 biome item creation and plants" {
     fv.push(BpsFoliageDef { name: "z".clone(), directory: "/foliage/z".clone(), settings: std.json.Value.parse("{\"shape\":\"s2\"}")? })
     let av = Vec.new<BpsAsset>()
     av.push(BpsAsset { path: "/tdp.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{\"plantish\":0.5,\"PROTECTED\":0.25,\"Plantish\":0.75},\"damageRecovery\":2.0}")? })
+    av.push(BpsAsset { path: "/plants/grassDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
+    av.push(BpsAsset { path: "/plants/bushDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
+    av.push(BpsAsset { path: "/plants/treeDamage.config".clone(), value: std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0}")? })
+    av.push(BpsAsset { path: "/d.config".clone(), value: std.json.Value.parse("{\"r\":{\"damageFactors\":{},\"damageRecovery\":0.5},\"arr\":[10,20]}")? })
     let env = bps_env_new(true, BpsDb { grasses: gv.clone(), bushes: bv.clone(), stems: sv.clone(), foliages: fv.clone() }, av.clone())
     // buildGrassVariant: images required, ceiling default false, ephemeral default true, descriptions.
     let bg = bps_build_grass(env.clone(), "g1".clone(), 0.25f32)
@@ -68600,7 +68970,9 @@ test "bloodbound.E211 biome item creation and plants" {
     assert g1.hue_shift == 0.25f32 && g1.ceiling && g1.ephemeral == false
     assert star_json_equal(g1.descriptions.clone(), std.json.Value.parse("{\"stemDescription\":\"sd\",\"description\":\"my desc\"}")?)
     let gdef1 = bg.0.clone()
-    assert gdef1.tile_damage.factors_t.len() == 0u64 && gdef1.tile_damage.recovery == 0.0f32 && gdef1.tile_damage.req_harvest == 0u64 && gdef1.tile_damage.total_health == 0.0f32
+    // Default damageTable /plants/grassDamage.config (factors {}, recovery 0); health default 1.0
+    // overrides totalHealth; harvestLevel default 1, maximumEffectTime default 1.5.
+    assert gdef1.tile_damage.factors_t.len() == 0u64 && gdef1.tile_damage.recovery == 0.0f32 && gdef1.tile_damage.req_harvest == 1u64 && gdef1.tile_damage.max_effect == 1.5f32 && gdef1.tile_damage.total_health == 1.0f32
     let bg_def = bps_build_grass(env.clone(), "g1".clone(), 0.0f32)
     assert bg_def.1.clone() == "" && bg_def.0.ceiling && bg_def.0.ephemeral == false && bg_def.0.hue_shift == 0.0f32
     let bgz = bps_build_grass(env.clone(), "zz".clone(), 0.0f32)
@@ -68617,6 +68989,16 @@ test "bloodbound.E211 biome item creation and plants" {
     assert tdp.recovery == 2.0f32 && tdp.req_harvest == 1u64 && tdp.max_effect == 1.5f32 && tdp.total_health == 1.0f32
     let td_badk = bps_tdp_strict(std.json.Value.parse("{\"damageFactors\":{\"x\":1},\"damageRecovery\":1}")?, env.clone())
     assert td_badk.1.clone() == "Key 'x' not found in Map::get()"
+    // The factor value is converted before the enum name is looked up (C++17 assignment order).
+    let td_badv = bps_tdp_strict(std.json.Value.parse("{\"damageFactors\":{\"x\":\"bad\"},\"damageRecovery\":0}")?, env.clone())
+    assert td_badv.1.clone() == "Improper conversion to double from string"
+    let td_badv2 = bps_tdp_strict(std.json.Value.parse("{\"damageFactors\":{\"plantish\":\"bad\"},\"damageRecovery\":0}")?, env.clone())
+    assert td_badv2.1.clone() == "Improper conversion to double from string"
+    // requiredHarvestLevel is uint32: getUInt then low 32 bits.
+    let td_hl = bps_tdp_strict(std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0,\"harvestLevel\":4294967297}")?, env.clone())
+    assert td_hl.1.clone() == "" && td_hl.0.req_harvest == 1u64
+    let td_hl0 = bps_tdp_strict(std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0,\"harvestLevel\":4294967296}")?, env.clone())
+    assert td_hl0.1.clone() == "" && td_hl0.0.req_harvest == 0u64
     let td_norec = bps_tdp_strict(std.json.Value.parse("{\"damageFactors\":{\"plantish\":1}}")?, env.clone())
     assert td_norec.1.clone() == "No such key in Json::get(\"damageRecovery\")"
     let td_nofac = bps_tdp_strict(std.json.Value.parse("{\"damageRecovery\":1}")?, env.clone())
@@ -68626,19 +69008,52 @@ test "bloodbound.E211 biome item creation and plants" {
     let env_no = bps_env_new(false, bps_db_empty(), Vec.new<BpsAsset>())
     let td_noroot = bps_tdp_strict(plx_js("/tdp.config".clone()), env_no.clone())
     assert td_noroot.1.clone() == "Root::singleton() called with no Root instance available"
-    // Plant definition tileDamageParameters asset string resolves through the environment.
-    let g4s = std.json.Value.parse("{\"images\":[],\"tileDamageParameters\":\"/tdp.config\"}")?
-    let g4k = spt_key_get(g4s.clone(), "tileDamageParameters".clone())
-    assert g4k.1.clone() == ""
-    let g4td = bps_tdp_strict(g4k.0 ?? std.json.Value.Null, env.clone())
-    assert g4td.1.clone() == "" && g4td.0.recovery == 2.0f32 && g4td.0.factors_t.len() == 2u64 && g4td.0.total_health == 1.0f32
+    // Asset paths: AssetPath::split + validateBasePath + Json::query
+    // (StarAssetPath.cpp:27-61; StarAssets.cpp:31-68,570-575,923-943).
+    let td_rel = bps_tdp_strict(plx_js("x.config".clone()), env.clone())
+    assert td_rel.1.clone() == "Path 'x.config' must be absolute"
+    let td_sub = bps_tdp_strict(plx_js("/d.config:r".clone()), env.clone())
+    assert td_sub.1.clone() == "" && td_sub.0.recovery == 0.5f32 && td_sub.0.factors_t.len() == 0u64
+    let td_subn = bps_tdp_strict(plx_js("/d.config:zz".clone()), env.clone())
+    assert td_subn.1.clone() == "Could not read JSON value /d.config:zz: No such key 'zz' in pathGet(\"zz\")"
+    let td_subarr = bps_tdp_strict(plx_js("/d.config:arr[1]".clone()), env.clone())
+    assert td_subarr.1.clone() == "Cannot call get with key on Json type int, must be Object type"
+    let td_dir = bps_tdp_strict(plx_js("/d.config?x".clone()), env.clone())
+    assert td_dir.1.clone() == "Path '/d.config?x' cannot contain directives"
+    let td_dir2 = bps_tdp_strict(plx_js("/d.config:r?x".clone()), env.clone())
+    assert td_dir2.1.clone() == "Path '/d.config:r?x' cannot contain directives"
+    let td_ds = bps_tdp_strict(plx_js("/a//b".clone()), env.clone())
+    assert td_ds.1.clone() == "Path '/a//b' contains consecutive //, not allowed"
+    let td_dot = bps_tdp_strict(plx_js("/a/./b".clone()), env.clone())
+    assert td_dot.1.clone() == "Path '/a/./b' '.' and '..' not allowed"
+    let td_rootp = bps_tdp_strict(plx_js("/".clone()), env.clone())
+    assert td_rootp.1.clone() == "Path '/' cannot be a file"
+    let td_dirp = bps_tdp_strict(plx_js("/dir/".clone()), env.clone())
+    assert td_dirp.1.clone() == "Path '/dir/' cannot be a file"
+    let td_c1 = bps_tdp_strict(plx_js("/a/:b".clone()), env.clone())
+    assert td_c1.1.clone() == "Path '/a/' cannot be a file"
+    let td_c2 = bps_tdp_strict(plx_js("/a/?b".clone()), env.clone())
+    assert td_c2.1.clone() == "Path '/a/' cannot be a file"
+    let td_miss = bps_tdp_strict(plx_js("/x.config".clone()), env.clone())
+    assert td_miss.1.clone() == "Error loading asset /x.config"
+    let td_misssub = bps_tdp_strict(plx_js("/x.config:r".clone()), env.clone())
+    assert td_misssub.1.clone() == "Error loading asset /x.config:r"
+    // Plant builders: damageTable default asset, inline object, asset string, health override.
+    let g4s = std.json.Value.parse("{\"images\":[],\"damageTable\":{\"damageFactors\":{},\"damageRecovery\":2},\"health\":7}")?
     let gv4 = Vec.new<BpsGrassDef>()
-    gv4.push(BpsGrassDef { name: "g4".clone(), directory: "/grass/g4".clone(), settings: g4s.clone(), tile_damage: g4td.0.clone() })
+    gv4.push(BpsGrassDef { name: "g4".clone(), directory: "/grass/g4".clone(), settings: g4s.clone(), tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g5".clone(), directory: "/grass/g5".clone(), settings: std.json.Value.parse("{\"images\":[],\"damageTable\":\"/tdp.config\"}")?, tile_damage: tdp_default() })
+    gv4.push(BpsGrassDef { name: "g6".clone(), directory: "/grass/g6".clone(), settings: std.json.Value.parse("{\"images\":[],\"health\":7}")?, tile_damage: tdp_default() })
     let env4 = bps_env_new(true, BpsDb { grasses: gv4.clone(), bushes: Vec.new<BpsBushDef>(), stems: Vec.new<BpsStemDef>(), foliages: Vec.new<BpsFoliageDef>() }, av.clone())
     let bg4 = bps_build_grass(env4.clone(), "g4".clone(), 0.0f32)
     assert bg4.1.clone() == "" && bg4.0.images.len() == 0u64 && bg4.0.ceiling == false && bg4.0.ephemeral == true
-    assert bg4.0.tile_damage.recovery == 2.0f32 && bg4.0.tile_damage.req_harvest == 1u64 && bg4.0.tile_damage.total_health == 1.0f32
+    assert bg4.0.tile_damage.recovery == 2.0f32 && bg4.0.tile_damage.req_harvest == 1u64 && bg4.0.tile_damage.total_health == 7.0f32 && bg4.0.tile_damage.max_effect == 1.5f32 && bg4.0.tile_damage.factors_t.len() == 0u64
     assert star_json_equal(bg4.0.descriptions.clone(), std.json.Value.parse("{\"description\":\"g4\"}")?)
+    let bg5 = bps_build_grass(env4.clone(), "g5".clone(), 0.0f32)
+    assert bg5.1.clone() == "" && bg5.0.tile_damage.recovery == 2.0f32 && bg5.0.tile_damage.req_harvest == 1u64 && bg5.0.tile_damage.total_health == 1.0f32
+    assert bg5.0.tile_damage.factors_t.len() == 2u64 && bg5.0.tile_damage.factors_v[0u64] == 0.75f32 && bg5.0.tile_damage.factors_v[1u64] == 0.25f32
+    let bg6 = bps_build_grass(env4.clone(), "g6".clone(), 0.0f32)
+    assert bg6.1.clone() == "" && bg6.0.tile_damage.recovery == 0.0f32 && bg6.0.tile_damage.req_harvest == 1u64 && bg6.0.tile_damage.total_health == 7.0f32
     // buildBushVariant: shapes map mods per name (missing mod -> []), descriptions default.
     let bb = bps_build_bush(env.clone(), "b1".clone(), 0.0f32 - 0.3662562966346741f32, "m2".clone(), 0.14517679810523987f32)
     assert bb.1.clone() == ""
@@ -68650,6 +69065,7 @@ test "bloodbound.E211 biome item creation and plants" {
     assert b1.base_hue == (0.0f32 - 0.3662562966346741f32) && b1.mod_hue == 0.14517679810523987f32
     assert star_json_equal(b1.descriptions.clone(), std.json.Value.parse("{\"description\":\"b1 with m2\"}")?)
     assert b1.ceiling && b1.ephemeral == false
+    assert b1.tile_damage.recovery == 0.0f32 && b1.tile_damage.req_harvest == 1u64 && b1.tile_damage.total_health == 1.0f32 && b1.tile_damage.max_effect == 1.5f32
     let bb0 = bps_build_bush(env.clone(), "b1".clone(), 0.0f32, "".clone(), 0.0f32)
     assert bb0.1.clone() == "" && bb0.0.mod_name.clone() == "" && bb0.0.shapes.len() == 2u64 && bb0.0.shapes[0u64].clone().mods.len() == 0u64 && bb0.0.shapes[1u64].clone().mods.len() == 0u64
     assert star_json_equal(bb0.0.descriptions.clone(), std.json.Value.parse("{\"description\":\"b1 with \"}")?)
@@ -68665,6 +69081,13 @@ test "bloodbound.E211 biome item creation and plants" {
     assert bmz.1.clone() == "Key 'zz' not found in Map::get()"
     let bm4 = bps_bush_mods(env.clone(), "b4".clone())
     assert bm4.1.clone() == "Improper conversion to JsonArray from string"
+    // Shape map lookups use JsonObject::get (Map::get message), unlike typed get(key, default).
+    let bb5 = bps_build_bush(env.clone(), "b5".clone(), 0.0f32, "".clone(), 0.0f32)
+    assert bb5.1.clone() == "Key 'base' not found in Map::get()"
+    let bb6 = bps_build_bush(env.clone(), "b6".clone(), 0.0f32, "m1".clone(), 0.0f32)
+    assert bb6.1.clone() == "Key 'mods' not found in Map::get()"
+    let bb6e = bps_build_bush(env.clone(), "b6".clone(), 0.0f32, "".clone(), 0.0f32)
+    assert bb6e.1.clone() == "" && bb6e.0.shapes.len() == 1u64 && bb6e.0.shapes[0u64].clone().image.clone() == "b.png"
     // buildTreeVariant(stem, foliage) and buildTreeVariant(stem).
     let bt = bps_build_tree(env.clone(), "x".clone(), 1.5f32, "y".clone(), 0.0f32 - 2.5f32)
     assert bt.1.clone() == ""
@@ -68676,6 +69099,7 @@ test "bloodbound.E211 biome item creation and plants" {
     assert t1.stem_hue == 1.5f32 && t1.foliage_hue == (0.0f32 - 2.5f32)
     assert star_json_equal(t1.descriptions.clone(), std.json.Value.parse("{\"stemDescription\":\"sdesc\",\"description\":\"x with y\"}")?)
     assert t1.ceiling && t1.ephemeral
+    assert t1.tile_damage.recovery == 0.0f32 && t1.tile_damage.req_harvest == 1u64 && t1.tile_damage.total_health == 1.0f32 && t1.tile_damage.max_effect == 1.5f32
     assert star_json_equal(t1.stem_drop.clone(), std.json.Value.parse("{\"d\":1}")?)
     assert star_json_equal(t1.foliage_drop.clone(), std.json.Value.parse("{}")?)
     let btz = bps_build_tree(env.clone(), "x".clone(), 0.0f32, "zz".clone(), 0.0f32)
@@ -68778,6 +69202,12 @@ test "bloodbound.E211 biome item creation and plants" {
     assert co_o2.err.clone() == ""
     let it_o2 = co_o2.item.clone() ?? bps_item_default()
     assert it_o2.kind == 3i64 && it_o2.pool.len() == 1u64 && it_o2.pool[0u64].clone().name.clone() == "o9" && star_json_equal(it_o2.pool[0u64].clone().params.clone(), aps_empty_obj())
+    // Pool weights are read as double and rounded to float (StarBiomePlacement.cpp:131).
+    let ocp = std.json.Value.parse("{\"type\":\"object\",\"objectSets\":[{\"pool\":[[0.1,\"op\"]]}]}")?
+    let co_op = bps_create_item(ocp.clone(), rs_new(42u64), 0.0f32, env.clone())
+    assert co_op.err.clone() == "" && co_op.item.is_none() == false
+    let it_op = co_op.item.clone() ?? bps_item_default()
+    assert it_op.pool.len() == 1u64 && it_op.pool[0u64].clone().w == 0.10000000149011612 && it_op.pool_total == 0.10000000149011612
     let oc3 = std.json.Value.parse("{\"type\":\"object\",\"objectSets\":[{\"pool\":[[1,\"a\",\"b\"]]}]}")?
     let co_o3 = bps_create_item(oc3.clone(), rs_new(42u64), 0.0f32, env.clone())
     assert co_o3.err.clone() == "Wrong size for objects weight / list pair in biome items" && co_o3.item.is_none()
@@ -68794,6 +69224,13 @@ test "bloodbound.E211 biome item creation and plants" {
     let it_tb = co_tb.item.clone() ?? bps_item_default()
     assert it_tb.kind == 4i64 && it_tb.treasure.clone() == "t1"
     assert rs_randu64(co_tb.rnd.clone()).0 == 12090255336774328538u64
+    // Pick index 1 of [7, "t1"] at seed 42 (randUInt(2) = 1); only the chosen entry is converted.
+    let tbc2 = std.json.Value.parse("{\"type\":\"treasureBox\",\"treasureBoxSets\":[7,\"t1\"]}")?
+    let co_tb2 = bps_create_item(tbc2.clone(), rs_new(42u64), 0.0f32, env.clone())
+    assert co_tb2.err.clone() == "" && co_tb2.item.is_none() == false && (co_tb2.item.clone() ?? bps_item_default()).treasure.clone() == "t1"
+    let tbc3 = std.json.Value.parse("{\"type\":\"treasureBox\",\"treasureBoxSets\":[\"t1\",7]}")?
+    let co_tb3 = bps_create_item(tbc3.clone(), rs_new(42u64), 0.0f32, env.clone())
+    assert co_tb3.err.clone() == "Cannot convert from int to string" && co_tb3.item.is_none()
     let tbc_e = std.json.Value.parse("{\"type\":\"treasureBox\",\"treasureBoxSets\":[]}")?
     let co_tbe = bps_create_item(tbc_e.clone(), rs_new(42u64), 0.0f32, env.clone())
     assert co_tbe.err.clone() == "Cannot convert from null to string" && co_tbe.item.is_none()
@@ -68809,6 +69246,10 @@ test "bloodbound.E211 biome item creation and plants" {
     assert co_m2.err.clone() == ""
     let it_m2 = co_m2.item.clone() ?? bps_item_default()
     assert it_m2.kind == 5i64 && it_m2.micro.len() == 0u64
+    // Explicit null microdungeons: raw get(key, default) keeps null, jsonToStringList rejects it.
+    let mc3 = std.json.Value.parse("{\"type\":\"microdungeon\",\"microdungeons\":null}")?
+    let co_m3 = bps_create_item(mc3.clone(), rs_new(42u64), 0.0f32, env.clone())
+    assert co_m3.err.clone() == "Improper conversion to JsonArray from null" && co_m3.item.is_none()
     // Unknown type and missing root.
     let uc = std.json.Value.parse("{\"type\":\"zz\"}")?
     let co_u = bps_create_item(uc.clone(), rs_new(42u64), 0.0f32, env.clone())
@@ -68825,7 +69266,7 @@ test "bloodbound.E211 biome item creation and plants" {
     assert rg.kind == 0i64 && rg.grass.name.clone() == "g1" && rg.grass.directory.clone() == "/grass/g1" && rg.grass.hue_shift == 0.25f32
     assert rg.grass.images.len() == 2u64 && rg.grass.ceiling && rg.grass.ephemeral == false
     assert star_json_equal(rg.grass.descriptions.clone(), g1.descriptions.clone())
-    assert rg.grass.tile_damage.req_harvest == 1u64 && rg.grass.tile_damage.recovery == 0.0f32 && rg.grass.tile_damage.total_health == 0.0f32 && rg.grass.tile_damage.factors_t.len() == 0u64
+    assert rg.grass.tile_damage.req_harvest == 1u64 && rg.grass.tile_damage.recovery == 0.0f32 && rg.grass.tile_damage.total_health == 1.0f32 && rg.grass.tile_damage.max_effect == 1.5f32 && rg.grass.tile_damage.factors_t.len() == 0u64
     let ij_b = bps_item_to_json(ib.clone())
     assert ij_b.1.clone() == ""
     let ri_b = bps_item_from_json(ij_b.0.clone(), env.clone())
