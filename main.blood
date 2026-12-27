@@ -9472,13 +9472,13 @@ priv fn patch_apply_op(doc: std.json.Value, op: std.json.Value) -> Option<std.js
         let val_o = patch_op_value(op.clone())
         let val_present: Option<std.json.Value> = if val_o is .Some(x) { star_json_opt_present(x.clone()) } else { .None }
         let found_o = jp_find(doc.clone(), segs.clone())
-        if val_present is .None {
-            if inverse { return .None }
-            return .Some(doc.clone())
-        }
         if found_o is .None {
             if inverse { return .Some(doc.clone()) }
             return .None
+        }
+        if val_present is .None {
+            if inverse { return .None }
+            return .Some(doc.clone())
         }
         let eq = star_json_equal(found_o ?? std.json.Value.Null, val_present ?? std.json.Value.Null)
         if eq != inverse { return .Some(doc.clone()) }
@@ -9660,6 +9660,17 @@ test "M06f jsonpatch" {
     assert star_json_patch(base.clone(), p_test_bad.clone()) is .None
     let p_test_inv = star_json_parse_value("[{\"op\":\"test\",\"path\":\"/zzz\",\"value\":1,\"inverse\":true}]") ?? std.json.Value.Null
     assert star_json_patch(base.clone(), p_test_inv.clone()) is .Some(_)
+    // E216-T2 fix: path existence is checked before value presence (StarJsonPatch.cpp:74-91)
+    let p_tnm = star_json_parse_value("[{\"op\":\"test\",\"path\":\"/x\"},{\"op\":\"add\",\"path\":\"/y\",\"value\":1}]") ?? std.json.Value.Null
+    let r_tnm = star_json_patch(std.json.Value.parse("{}") ?? std.json.Value.Null, p_tnm.clone()) ?? std.json.Value.Null
+    assert jp_find(r_tnm.clone(), jp_parse_pointer("/y") ?? Vec.new<str>()) is .None
+    let p_tim = star_json_parse_value("[{\"op\":\"test\",\"path\":\"/x\",\"inverse\":true},{\"op\":\"add\",\"path\":\"/y\",\"value\":1}]") ?? std.json.Value.Null
+    let r_tim = star_json_patch(std.json.Value.parse("{}") ?? std.json.Value.Null, p_tim.clone()) ?? std.json.Value.Null
+    assert star_json_opt_int(jp_find(r_tim.clone(), jp_parse_pointer("/y") ?? Vec.new<str>()) ?? std.json.Value.Null) == .Some(1i64)
+    let p_tp = star_json_parse_value("[{\"op\":\"test\",\"path\":\"/a\"},{\"op\":\"add\",\"path\":\"/y\",\"value\":1}]") ?? std.json.Value.Null
+    assert star_json_patch(base.clone(), p_tp.clone()) is .Some(_)
+    let p_tip = star_json_parse_value("[{\"op\":\"test\",\"path\":\"/a\",\"inverse\":true},{\"op\":\"add\",\"path\":\"/y\",\"value\":1}]") ?? std.json.Value.Null
+    assert star_json_patch(base.clone(), p_tip.clone()) is .None
     let p_badop = star_json_parse_value("[{\"op\":\"bogus\",\"path\":\"/a\"}]") ?? std.json.Value.Null
     assert star_json_patch(base.clone(), p_badop.clone()) is .None
     let p_atomic = star_json_parse_value("[{\"op\":\"replace\",\"path\":\"/a/0\",\"value\":7},{\"op\":\"remove\",\"path\":\"/missing\"}]") ?? std.json.Value.Null
@@ -63513,7 +63524,7 @@ priv fn lp_index(data: [u8], limit: u64, path: str, keep: bool) -> Option<LiveIn
                     if keep {
                         if (try std.text.from_utf8_slice(data[start..at])).ok() is .Some(s) {
                             let key = std.text.ascii_lower_str(s)
-                            if !entries.contains_str(key) { entries.insert(move key, (pos, len)) }
+                            entries.insert(move key, (pos, len))
                         } else { return .None }
                     }
                     at = at + 16u64
@@ -64157,6 +64168,12 @@ test "bloodbound.E216 live_lua_patch json helpers" {
     assert (try live_lua_patch(doc, "/x", "function patch(t) t.a[300000]=1; return t end", 0)) is .Err(_)
 }
 
+test "bloodbound.E216 verification fixes table sort" {
+    let out = live_lua_patch(std.json.Value.Null, "/x", "function patch() local a={} table.sort(a,false); local b={7} table.sort(b,false); table.sort(b,function(x,y) return x<y end); local c={3,1,2} table.sort(c); table.sort(c,function(x,y) return x>y end); return {#a,#b,c[1],c[2],c[3]} end", 0)?
+    assert star_json_equal(out, std.json.Value.parse("[0,1,3,2,1]")?)
+    assert (try live_lua_patch(out, "/x", "function patch() table.sort({2,1},false) end", 0)) is .Err(_)
+}
+
 
 priv fn live_fail(msg: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("BloodBound error - $msg\n")?
@@ -64263,6 +64280,7 @@ priv fn live_present(assets: LiveAssets, doc: std.json.Value) -> u8 needs { std.
     let logo = star_json_opt_query_string(doc, "backdropImages[0][1]") ?? ""
     let bytes = live_asset(assets, logo)
     if bytes.1 != "" { return live_fail(bytes.1)? }
+    if live_png(bytes.0.clone()) is .None { return live_fail("Failed to decode image $logo")? }
     std.sys.Stdio.write_out("Loaded $logo\n")?
     0u8
 }
