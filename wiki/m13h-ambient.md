@@ -4,11 +4,11 @@ Originals read: `game/StarAmbient.hpp` (12-36, 39-67: AmbientTrackGroup / Ambien
 
 Block marker in `main.blood`: `// ===== E209/M13h` at line 64391. Types 64418-64423 (`AmbTrackGroup`, `AmbNoises`), 64520-64531 (`AmbAudioInst`, `AmbSvc`), 64623-64638 (`AmbMgr`); JSON 64428-64519; audio service 64532-64621; manager 64639-64828; tests 64829-65176 (7 blocks: `bloodbound.E209 ambient json` 64829, `ambient json errors` 64856, `ambient manager start and grace` 64895, `ambient history and pending` 64962, `ambient volume` 65010, `ambient weather and cancel` 65059, `ambient audio service` 65124) и 8-й регресс `bloodbound.E209 ambient loops precision` 66570-66618 в конце файла (после E210).
 
-Reused from earlier modules: `RandSrc` / `rs_new` / `rs_randint_range` (2194-2231), `MixiInst` / `mixi_new` / `mixi_set_volume` / `mixi_set_loops` / `mixi_stop` (E166, 41846-42020), `apath_relative_to` (42868-43091), `star_json_type_name` / `star_json_get_key` / `star_json_opt_key` / `star_json_opt_int` (7612-7891), `apath_relative_to`-based path handling, `aps_empty_obj` (24083) and `jp_obj_set` (8469-8484).
+Reused from earlier modules: `RandSrc` / `rs_new` / `rs_randint_range` (2194-2231), `MixiInst` / `mixi_new` / `mixi_set_volume` / `mixi_set_loops` / `mixi_stop` (E166, 41846-42020), `apath_relative_to` (43093-43094), `star_json_type_name` / `star_json_get_key` / `star_json_opt_key` / `star_json_opt_int` (7610-7891), `aps_empty_obj` (24094) and `jp_obj_set` (8469-8484).
 
 ## Track group и описание шумов (StarAmbient.hpp:12-36, StarAmbient.cpp:12-43)
 
-Plain-value модели: `AmbTrackGroup { tracks: Vec<str> }` и `AmbNoises { day, night: AmbTrackGroup, loops: i64 }` (дефолт `loops = -1`, cpp:37). JSON-конструкторы возвращают `(значение, err)`, где `""` = успех, а текст ошибки дословно повторяет `Json` (StarJson.cpp:195-264, 455-564):
+Plain-value модели: `AmbTrackGroup { tracks: Vec<str> }` и `AmbNoises { day, night: AmbTrackGroup, loops: i64 }` (дефолт `loops = -1`, StarAmbient.hpp:32, StarAmbient.cpp:27). JSON-конструкторы возвращают `(значение, err)`, где `""` = успех, а текст ошибки дословно повторяет `Json` (StarJson.cpp:195-264, 455-564, 1028):
 
 | ситуация | текст |
 |---|---|
@@ -51,7 +51,7 @@ Plain-value модели: `AmbTrackGroup { tracks: Vec<str> }` и `AmbNoises { d
 
 Finished handle сбрасывается молча без stop. Живой handle и имя не в списке -> `stop(10.0)` и выбор заново в том же тике (равное имя в списке — ничего; история/grace не участвуют). Пустой список/нет описания -> `""` без броска и без lookup. `ready` -> `setLoops(-1)`, `setVolume(0, 0)`, `setVolume(1.0, fadeInTime)`; `broken` -> та же ошибка загрузки с сохранённым именем. Ambient-инстанс не затрагивается.
 
-### cancelAll / деструктор (cpp:154-163): `amb_cancel_all`, `amb_mgr_destroy`
+### cancelAll / деструктор (StarAmbient.cpp:45-47, 154-163): `amb_cancel_all`, `amb_mgr_destroy`
 
 Stop weather при ramp 0 (только при наличии handle), затем ambient при ramp 0; сбрасываются только handle. Имена, история, graceTimestamp, target volume, тайминги и pending-флаг сохраняются. `amb_mgr_destroy` — та же операция (явный хук `~AmbientManager`).
 
@@ -74,6 +74,7 @@ Stop weather при ramp 0 (только при наличии handle), зате
 - `loops` в JSON: точные широкие Int (`as_i64`) больше не проходят через f64; 2⁵³+1 → 1, 2⁵³ → 0, −(2⁵³−1) → 1, 4294967297 → 1, −4294967295 → 1; дробное 1.5 → 1.
 - `amb_noises_new` сужает `loops` до i32: 2147483648 → −2147483648, −2147483649 → 2147483647.
 - Регресс `bloodbound.E209 ambient loops precision` (66570-66618): JSON-парсинг, toJson, конструктор, старт в `updateAmbient` для обоих путей.
+- E209-T2 r2 (`codex-ver-05`, `coord/reports/E209-T2--codex-ver-05--r2.md`): **ACCEPT для e06b2f5**; редакционные ссылки wiki (функции 43093-43094, 7610, 24094; дефолт loops H:32/A:27; J:1028; деструктор A:45-47) исправлены.
 
 ## Отложено
 
