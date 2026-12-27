@@ -57174,3 +57174,1050 @@ test "bloodbound.E203 tenantdatabase" {
     let mt_ab = tntdb_matching_tenants(d_ab.0.clone(), e203_tags1("light".clone(), 1u64))
     assert mt_ab.1 == "Error loading tenant 'f_beta': No such key in Json::get(\"priority\")" && mt_ab.0.len() == 0u64
 }
+// ----- E204/M04b7: PlayerLog + CollectionDatabase (OpenStarbound/source/game/StarPlayerLog.hpp:11-52, .cpp:6-125; StarCollectionDatabase.hpp:8-57, .cpp:9-126) -----
+// PlayerLog{deaths, play_time, intro_complete, scanned, radio, cinematics, colls}: StringSet is modeled by
+// StrSet (insertion order), StringMap<StringSet> m_collections by Vec<(name, StrSet)> (insertion order, set
+// replaces in place). Upstream StringSet/StringMap are hash containers -> iteration order unspecified there.
+// Collection{name, title, type: 0 generic, 1 item, 2 monster}, Collectable{name, order, title, description, icon}.
+// Injected: scanned collection files with pre-loaded assets->json result (None = load failed), monster variant
+// lookup (monsterType -> (shortDescription, description)) for MonsterDatabase::monsterVariant(seed 0), item
+// lookup (raw ItemDescriptor spec string -> CollItemInfo{friendly, description, inventory_icon, directory})
+// for ItemDatabase::itemShared/itemConfig. Deferred: Root, assets->scanExtension("collection")/queueJsons
+// (unordered upstream -> Blood keeps injected file order), MonsterDatabase::monsterVariant,
+// ItemDatabase::itemShared + ItemDescriptor(String) parsing + friendlyName/description/instanceValue/
+// itemConfig, CollectionDatabaseException type (messages only), Lua bindings. Blood-only texts:
+// "Unresolved monster variant '<t>' (deferred MonsterDatabase lookup)", "Unresolved item '<spec>' (deferred
+// ItemDatabase lookup)", "Asset json unavailable" file error. Upstream ctor throws (object not constructed);
+// coll_load returns the partially built db together with the verbatim error text ("" = ok).
+priv struct PlogM {
+    deaths: i64, play_time: f64, intro_complete: bool,
+    scanned: StrSet, radio: StrSet, cinematics: StrSet,
+    colls: Vec<(str, StrSet)>
+}
+priv fn plog_default() -> PlogM {
+    PlogM { deaths: 0i64, play_time: 0.0, intro_complete: false, scanned: strset_new(), radio: strset_new(), cinematics: strset_new(), colls: Vec.new<(str, StrSet)>() }
+}
+/// Json::toBool (StarJson.cpp:194-198).
+priv fn plog_to_bool(v: std.json.Value) -> (bool, str) {
+    if v is .Bool { value } { return (value.clone(), "".clone()) }
+    let e = "Improper conversion to bool from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (false, e.clone())
+}
+/// Json::getInt(key) (cpp:444-446): get(key).toInt().
+priv fn plog_key_int_req(cfg: std.json.Value, key: str) -> (i64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0i64, g.1.clone()) }
+    spt_to_int(g.0 ?? std.json.Value.Null)
+}
+/// Json::getDouble(key) (cpp:432-434): get(key).toDouble().
+priv fn plog_key_double_req(cfg: std.json.Value, key: str) -> (f64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0.0, g.1.clone()) }
+    spt_to_double(g.0 ?? std.json.Value.Null)
+}
+/// Json::getBool(key) (cpp:440-442): get(key).toBool().
+priv fn plog_key_bool_req(cfg: std.json.Value, key: str) -> (bool, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (false, g.1.clone()) }
+    plog_to_bool(g.0 ?? std.json.Value.Null)
+}
+/// typed getInt(key, def) (cpp:491-496): default on missing or null.
+priv fn plog_key_int_def(cfg: std.json.Value, key: str, def: i64) -> (i64, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def.clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_int(v.clone())
+}
+/// jsonToStringSet (StarJsonExtra.cpp:310-315): iterateArray() (objectPtr/arrayPtr error) then toString().
+priv fn plog_json_to_string_set(v: std.json.Value) -> (StrSet, str) {
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (strset_new(), a.1.clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let s = strset_new()
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let i = 0u64
+    while i < n {
+        let e = star_json_at(arr.clone(), i) ?? std.json.Value.Null
+        let t = spt_to_string(e.clone())
+        if t.1 != "" { return (s.clone(), t.1.clone()) }
+        s = strset_add(s.clone(), t.0.clone())
+        i = i + 1u64
+    }
+    (s.clone(), "".clone())
+}
+/// StringSet::add: true when inserted, false when already present.
+priv fn plog_set_add(s0: StrSet, v: str) -> (StrSet, bool) {
+    if strset_contains(s0.clone(), v.clone()) { return (s0.clone(), false) }
+    (strset_add(s0.clone(), v.clone()), true)
+}
+/// jsonFromStringSet (StarJsonExtra.cpp:317-322): array of strings in set order.
+priv fn plog_set_json(s: StrSet) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < s.items.len() { items.push(std.json.Value.Str { value: s.items[i].clone() }); i = i + 1u64 }
+    .List { items: move items }
+}
+/// m_collections[key] = value: Map set semantics (replace in place, keeping position; else append).
+priv fn plog_colls_set(colls0: Vec<(str, StrSet)>, key: str, val: StrSet) -> Vec<(str, StrSet)> {
+    let out: Vec<(str, StrSet)> = Vec.new<(str, StrSet)>()
+    let replaced = false
+    let i = 0u64
+    while i < colls0.len() {
+        let e = colls0[i].clone()
+        if e.0.clone() == key.clone() { out.push((key.clone(), val.clone())); replaced = true } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if replaced == false { out.push((key.clone(), val.clone())) }
+    out.clone()
+}
+priv fn plog_colls_get(colls: Vec<(str, StrSet)>, key: str) -> Option<StrSet> {
+    let i = 0u64
+    while i < colls.len() {
+        let e = colls[i].clone()
+        if e.0.clone() == key.clone() { return .Some(e.1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// PlayerLog::PlayerLog(Json) (cpp:15-25): read order deathCount, playTime, introComplete, scannedObjects,
+/// radioMessages, cinematics, collections. JsonException texts verbatim, no wrapping.
+priv fn plog_from_json(cfg: std.json.Value) -> (PlogM, str) {
+    let p = plog_default()
+    let dc = plog_key_int_req(cfg.clone(), "deathCount".clone())
+    if dc.1 != "" { return (p.clone(), dc.1.clone()) }
+    p.deaths = dc.0.clone()
+    let pt = plog_key_double_req(cfg.clone(), "playTime".clone())
+    if pt.1 != "" { return (p.clone(), pt.1.clone()) }
+    p.play_time = pt.0.clone()
+    let ic = plog_key_bool_req(cfg.clone(), "introComplete".clone())
+    if ic.1 != "" { return (p.clone(), ic.1.clone()) }
+    p.intro_complete = ic.0.clone()
+    let sn = spt_key_get(cfg.clone(), "scannedObjects".clone())
+    if sn.1 != "" { return (p.clone(), sn.1.clone()) }
+    let ss = plog_json_to_string_set(sn.0 ?? std.json.Value.Null)
+    if ss.1 != "" { return (p.clone(), ss.1.clone()) }
+    p.scanned = ss.0.clone()
+    let rn = spt_key_get(cfg.clone(), "radioMessages".clone())
+    if rn.1 != "" { return (p.clone(), rn.1.clone()) }
+    let rs = plog_json_to_string_set(rn.0 ?? std.json.Value.Null)
+    if rs.1 != "" { return (p.clone(), rs.1.clone()) }
+    p.radio = rs.0.clone()
+    let cn = spt_key_get(cfg.clone(), "cinematics".clone())
+    if cn.1 != "" { return (p.clone(), cn.1.clone()) }
+    let cs = plog_json_to_string_set(cn.0 ?? std.json.Value.Null)
+    if cs.1 != "" { return (p.clone(), cs.1.clone()) }
+    p.cinematics = cs.0.clone()
+    let col = spt_key_get(cfg.clone(), "collections".clone())
+    if col.1 != "" { return (p.clone(), col.1.clone()) }
+    let co = spt_to_object(col.0 ?? std.json.Value.Null)
+    if co.1 != "" { return (p.clone(), co.1.clone()) }
+    let cobj = co.0 ?? std.json.Value.Null
+    if cobj is .Object { keys, values } {
+        let ci = 0u64
+        while ci < keys.len() {
+            let vs = plog_json_to_string_set(values[ci].clone())
+            if vs.1 != "" { return (p.clone(), vs.1.clone()) }
+            p.colls = plog_colls_set(p.colls.clone(), keys[ci].clone(), vs.0.clone())
+            ci = ci + 1u64
+        }
+    }
+    (p.clone(), "".clone())
+}
+/// PlayerLog::toJson (cpp:27-39): 7 keys in order, playTime kept as Json float, collections object in map order.
+priv fn plog_to_json(p: PlogM) -> std.json.Value {
+    let collections = empty_json_obj()
+    let i = 0u64
+    while i < p.colls.len() {
+        let e = p.colls[i].clone()
+        collections = jp_obj_set(collections.clone(), e.0.clone(), plog_set_json(e.1.clone()))
+        i = i + 1u64
+    }
+    let o = empty_json_obj()
+    o = jp_obj_set(o.clone(), "deathCount".clone(), std.json.Value.from_i64(p.deaths.clone()))
+    o = jp_obj_set(o.clone(), "playTime".clone(), std.json.Value.from_f64(p.play_time.clone()))
+    o = jp_obj_set(o.clone(), "introComplete".clone(), std.json.Value.Bool { value: p.intro_complete.clone() })
+    o = jp_obj_set(o.clone(), "scannedObjects".clone(), plog_set_json(p.scanned.clone()))
+    o = jp_obj_set(o.clone(), "radioMessages".clone(), plog_set_json(p.radio.clone()))
+    o = jp_obj_set(o.clone(), "cinematics".clone(), plog_set_json(p.cinematics.clone()))
+    o = jp_obj_set(o.clone(), "collections".clone(), collections.clone())
+    o.clone()
+}
+/// PlayerLog accessors/mutators (cpp:41-125).
+priv fn plog_death_count(p: PlogM) -> i64 { p.deaths.clone() }
+priv fn plog_add_death_count(p: PlogM, deaths: i64) -> PlogM {
+    let q = p.clone(); q.deaths = q.deaths.clone() + deaths.clone(); q.clone()
+}
+priv fn plog_play_time(p: PlogM) -> f64 { p.play_time.clone() }
+priv fn plog_add_play_time(p: PlogM, elapsed: f64) -> PlogM {
+    let q = p.clone(); q.play_time = q.play_time.clone() + elapsed.clone(); q.clone()
+}
+priv fn plog_intro_complete(p: PlogM) -> bool { p.intro_complete.clone() }
+priv fn plog_set_intro_complete(p: PlogM, complete: bool) -> PlogM {
+    let q = p.clone(); q.intro_complete = complete.clone(); q.clone()
+}
+priv fn plog_scanned_objects(p: PlogM) -> StrSet { p.scanned.clone() }
+priv fn plog_add_scanned_object(p: PlogM, object_name: str) -> (PlogM, bool) {
+    let r = plog_set_add(p.scanned.clone(), object_name.clone())
+    let q = p.clone(); q.scanned = r.0.clone()
+    (q.clone(), r.1.clone())
+}
+priv fn plog_remove_scanned_object(p: PlogM, object_name: str) -> PlogM {
+    let q = p.clone(); q.scanned = strset_remove(p.scanned.clone(), object_name.clone()); q.clone()
+}
+priv fn plog_clear_scanned_objects(p: PlogM) -> PlogM {
+    let q = p.clone(); q.scanned = strset_new(); q.clone()
+}
+priv fn plog_radio_messages(p: PlogM) -> StrSet { p.radio.clone() }
+priv fn plog_add_radio_message(p: PlogM, message_name: str) -> (PlogM, bool) {
+    let r = plog_set_add(p.radio.clone(), message_name.clone())
+    let q = p.clone(); q.radio = r.0.clone()
+    (q.clone(), r.1.clone())
+}
+priv fn plog_clear_radio_messages(p: PlogM) -> PlogM {
+    let q = p.clone(); q.radio = strset_new(); q.clone()
+}
+priv fn plog_cinematics(p: PlogM) -> StrSet { p.cinematics.clone() }
+priv fn plog_add_cinematic(p: PlogM, cinematic: str) -> (PlogM, bool) {
+    let r = plog_set_add(p.cinematics.clone(), cinematic.clone())
+    let q = p.clone(); q.cinematics = r.0.clone()
+    (q.clone(), r.1.clone())
+}
+priv fn plog_clear_cinematics(p: PlogM) -> PlogM {
+    let q = p.clone(); q.cinematics = strset_new(); q.clone()
+}
+/// m_collections.keys() in map order.
+priv fn plog_collections(p: PlogM) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < p.colls.len() { let e = p.colls[i].clone(); out.push(e.0.clone()); i = i + 1u64 }
+    out.clone()
+}
+/// collectables(collection): absent collection -> empty set, no error (cpp:109-114).
+priv fn plog_collectables(p: PlogM, collection: str) -> StrSet {
+    let g = plog_colls_get(p.colls.clone(), collection.clone())
+    if g is .Some(s) { return s.clone() }
+    strset_new()
+}
+/// addCollectable (cpp:116-121): auto-creates the collection entry (appended at the end).
+priv fn plog_add_collectable(p: PlogM, collection: str, collectable: str) -> (PlogM, bool) {
+    let cur = strset_new()
+    let g = plog_colls_get(p.colls.clone(), collection.clone())
+    if g is .Some(s0) { cur = s0.clone() }
+    let r = plog_set_add(cur.clone(), collectable.clone())
+    let q = p.clone()
+    q.colls = plog_colls_set(p.colls.clone(), collection.clone(), r.0.clone())
+    (q.clone(), r.1.clone())
+}
+/// clearCollectables (cpp:123-125): removes the whole collection key.
+priv fn plog_clear_collectables(p: PlogM, collection: str) -> PlogM {
+    let out: Vec<(str, StrSet)> = Vec.new<(str, StrSet)>()
+    let i = 0u64
+    while i < p.colls.len() {
+        let e = p.colls[i].clone()
+        if e.0.clone() != collection.clone() { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    let q = p.clone(); q.colls = out.clone(); q.clone()
+}
+// ----- E204/M04b7: CollectionDatabase -----
+priv struct CollM { name: str, title: str, typ: i64 }
+priv struct CollableM { name: str, order: i64, title: str, description: str, icon: str }
+priv struct CollItemInfo { friendly: str, description: str, inventory_icon: Option<str>, directory: str }
+priv struct CollDbM { colls: Vec<CollM>, collectables: Vec<(str, Vec<CollableM>)> }
+/// Collection() (StarCollectionDatabase.cpp:15): all empty, type Generic (0).
+priv fn coll_default_collection() -> CollM { CollM { name: "".clone(), title: "".clone(), typ: 0i64 } }
+/// Collectable() (cpp:19).
+priv fn coll_default_collectable() -> CollableM { CollableM { name: "".clone(), order: 0i64, title: "".clone(), description: "".clone(), icon: "".clone() } }
+/// Collection(name, type, title) (cpp:17; hpp:32 names the third parameter icon, the definition uses it as title).
+priv fn coll_new(name: str, typ: i64, title: str) -> CollM { CollM { name: name.clone(), title: title.clone(), typ: typ.clone() } }
+/// Collectable(name, order, title, description, icon) (cpp:21-22).
+priv fn collable_new(name: str, order: i64, title: str, description: str, icon: str) -> CollableM {
+    CollableM { name: name.clone(), order: order.clone(), title: title.clone(), description: description.clone(), icon: icon.clone() }
+}
+/// CollectionTypeNames.getRight (cpp:9-13).
+priv fn coll_type_to_name(t: i64) -> str {
+    if t.clone() == 0i64 { return "generic".clone() }
+    if t.clone() == 1i64 { return "item".clone() }
+    if t.clone() == 2i64 { return "monster".clone() }
+    "".clone()
+}
+/// CollectionTypeNames.getLeft (cpp:9-13): case-insensitive lookup; miss -> MapException text verbatim.
+priv fn coll_type_from_name(s: str) -> (i64, str) {
+    if color_name_eq(s.clone(), "generic".clone()) { return (0i64, "".clone()) }
+    if color_name_eq(s.clone(), "item".clone()) { return (1i64, "".clone()) }
+    if color_name_eq(s.clone(), "monster".clone()) { return (2i64, "".clone()) }
+    let e = "Key '".clone()
+    e.push(s.clone())
+    e.push("' not found in Map::get()".clone())
+    (-1i64, e.clone())
+}
+/// contains(key) (StarJson.cpp:327-332): key presence (null counts as present); non-object -> JsonException.
+priv fn coll_contains(cfg: std.json.Value, key: str) -> (bool, str) {
+    if cfg is .Object { .. } { return (star_json_contains_key(cfg.clone(), key.clone()), "".clone()) }
+    (false, "contains() called on improper json type".clone())
+}
+/// parseGenericCollectable (cpp:86-96): order, title, description, icon (getInt/getString with default on
+/// missing or null).
+priv fn coll_parse_generic(name: str, config: std.json.Value) -> (CollableM, str) {
+    let c = coll_default_collectable()
+    c.name = name.clone()
+    let or = plog_key_int_def(config.clone(), "order".clone(), 0i64)
+    if or.1 != "" { return (coll_default_collectable(), or.1.clone()) }
+    c.order = or.0.clone()
+    let ti = liq_key_str(config.clone(), "title".clone(), "".clone())
+    if ti.1 != "" { return (coll_default_collectable(), ti.1.clone()) }
+    c.title = ti.0.clone()
+    let de = liq_key_str(config.clone(), "description".clone(), "".clone())
+    if de.1 != "" { return (coll_default_collectable(), de.1.clone()) }
+    c.description = de.0.clone()
+    let ic = liq_key_str(config.clone(), "icon".clone(), "".clone())
+    if ic.1 != "" { return (coll_default_collectable(), ic.1.clone()) }
+    c.icon = ic.0.clone()
+    (c.clone(), "".clone())
+}
+/// parseMonsterCollectable (cpp:98-107): generic first, then monsterType; variant title/description override
+/// (value("") when absent), icon stays the config value.
+priv fn coll_parse_monster(name: str, config: std.json.Value, monster_variants: Vec<(str, (Option<str>, Option<str>))>) -> (CollableM, str) {
+    let g = coll_parse_generic(name.clone(), config.clone())
+    if g.1 != "" { return (coll_default_collectable(), g.1.clone()) }
+    let c = g.0.clone()
+    let mt = liq_key_str_req(config.clone(), "monsterType".clone())
+    if mt.1 != "" { return (coll_default_collectable(), mt.1.clone()) }
+    let vi = 0u64
+    let found = false
+    while vi < monster_variants.len() {
+        let e = monster_variants[vi].clone()
+        if e.0.clone() == mt.0.clone() {
+            found = true
+            c.title = ""
+            c.description = ""
+            if e.1.0 is .Some(sd) { c.title = sd.clone() }
+            if e.1.1 is .Some(ds) { c.description = ds.clone() }
+            vi = monster_variants.len()
+        } else { vi = vi + 1u64 }
+    }
+    if found == false {
+        let e2 = "Unresolved monster variant '".clone()
+        e2.push(mt.0.clone())
+        e2.push("' (deferred MonsterDatabase lookup)".clone())
+        return (coll_default_collectable(), e2.clone())
+    }
+    (c.clone(), "".clone())
+}
+/// parseItemCollectable (cpp:109-126): generic first, then item spec; title/description from the item;
+/// icon: config contains("icon") -> required getString("icon") (null throws); else inventoryIcon string ->
+/// AssetPath::relativeTo(item directory, icon), non-string inventoryIcon leaves the generic value.
+priv fn coll_parse_item(name: str, config: std.json.Value, items: Vec<(str, CollItemInfo)>) -> (CollableM, str) {
+    let g = coll_parse_generic(name.clone(), config.clone())
+    if g.1 != "" { return (coll_default_collectable(), g.1.clone()) }
+    let c = g.0.clone()
+    let sp = liq_key_str_req(config.clone(), "item".clone())
+    if sp.1 != "" { return (coll_default_collectable(), sp.1.clone()) }
+    let ii = 0u64
+    let found = false
+    let info = CollItemInfo { friendly: "".clone(), description: "".clone(), inventory_icon: .None, directory: "".clone() }
+    while ii < items.len() {
+        let e = items[ii].clone()
+        if e.0.clone() == sp.0.clone() { found = true; info = e.1.clone(); ii = items.len() } else { ii = ii + 1u64 }
+    }
+    if found == false {
+        let e2 = "Unresolved item '".clone()
+        e2.push(sp.0.clone())
+        e2.push("' (deferred ItemDatabase lookup)".clone())
+        return (coll_default_collectable(), e2.clone())
+    }
+    c.title = info.friendly.clone()
+    c.description = info.description.clone()
+    let hc = coll_contains(config.clone(), "icon".clone())
+    if hc.1 != "" { return (coll_default_collectable(), hc.1.clone()) }
+    if hc.0.clone() {
+        let ic = liq_key_str_req(config.clone(), "icon".clone())
+        if ic.1 != "" { return (coll_default_collectable(), ic.1.clone()) }
+        c.icon = ic.0.clone()
+    } else {
+        if info.inventory_icon is .Some(inv) {
+            c.icon = apath_relative_to(info.directory.clone(), inv.clone())
+        }
+    }
+    (c.clone(), "".clone())
+}
+priv fn coll_db_empty() -> CollDbM {
+    CollDbM { colls: Vec.new<CollM>(), collectables: Vec.new<(str, Vec<CollableM>)>() }
+}
+/// m_collections[name] = c: replace in place (keeping position) or append.
+priv fn coll_db_set_coll(colls0: Vec<CollM>, c: CollM) -> Vec<CollM> {
+    let out: Vec<CollM> = Vec.new<CollM>()
+    let replaced = false
+    let i = 0u64
+    while i < colls0.len() {
+        let e = colls0[i].clone()
+        if e.name.clone() == c.name.clone() { out.push(c.clone()); replaced = true } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if replaced == false { out.push(c.clone()) }
+    out.clone()
+}
+/// m_collectables[name] = list (creates or replaces the whole entry in place).
+priv fn coll_db_set_list(entries0: Vec<(str, Vec<CollableM>)>, name: str, list: Vec<CollableM>) -> Vec<(str, Vec<CollableM>)> {
+    let out: Vec<(str, Vec<CollableM>)> = Vec.new<(str, Vec<CollableM>)>()
+    let replaced = false
+    let i = 0u64
+    while i < entries0.len() {
+        let e = entries0[i].clone()
+        if e.0.clone() == name.clone() { out.push((name.clone(), list.clone())); replaced = true } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if replaced == false { out.push((name.clone(), list.clone())) }
+    out.clone()
+}
+priv fn coll_db_get_list(entries: Vec<(str, Vec<CollableM>)>, name: str) -> Option<Vec<CollableM>> {
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if e.0.clone() == name.clone() { return .Some(e.1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+/// m_collectables[name][c.name] = c: replace in place or append.
+priv fn coll_list_set(xs0: Vec<CollableM>, c: CollableM) -> Vec<CollableM> {
+    let out: Vec<CollableM> = Vec.new<CollableM>()
+    let replaced = false
+    let i = 0u64
+    while i < xs0.len() {
+        let e = xs0[i].clone()
+        if e.name.clone() == c.name.clone() { out.push(c.clone()); replaced = true } else { out.push(e.clone()) }
+        i = i + 1u64
+    }
+    if replaced == false { out.push(c.clone()) }
+    out.clone()
+}
+/// CollectionDatabase::CollectionDatabase (cpp:24-52) over injected files. Per file: name (getString),
+/// title (getString def name), type (getString def "generic" -> CollectionTypeNames.getLeft), reset
+/// m_collectables[name], iterate collectables (dispatch monster/item/generic), then m_collections[name] = c.
+/// On error returns the partial db built so far + the verbatim exception text ("" = ok).
+priv fn coll_load(files: Vec<(str, Option<std.json.Value>)>, monster_variants: Vec<(str, (Option<str>, Option<str>))>, items: Vec<(str, CollItemInfo)>) -> (CollDbM, str) {
+    let db = coll_db_empty()
+    let fi = 0u64
+    while fi < files.len() {
+        let f = files[fi].clone()
+        if f.1 is .None {
+            let e0 = "Error loading collection file ".clone()
+            e0.push(f.0.clone())
+            e0.push(": asset json unavailable (deferred Assets::json)".clone())
+            return (db.clone(), e0.clone())
+        }
+        let cfg = std.json.Value.Null
+        if f.1 is .Some(cv) { cfg = cv.clone() }
+        let nm = liq_key_str_req(cfg.clone(), "name".clone())
+        if nm.1 != "" { return (db.clone(), nm.1.clone()) }
+        let ti = liq_key_str(cfg.clone(), "title".clone(), nm.0.clone())
+        if ti.1 != "" { return (db.clone(), ti.1.clone()) }
+        let ts = liq_key_str(cfg.clone(), "type".clone(), "generic".clone())
+        if ts.1 != "" { return (db.clone(), ts.1.clone()) }
+        let ty = coll_type_from_name(ts.0.clone())
+        if ty.1 != "" { return (db.clone(), ty.1.clone()) }
+        db.collectables = coll_db_set_list(db.collectables.clone(), nm.0.clone(), Vec.new<CollableM>())
+        let cg = spt_key_get(cfg.clone(), "collectables".clone())
+        if cg.1 != "" { return (db.clone(), cg.1.clone()) }
+        let co = spt_to_object(cg.0 ?? std.json.Value.Null)
+        if co.1 != "" { return (db.clone(), co.1.clone()) }
+        let cobj = co.0 ?? std.json.Value.Null
+        if cobj is .Object { keys, values } {
+            let ci = 0u64
+            while ci < keys.len() {
+                let key = keys[ci].clone()
+                let pr = coll_default_collectable()
+                let pe = "".clone()
+                if ty.0.clone() == 2i64 {
+                    let r = coll_parse_monster(key.clone(), values[ci].clone(), monster_variants.clone())
+                    pr = r.0.clone()
+                    pe = r.1.clone()
+                } else {
+                    if ty.0.clone() == 1i64 {
+                        let r2 = coll_parse_item(key.clone(), values[ci].clone(), items.clone())
+                        pr = r2.0.clone()
+                        pe = r2.1.clone()
+                    } else {
+                        let r3 = coll_parse_generic(key.clone(), values[ci].clone())
+                        pr = r3.0.clone()
+                        pe = r3.1.clone()
+                    }
+                }
+                if pe != "" { return (db.clone(), pe.clone()) }
+                let cur = Vec.new<CollableM>()
+                let cg0 = coll_db_get_list(db.collectables.clone(), nm.0.clone())
+                if cg0 is .Some(xs0) { cur = xs0.clone() }
+                db.collectables = coll_db_set_list(db.collectables.clone(), nm.0.clone(), coll_list_set(cur.clone(), pr.clone()))
+                ci = ci + 1u64
+            }
+        }
+        db.colls = coll_db_set_coll(db.colls.clone(), CollM { name: nm.0.clone(), title: ti.0.clone(), typ: ty.0.clone() })
+        fi = fi + 1u64
+    }
+    (db.clone(), "".clone())
+}
+/// collections() (cpp:54-56): map insertion order.
+priv fn coll_collections(db: CollDbM) -> Vec<CollM> { db.colls.clone() }
+/// collection(name) (cpp:58-64): miss -> CollectionDatabaseException text.
+priv fn coll_collection(db: CollDbM, name: str) -> (CollM, str) {
+    let i = 0u64
+    while i < db.colls.len() {
+        let e = db.colls[i].clone()
+        if e.name.clone() == name.clone() { return (e.clone(), "".clone()) }
+        i = i + 1u64
+    }
+    let er = "Collection '".clone()
+    er.push(name.clone())
+    er.push("' not found".clone())
+    (coll_default_collection(), er.clone())
+}
+/// collectables(name) (cpp:66-72): reads m_collectables; miss -> Collection '<name>' not found; empty ok.
+priv fn coll_collectables(db: CollDbM, name: str) -> (Vec<CollableM>, str) {
+    let g = coll_db_get_list(db.collectables.clone(), name.clone())
+    if g is .Some(xs) { return (xs.clone(), "".clone()) }
+    let er = "Collection '".clone()
+    er.push(name.clone())
+    er.push("' not found".clone())
+    (Vec.new<CollableM>(), er.clone())
+}
+/// collectable(collection, name) (cpp:74-80): any MapException -> Collectable '<c>' not found in collection '<n>'.
+priv fn coll_collectable(db: CollDbM, collection: str, collectable: str) -> (CollableM, str) {
+    let g = coll_db_get_list(db.collectables.clone(), collection.clone())
+    if g is .Some(xs) {
+        let i = 0u64
+        while i < xs.len() {
+            let e = xs[i].clone()
+            if e.name.clone() == collectable.clone() { return (e.clone(), "".clone()) }
+            i = i + 1u64
+        }
+    }
+    let er = "Collectable '".clone()
+    er.push(collectable.clone())
+    er.push("' not found in collection '".clone())
+    er.push(collection.clone())
+    er.push("'".clone())
+    (coll_default_collectable(), er.clone())
+}
+/// hasCollectable (cpp:82-84): m_collections.contains(n) && m_collectables[n].contains(c); never throws here.
+priv fn coll_has_collectable(db: CollDbM, collection: str, collectable: str) -> bool {
+    let hasc = false
+    let i = 0u64
+    while i < db.colls.len() {
+        let e = db.colls[i].clone()
+        if e.name.clone() == collection.clone() { hasc = true }
+        i = i + 1u64
+    }
+    if hasc == false { return false }
+    let g = coll_db_get_list(db.collectables.clone(), collection.clone())
+    if g is .Some(xs) {
+        let j = 0u64
+        while j < xs.len() {
+            let e2 = xs[j].clone()
+            if e2.name.clone() == collectable.clone() { return true }
+            j = j + 1u64
+        }
+    }
+    false
+}
+/// Helper: index of the first collectable named 'name' in a list, -1 when absent.
+priv fn coll_find_collectables_index(xs: Vec<CollableM>, name: str) -> i64 {
+    let i = 0u64
+    while i < xs.len() {
+        let e = xs[i].clone()
+        if e.name.clone() == name.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn e204_files1(f: str, js: str) -> Vec<(str, Option<std.json.Value>)> {
+    let out: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    out.push(e204_file(f.clone(), js.clone()))
+    out.clone()
+}
+/// E204 test helper: parse a JSON string into std.json.Value (Null on parse failure).
+priv fn e204_j(js: str) -> std.json.Value { star_json_parse_value(js.clone()) ?? std.json.Value.Null }
+priv fn e204_file(f: str, js: str) -> (str, Option<std.json.Value>) { (f.clone(), .Some(e204_j(js.clone()))) }
+priv fn e204_file_none(f: str) -> (str, Option<std.json.Value>) { (f.clone(), .None) }
+priv fn e204_novars() -> Vec<(str, (Option<str>, Option<str>))> { Vec.new<(str, (Option<str>, Option<str>))>() }
+priv fn e204_noitems() -> Vec<(str, CollItemInfo)> { Vec.new<(str, CollItemInfo)>() }
+priv fn e204_load(files: Vec<(str, Option<std.json.Value>)>) -> (CollDbM, str) { coll_load(files.clone(), e204_novars(), e204_noitems()) }
+priv fn e204_plog_ok(js: str) -> PlogM { let r = plog_from_json(e204_j(js.clone())); r.0.clone() }
+priv fn e204_plog_err(js: str) -> str { let r = plog_from_json(e204_j(js.clone())); r.1.clone() }
+priv fn e204_item(friendly: str, desc: str, icon: Option<str>, dir: str) -> CollItemInfo {
+    CollItemInfo { friendly: friendly.clone(), description: desc.clone(), inventory_icon: icon.clone(), directory: dir.clone() }
+}
+priv fn e204_var(k: str, sd: Option<str>, ds: Option<str>) -> (str, (Option<str>, Option<str>)) { (k.clone(), (sd.clone(), ds.clone())) }
+priv fn e204_strs(s: StrSet) -> Vec<str> { s.items.clone() }
+test "bloodbound.E204 playerlog collections" {
+    // ===== Part 1: PlayerLog =====
+    // ---- 1. default state + toJson key order/types (cpp:6-13, 27-39) ----
+    let p0 = plog_default()
+    assert plog_death_count(p0.clone()) == 0i64 && plog_play_time(p0.clone()) == 0.0 && plog_intro_complete(p0.clone()) == false
+    assert strset_size(plog_scanned_objects(p0.clone())) == 0u64 && strset_size(plog_radio_messages(p0.clone())) == 0u64 && strset_size(plog_cinematics(p0.clone())) == 0u64
+    assert plog_collections(p0.clone()).len() == 0u64
+    let tj0 = plog_to_json(p0.clone())
+    if tj0 is .Object { keys, values } {
+        assert keys.len() == 7u64
+        assert keys[0].clone() == "deathCount" && keys[1].clone() == "playTime" && keys[2].clone() == "introComplete"
+        assert keys[3].clone() == "scannedObjects" && keys[4].clone() == "radioMessages" && keys[5].clone() == "cinematics" && keys[6].clone() == "collections"
+        assert star_json_type_name(values[1].clone()) == "float"
+        assert star_json_type_name(values[0].clone()) == "int"
+    } else { assert false }
+    let want0 = e204_j("{\"deathCount\":0,\"playTime\":0.0,\"introComplete\":false,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}}".clone())
+    assert std.json.Value.encode(tj0.clone()) == std.json.Value.encode(want0.clone())
+
+    // ---- 2. full fromJson + round-trip (dedupe in sets, key order, nested collections order) ----
+    let full_in = "{\"deathCount\":3,\"playTime\":12.5,\"introComplete\":true,\"scannedObjects\":[\"a\",\"b\",\"a\"],\"radioMessages\":[\"r1\"],\"cinematics\":[\"c1\",\"c2\"],\"collections\":{\"col1\":[\"x\",\"y\"],\"col2\":[]}}"
+    let p1r = plog_from_json(e204_j(full_in.clone()))
+    assert p1r.1 == ""
+    let p1 = p1r.0.clone()
+    assert plog_death_count(p1.clone()) == 3i64 && plog_play_time(p1.clone()) == 12.5 && plog_intro_complete(p1.clone()) == true
+    let s1 = e204_strs(plog_scanned_objects(p1.clone()))
+    assert s1.len() == 2u64 && s1[0u64].clone() == "a" && s1[1u64].clone() == "b"
+    let r1 = e204_strs(plog_radio_messages(p1.clone()))
+    assert r1.len() == 1u64 && r1[0u64].clone() == "r1"
+    let c1 = e204_strs(plog_cinematics(p1.clone()))
+    assert c1.len() == 2u64 && c1[0u64].clone() == "c1" && c1[1u64].clone() == "c2"
+    let cols1 = plog_collections(p1.clone())
+    assert cols1.len() == 2u64 && cols1[0u64].clone() == "col1" && cols1[1u64].clone() == "col2"
+    let cc1 = e204_strs(plog_collectables(p1.clone(), "col1".clone()))
+    assert cc1.len() == 2u64 && cc1[0u64].clone() == "x" && cc1[1u64].clone() == "y"
+    assert strset_size(plog_collectables(p1.clone(), "col2".clone())) == 0u64
+    assert strset_size(plog_collectables(p1.clone(), "absent".clone())) == 0u64
+    let p1out = plog_to_json(p1.clone())
+    let want1 = e204_j("{\"deathCount\":3,\"playTime\":12.5,\"introComplete\":true,\"scannedObjects\":[\"a\",\"b\"],\"radioMessages\":[\"r1\"],\"cinematics\":[\"c1\",\"c2\"],\"collections\":{\"col1\":[\"x\",\"y\"],\"col2\":[]}}".clone())
+    assert std.json.Value.encode(p1out.clone()) == std.json.Value.encode(want1.clone())
+    // nested collections keys order
+    if p1out is .Object { keys, values } {
+        let cj = values[6].clone()
+        if cj is .Object { keys: ck, values: cv } {
+            assert ck.len() == 2u64 && ck[0].clone() == "col1" && ck[1].clone() == "col2"
+            assert std.json.Value.encode(cv[0].clone()) == "[\"x\",\"y\"]" && std.json.Value.encode(cv[1].clone()) == "[]"
+        } else { assert false }
+    }
+    // fromJson(toJson) round-trip
+    let p1rt = plog_from_json(p1out.clone())
+    assert p1rt.1 == "" && std.json.Value.encode(plog_to_json(p1rt.0.clone())) == std.json.Value.encode(p1out.clone())
+
+    // ---- 3. numeric coercions in fromJson (toInt trunc, toDouble int->float) ----
+    let pn1 = e204_plog_ok("{\"deathCount\":2.9,\"playTime\":5,\"introComplete\":false,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}}".clone())
+    assert plog_death_count(pn1.clone()) == 2i64 && plog_play_time(pn1.clone()) == 5.0
+    let pn1j = plog_to_json(pn1.clone())
+    if pn1j is .Object { keys, values } { assert star_json_type_name(values[1].clone()) == "float" } else { assert false }
+    assert std.json.Value.encode(pn1j.clone()) == std.json.Value.encode(e204_j("{\"deathCount\":2,\"playTime\":5.0,\"introComplete\":false,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}}".clone()))
+    let pn2 = e204_plog_ok("{\"deathCount\":-2.9,\"playTime\":-1.5,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}}".clone())
+    assert plog_death_count(pn2.clone()) == -2i64 && plog_play_time(pn2.clone()) == -1.5
+    let pn3 = e204_plog_ok("{\"deathCount\":-0.5,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}}".clone())
+    assert plog_death_count(pn3.clone()) == 0i64
+
+    // ---- 4. fromJson errors: raw JsonException text, read order ----
+    let pi: Vec<str> = Vec.new<str>()
+    let pe: Vec<str> = Vec.new<str>()
+    let gs = "{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[]}"
+    // receiver / deathCount
+    pi.push("[]".clone()); pe.push("Cannot call get with key on Json type array, must be Object type".clone())
+    pi.push("5".clone()); pe.push("Cannot call get with key on Json type int, must be Object type".clone())
+    pi.push("null".clone()); pe.push("Cannot call get with key on Json type null, must be Object type".clone())
+    pi.push("\"x\"".clone()); pe.push("Cannot call get with key on Json type string, must be Object type".clone())
+    pi.push("{}".clone()); pe.push("No such key in Json::get(\"deathCount\")".clone())
+    pi.push("{\"deathCount\":\"x\"}".clone()); pe.push("Improper conversion to int from string".clone())
+    pi.push("{\"deathCount\":true}".clone()); pe.push("Improper conversion to int from bool".clone())
+    pi.push("{\"deathCount\":null}".clone()); pe.push("Improper conversion to int from null".clone())
+    pi.push("{\"deathCount\":[1]}".clone()); pe.push("Improper conversion to int from array".clone())
+    // playTime
+    pi.push("{\"deathCount\":0}".clone()); pe.push("No such key in Json::get(\"playTime\")".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":\"x\"}".clone()); pe.push("Improper conversion to double from string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":null}".clone()); pe.push("Improper conversion to double from null".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":true}".clone()); pe.push("Improper conversion to double from bool".clone())
+    // introComplete
+    pi.push("{\"deathCount\":0,\"playTime\":0}".clone()); pe.push("No such key in Json::get(\"introComplete\")".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":1}".clone()); pe.push("Improper conversion to bool from int".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":null}".clone()); pe.push("Improper conversion to bool from null".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":\"yes\"}".clone()); pe.push("Improper conversion to bool from string".clone())
+    // scannedObjects
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true}".clone()); pe.push("No such key in Json::get(\"scannedObjects\")".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":null}".clone()); pe.push("Improper conversion to JsonArray from null".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":{}}".clone()); pe.push("Improper conversion to JsonArray from object".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":5}".clone()); pe.push("Improper conversion to JsonArray from int".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":\"a\"}".clone()); pe.push("Improper conversion to JsonArray from string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[5]}".clone()); pe.push("Cannot convert from int to string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[null]}".clone()); pe.push("Cannot convert from null to string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[[\"a\"]]}".clone()); pe.push("Cannot convert from array to string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[true]}".clone()); pe.push("Cannot convert from bool to string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[{}]}".clone()); pe.push("Cannot convert from object to string".clone())
+    // radioMessages
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[]}".clone()); pe.push("No such key in Json::get(\"radioMessages\")".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":null}".clone()); pe.push("Improper conversion to JsonArray from null".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[5]}".clone()); pe.push("Cannot convert from int to string".clone())
+    // cinematics
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[]}".clone()); pe.push("No such key in Json::get(\"cinematics\")".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":5}".clone()); pe.push("Improper conversion to JsonArray from int".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[5]}".clone()); pe.push("Cannot convert from int to string".clone())
+    // collections
+    let gs2 = gs.clone(); gs2.push(",\"collections\":".clone())
+    let i0 = pi.len()
+    pi.push(gs.clone()); pe.push("No such key in Json::get(\"collections\")".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":null}".clone()); pe.push("Improper conversion to JsonObject from null".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":[]}".clone()); pe.push("Improper conversion to JsonObject from array".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":5}".clone()); pe.push("Improper conversion to JsonObject from int".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":\"x\"}".clone()); pe.push("Improper conversion to JsonObject from string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{\"c\":null}}".clone()); pe.push("Improper conversion to JsonArray from null".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{\"c\":{\"a\":1}}}".clone()); pe.push("Improper conversion to JsonArray from object".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{\"c\":[\"x\",5]}}".clone()); pe.push("Cannot convert from int to string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{\"c\":[null]}}".clone()); pe.push("Cannot convert from null to string".clone())
+    // ordering: deathCount before playTime; introComplete before scannedObjects; scannedObjects before radioMessages; cinematics before collections
+    pi.push("{\"deathCount\":\"x\",\"playTime\":\"y\"}".clone()); pe.push("Improper conversion to int from string".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":5,\"scannedObjects\":5}".clone()); pe.push("Improper conversion to bool from int".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":5,\"radioMessages\":5}".clone()); pe.push("Improper conversion to JsonArray from int".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":5,\"cinematics\":5}".clone()); pe.push("Improper conversion to JsonArray from int".clone())
+    pi.push("{\"deathCount\":0,\"playTime\":0,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":5,\"collections\":5}".clone()); pe.push("Improper conversion to JsonArray from int".clone())
+    let ii = 0u64
+    while ii < pi.len() {
+        assert e204_plog_err(pi[ii].clone()) == pe[ii].clone()
+        ii = ii + 1u64
+    }
+
+    // ---- 5. mutators (cpp:41-125) ----
+    let pm = plog_default()
+    let pm1 = plog_add_death_count(pm.clone(), 5i64)
+    assert plog_death_count(pm1.clone()) == 5i64
+    let pm2 = plog_add_death_count(pm1.clone(), -2i64)
+    assert plog_death_count(pm2.clone()) == 3i64 && plog_death_count(pm1.clone()) == 5i64
+    let pm3 = plog_add_play_time(pm2.clone(), 1.5)
+    let pm4 = plog_add_play_time(pm3.clone(), 2.25)
+    assert plog_play_time(pm4.clone()) == 3.75 && plog_play_time(pm3.clone()) == 1.5
+    let pm5 = plog_set_intro_complete(pm4.clone(), true)
+    assert plog_intro_complete(pm5.clone()) == true && plog_intro_complete(pm4.clone()) == false
+    let pm6 = plog_set_intro_complete(pm5.clone(), false)
+    assert plog_intro_complete(pm6.clone()) == false
+    // scanned objects
+    let sa = plog_add_scanned_object(pm6.clone(), "obj1".clone())
+    assert sa.1 == true && strset_size(plog_scanned_objects(sa.0.clone())) == 1u64
+    let sb = plog_add_scanned_object(sa.0.clone(), "obj1".clone())
+    assert sb.1 == false
+    let sc = plog_add_scanned_object(sb.0.clone(), "obj2".clone())
+    assert sc.1 == true
+    let sd = e204_strs(plog_scanned_objects(sc.0.clone()))
+    assert sd.len() == 2u64 && sd[0u64].clone() == "obj1" && sd[1u64].clone() == "obj2"
+    let se = plog_remove_scanned_object(sc.0.clone(), "obj1".clone())
+    let sf = e204_strs(plog_scanned_objects(se.clone()))
+    assert sf.len() == 1u64 && sf[0u64].clone() == "obj2"
+    let sg = plog_remove_scanned_object(se.clone(), "missing".clone())
+    assert strset_size(plog_scanned_objects(sg.clone())) == 1u64
+    let sh = plog_clear_scanned_objects(sg.clone())
+    assert strset_size(plog_scanned_objects(sh.clone())) == 0u64
+    let si = plog_add_scanned_object(sh.clone(), "obj1".clone())
+    assert si.1 == true && strset_size(plog_scanned_objects(si.0.clone())) == 1u64
+    // radio messages
+    let ra = plog_add_radio_message(si.0.clone(), "msg1".clone())
+    assert ra.1 == true && plog_add_radio_message(ra.0.clone(), "msg1".clone()).1 == false
+    let rb = plog_add_radio_message(ra.0.clone(), "msg2".clone())
+    let rc = e204_strs(plog_radio_messages(rb.0.clone()))
+    assert rc.len() == 2u64 && rc[0u64].clone() == "msg1" && rc[1u64].clone() == "msg2"
+    assert strset_size(plog_scanned_objects(rb.0.clone())) == 1u64
+    let rd = plog_clear_radio_messages(rb.0.clone())
+    assert strset_size(plog_radio_messages(rd.clone())) == 0u64 && strset_size(plog_scanned_objects(rd.clone())) == 1u64
+    // cinematics
+    let ca = plog_add_cinematic(rd.clone(), "c1".clone())
+    assert ca.1 == true && plog_add_cinematic(ca.0.clone(), "c1".clone()).1 == false
+    let cb = plog_add_cinematic(ca.0.clone(), "c2".clone())
+    let cc = e204_strs(plog_cinematics(cb.0.clone()))
+    assert cc.len() == 2u64 && cc[0u64].clone() == "c1" && cc[1u64].clone() == "c2"
+    let cd = plog_clear_cinematics(cb.0.clone())
+    assert strset_size(plog_cinematics(cd.clone())) == 0u64
+    // collectables
+    let ka = plog_add_collectable(cd.clone(), "fish".clone(), "trout".clone())
+    assert ka.1 == true
+    let kcols = plog_collections(ka.0.clone())
+    assert kcols.len() == 1u64 && kcols[0u64].clone() == "fish"
+    assert plog_add_collectable(ka.0.clone(), "fish".clone(), "trout".clone()).1 == false
+    let kb = plog_add_collectable(ka.0.clone(), "fish".clone(), "salmon".clone())
+    let kf = e204_strs(plog_collectables(kb.0.clone(), "fish".clone()))
+    assert kf.len() == 2u64 && kf[0u64].clone() == "trout" && kf[1u64].clone() == "salmon"
+    let kc = plog_add_collectable(kb.0.clone(), "bugs".clone(), "bee".clone())
+    let kcols2 = plog_collections(kc.0.clone())
+    assert kcols2.len() == 2u64 && kcols2[0u64].clone() == "fish" && kcols2[1u64].clone() == "bugs"
+    assert strset_size(plog_collectables(kc.0.clone(), "absent".clone())) == 0u64
+    let kd = plog_clear_collectables(kc.0.clone(), "fish".clone())
+    let kcols3 = plog_collections(kd.clone())
+    assert kcols3.len() == 1u64 && kcols3[0u64].clone() == "bugs"
+    assert strset_size(plog_collectables(kd.clone(), "fish".clone())) == 0u64
+    let ke = plog_clear_collectables(kd.clone(), "absent".clone())
+    assert plog_collections(ke.clone()).len() == 1u64
+    let kf2 = plog_add_collectable(ke.clone(), "fish".clone(), "trout".clone())
+    let kcols4 = plog_collections(kf2.0.clone())
+    assert kcols4.len() == 2u64 && kcols4[0u64].clone() == "bugs" && kcols4[1u64].clone() == "fish"
+    assert kf2.1 == true
+    // toJson after mutations
+    let m1 = plog_add_death_count(plog_set_intro_complete(plog_add_play_time(plog_default(), 4.25), true), 7i64)
+    let m2 = plog_add_collectable(m1.clone(), "fish".clone(), "trout".clone()).0.clone()
+    let m3 = plog_add_scanned_object(m2.clone(), "tree".clone()).0.clone()
+    let mj = plog_to_json(m3.clone())
+    let mw = e204_j("{\"deathCount\":7,\"playTime\":4.25,\"introComplete\":true,\"scannedObjects\":[\"tree\"],\"radioMessages\":[],\"cinematics\":[],\"collections\":{\"fish\":[\"trout\"]}}".clone())
+    assert std.json.Value.encode(mj.clone()) == std.json.Value.encode(mw.clone())
+
+    // ===== Part 2: CollectionDatabase =====
+    // ---- 6. CollectionTypeNames (cpp:9-13), constructors (cpp:15-22) ----
+    assert coll_type_to_name(0i64) == "generic" && coll_type_to_name(1i64) == "item" && coll_type_to_name(2i64) == "monster" && coll_type_to_name(3i64) == ""
+    let tn_ok = coll_type_from_name("generic".clone())
+    assert tn_ok.1 == "" && tn_ok.0 == 0i64
+    assert coll_type_from_name("ITEM".clone()).0 == 1i64 && coll_type_from_name("Item".clone()).0 == 1i64
+    let tn_m = coll_type_from_name("MoNsTeR".clone())
+    assert tn_m.1 == "" && tn_m.0 == 2i64
+    assert coll_type_from_name("foo".clone()).1 == "Key 'foo' not found in Map::get()"
+    assert coll_type_from_name("Item ".clone()).1 == "Key 'Item ' not found in Map::get()"
+    assert coll_type_from_name("".clone()).1 == "Key '' not found in Map::get()"
+    let dcol = coll_default_collection()
+    assert dcol.name == "" && dcol.title == "" && dcol.typ == 0i64
+    let ncol = coll_new("n".clone(), 2i64, "T".clone())
+    assert ncol.name == "n" && ncol.title == "T" && ncol.typ == 2i64
+    let dcl = coll_default_collectable()
+    assert dcl.name == "" && dcl.order == 0i64 && dcl.title == "" && dcl.description == "" && dcl.icon == ""
+    let ncl = collable_new("k".clone(), 4i64, "Ti".clone(), "De".clone(), "Ic".clone())
+    assert ncl.name == "k" && ncl.order == 4i64 && ncl.title == "Ti" && ncl.description == "De" && ncl.icon == "Ic"
+
+    // ---- 7. generic collection load: defaults, order, accessors ----
+    let gf: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    let gjs = "{\"name\":\"fish\",\"type\":\"generic\",\"collectables\":{\"a\":{\"order\":1,\"title\":\"A\",\"description\":\"desc\",\"icon\":\"/i.png\"},\"b\":{}}}"
+    gf.push(e204_file("f1".clone(), gjs.clone()))
+    let gd = e204_load(gf.clone())
+    assert gd.1 == ""
+    let gcols = coll_collections(gd.0.clone())
+    assert gcols.len() == 1u64 && gcols[0u64].clone().name == "fish" && gcols[0u64].clone().title == "fish" && gcols[0u64].clone().typ == 0i64
+    let gc = coll_collection(gd.0.clone(), "fish".clone())
+    assert gc.1 == "" && gc.0.title == "fish" && gc.0.typ == 0i64
+    let gca = coll_collectables(gd.0.clone(), "fish".clone())
+    assert gca.1 == "" && gca.0.len() == 2u64
+    let ga = gca.0[0u64].clone()
+    let gb = gca.0[1u64].clone()
+    assert ga.name == "a" && ga.order == 1i64 && ga.title == "A" && ga.description == "desc" && ga.icon == "/i.png"
+    assert gb.name == "b" && gb.order == 0i64 && gb.title == "" && gb.description == "" && gb.icon == ""
+    let gidx = coll_find_collectables_index(gca.0.clone(), "a".clone())
+    assert gidx == 0i64 && coll_find_collectables_index(gca.0.clone(), "b".clone()) == 1i64 && coll_find_collectables_index(gca.0.clone(), "zz".clone()) == -1i64
+    assert coll_has_collectable(gd.0.clone(), "fish".clone(), "a".clone()) == true
+    assert coll_has_collectable(gd.0.clone(), "fish".clone(), "zz".clone()) == false
+    assert coll_has_collectable(gd.0.clone(), "nope".clone(), "a".clone()) == false
+    let gcol = coll_collectable(gd.0.clone(), "fish".clone(), "a".clone())
+    assert gcol.1 == "" && gcol.0.title == "A" && gcol.0.order == 1i64
+    assert coll_collectable(gd.0.clone(), "fish".clone(), "zz".clone()).1 == "Collectable 'zz' not found in collection 'fish'"
+    assert coll_collectable(gd.0.clone(), "nope".clone(), "a".clone()).1 == "Collectable 'a' not found in collection 'nope'"
+    assert coll_collection(gd.0.clone(), "x".clone()).1 == "Collection 'x' not found"
+    assert coll_collectables(gd.0.clone(), "x".clone()).1 == "Collection 'x' not found"
+    // title/type defaults and null handling
+    let tdef = e204_load(e204_files1("n1".clone(), "{\"name\":\"n1\",\"title\":null,\"type\":null,\"collectables\":{}}".clone()))
+    assert tdef.1 == ""
+    let tdefc = coll_collection(tdef.0.clone(), "n1".clone())
+    assert tdefc.1 == "" && tdefc.0.name == "n1" && tdefc.0.title == "n1" && tdefc.0.typ == 0i64
+    assert coll_collectables(tdef.0.clone(), "n1".clone()).1 == ""
+    let tcase = e204_load(e204_files1("n2".clone(), "{\"name\":\"n2\",\"title\":\"Nice\",\"type\":\"GeNeRiC\",\"collectables\":{}}".clone()))
+    assert tcase.1 == ""
+    let tcasec = coll_collection(tcase.0.clone(), "n2".clone())
+    assert tcasec.1 == "" && tcasec.0.title == "Nice" && tcasec.0.typ == 0i64
+    // generic collectable default/null values + negative order + float truncation
+    let gv = e204_load(e204_files1("n3".clone(), "{\"name\":\"n3\",\"collectables\":{\"a\":{\"order\":2.9,\"title\":null,\"description\":null,\"icon\":null},\"b\":{\"order\":-3},\"c\":{\"order\":null}}}".clone()))
+    assert gv.1 == ""
+    let gvc = coll_collectables(gv.0.clone(), "n3".clone())
+    assert gvc.0.len() == 3u64
+    assert gvc.0[0u64].clone().order == 2i64 && gvc.0[0u64].clone().title == "" && gvc.0[0u64].clone().description == "" && gvc.0[0u64].clone().icon == ""
+    assert gvc.0[1u64].clone().order == -3i64 && gvc.0[2u64].clone().order == 0i64
+
+    // ---- 8. collection load error table (single file, verbatim Json/Map texts) ----
+    let ci: Vec<str> = Vec.new<str>()
+    let ce: Vec<str> = Vec.new<str>()
+    ci.push("5".clone()); ce.push("Cannot call get with key on Json type int, must be Object type".clone())
+    ci.push("[]".clone()); ce.push("Cannot call get with key on Json type array, must be Object type".clone())
+    ci.push("null".clone()); ce.push("Cannot call get with key on Json type null, must be Object type".clone())
+    ci.push("\"x\"".clone()); ce.push("Cannot call get with key on Json type string, must be Object type".clone())
+    ci.push("{}".clone()); ce.push("No such key in Json::get(\"name\")".clone())
+    ci.push("{\"name\":5}".clone()); ce.push("Cannot convert from int to string".clone())
+    ci.push("{\"name\":null}".clone()); ce.push("Cannot convert from null to string".clone())
+    ci.push("{\"name\":\"n\",\"title\":5}".clone()); ce.push("Cannot convert from int to string".clone())
+    ci.push("{\"name\":\"n\",\"type\":5}".clone()); ce.push("Cannot convert from int to string".clone())
+    ci.push("{\"name\":\"n\",\"type\":\"weird\"}".clone()); ce.push("Key 'weird' not found in Map::get()".clone())
+    ci.push("{\"name\":\"n\",\"type\":\"\"}".clone()); ce.push("Key '' not found in Map::get()".clone())
+    ci.push("{\"name\":\"n\"}".clone()); ce.push("No such key in Json::get(\"collectables\")".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":null}".clone()); ce.push("Improper conversion to JsonObject from null".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":[]}".clone()); ce.push("Improper conversion to JsonObject from array".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":5}".clone()); ce.push("Improper conversion to JsonObject from int".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":5}}".clone()); ce.push("Cannot call get with key on Json type int, must be Object type".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":null}}".clone()); ce.push("Cannot call get with key on Json type null, must be Object type".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"order\":\"x\"}}}".clone()); ce.push("Improper conversion to int from string".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"order\":true}}}".clone()); ce.push("Improper conversion to int from bool".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"order\":[1]}}}".clone()); ce.push("Improper conversion to int from array".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"order\":null,\"title\":5}}}".clone()); ce.push("Cannot convert from int to string".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"order\":\"x\",\"title\":5}}}".clone()); ce.push("Improper conversion to int from string".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"title\":5,\"description\":5}}}".clone()); ce.push("Cannot convert from int to string".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"description\":5,\"icon\":5}}}".clone()); ce.push("Cannot convert from int to string".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"icon\":5}}}".clone()); ce.push("Cannot convert from int to string".clone())
+    ci.push("{\"name\":\"n\",\"collectables\":{\"a\":{\"description\":5}}}".clone()); ce.push("Cannot convert from int to string".clone())
+    let k = 0u64
+    while k < ci.len() {
+        let rr = e204_load(e204_files1("f".clone(), ci[k].clone()))
+        assert rr.1 == ce[k].clone()
+        k = k + 1u64
+    }
+
+    // ---- 9. monster collection (cpp:98-107) ----
+    let mvs: Vec<(str, (Option<str>, Option<str>))> = Vec.new<(str, (Option<str>, Option<str>))>()
+    mvs.push(e204_var("piglett".clone(), .Some("Piglett".clone()), .Some("Oink".clone())))
+    mvs.push(e204_var("bird".clone(), .None, .None))
+    mvs.push(e204_var("half".clone(), .Some("Half".clone()), .None))
+    let mf: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    mf.push(e204_file("m1".clone(), "{\"name\":\"mon\",\"type\":\"Monster\",\"collectables\":{\"a\":{\"order\":2,\"title\":\"cfgtitle\",\"description\":\"cfgdesc\",\"icon\":\"/cfg.png\",\"monsterType\":\"piglett\"},\"b\":{\"monsterType\":\"bird\"},\"c\":{\"monsterType\":\"half\",\"icon\":null}}}".clone()))
+    let md = coll_load(mf.clone(), mvs.clone(), e204_noitems())
+    assert md.1 == ""
+    let mcoll = coll_collection(md.0.clone(), "mon".clone())
+    assert mcoll.1 == "" && mcoll.0.typ == 2i64
+    let mcl = coll_collectables(md.0.clone(), "mon".clone())
+    assert mcl.1 == "" && mcl.0.len() == 3u64
+    let ma = mcl.0[0u64].clone()
+    let mb = mcl.0[1u64].clone()
+    let mc = mcl.0[2u64].clone()
+    assert ma.name == "a" && ma.order == 2i64 && ma.title == "Piglett" && ma.description == "Oink" && ma.icon == "/cfg.png"
+    assert mb.name == "b" && mb.order == 0i64 && mb.title == "" && mb.description == "" && mb.icon == ""
+    assert mc.name == "c" && mc.title == "Half" && mc.description == "" && mc.icon == ""
+    // monster error table
+    let mi: Vec<str> = Vec.new<str>()
+    let me: Vec<str> = Vec.new<str>()
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{}}}".clone()); me.push("No such key in Json::get(\"monsterType\")".clone())
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{\"monsterType\":null}}}".clone()); me.push("Cannot convert from null to string".clone())
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{\"monsterType\":5}}}".clone()); me.push("Cannot convert from int to string".clone())
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{\"monsterType\":\"zzz\"}}}".clone()); me.push("Unresolved monster variant 'zzz' (deferred MonsterDatabase lookup)".clone())
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{\"order\":\"x\",\"monsterType\":5}}}".clone()); me.push("Improper conversion to int from string".clone())
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{\"title\":5,\"monsterType\":\"piglett\"}}}".clone()); me.push("Cannot convert from int to string".clone())
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{\"icon\":5,\"monsterType\":\"piglett\"}}}".clone()); me.push("Cannot convert from int to string".clone())
+    mi.push("{\"name\":\"m\",\"type\":\"monster\",\"collectables\":{\"a\":{\"monsterType\":\"piglett\",\"icon\":null}}}".clone()); me.push("".clone())
+    let mi2 = 0u64
+    while mi2 < mi.len() {
+        let mr = coll_load(e204_files1("mf".clone(), mi[mi2].clone()), mvs.clone(), e204_noitems())
+        assert mr.1 == me[mi2].clone()
+        mi2 = mi2 + 1u64
+    }
+    // last case: monster icon null -> icon "" (default)
+    let mnull = coll_load(e204_files1("mf".clone(), mi[7u64].clone()), mvs.clone(), e204_noitems())
+    let mnc = coll_collectables(mnull.0.clone(), "m".clone())
+    assert mnc.0.len() == 1u64 && mnc.0[0u64].clone().icon == "" && mnc.0[0u64].clone().title == "Piglett"
+
+    // ---- 10. item collection (cpp:109-126) ----
+    let its: Vec<(str, CollItemInfo)> = Vec.new<(str, CollItemInfo)>()
+    its.push(("money".clone(), e204_item("Money".clone(), "Cash".clone(), .Some("inv.png".clone()), "/items/currency/".clone())))
+    its.push(("nodata".clone(), e204_item("NoIcon".clone(), "".clone(), .None, "/items/".clone())))
+    its.push(("abs".clone(), e204_item("Abs".clone(), "d".clone(), .Some("/abs/icon.png".clone()), "/items/x/".clone())))
+    its.push(("empty".clone(), e204_item("Empty".clone(), "e".clone(), .Some("".clone()), "/items/".clone())))
+    let ifiles: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    ifiles.push(e204_file("i1".clone(), "{\"name\":\"it\",\"type\":\"Item\",\"collectables\":{\"a\":{\"order\":3,\"item\":\"money\"},\"b\":{\"item\":\"money\",\"icon\":\"/custom.png\"},\"c\":{\"item\":\"nodata\"},\"d\":{\"item\":\"abs\"},\"e\":{\"item\":\"empty\"}}}".clone()))
+    let idb = coll_load(ifiles.clone(), e204_novars(), its.clone())
+    assert idb.1 == ""
+    let icoll = coll_collection(idb.0.clone(), "it".clone())
+    assert icoll.1 == "" && icoll.0.typ == 1i64
+    let icl = coll_collectables(idb.0.clone(), "it".clone())
+    assert icl.1 == "" && icl.0.len() == 5u64
+    let ia = icl.0[0u64].clone()
+    let ib = icl.0[1u64].clone()
+    let ic = icl.0[2u64].clone()
+    let id = icl.0[3u64].clone()
+    let ie = icl.0[4u64].clone()
+    assert ia.name == "a" && ia.order == 3i64 && ia.title == "Money" && ia.description == "Cash" && ia.icon == "/items/currency/inv.png"
+    assert ib.name == "b" && ib.title == "Money" && ib.icon == "/custom.png"
+    assert ic.name == "c" && ic.title == "NoIcon" && ic.description == "" && ic.icon == ""
+    assert id.name == "d" && id.title == "Abs" && id.icon == "/abs/icon.png"
+    assert ie.name == "e" && ie.title == "Empty" && ie.icon == "/items/"
+    // item error table
+    let ji: Vec<str> = Vec.new<str>()
+    let je: Vec<str> = Vec.new<str>()
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{}}}".clone()); je.push("No such key in Json::get(\"item\")".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"item\":null}}}".clone()); je.push("Cannot convert from null to string".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"item\":5}}}".clone()); je.push("Cannot convert from int to string".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"item\":\"zzz\"}}}".clone()); je.push("Unresolved item 'zzz' (deferred ItemDatabase lookup)".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"order\":\"x\",\"item\":5}}}".clone()); je.push("Improper conversion to int from string".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"title\":5,\"item\":\"money\"}}}".clone()); je.push("Cannot convert from int to string".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"item\":\"money\",\"icon\":null}}}".clone()); je.push("Cannot convert from null to string".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"item\":\"money\",\"icon\":5}}}".clone()); je.push("Cannot convert from int to string".clone())
+    ji.push("{\"name\":\"i\",\"type\":\"item\",\"collectables\":{\"a\":{\"item\":\"zzz\",\"icon\":null}}}".clone()); je.push("Unresolved item 'zzz' (deferred ItemDatabase lookup)".clone())
+    let ji2 = 0u64
+    while ji2 < ji.len() {
+        let ir = coll_load(e204_files1("if".clone(), ji[ji2].clone()), e204_novars(), its.clone())
+        assert ir.1 == je[ji2].clone()
+        ji2 = ji2 + 1u64
+    }
+
+    // ---- 11. database assembly: order, duplicates, partial failure state ----
+    // insertion order across files
+    let fo: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    fo.push(e204_file("fb".clone(), "{\"name\":\"b\",\"collectables\":{}}".clone()))
+    fo.push(e204_file("fa".clone(), "{\"name\":\"a\",\"collectables\":{}}".clone()))
+    let od = e204_load(fo.clone())
+    let ocols = coll_collections(od.0.clone())
+    assert od.1 == "" && ocols.len() == 2u64 && ocols[0u64].clone().name == "b" && ocols[1u64].clone().name == "a"
+    // duplicate name: second file replaces title/type/collectables in place
+    let fd: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    fd.push(e204_file("d1".clone(), "{\"name\":\"dup\",\"title\":\"First\",\"collectables\":{\"a\":{},\"old\":{}}}".clone()))
+    fd.push(e204_file("d2".clone(), "{\"name\":\"dup\",\"title\":\"Second\",\"collectables\":{\"b\":{}}}".clone()))
+    fd.push(e204_file("d3".clone(), "{\"name\":\"other\",\"collectables\":{}}".clone()))
+    let dd = e204_load(fd.clone())
+    assert dd.1 == ""
+    let dcols = coll_collections(dd.0.clone())
+    assert dcols.len() == 2u64 && dcols[0u64].clone().name == "dup" && dcols[0u64].clone().title == "Second" && dcols[1u64].clone().name == "other"
+    let dcl = coll_collectables(dd.0.clone(), "dup".clone())
+    assert dcl.0.len() == 1u64 && dcl.0[0u64].clone().name == "b"
+    // failure at type of a duplicate: earlier collectables and collection entry stay
+    let ft: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    ft.push(e204_file("t1".clone(), "{\"name\":\"dup2\",\"title\":\"First\",\"collectables\":{\"old\":{}}}".clone()))
+    ft.push(e204_file("t2".clone(), "{\"name\":\"dup2\",\"title\":\"Second\",\"type\":\"weird\"}".clone()))
+    let td = e204_load(ft.clone())
+    assert td.1 == "Key 'weird' not found in Map::get()"
+    let tdc = coll_collection(td.0.clone(), "dup2".clone())
+    assert tdc.1 == "" && tdc.0.title == "First"
+    let tdl = coll_collectables(td.0.clone(), "dup2".clone())
+    assert tdl.0.len() == 1u64 && tdl.0[0u64].clone().name == "old"
+    // failure mid-collectables of a duplicate: reset already happened, new earlier entries stay, collection entry old
+    let fm: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    fm.push(e204_file("m1f".clone(), "{\"name\":\"dup3\",\"title\":\"First\",\"collectables\":{\"old\":{}}}".clone()))
+    fm.push(e204_file("m2f".clone(), "{\"name\":\"dup3\",\"title\":\"Second\",\"collectables\":{\"new\":{},\"bad\":5}}".clone()))
+    let md3 = e204_load(fm.clone())
+    assert md3.1 == "Cannot call get with key on Json type int, must be Object type"
+    let m3c = coll_collection(md3.0.clone(), "dup3".clone())
+    assert m3c.1 == "" && m3c.0.title == "First"
+    let m3l = coll_collectables(md3.0.clone(), "dup3".clone())
+    assert m3l.0.len() == 1u64 && m3l.0[0u64].clone().name == "new"
+    // new collection failing at collectables key: m_collectables entry exists (empty), m_collections does not
+    let fn2: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    fn2.push(e204_file("g1".clone(), "{\"name\":\"g\",\"collectables\":{}}".clone()))
+    fn2.push(e204_file("g2".clone(), "{\"name\":\"n2\",\"title\":\"T\",\"collectables\":5}".clone()))
+    let nd = e204_load(fn2.clone())
+    assert nd.1 == "Improper conversion to JsonObject from int"
+    let ncols = coll_collections(nd.0.clone())
+    assert ncols.len() == 1u64 && ncols[0u64].clone().name == "g"
+    assert coll_collection(nd.0.clone(), "n2".clone()).1 == "Collection 'n2' not found"
+    let n2l = coll_collectables(nd.0.clone(), "n2".clone())
+    assert n2l.1 == "" && n2l.0.len() == 0u64
+    assert coll_has_collectable(nd.0.clone(), "n2".clone(), "x".clone()) == false
+    // AnyMap style: collectables(n2) works although collection(n2) fails (two separate maps)
+    // None file: deferred asset load error
+    let fnn: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    fnn.push(e204_file_none("nf".clone()))
+    let nnd = e204_load(fnn.clone())
+    assert nnd.1 == "Error loading collection file nf: asset json unavailable (deferred Assets::json)"
+    assert coll_collections(nnd.0.clone()).len() == 0u64
+    let fgn: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    fgn.push(e204_file("ok1".clone(), "{\"name\":\"ok1\",\"collectables\":{}}".clone()))
+    fgn.push(e204_file_none("nf2".clone()))
+    let gnd = e204_load(fgn.clone())
+    assert gnd.1 == "Error loading collection file nf2: asset json unavailable (deferred Assets::json)"
+    assert coll_collections(gnd.0.clone()).len() == 1u64 && coll_collections(gnd.0.clone())[0u64].clone().name == "ok1"
+    // first good file stays queryable after a later failing file
+    let fgf: Vec<(str, Option<std.json.Value>)> = Vec.new<(str, Option<std.json.Value>)>()
+    fgf.push(e204_file("gg".clone(), "{\"name\":\"gg\",\"collectables\":{\"x\":{\"order\":1}}}".clone()))
+    fgf.push(e204_file("gb".clone(), "{\"name\":5}".clone()))
+    let gfd = e204_load(fgf.clone())
+    assert gfd.1 == "Cannot convert from int to string"
+    let gfl = coll_collectables(gfd.0.clone(), "gg".clone())
+    assert gfl.1 == "" && gfl.0.len() == 1u64 && gfl.0[0u64].clone().name == "x" && gfl.0[0u64].clone().order == 1i64
+    assert coll_has_collectable(gfd.0.clone(), "gg".clone(), "x".clone()) == true
+    // empty input
+    let ed = coll_load(Vec.new<(str, Option<std.json.Value>)>(), e204_novars(), e204_noitems())
+    assert ed.1 == "" && coll_collections(ed.0.clone()).len() == 0u64
+}
