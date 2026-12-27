@@ -1,7 +1,7 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-27T18:01:11Z
-Ветка: `main` · HEAD: `d96fa7d` (E210-T2 fix: seed wrap, exact int64 JSON, fmt ties-to-even; wiki m13i) поверх `eb7bacd` (coord), `e06b2f5` (E210/M13i + E209-T2 fix), `c463e04` (coord), `c473a8d` (E216/E218 fixes), `58cb0f2` (E209/M13h), `dd78d71` (E208/M13g).
+Обновлено (UTC): 2026-12-27T18:07:21Z
+Ветка: `main` · HEAD: `96e6239` (E210-T2 r2 fix: fmt digit carry; r3 ACCEPT) поверх `9f6b9a8` (coord), `d96fa7d` (E210-T2 r1 fix), `eb7bacd` (coord), `e06b2f5` (E210/M13i + E209-T2 fix).
 Канонический реестр: `coord/tasks.json` (39 задач E198–E232). Этот файл — проекция.
 
 ## Гейт
@@ -21,9 +21,11 @@
 
 | Агент | Провайдер / модель | Задача | Отчёт |
 |---|---|---|---|
-| codex-ver-06 | codex / gpt-6.3-astra (medium) | E210-T2 r3: реверификация E210/M13i (Б4) по ветке после d96fa7d | `coord/reports/E210-T2--codex-ver-06--r3.md` (ожидается) |
+| — | — | все codex-агенты idle (codex-ver-06 завершил E210-T2 r3 ACCEPT) | — |
 
 ## Принятые отчёты (ждут follow-up)
+
+- E210-T2 r3 (codex-ver-06, `coord/reports/E210-T2--codex-ver-06--r3.md`): **ACCEPT** для 96e6239 — Б4 закрыт, Б1–Б3 закрыты, новых блокеров нет. E210 закрыт; не-блокирующие замечания отражены в wiki m13i.
 
 - E210-T2 r2 (codex-ver-06, отчёт `coord/reports/E210-T2--codex-ver-06--r2.md`): REJECT для d96fa7d — Б1/Б2 закрыты, Б3 на контрпримерах исправлен, но Б4: `cand < hi` отбрасывал перенос → `0.01f` печаталось `0.0099999998`. Исправлено: `cand <= hi` в `plx_fmt_f32` (main.blood:65627), тест 66678-66735 расширен, wiki m13i обновлена; ждёт r3.
 
