@@ -64420,7 +64420,7 @@ priv struct AmbNoises { day: AmbTrackGroup, night: AmbTrackGroup, loops: i64 }
 priv fn amb_tg_empty() -> AmbTrackGroup { AmbTrackGroup { tracks: Vec.new<str>() } }
 priv fn amb_tg_new(tracks: Vec<str>) -> AmbTrackGroup { AmbTrackGroup { tracks: tracks.clone() } }
 priv fn amb_noises_default() -> AmbNoises { AmbNoises { day: amb_tg_empty(), night: amb_tg_empty(), loops: -1i64 } }
-priv fn amb_noises_new(day: AmbTrackGroup, night: AmbTrackGroup, loops: i64) -> AmbNoises { AmbNoises { day: day.clone(), night: night.clone(), loops: loops.clone() } }
+priv fn amb_noises_new(day: AmbTrackGroup, night: AmbTrackGroup, loops0: i64) -> AmbNoises { AmbNoises { day: day.clone(), night: night.clone(), loops: loops0.clone().to_i32().to_i64() } }
 
 /// AmbientTrackGroup(Json const& config, String const& directory = "") : StarAmbient.cpp:18-21.
 /// config.get("tracks", JsonArray()): ptr() throws on non-object root; present null stays null and fails toArray()
@@ -64470,7 +64470,8 @@ priv fn amb_tg_to_json(g: AmbTrackGroup) -> std.json.Value {
 }
 /// AmbientNoisesDescription(Json const& config, String const& directory = "") : StarAmbient.cpp:27-39.
 /// Reads day, night (config.opt: missing/null -> absent, any other value goes through the group ctor), then loops
-/// (config.optInt: missing/null -> absent keeps -1; non-number -> toInt message; number truncated, narrowed to i32).
+/// (config.optInt: missing/null -> absent keeps -1; non-number -> toInt message; exact Int kept via as_i64, other
+/// numbers truncated from double, then narrowed to i32).
 /// The first error aborts. Unknown keys ignored.
 priv fn amb_noises_from_json(cfg: std.json.Value, directory: str) -> (AmbNoises, str) {
     let out = amb_noises_default()
@@ -64500,8 +64501,11 @@ priv fn amb_noises_from_json(cfg: std.json.Value, directory: str) -> (AmbNoises,
             e.push(star_json_type_name(lv.clone()))
             return (out.clone(), e.clone())
         }
-        let li = star_json_opt_int(lv.clone())
-        if li is .Some(n) { out.loops = n.clone().to_i32().to_i64() }
+        let li: Option<i64> = lv.as_i64()
+        if li is .Some(n) { out.loops = n.clone().to_i32().to_i64() } else {
+            let lf = star_json_opt_int(lv.clone())
+            if lf is .Some(n2) { out.loops = n2.clone().to_i32().to_i64() }
+        }
     }
     (out.clone(), "".clone())
 }
@@ -65170,3 +65174,1445 @@ test "bloodbound.E209 ambient audio service" {
     let s4 = amb_svc_ready(amb_svc_ready(amb_svc_new(), "/q.ogg".clone()), "/r.ogg".clone())
     assert s4.ready.len() == 2u64 && s4.pending.len() == 0u64 && s4.broken.len() == 0u64
 }
+// ----- E210/M13i: Parallax + ParallaxLayer (StarParallax.hpp:13-76, .cpp:12-273) -----
+// REA: StarParallax.cpp is the source of truth. Structs: PlxLayer (ParallaxLayer),
+// Plx (Parallax). directives reuse Dirs (dir_parse / dir_append_to / dir_string).
+// JSON adapters reuse the strict spt_* helpers (StarJson.cpp:181-258,426-545,
+// 1016-1036) and add bool + Vec2B. Wire = big-endian DataStream without framing
+// (cpp:85-125); animation triplet (frameNumber/Offset/cycle) is not on the wire and
+// survives read_into. TreeVariant is kept as raw JSON and validated lazily only on
+// the keys Parallax uses (stemDirectory/stemHueShift/foliageDirectory/
+// foliageHueShift/foliageSettings.parallaxFoliage); full TreeVariant validation and
+// tile damage parameters are deferred (report E210-T1:36,122).
+// Injected: assets lookup Vec<(file, Option<Json>)> (Some = loaded JSON, None =
+// failed load -> "Error loading asset <file>", absent -> "Could not read JSON asset
+// <file>"), widths Vec<(path, width)> (absent -> "Error loading asset <path>").
+// Divergences (explicit Blood errors where upstream is UB/assertion): randInt(-1)
+// zero divisor; short offset array (upstream unchecked/assert); store re-emits a raw
+// tree with any extra keys preserved.
+priv struct PlxLayer {
+    textures: Vec<str>,
+    directives: Dirs,
+    frame_number: u32,
+    frame_offset: i64,
+    animation_cycle: f32,
+    alpha: f32,
+    parallax_x: f32,
+    parallax_y: f32,
+    repeat_x: u8,
+    repeat_y: u8,
+    tile_limit_top: Option<f32>,
+    tile_limit_bottom: Option<f32>,
+    vertical_origin: f32,
+    z_level: f32,
+    offset_x: f32,
+    offset_y: f32,
+    tod: str,
+    speed_x: f32,
+    speed_y: f32,
+    follows_wind: bool,
+    wind_mult: Option<f32>,
+    unlit: bool,
+    light_mapped: bool,
+    fade_percent: f32
+}
+priv struct Plx {
+    seed: u64,
+    vertical_origin: f32,
+    tree: Option<std.json.Value>,
+    hue_shift: f32,
+    image_dir: str,
+    layers: Vec<PlxLayer>
+}
+priv fn plx_sof(x: f32) -> Option<f32> { .Some(x.clone()) }
+priv fn plx_nof() -> Option<f32> { Option<f32>.None }
+priv fn plx_tree_none() -> Option<std.json.Value> { .None }
+@overflow(wrap)
+priv fn plx_u64_to_i64(v: u64) -> i64 { v.to_i64() }
+@overflow(wrap)
+priv fn plx_wrap_u32(n: i64) -> u32 { (n & 4294967295i64).to_u32() }
+@overflow(wrap)
+priv fn plx_wrap_i32(n: i64) -> i64 { let lo = n & 4294967295i64; if lo >= 2147483648i64 { lo - 4294967296i64 } else { lo.clone() } }
+priv fn plx_to_bool(v: std.json.Value) -> (bool, str) {
+    if v is .Bool { let b = v.as_bool(); if b is .Some(x) { return (x.clone(), "".clone()) } }
+    let e = "Improper conversion to bool from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (false, e.clone())
+}
+priv fn plx_key_f32_req(cfg: std.json.Value, key: str) -> (f32, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0.0f32, g.1.clone()) }
+    let d = spt_to_double(g.0 ?? std.json.Value.Null)
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+priv fn plx_key_f32_def(cfg: std.json.Value, key: str, def: f32) -> (f32, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def.clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    let d = spt_to_double(v.clone())
+    if d.1 != "" { return (def.clone(), d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+priv fn plx_key_i64_def(cfg: std.json.Value, key: str, def: i64) -> (i64, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def.clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_int(v.clone())
+}
+priv fn plx_key_u64_req(cfg: std.json.Value, key: str) -> (u64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0u64, g.1.clone()) }
+    spt_to_uint(g.0 ?? std.json.Value.Null)
+}
+priv fn plx_key_bool_req(cfg: std.json.Value, key: str) -> (bool, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (false, g.1.clone()) }
+    plx_to_bool(g.0 ?? std.json.Value.Null)
+}
+priv fn plx_key_bool_def(cfg: std.json.Value, key: str, def: bool) -> (bool, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def.clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    plx_to_bool(v.clone())
+}
+priv fn plx_key_str_req(cfg: std.json.Value, key: str) -> (str, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    spt_to_string(g.0 ?? std.json.Value.Null)
+}
+priv fn plx_key_str_def(cfg: std.json.Value, key: str, def: str) -> (str, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def.clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_string(v.clone())
+}
+priv fn plx_key_arr_req(cfg: std.json.Value, key: str) -> (std.json.Value, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (std.json.Value.Null, g.1.clone()) }
+    let a = spt_to_array(g.0 ?? std.json.Value.Null)
+    if a.1 != "" { return (std.json.Value.Null, a.1.clone()) }
+    (a.0 ?? std.json.Value.Null, "".clone())
+}
+priv fn plx_key_arr_def(cfg: std.json.Value, key: str, def: std.json.Value) -> (std.json.Value, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def.clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (def.clone(), a.1.clone()) }
+    (a.0 ?? std.json.Value.Null, "".clone())
+}
+priv fn plx_opt_f32(cfg: std.json.Value, key: str) -> (Option<f32>, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (plx_nof(), e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (plx_nof(), "".clone()) }
+    let v = g ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (plx_nof(), "".clone()) }
+    let d = spt_to_double(v.clone())
+    if d.1 != "" { return (plx_nof(), d.1.clone()) }
+    (plx_sof(d.0.to_f32()), "".clone())
+}
+priv fn plx_opt_json(cfg: std.json.Value, key: str) -> (Option<std.json.Value>, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (plx_tree_none(), e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (plx_tree_none(), "".clone()) }
+    let v = g ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (plx_tree_none(), "".clone()) }
+    (.Some(v.clone()), "".clone())
+}
+priv fn plx_vec2b(v: std.json.Value) -> ((u8, u8), str) {
+    let zero = (0u8, 0u8)
+    if (v is .List { .. }) == false { return (zero.clone(), "Json not an array of size 2 in jsonToVec2B".clone()) }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 2u64 { return (zero.clone(), "Json not an array of size 2 in jsonToVec2B".clone()) }
+    let xi = spt_to_int(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    if xi.1 != "" { return (zero.clone(), xi.1.clone()) }
+    let yi = spt_to_int(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if yi.1 != "" { return (zero.clone(), yi.1.clone()) }
+    (((xi.0 & 255i64).to_u8(), (yi.0 & 255i64).to_u8()), "".clone())
+}
+priv fn plx_str_list(v: std.json.Value) -> (Vec<str>, str) {
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (Vec.new<str>(), a.1.clone()) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < n {
+        let s = spt_to_string(star_json_at(arr.clone(), i.clone()) ?? std.json.Value.Null)
+        if s.1 != "" { return (Vec.new<str>(), s.1.clone()) }
+        out.push(s.0.clone())
+        i = i + 1u64
+    }
+    (out.clone(), "".clone())
+}
+// --- JSON emission helpers (aps_empty_obj + jp_obj_set) ---
+priv fn plx_js(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn plx_jb(b: bool) -> std.json.Value { std.json.Value.Bool { value: b.clone() } }
+priv fn plx_jf(v: f32) -> std.json.Value { std.json.Value.from_f64(v.to_f64()) }
+priv fn plx_ji(n: i64) -> std.json.Value { std.json.Value.from_i64(n.clone()) }
+priv fn plx_jl(move items: buf<std.json.Value>) -> std.json.Value { .List { items: move items } }
+priv fn plx_jarr2f(x: f32, y: f32) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(plx_jf(x.clone())); items.push(plx_jf(y.clone()))
+    plx_jl(move items)
+}
+priv fn plx_jarr2u8(x: u8, y: u8) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(plx_ji(x.to_i64())); items.push(plx_ji(y.to_i64()))
+    plx_jl(move items)
+}
+priv fn plx_jstrlist(v: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < v.len() { items.push(plx_js(v[i].clone())); i = i + 1u64 }
+    plx_jl(move items)
+}
+priv fn plx_joptf(o: Option<f32>) -> std.json.Value {
+    if o is .Some(x) { plx_jf(x.clone()) } else { std.json.Value.Null }
+}
+
+
+priv fn plx_layer_default() -> PlxLayer {
+    PlxLayer {
+        textures: Vec.new<str>(), directives: dir_parse("".clone()),
+        frame_number: 1u32, frame_offset: 0i64, animation_cycle: 1.0f32, alpha: 1.0f32,
+        parallax_x: 0.0f32, parallax_y: 0.0f32, repeat_x: 0u8, repeat_y: 0u8,
+        tile_limit_top: plx_nof(), tile_limit_bottom: plx_nof(),
+        vertical_origin: 0.0f32, z_level: 0.0f32, offset_x: 0.0f32, offset_y: 0.0f32,
+        tod: "".clone(), speed_x: 0.0f32, speed_y: 0.0f32, follows_wind: false,
+        wind_mult: plx_nof(), unlit: false, light_mapped: false, fade_percent: 0.0f32
+    }
+}
+/// ParallaxLayer(Json const&) (StarParallax.cpp:28-48): exact statement order.
+priv fn plx_layer_from_json(store: std.json.Value) -> (PlxLayer, str) {
+    let l = plx_layer_default()
+    let t = spt_key_get(store.clone(), "textures".clone())
+    if t.1 != "" { return (l.clone(), t.1.clone()) }
+    let tl = plx_str_list(t.0 ?? std.json.Value.Null)
+    if tl.1 != "" { return (l.clone(), tl.1.clone()) }
+    l.textures = tl.0.clone()
+    let ds = plx_key_str_req(store.clone(), "directives".clone())
+    if ds.1 != "" { return (l.clone(), ds.1.clone()) }
+    l.directives = dir_parse(ds.0.clone())
+    let f1 = plx_key_i64_def(store.clone(), "frameNumber".clone(), 1i64)
+    if f1.1 != "" { return (l.clone(), f1.1.clone()) }
+    l.frame_number = plx_wrap_u32(f1.0.clone())
+    let f2 = plx_key_i64_def(store.clone(), "frameOffset".clone(), 0i64)
+    if f2.1 != "" { return (l.clone(), f2.1.clone()) }
+    l.frame_offset = plx_wrap_i32(f2.0.clone())
+    let f3 = plx_key_f32_def(store.clone(), "animationCycle".clone(), 1.0f32)
+    if f3.1 != "" { return (l.clone(), f3.1.clone()) }
+    l.animation_cycle = f3.0.clone()
+    let p = spt_key_get(store.clone(), "parallaxValue".clone())
+    if p.1 != "" { return (l.clone(), p.1.clone()) }
+    let pv = spt_vec2f(p.0 ?? std.json.Value.Null)
+    if pv.1 != "" { return (l.clone(), pv.1.clone()) }
+    let pxy = pv.0.clone()
+    l.parallax_x = pxy.0.clone(); l.parallax_y = pxy.1.clone()
+    let r = spt_key_get(store.clone(), "repeat".clone())
+    if r.1 != "" { return (l.clone(), r.1.clone()) }
+    let rv = plx_vec2b(r.0 ?? std.json.Value.Null)
+    if rv.1 != "" { return (l.clone(), rv.1.clone()) }
+    let rxy = rv.0.clone()
+    l.repeat_x = rxy.0.clone(); l.repeat_y = rxy.1.clone()
+    let tt = plx_opt_f32(store.clone(), "tileLimitTop".clone())
+    if tt.1 != "" { return (l.clone(), tt.1.clone()) }
+    l.tile_limit_top = tt.0.clone()
+    let tb = plx_opt_f32(store.clone(), "tileLimitBottom".clone())
+    if tb.1 != "" { return (l.clone(), tb.1.clone()) }
+    l.tile_limit_bottom = tb.0.clone()
+    let vo = plx_key_f32_req(store.clone(), "verticalOrigin".clone())
+    if vo.1 != "" { return (l.clone(), vo.1.clone()) }
+    l.vertical_origin = vo.0.clone()
+    let zl = plx_key_f32_req(store.clone(), "zLevel".clone())
+    if zl.1 != "" { return (l.clone(), zl.1.clone()) }
+    l.z_level = zl.0.clone()
+    let po = spt_key_get(store.clone(), "parallaxOffset".clone())
+    if po.1 != "" { return (l.clone(), po.1.clone()) }
+    let pov = spt_vec2f(po.0 ?? std.json.Value.Null)
+    if pov.1 != "" { return (l.clone(), pov.1.clone()) }
+    let pxy2 = pov.0.clone()
+    l.offset_x = pxy2.0.clone(); l.offset_y = pxy2.1.clone()
+    let td = plx_key_str_req(store.clone(), "timeOfDayCorrelation".clone())
+    if td.1 != "" { return (l.clone(), td.1.clone()) }
+    l.tod = td.0.clone()
+    let sx = plx_key_f32_req(store.clone(), "speed".clone())
+    if sx.1 != "" { return (l.clone(), sx.1.clone()) }
+    let sy = plx_key_f32_def(store.clone(), "speedY".clone(), 0.0f32)
+    if sy.1 != "" { return (l.clone(), sy.1.clone()) }
+    l.speed_x = sx.0.clone(); l.speed_y = sy.0.clone()
+    let fw = plx_key_bool_def(store.clone(), "followsWind".clone(), false)
+    if fw.1 != "" { return (l.clone(), fw.1.clone()) }
+    l.follows_wind = fw.0.clone()
+    let wm = plx_opt_f32(store.clone(), "windSpeedMultiplier".clone())
+    if wm.1 != "" { return (l.clone(), wm.1.clone()) }
+    l.wind_mult = wm.0.clone()
+    let un = plx_key_bool_req(store.clone(), "unlit".clone())
+    if un.1 != "" { return (l.clone(), un.1.clone()) }
+    l.unlit = un.0.clone()
+    let lm = plx_key_bool_req(store.clone(), "lightMapped".clone())
+    if lm.1 != "" { return (l.clone(), lm.1.clone()) }
+    l.light_mapped = lm.0.clone()
+    let fp = plx_key_f32_req(store.clone(), "fadePercent".clone())
+    if fp.1 != "" { return (l.clone(), fp.1.clone()) }
+    l.fade_percent = fp.0.clone()
+    (l.clone(), "".clone())
+}
+/// ParallaxLayer::store() (StarParallax.cpp:50-72): 20 keys, alpha/kind not written.
+priv fn plx_layer_to_json(l: PlxLayer) -> std.json.Value {
+    let o = aps_empty_obj()
+    o = jp_obj_set(o, "textures".clone(), plx_jstrlist(l.textures.clone()))
+    o = jp_obj_set(o, "directives".clone(), plx_js(dir_string(l.directives.clone())))
+    o = jp_obj_set(o, "frameNumber".clone(), plx_ji(l.frame_number.to_i64()))
+    o = jp_obj_set(o, "frameOffset".clone(), plx_ji(l.frame_offset.clone()))
+    o = jp_obj_set(o, "animationCycle".clone(), plx_jf(l.animation_cycle.clone()))
+    o = jp_obj_set(o, "parallaxValue".clone(), plx_jarr2f(l.parallax_x.clone(), l.parallax_y.clone()))
+    o = jp_obj_set(o, "repeat".clone(), plx_jarr2u8(l.repeat_x.clone(), l.repeat_y.clone()))
+    o = jp_obj_set(o, "tileLimitTop".clone(), plx_joptf(l.tile_limit_top.clone()))
+    o = jp_obj_set(o, "tileLimitBottom".clone(), plx_joptf(l.tile_limit_bottom.clone()))
+    o = jp_obj_set(o, "verticalOrigin".clone(), plx_jf(l.vertical_origin.clone()))
+    o = jp_obj_set(o, "zLevel".clone(), plx_jf(l.z_level.clone()))
+    o = jp_obj_set(o, "parallaxOffset".clone(), plx_jarr2f(l.offset_x.clone(), l.offset_y.clone()))
+    o = jp_obj_set(o, "timeOfDayCorrelation".clone(), plx_js(l.tod.clone()))
+    o = jp_obj_set(o, "speed".clone(), plx_jf(l.speed_x.clone()))
+    o = jp_obj_set(o, "speedY".clone(), plx_jf(l.speed_y.clone()))
+    o = jp_obj_set(o, "followsWind".clone(), plx_jb(l.follows_wind.clone()))
+    o = jp_obj_set(o, "windSpeedMultiplier".clone(), plx_joptf(l.wind_mult.clone()))
+    o = jp_obj_set(o, "unlit".clone(), plx_jb(l.unlit.clone()))
+    o = jp_obj_set(o, "lightMapped".clone(), plx_jb(l.light_mapped.clone()))
+    o = jp_obj_set(o, "fadePercent".clone(), plx_jf(l.fade_percent.clone()))
+    o.clone()
+}
+// --- fmt::to_string(float) (extern/fmt/format.h:2616-2652): shortest round-trip
+// digits (<= 9 sig), fixed when scientific exponent in [-4,16), else d.ddde+NN
+// (exponent >= 2 digits, sign always); no trailing .0; -0; nan/inf/-inf.
+priv fn plx_u64_digits(n0: u64) -> str {
+    if n0 == 0u64 { return "0".clone() }
+    let ds = Vec.new<u8>()
+    let n = n0.clone()
+    while n > 0u64 { ds.push((48u64 + (n % 10u64)).to_u8()); n = n / 10u64 }
+    let out = "".clone()
+    let k = ds.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let c = ds[k]
+        if c == 48u8 { out.push("0".clone()) } else if c == 49u8 { out.push("1".clone()) } else if c == 50u8 { out.push("2".clone()) } else if c == 51u8 { out.push("3".clone()) } else if c == 52u8 { out.push("4".clone()) } else if c == 53u8 { out.push("5".clone()) } else if c == 54u8 { out.push("6".clone()) } else if c == 55u8 { out.push("7".clone()) } else if c == 56u8 { out.push("8".clone()) } else { out.push("9".clone()) }
+    }
+    out.clone()
+}
+priv fn plx_fmt_cand(cand: i64, ex0: i64, sig: i64) -> str {
+    let lo = 1i64
+    let k = 1i64
+    while k < sig { lo = lo * 10i64; k = k + 1i64 }
+    let hi = lo * 10i64
+    let c = cand.clone()
+    let ex = ex0.clone()
+    if c >= hi { c = c / 10i64; ex = ex + 1i64 } else if c < lo { c = c * 10i64; ex = ex - 1i64 }
+    let digs = plx_u64_digits(c.to_u64())
+    let out = "".clone()
+    let dl = digs.len().to_i64()
+    if ex >= -4i64 && ex < 16i64 {
+        if ex >= 0i64 {
+            let intn = ex + 1i64
+            if dl <= intn {
+                out.push(digs.clone())
+                let z = dl.clone()
+                while z < intn { out.push("0".clone()); z = z + 1i64 }
+            } else {
+                out.push(apath_slice(digs.clone(), 0i64, intn))
+                out.push(".".clone())
+                out.push(apath_slice(digs.clone(), intn, dl))
+            }
+        } else {
+            out.push("0.".clone())
+            let z = -ex - 1i64
+            while z > 0i64 { out.push("0".clone()); z = z - 1i64 }
+            out.push(digs.clone())
+        }
+    } else {
+        out.push(apath_slice(digs.clone(), 0i64, 1i64))
+        if dl > 1i64 { out.push(".".clone()); out.push(apath_slice(digs.clone(), 1i64, dl)) }
+        out.push("e".clone())
+        let ae = if ex < 0i64 { -ex } else { ex.clone() }
+        if ex < 0i64 { out.push("-".clone()) } else { out.push("+".clone()) }
+        if ae < 10i64 { out.push("0".clone()) }
+        out.push(plx_u64_digits(ae.to_u64()))
+    }
+    out.clone()
+}
+priv fn plx_fmt_f32(v: f32) -> str {
+    let bits = v.to_bits()
+    let neg = bits >= 2147483648u32
+    let ebits = (bits >> 23u32) & 255u32
+    let mbits = bits & 8388607u32
+    if ebits == 255u32 {
+        if mbits != 0u32 { if neg { return "-nan".clone() } else { return "nan".clone() } }
+        if neg { return "-inf".clone() } else { return "inf".clone() }
+    }
+    if v == 0.0f32 { if neg { return "-0".clone() } else { return "0".clone() } }
+    let av: f32 = if neg { 0.0f32 - v.clone() } else { v.clone() }
+    let target = av.to_bits()
+    let x: f64 = av.to_f64()
+    let ex = std.f64.floor(std.f64.log10(x.clone())).to_i64()
+    let p0 = std.f64.pow(10.0, ex.to_f64())
+    let e2 = if (x.clone() / p0.clone()) >= 10.0 { ex + 1i64 } else if (x.clone() / p0.clone()) < 1.0 { ex - 1i64 } else { ex.clone() }
+    let sig = 1i64
+    let last = "".clone()
+    let done = false
+    while sig <= 9i64 && done == false {
+        let sc = std.f64.pow(10.0, (e2.clone() - (sig - 1i64)).to_f64())
+        let q = std.f64.round(x.clone() / sc.clone()).to_i64()
+        let k = 0i64
+        while k < 3i64 && done == false {
+            let cand = if k == 0i64 { q.clone() } else if k == 1i64 { q - 1i64 } else { q + 1i64 }
+            if cand > 0i64 {
+                let s = plx_fmt_cand(cand.clone(), e2.clone(), sig.clone())
+                last = s.clone()
+                let pf: Option<f64> = try { .Some(std.num.parse_f64(s.clone())?) } catch { std.Malformed { .. } => .None }
+                if pf is .Some(pv) {
+                    if pv.to_f32().to_bits() == target.clone() { done = true }
+                }
+            }
+            k = k + 1i64
+        }
+        sig = sig + 1i64
+    }
+    if done == false { last = last.clone() } else if neg { let o = "-".clone(); o.push(last.clone()); last = o.clone() }
+    last.clone()
+}
+// --- RandomSource helpers (StarRandom.cpp:78-110): f32 randf, randInt with
+// explicit error when (uint64_t)max + 1 wraps to a zero divisor (max == -1).
+priv fn plx_randf01(r: RandSrc) -> (f32, RandSrc) {
+    let g = rs_gen32(r.clone())
+    let u = g.0.clone() & 2147483647u64
+    (u.to_f64().to_f32() / 2147483648.0f32, g.1.clone())
+}
+@overflow(wrap)
+priv fn plx_randint(r: RandSrc, max: i64) -> (u64, RandSrc, str) {
+    let d = max.to_u64() + 1u64
+    if d == 0u64 { return (0u64, r.clone(), "RandomSource::randInt: maximum bound wraps to a zero divisor".clone()) }
+    let denom = 18446744073709551615u64 / d
+    let a = rs_randu64(r.clone())
+    (a.0 / denom, a.1.clone(), "".clone())
+}
+priv fn plx_randf(r: RandSrc, lo: f32, hi: f32) -> (f32, RandSrc, str) {
+    if hi < lo { return (0.0f32, r.clone(), "Maximum bound in randf must be >= minimum bound!".clone()) }
+    let d = plx_randf01(r.clone())
+    (d.0.clone() * (hi.clone() - lo.clone()) + lo.clone(), d.1.clone(), "".clone())
+}
+
+
+// --- ParallaxLayer DataStream (StarParallax.cpp:85-125), big-endian, no framing ---
+priv fn plx_layer_write(l: PlxLayer) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    d = ds_w_vlq_u(d.clone(), l.textures.len())
+    let i = 0u64
+    while i < l.textures.len() { d = ds_w_str_vlq(d.clone(), l.textures[i].clone()); i = i + 1u64 }
+    d = ds_w_str_vlq(d.clone(), dir_string(l.directives.clone()))
+    d = ds_w_f32be(d.clone(), l.alpha.clone())
+    d = ds_w_f32be(d.clone(), l.parallax_x.clone())
+    d = ds_w_f32be(d.clone(), l.parallax_y.clone())
+    d = ds_w_u8(d.clone(), l.repeat_x.clone())
+    d = ds_w_u8(d.clone(), l.repeat_y.clone())
+    d = ds_w_maybe_f32b(d.clone(), l.tile_limit_top.clone())
+    d = ds_w_maybe_f32b(d.clone(), l.tile_limit_bottom.clone())
+    d = ds_w_f32be(d.clone(), l.vertical_origin.clone())
+    d = ds_w_f32be(d.clone(), l.z_level.clone())
+    d = ds_w_f32be(d.clone(), l.offset_x.clone())
+    d = ds_w_f32be(d.clone(), l.offset_y.clone())
+    d = ds_w_str_vlq(d.clone(), l.tod.clone())
+    d = ds_w_f32be(d.clone(), l.speed_x.clone())
+    d = ds_w_f32be(d.clone(), l.speed_y.clone())
+    d = ds_w_bool(d.clone(), l.follows_wind.clone())
+    d = ds_w_maybe_f32b(d.clone(), l.wind_mult.clone())
+    d = ds_w_bool(d.clone(), l.unlit.clone())
+    d = ds_w_bool(d.clone(), l.light_mapped.clone())
+    d = ds_w_f32be(d.clone(), l.fade_percent.clone())
+    d.clone()
+}
+/// operator>> : sequential, not transactional; list cleared; absent option clears
+/// destination option; animation triplet (frameNumber/Offset/cycle) untouched.
+priv fn plx_layer_read_into(l0: PlxLayer, mr: DsR) -> (PlxLayer, DsR, bool) {
+    let l = l0.clone()
+    let r = mr.clone()
+    let sc = dsr_vlq_u(r.clone())
+    if sc.1.is_none() { return (l.clone(), r.clone(), false) }
+    let n = sc.1 ?? 0u64
+    r = sc.0.clone()
+    let tex = Vec.new<str>()
+    let i = 0u64
+    let ok = true
+    while i < n && ok {
+        let ts = dsr_str_vlq(r.clone())
+        if ts.1.is_none() { ok = false } else { tex.push((ts.1 ?? "").clone()); r = ts.0.clone(); i = i + 1u64 }
+    }
+    if ok == false { return (l.clone(), r.clone(), false) }
+    l.textures = tex.clone()
+    let sd = dsr_str_vlq(r.clone())
+    if sd.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.directives = dir_parse(sd.1 ?? "")
+    r = sd.0.clone()
+    let fa = dsr_f32be(r.clone())
+    if fa.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.alpha = fa.1 ?? 0.0f32
+    r = fa.0.clone()
+    let fx = dsr_f32be(r.clone())
+    if fx.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.parallax_x = fx.1 ?? 0.0f32
+    r = fx.0.clone()
+    let fy = dsr_f32be(r.clone())
+    if fy.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.parallax_y = fy.1 ?? 0.0f32
+    r = fy.0.clone()
+    let rx = dsr_u8(r.clone())
+    if rx.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.repeat_x = rx.1 ?? 0u8
+    r = rx.0.clone()
+    let ry = dsr_u8(r.clone())
+    if ry.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.repeat_y = ry.1 ?? 0u8
+    r = ry.0.clone()
+    let mt = dsr_maybe_f32b(r.clone())
+    if mt.1.is_none() { return (l.clone(), r.clone(), false) }
+    let mto = if mt.1 is .Some(o1) { o1.clone() } else { plx_nof() }
+    if mto is .Some(x1) { l.tile_limit_top = plx_sof(x1.clone()) } else { l.tile_limit_top = plx_nof() }
+    r = mt.0.clone()
+    let mb = dsr_maybe_f32b(r.clone())
+    if mb.1.is_none() { return (l.clone(), r.clone(), false) }
+    let mbo = if mb.1 is .Some(o2) { o2.clone() } else { plx_nof() }
+    if mbo is .Some(x2) { l.tile_limit_bottom = plx_sof(x2.clone()) } else { l.tile_limit_bottom = plx_nof() }
+    r = mb.0.clone()
+    let vo = dsr_f32be(r.clone())
+    if vo.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.vertical_origin = vo.1 ?? 0.0f32
+    r = vo.0.clone()
+    let zl = dsr_f32be(r.clone())
+    if zl.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.z_level = zl.1 ?? 0.0f32
+    r = zl.0.clone()
+    let ox = dsr_f32be(r.clone())
+    if ox.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.offset_x = ox.1 ?? 0.0f32
+    r = ox.0.clone()
+    let oy = dsr_f32be(r.clone())
+    if oy.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.offset_y = oy.1 ?? 0.0f32
+    r = oy.0.clone()
+    let td = dsr_str_vlq(r.clone())
+    if td.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.tod = td.1 ?? ""
+    r = td.0.clone()
+    let sx = dsr_f32be(r.clone())
+    if sx.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.speed_x = sx.1 ?? 0.0f32
+    r = sx.0.clone()
+    let sy = dsr_f32be(r.clone())
+    if sy.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.speed_y = sy.1 ?? 0.0f32
+    r = sy.0.clone()
+    let fw = dsr_bool(r.clone())
+    if fw.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.follows_wind = fw.1 ?? false
+    r = fw.0.clone()
+    let wm = dsr_maybe_f32b(r.clone())
+    if wm.1.is_none() { return (l.clone(), r.clone(), false) }
+    let wmo = if wm.1 is .Some(o3) { o3.clone() } else { plx_nof() }
+    if wmo is .Some(x3) { l.wind_mult = plx_sof(x3.clone()) } else { l.wind_mult = plx_nof() }
+    r = wm.0.clone()
+    let un = dsr_bool(r.clone())
+    if un.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.unlit = un.1 ?? false
+    r = un.0.clone()
+    let lm = dsr_bool(r.clone())
+    if lm.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.light_mapped = lm.1 ?? false
+    r = lm.0.clone()
+    let fp = dsr_f32be(r.clone())
+    if fp.1.is_none() { return (l.clone(), r.clone(), false) }
+    l.fade_percent = fp.1 ?? 0.0f32
+    r = fp.0.clone()
+    (l.clone(), r.clone(), true)
+}
+priv fn plx_layer_read(mr: DsR) -> (PlxLayer, DsR, bool) {
+    plx_layer_read_into(plx_layer_default(), mr.clone())
+}
+// --- directives / fade helpers ---
+priv fn plx_layer_add_dir(l0: PlxLayer, s: str) -> PlxLayer {
+    let l = l0.clone()
+    l.directives = dir_append_to(l.directives.clone(), dir_parse(s.clone()))
+    l.clone()
+}
+/// fadeToSkyColor (StarParallax.cpp:78-83): only when fadePercent > 0; first six
+/// lowercase hex digits of color.toHex(); fmt::to_string(float); repeated appends.
+priv fn plx_layer_fade(l0: PlxLayer, sky: StarColor) -> PlxLayer {
+    let l = l0.clone()
+    if l.fade_percent > 0.0f32 {
+        let hx = color_to_hex(sky.clone())
+        let h6 = apath_slice(hx.clone(), 0i64, 6i64)
+        let s = "fade=".clone()
+        s.push(h6)
+        s.push("=".clone())
+        s.push(plx_fmt_f32(l.fade_percent.clone()))
+        l.directives = dir_append_to(l.directives.clone(), dir_parse(s.clone()))
+    }
+    l.clone()
+}
+// --- generator config readers (StarParallax.cpp:217-270) ---
+priv fn plx_speed_pair(cfg: std.json.Value, key: str) -> (std.json.Value, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.from_f64(0.0))
+    if g.1 != "" { return (std.json.Value.Null, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if v is .List { .. } { return (v.clone(), "".clone()) }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(v.clone())
+    items.push(std.json.Value.from_f64(0.0))
+    (.List { items: move items }, "".clone())
+}
+priv fn plx_speed_axis(arr: std.json.Value, idx: u64) -> (f32, str) {
+    let e = star_json_at(arr.clone(), idx.clone())
+    if e.is_none() {
+        let m = "Json::get(".clone()
+        m.push(num_i64_str(idx.to_i64()))
+        m.push(") out of range".clone())
+        return (0.0f32, m.clone())
+    }
+    let d = spt_to_double(e ?? std.json.Value.Null)
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+priv fn plx_width_find(widths: Vec<(str, i64)>, path: str) -> (i64, str) {
+    let i = 0u64
+    while i < widths.len() {
+        let e = widths[i].clone()
+        if e.0.clone() == path.clone() { return (e.1.clone(), "".clone()) }
+        i = i + 1u64
+    }
+    let m = "Error loading asset ".clone()
+    m.push(path.clone())
+    (0i64, m.clone())
+}
+priv fn plx_asset_find(assets: Vec<(str, Option<std.json.Value>)>, file: str) -> (std.json.Value, str) {
+    let i = 0u64
+    while i < assets.len() {
+        let e = assets[i].clone()
+        if e.0.clone() == file.clone() {
+            if e.1 is .Some(v) { return (v.clone(), "".clone()) }
+            let m = "Error loading asset ".clone()
+            m.push(file.clone())
+            return (std.json.Value.Null, m.clone())
+        }
+        i = i + 1u64
+    }
+    let m = "Could not read JSON asset ".clone()
+    m.push(file.clone())
+    (std.json.Value.Null, m.clone())
+}
+priv fn plx_sort_layers(ls: Vec<PlxLayer>) -> Vec<PlxLayer> {
+    let out = ls.clone()
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let kv = out[i].clone()
+        let j = i.clone()
+        let go = true
+        while j > 0u64 && go {
+            let prev = out[j - 1u64].clone()
+            if kv.z_level.clone() > prev.z_level.clone() { out[j] = prev.clone(); j = j - 1u64 } else { go = false }
+        }
+        out[j] = kv.clone()
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+
+// --- generator (StarParallax.cpp:127-273) ---
+/// buildLayer: p carries seed/height/tree/hue/image dir; p.layers.len() is the
+/// count of already appended layers (RNG seed = seed + count). None = skipped
+/// (tree-gated foliage/stem). Error text is returned instead of a layer.
+priv fn plx_build_layer(p: Plx, layer_settings: std.json.Value, kind: str, widths: Vec<(str, i64)>) -> (Option<PlxLayer>, str) {
+    let none_layer: Option<PlxLayer> = .None
+    let is_foliage = starts_with_str(kind.clone(), "foliage/".clone())
+    let is_stem = starts_with_str(kind.clone(), "stem/".clone())
+    let tex_path = p.image_dir.clone()
+    tex_path.push(kind.clone()); tex_path.push("/".clone())
+    let tree = p.tree.clone()
+    if is_foliage {
+        if tree is .None { return (none_layer.clone(), "".clone()) }
+        let tv = tree ?? std.json.Value.Null
+        let fs = spt_key_get(tv.clone(), "foliageSettings".clone())
+        if fs.1 != "" { return (none_layer.clone(), fs.1.clone()) }
+        let fsv = fs.0 ?? std.json.Value.Null
+        let flag = plx_key_bool_def(fsv.clone(), "parallaxFoliage".clone(), false)
+        if flag.1 != "" { return (none_layer.clone(), flag.1.clone()) }
+        if flag.0 == false { return (none_layer.clone(), "".clone()) }
+        let fd = plx_key_str_req(tv.clone(), "foliageDirectory".clone())
+        if fd.1 != "" { return (none_layer.clone(), fd.1.clone()) }
+        tex_path = fd.0.clone()
+        tex_path.push("parallax/".clone())
+        tex_path.push(str_replace_all(kind.clone(), "foliage/".clone(), "".clone()))
+        tex_path.push("/".clone())
+    } else if is_stem {
+        if tree is .None { return (none_layer.clone(), "".clone()) }
+        let tv = tree ?? std.json.Value.Null
+        let sd = plx_key_str_req(tv.clone(), "stemDirectory".clone())
+        if sd.1 != "" { return (none_layer.clone(), sd.1.clone()) }
+        tex_path = sd.0.clone()
+        tex_path.push("parallax/".clone())
+        tex_path.push(str_replace_all(kind.clone(), "stem/".clone(), "".clone()))
+        tex_path.push("/".clone())
+    }
+    let r = rs_new(p.seed.clone() + p.layers.len())
+    let bc = plx_key_i64_def(layer_settings.clone(), "baseCount".clone(), 1i64)
+    if bc.1 != "" { return (none_layer.clone(), bc.1.clone()) }
+    let bc32 = plx_wrap_i32(bc.0.clone())
+    let bmax = plx_wrap_i32(bc32.clone() - 1i64)
+    let d1 = plx_randint(r.clone(), bmax.clone())
+    if d1.2 != "" { return (none_layer.clone(), d1.2.clone()) }
+    r = d1.1.clone()
+    let base = plx_wrap_i32(d1.0.to_i64() + 1i64)
+    let textures = Vec.new<str>()
+    let pb = "base/".clone(); pb.push(num_i64_str(base.clone())); pb.push(".png".clone())
+    textures.push(apath_relative_to(tex_path.clone(), pb.clone()))
+    let mc = plx_key_i64_def(layer_settings.clone(), "modCount".clone(), 0i64)
+    if mc.1 != "" { return (none_layer.clone(), mc.1.clone()) }
+    let mc32 = plx_wrap_i32(mc.0.clone())
+    let d2 = plx_randint(r.clone(), mc32.clone())
+    if d2.2 != "" { return (none_layer.clone(), d2.2.clone()) }
+    r = d2.1.clone()
+    let modv = plx_wrap_i32(d2.0.to_i64())
+    if modv != 0i64 {
+        let pm = "mod/".clone(); pm.push(num_i64_str(modv.clone())); pm.push(".png".clone())
+        textures.push(apath_relative_to(tex_path.clone(), pm.clone()))
+    }
+    let pv_raw = spt_key_get(layer_settings.clone(), "parallax".clone())
+    if pv_raw.1 != "" { return (none_layer.clone(), pv_raw.1.clone()) }
+    let pv_v = pv_raw.0 ?? std.json.Value.Null
+    let px = 0.0f32
+    let py = 0.0f32
+    if pv_v is .List { .. } {
+        let pv2 = spt_vec2f(pv_v.clone())
+        if pv2.1 != "" { return (none_layer.clone(), pv2.1.clone()) }
+        let pp = pv2.0.clone()
+        px = pp.0.clone(); py = pp.1.clone()
+    } else {
+        let pf = plx_key_f32_req(layer_settings.clone(), "parallax".clone())
+        if pf.1 != "" { return (none_layer.clone(), pf.1.clone()) }
+        px = pf.0.clone(); py = pf.0.clone()
+    }
+    let ry = plx_key_bool_def(layer_settings.clone(), "repeatY".clone(), false)
+    if ry.1 != "" { return (none_layer.clone(), ry.1.clone()) }
+    let repeat_y = ry.0.clone()
+    let tile_top = plx_nof()
+    let tile_bot = plx_nof()
+    if repeat_y {
+        let tt = plx_opt_f32(layer_settings.clone(), "tileLimitTop".clone())
+        if tt.1 != "" { return (none_layer.clone(), tt.1.clone()) }
+        tile_top = tt.0.clone()
+        let tb = plx_opt_f32(layer_settings.clone(), "tileLimitBottom".clone())
+        if tb.1 != "" { return (none_layer.clone(), tb.1.clone()) }
+        tile_bot = tb.0.clone()
+    }
+    let z_level = px.clone() + py.clone()
+    let off_def = plx_jarr2u8(0u8, 0u8)
+    let off_raw = plx_key_arr_def(layer_settings.clone(), "offset".clone(), off_def.clone())
+    if off_raw.1 != "" { return (none_layer.clone(), off_raw.1.clone()) }
+    let ox_r = plx_speed_axis(off_raw.0.clone(), 0u64)
+    if ox_r.1 != "" { return (none_layer.clone(), ox_r.1.clone()) }
+    let oy_r = plx_speed_axis(off_raw.0.clone(), 1u64)
+    if oy_r.1 != "" { return (none_layer.clone(), oy_r.1.clone()) }
+    let off_x = ox_r.0.clone()
+    let off_y = oy_r.0.clone()
+    let nro = plx_key_bool_def(layer_settings.clone(), "noRandomOffset".clone(), false)
+    if nro.1 != "" { return (none_layer.clone(), nro.1.clone()) }
+    if nro.0 == false {
+        let w = plx_width_find(widths.clone(), textures[0].clone())
+        if w.1 != "" { return (none_layer.clone(), w.1.clone()) }
+        let rw = plx_randint(r.clone(), w.0.clone())
+        if rw.2 != "" { return (none_layer.clone(), rw.2.clone()) }
+        r = rw.1.clone()
+        off_x = off_x.clone() + rw.0.to_f64().to_f32()
+    }
+    let tod = plx_key_str_def(layer_settings.clone(), "timeOfDayCorrelation".clone(), "".clone())
+    if tod.1 != "" { return (none_layer.clone(), tod.1.clone()) }
+    let def_spd = std.json.Value.from_f64(0.0)
+    let mins = plx_speed_pair(layer_settings.clone(), "minSpeed".clone())
+    if mins.1 != "" { return (none_layer.clone(), mins.1.clone()) }
+    let maxs = plx_speed_pair(layer_settings.clone(), "maxSpeed".clone())
+    if maxs.1 != "" { return (none_layer.clone(), maxs.1.clone()) }
+    let mnx = plx_speed_axis(mins.0.clone(), 0u64)
+    if mnx.1 != "" { return (none_layer.clone(), mnx.1.clone()) }
+    let mxx = plx_speed_axis(maxs.0.clone(), 0u64)
+    if mxx.1 != "" { return (none_layer.clone(), mxx.1.clone()) }
+    let fx = plx_randf(r.clone(), mnx.0.clone(), mxx.0.clone())
+    if fx.2 != "" { return (none_layer.clone(), fx.2.clone()) }
+    r = fx.1.clone()
+    let mny = plx_speed_axis(mins.0.clone(), 1u64)
+    if mny.1 != "" { return (none_layer.clone(), mny.1.clone()) }
+    let mxy = plx_speed_axis(maxs.0.clone(), 1u64)
+    if mxy.1 != "" { return (none_layer.clone(), mxy.1.clone()) }
+    let fy = plx_randf(r.clone(), mny.0.clone(), mxy.0.clone())
+    if fy.2 != "" { return (none_layer.clone(), fy.2.clone()) }
+    r = fy.1.clone()
+    let fw = plx_key_bool_def(layer_settings.clone(), "followsWind".clone(), false)
+    if fw.1 != "" { return (none_layer.clone(), fw.1.clone()) }
+    let wm = plx_opt_f32(layer_settings.clone(), "windSpeedMultiplier".clone())
+    if wm.1 != "" { return (none_layer.clone(), wm.1.clone()) }
+    let un = plx_key_bool_def(layer_settings.clone(), "unlit".clone(), false)
+    if un.1 != "" { return (none_layer.clone(), un.1.clone()) }
+    let lm = plx_key_bool_def(layer_settings.clone(), "lightMapped".clone(), false)
+    if lm.1 != "" { return (none_layer.clone(), lm.1.clone()) }
+    let dirs0 = plx_key_str_def(layer_settings.clone(), "directives".clone(), "".clone())
+    if dirs0.1 != "" { return (none_layer.clone(), dirs0.1.clone()) }
+    let rep_b: u8 = if repeat_y { 1u8 } else { 0u8 }
+    let l0 = PlxLayer {
+        textures: textures.clone(), directives: dir_parse(dirs0.0.clone()),
+        frame_number: 1u32, frame_offset: 0i64, animation_cycle: 1.0f32, alpha: 1.0f32,
+        parallax_x: px.clone(), parallax_y: py.clone(), repeat_x: 1u8, repeat_y: rep_b.clone(),
+        tile_limit_top: tile_top.clone(), tile_limit_bottom: tile_bot.clone(),
+        vertical_origin: p.vertical_origin.clone(), z_level: z_level.clone(),
+        offset_x: off_x.clone(), offset_y: off_y.clone(), tod: tod.0.clone(),
+        speed_x: fx.0.clone(), speed_y: fy.0.clone(), follows_wind: fw.0.clone(),
+        wind_mult: wm.0.clone(), unlit: un.0.clone(), light_mapped: lm.0.clone(),
+        fade_percent: 0.0f32
+    }
+    let l1 = l0.clone()
+    if is_foliage {
+        let tv = tree ?? std.json.Value.Null
+        let fh = plx_key_f32_req(tv.clone(), "foliageHueShift".clone())
+        if fh.1 != "" { return (none_layer.clone(), fh.1.clone()) }
+        let hs = "hueshift=".clone(); hs.push(plx_fmt_f32(fh.0.clone()))
+        l1 = plx_layer_add_dir(l1.clone(), hs.clone())
+    } else if is_stem {
+        let tv = tree ?? std.json.Value.Null
+        let sh = plx_key_f32_req(tv.clone(), "stemHueShift".clone())
+        if sh.1 != "" { return (none_layer.clone(), sh.1.clone()) }
+        let hs = "hueshift=".clone(); hs.push(plx_fmt_f32(sh.0.clone()))
+        l1 = plx_layer_add_dir(l1.clone(), hs.clone())
+    } else {
+        let nh = plx_key_bool_def(layer_settings.clone(), "nohueshift".clone(), false)
+        if nh.1 != "" { return (none_layer.clone(), nh.1.clone()) }
+        if nh.0 == false {
+            let hs = "hueshift=".clone(); hs.push(plx_fmt_f32(p.hue_shift.clone()))
+            l1 = plx_layer_add_dir(l1.clone(), hs.clone())
+        }
+    }
+    let fade = plx_key_f32_def(layer_settings.clone(), "fadePercent".clone(), 0.0f32)
+    if fade.1 != "" { return (none_layer.clone(), fade.1.clone()) }
+    let frn = plx_key_i64_def(layer_settings.clone(), "frameNumber".clone(), 1i64)
+    if frn.1 != "" { return (none_layer.clone(), frn.1.clone()) }
+    let fro = plx_key_i64_def(layer_settings.clone(), "frameOffset".clone(), 0i64)
+    if fro.1 != "" { return (none_layer.clone(), fro.1.clone()) }
+    let anc = plx_key_f32_def(layer_settings.clone(), "animationCycle".clone(), 1.0f32)
+    if anc.1 != "" { return (none_layer.clone(), anc.1.clone()) }
+    let out = l1.clone()
+    out.fade_percent = fade.0.clone()
+    out.frame_number = plx_wrap_u32(frn.0.clone())
+    out.frame_offset = plx_wrap_i32(fro.0.clone())
+    out.animation_cycle = anc.0.clone()
+    (.Some(out.clone()), "".clone())
+}
+/// Parallax(assetFile, seed, verticalOrigin, hueShift, tree) (cpp:127-158):
+/// imageMiddleware dir "/parallax/images/"; config.verticalOrigin added; one RNG
+/// seeded with seed draws frequency per entry (skip iff draw > frequency);
+/// layers array is required after the origin read; stable sort desc z.
+priv fn plx_asset_new(asset_file: str, seed: u64, vertical_origin: f32, hue_shift: f32, tree: Option<std.json.Value>, assets: Vec<(str, Option<std.json.Value>)>, widths: Vec<(str, i64)>) -> (Plx, str) {
+    let p = Plx { seed: seed.clone(), vertical_origin: vertical_origin.clone(), tree: tree.clone(), hue_shift: hue_shift.clone(), image_dir: "/parallax/images/".clone(), layers: Vec.new<PlxLayer>() }
+    let cfg_r = plx_asset_find(assets.clone(), asset_file.clone())
+    if cfg_r.1 != "" { return (p.clone(), cfg_r.1.clone()) }
+    let config = cfg_r.0.clone()
+    let vo = plx_key_f32_def(config.clone(), "verticalOrigin".clone(), 0.0f32)
+    if vo.1 != "" { return (p.clone(), vo.1.clone()) }
+    let cur = p.clone()
+    let orig = p.vertical_origin.clone() + vo.0.clone()
+    cur.vertical_origin = orig.clone()
+    let lr = plx_key_arr_req(config.clone(), "layers".clone())
+    if lr.1 != "" { return (cur.clone(), lr.1.clone()) }
+    let layers = lr.0.clone()
+    let n = star_json_size(layers.clone()) ?? 0u64
+    let r = rs_new(seed.clone())
+    let built = Vec.new<PlxLayer>()
+    let i = 0u64
+    while i < n {
+        let ls = star_json_at(layers.clone(), i.clone()) ?? std.json.Value.Null
+        let k = plx_key_str_req(ls.clone(), "kind".clone())
+        if k.1 != "" { return (cur.clone(), k.1.clone()) }
+        let fq = plx_key_f32_def(ls.clone(), "frequency".clone(), 1.0f32)
+        if fq.1 != "" { return (cur.clone(), fq.1.clone()) }
+        let dr = plx_randf01(r.clone())
+        r = dr.1.clone()
+        if (dr.0.clone() > fq.0.clone()) == false {
+            let ctx = cur.clone()
+            ctx.layers = built.clone()
+            let bl = plx_build_layer(ctx.clone(), ls.clone(), k.0.clone(), widths.clone())
+            if bl.1 != "" { return (cur.clone(), bl.1.clone()) }
+            if bl.0 is .Some(lay) {
+                built.push(lay.clone())
+                cur.layers = built.clone()
+            }
+        }
+        i = i + 1u64
+    }
+    let sorted = plx_sort_layers(cur.layers.clone())
+    cur.layers = sorted.clone()
+    (cur.clone(), "".clone())
+}
+/// Parallax(Json const&) (cpp:160-170): seed u64, verticalOrigin, optional tree
+/// (raw kept lazily), hueShift, imageDirectory, layers; stable sort desc z.
+priv fn plx_from_json(store: std.json.Value) -> (Plx, str) {
+    let def = Plx { seed: 0u64, vertical_origin: 0.0f32, tree: plx_tree_none(), hue_shift: 0.0f32, image_dir: "".clone(), layers: Vec.new<PlxLayer>() }
+    let sd = plx_key_u64_req(store.clone(), "seed".clone())
+    if sd.1 != "" { return (def.clone(), sd.1.clone()) }
+    let vo = plx_key_f32_req(store.clone(), "verticalOrigin".clone())
+    if vo.1 != "" { return (def.clone(), vo.1.clone()) }
+    let tv = plx_opt_json(store.clone(), "parallaxTreeVariant".clone())
+    if tv.1 != "" { return (def.clone(), tv.1.clone()) }
+    let hs = plx_key_f32_req(store.clone(), "hueShift".clone())
+    if hs.1 != "" { return (def.clone(), hs.1.clone()) }
+    let idr = plx_key_str_req(store.clone(), "imageDirectory".clone())
+    if idr.1 != "" { return (def.clone(), idr.1.clone()) }
+    let la = plx_key_arr_req(store.clone(), "layers".clone())
+    if la.1 != "" { return (def.clone(), la.1.clone()) }
+    let arr = la.0.clone()
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let layers = Vec.new<PlxLayer>()
+    let i = 0u64
+    while i < n {
+        let el = star_json_at(arr.clone(), i.clone()) ?? std.json.Value.Null
+        let lr = plx_layer_from_json(el.clone())
+        if lr.1 != "" { return (def.clone(), lr.1.clone()) }
+        layers.push(lr.0.clone())
+        i = i + 1u64
+    }
+    let sorted = plx_sort_layers(layers.clone())
+    let out = Plx { seed: sd.0.clone(), vertical_origin: vo.0.clone(), tree: tv.0.clone(), hue_shift: hs.0.clone(), image_dir: idr.0.clone(), layers: sorted.clone() }
+    (out.clone(), "".clone())
+}
+/// Parallax::store() (cpp:172-179): six keys, null tree, ordered layers.
+priv fn plx_store(p: Plx) -> std.json.Value {
+    let o = aps_empty_obj()
+    o = jp_obj_set(o, "seed".clone(), plx_ji(plx_u64_to_i64(p.seed.clone())))
+    o = jp_obj_set(o, "verticalOrigin".clone(), plx_jf(p.vertical_origin.clone()))
+    let tv = if p.tree is .Some(t) { t.clone() } else { std.json.Value.Null }
+    o = jp_obj_set(o, "parallaxTreeVariant".clone(), tv.clone())
+    o = jp_obj_set(o, "hueShift".clone(), plx_jf(p.hue_shift.clone()))
+    o = jp_obj_set(o, "imageDirectory".clone(), plx_js(p.image_dir.clone()))
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < p.layers.len() { items.push(plx_layer_to_json(p.layers[i].clone())); i = i + 1u64 }
+    o = jp_obj_set(o, "layers".clone(), plx_jl(move items))
+    o.clone()
+}
+/// Parallax::fadeToSkyColor (cpp:181-185): layer copies (persistent value not mutated).
+priv fn plx_fade_to_sky(p: Plx, sky: StarColor) -> Plx {
+    let out = Vec.new<PlxLayer>()
+    let i = 0u64
+    while i < p.layers.len() { out.push(plx_layer_fade(p.layers[i].clone(), sky.clone())); i = i + 1u64 }
+    let r = p.clone()
+    r.layers = out.clone()
+    r.clone()
+}
+/// Parallax::createOverlay (cpp:187-189): same seed/current origin/hue/tree, new asset.
+priv fn plx_create_overlay(p: Plx, asset_file: str, assets: Vec<(str, Option<std.json.Value>)>, widths: Vec<(str, i64)>) -> (Plx, str) {
+    plx_asset_new(asset_file.clone(), p.seed.clone(), p.vertical_origin.clone(), p.hue_shift.clone(), p.tree.clone(), assets.clone(), widths.clone())
+}
+
+
+priv fn plx_t_assets(file: str, cfg: std.json.Value) -> Vec<(str, Option<std.json.Value>)> {
+    let a = Vec.new<(str, Option<std.json.Value>)>()
+    a.push((file.clone(), .Some(cfg.clone())))
+    a
+}
+priv fn plx_t_assets2(f1: str, c1: std.json.Value, f2: str, c2: std.json.Value) -> Vec<(str, Option<std.json.Value>)> {
+    let a = Vec.new<(str, Option<std.json.Value>)>()
+    a.push((f1.clone(), .Some(c1.clone())))
+    a.push((f2.clone(), .Some(c2.clone())))
+    a
+}
+priv fn plx_t_build(cfg: std.json.Value, tree: Option<std.json.Value>, widths: Vec<(str, i64)>) -> (Plx, str) {
+    plx_asset_new("/t.parallax".clone(), 12345u64, 0.0f32, 30.5f32, tree.clone(), plx_t_assets("/t.parallax".clone(), cfg.clone()), widths.clone())
+}
+priv fn plx_t_widths(path: str, w: i64) -> Vec<(str, i64)> {
+    let v = Vec.new<(str, i64)>()
+    v.push((path.clone(), w.clone()))
+    v
+}
+
+test "bloodbound.E210 parallax layer default wire" {
+    let l = plx_layer_default()
+    let w = plx_layer_write(l.clone())
+    assert w.len() == 51u64
+    assert w == png_hex_bytes("00003f800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    let rd = plx_layer_read(dsr_new(w.clone()))
+    assert rd.2 && rd.1.pos == 51u64
+    let l2 = rd.0.clone()
+    assert l2.textures.len() == 0u64 && dir_string(l2.directives.clone()) == "" && l2.alpha == 1.0f32 && l2.parallax_x == 0.0f32 && l2.parallax_y == 0.0f32 && l2.repeat_x == 0u8 && l2.repeat_y == 0u8
+    assert l2.tile_limit_top.is_none() && l2.tile_limit_bottom.is_none() && l2.vertical_origin == 0.0f32 && l2.z_level == 0.0f32 && l2.offset_x == 0.0f32 && l2.offset_y == 0.0f32 && l2.tod.clone() == ""
+    assert l2.speed_x == 0.0f32 && l2.speed_y == 0.0f32 && (l2.follows_wind == false) && l2.wind_mult.is_none() && (l2.unlit == false) && (l2.light_mapped == false) && l2.fade_percent == 0.0f32
+    assert l2.frame_number == 1u32 && l2.frame_offset == 0i64 && l2.animation_cycle == 1.0f32
+    assert plx_layer_write(l2.clone()) == w
+}
+
+test "bloodbound.E210 parallax layer custom wire" {
+    let custom = plx_layer_default()
+    let tx = Vec.new<str>()
+    tx.push("/p/a.png".clone()); tx.push("/p/ü.png".clone()); tx.push("/p/a.png".clone())
+    custom.textures = tx.clone()
+    custom.directives = dir_parse("hueshift=30?brightness=0.5".clone())
+    custom.alpha = 0.5f32
+    custom.parallax_x = 1.5f32; custom.parallax_y = -2.0f32
+    custom.repeat_x = 2u8; custom.repeat_y = 255u8
+    custom.tile_limit_top = plx_sof(-4.0f32); custom.tile_limit_bottom = plx_nof()
+    custom.vertical_origin = 3.5f32; custom.z_level = 7.25f32
+    custom.offset_x = 10.0f32; custom.offset_y = -20.0f32
+    custom.tod = "day".clone()
+    custom.speed_x = 0.25f32; custom.speed_y = -0.75f32
+    custom.follows_wind = true
+    custom.wind_mult = plx_sof(0.0f32)
+    custom.unlit = true; custom.light_mapped = false
+    custom.fade_percent = 0.125f32
+    let cw = plx_layer_write(custom.clone())
+    assert cw.len() == 116u64 && cw == png_hex_bytes("03082f702f612e706e67092f702fc3bc2e706e67082f702f612e706e671a68756573686966743d33303f6272696768746e6573733d302e353f0000003fc00000c000000002ff01c0800000004060000040e8000041200000c1a00000036461793e800000bf40000001010000000001003e000000")
+    let cr = plx_layer_read(dsr_new(cw.clone()))
+    assert cr.2 && cr.1.pos == 116u64
+    let cl = cr.0.clone()
+    assert cl.textures.len() == 3u64 && cl.textures[0u64].clone() == "/p/a.png" && cl.textures[1u64].clone() == "/p/ü.png" && cl.textures[2u64].clone() == "/p/a.png"
+    assert dir_string(cl.directives.clone()) == "hueshift=30?brightness=0.5"
+    assert cl.alpha == 0.5f32 && cl.parallax_x == 1.5f32 && cl.parallax_y == -2.0f32 && cl.repeat_x == 2u8 && cl.repeat_y == 255u8
+    assert cl.tile_limit_top == .Some(-4.0f32) && cl.tile_limit_bottom.is_none()
+    assert cl.vertical_origin == 3.5f32 && cl.z_level == 7.25f32 && cl.offset_x == 10.0f32 && cl.offset_y == -20.0f32 && cl.tod.clone() == "day"
+    assert cl.speed_x == 0.25f32 && cl.speed_y == -0.75f32 && cl.follows_wind && cl.wind_mult == .Some(0.0f32) && cl.unlit && (cl.light_mapped == false) && cl.fade_percent == 0.125f32
+    assert cl.frame_number == 1u32 && cl.frame_offset == 0i64 && cl.animation_cycle == 1.0f32
+    assert plx_layer_write(cl.clone()) == cw
+    // wind mult absent: 112 bytes, byte 43 true, bool byte 02 reads true
+    let c2 = custom.clone()
+    c2.wind_mult = plx_nof()
+    let cw2 = plx_layer_write(c2.clone())
+    assert cw2.len() == 112u64 && cw2 == png_hex_bytes("03082f702f612e706e67092f702fc3bc2e706e67082f702f612e706e671a68756573686966743d33303f6272696768746e6573733d302e353f0000003fc00000c000000002ff01c0800000004060000040e8000041200000c1a00000036461793e800000bf400000010001003e000000")
+    let cr2 = plx_layer_read(dsr_new(cw2.clone()))
+    assert cr2.2 && cr2.0.wind_mult.is_none() && cr2.0.follows_wind
+    let dw = plx_layer_write(plx_layer_default())
+    let dw2 = dw.clone()
+    dw2[43u64] = 2u8
+    let dr2 = plx_layer_read(dsr_new(dw2.clone()))
+    assert dr2.2 && dr2.0.follows_wind && dr2.1.pos == 51u64
+    // read into a reused destination: wire wins (alpha, lists, absent options), animation triplet and direct reads survive
+    let dst = plx_layer_default()
+    dst.frame_number = 9u32; dst.frame_offset = 5i64; dst.animation_cycle = 4.5f32
+    dst.alpha = 0.25f32; dst.tile_limit_bottom = plx_sof(1.5f32); dst.wind_mult = plx_sof(9.0f32)
+    let tx2 = Vec.new<str>(); tx2.push("/old.png".clone())
+    dst.textures = tx2.clone()
+    dst.directives = dir_parse("brightness=0.5".clone())
+    let ri = plx_layer_read_into(dst.clone(), dsr_new(cw2.clone()))
+    assert ri.2
+    let di = ri.0.clone()
+    assert di.frame_number == 9u32 && di.frame_offset == 5i64 && di.animation_cycle == 4.5f32
+    assert di.alpha == 0.5f32 && di.textures.len() == 3u64 && dir_string(di.directives.clone()) == "hueshift=30?brightness=0.5"
+    assert di.tile_limit_bottom.is_none() && di.wind_mult.is_none() && di.tile_limit_top == .Some(-4.0f32)
+    // default wire into the same destination clears options/alpha and keeps triplet
+    let rd3 = plx_layer_read_into(dst.clone(), dsr_new(dw.clone()))
+    assert rd3.2 && rd3.0.textures.len() == 0u64 && rd3.0.alpha == 1.0f32 && rd3.0.tile_limit_bottom.is_none() && rd3.0.wind_mult.is_none()
+    assert rd3.0.frame_number == 9u32 && rd3.0.frame_offset == 5i64 && rd3.0.animation_cycle == 4.5f32 && dir_string(rd3.0.directives.clone()) == ""
+    // truncated / empty streams fail cleanly, not ok
+    let empty_rd = plx_layer_read(dsr_new(Vec.new<u8>()))
+    assert (empty_rd.2 == false)
+    let tr = Vec.new<u8>()
+    let k = 0u64
+    while k < 50u64 { tr.push(cw[k]); k = k + 1u64 }
+    let tr_rd = plx_layer_read(dsr_new(tr.clone()))
+    assert (tr_rd.2 == false)
+}
+
+
+
+priv fn plx_t_lj_err(base: std.json.Value, key: str, val: std.json.Value) -> str {
+    let lr = plx_layer_from_json(jp_obj_set(base.clone(), key.clone(), val.clone()))
+    lr.1.clone()
+}
+priv fn plx_t_layer_json(base: std.json.Value, z: f64, tod: str) -> std.json.Value {
+    let j0 = jp_obj_set(base.clone(), "zLevel".clone(), std.json.Value.from_f64(z.clone()))
+    let j1 = jp_obj_set(j0.clone(), "timeOfDayCorrelation".clone(), plx_js(tod.clone()))
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(plx_js("/p/a.png".clone()))
+    let j2 = jp_obj_set(j1.clone(), "textures".clone(), plx_jl(move items))
+    jp_obj_set(j2.clone(), "directives".clone(), plx_js("".clone()))
+}
+
+test "bloodbound.E210 parallax layer json" {
+    let full = std.json.Value.parse("{\"textures\":[\"/p/a.png\",\"/p/a.png\"],\"directives\":\"hueshift=30?brightness=0.5\",\"frameNumber\":3,\"frameOffset\":-2,\"animationCycle\":2.5,\"parallaxValue\":[1.5,-2],\"repeat\":[1,0],\"tileLimitTop\":-4,\"tileLimitBottom\":null,\"verticalOrigin\":3.5,\"zLevel\":7.25,\"parallaxOffset\":[10,-20],\"timeOfDayCorrelation\":\"day\",\"speed\":0.25,\"speedY\":-0.75,\"followsWind\":true,\"windSpeedMultiplier\":0.5,\"unlit\":true,\"lightMapped\":false,\"fadePercent\":0.125,\"alpha\":0.25,\"extra\":99}")?
+    let fr = plx_layer_from_json(full.clone())
+    assert fr.1.clone() == ""
+    let l = fr.0.clone()
+    assert l.textures.len() == 2u64 && l.textures[0u64].clone() == "/p/a.png" && l.textures[1u64].clone() == "/p/a.png"
+    assert dir_string(l.directives.clone()) == "hueshift=30?brightness=0.5"
+    assert l.frame_number == 3u32 && l.frame_offset == -2i64 && l.animation_cycle == 2.5f32
+    assert l.parallax_x == 1.5f32 && l.parallax_y == -2.0f32 && l.repeat_x == 1u8 && l.repeat_y == 0u8
+    assert l.tile_limit_top == .Some(-4.0f32) && l.tile_limit_bottom.is_none()
+    assert l.vertical_origin == 3.5f32 && l.z_level == 7.25f32 && l.offset_x == 10.0f32 && l.offset_y == -20.0f32 && l.tod.clone() == "day"
+    assert l.speed_x == 0.25f32 && l.speed_y == -0.75f32 && l.follows_wind && l.wind_mult == .Some(0.5f32) && l.unlit && (l.light_mapped == false) && l.fade_percent == 0.125f32
+    assert l.alpha == 1.0f32
+    let st = plx_layer_to_json(l.clone())
+    assert star_json_size(st.clone()) == .Some(20u64)
+    assert star_json_get_key(st.clone(), "alpha".clone()).is_none() && star_json_get_key(st.clone(), "extra".clone()).is_none()
+    let exp = std.json.Value.parse("{\"textures\":[\"/p/a.png\",\"/p/a.png\"],\"directives\":\"hueshift=30?brightness=0.5\",\"frameNumber\":3,\"frameOffset\":-2,\"animationCycle\":2.5,\"parallaxValue\":[1.5,-2],\"repeat\":[1,0],\"tileLimitTop\":-4,\"tileLimitBottom\":null,\"verticalOrigin\":3.5,\"zLevel\":7.25,\"parallaxOffset\":[10,-20],\"timeOfDayCorrelation\":\"day\",\"speed\":0.25,\"speedY\":-0.75,\"followsWind\":true,\"windSpeedMultiplier\":0.5,\"unlit\":true,\"lightMapped\":false,\"fadePercent\":0.125}")?
+    assert star_json_equal(st.clone(), exp.clone())
+    let l2 = plx_layer_from_json(st.clone())
+    assert l2.1.clone() == "" && star_json_equal(plx_layer_to_json(l2.0.clone()), st.clone())
+    let nl = std.json.Value.parse("{\"textures\":[],\"directives\":\"\",\"frameNumber\":null,\"frameOffset\":null,\"animationCycle\":null,\"parallaxValue\":[0,0],\"repeat\":[0,0],\"tileLimitTop\":null,\"tileLimitBottom\":null,\"verticalOrigin\":0,\"zLevel\":0,\"parallaxOffset\":[0,0],\"timeOfDayCorrelation\":\"a\",\"speed\":0,\"speedY\":null,\"followsWind\":null,\"windSpeedMultiplier\":null,\"unlit\":false,\"lightMapped\":false,\"fadePercent\":0}")?
+    let nr = plx_layer_from_json(nl.clone())
+    assert nr.1.clone() == ""
+    let lnr = nr.0.clone()
+    assert lnr.frame_number == 1u32 && lnr.frame_offset == 0i64 && lnr.animation_cycle == 1.0f32 && lnr.speed_y == 0.0f32 && (lnr.follows_wind == false)
+    assert lnr.tile_limit_top.is_none() && lnr.tile_limit_bottom.is_none() && lnr.wind_mult.is_none()
+    let base = std.json.Value.parse("{\"textures\":[],\"directives\":\"\",\"parallaxValue\":[0,0],\"repeat\":[0,0],\"verticalOrigin\":0,\"zLevel\":0,\"parallaxOffset\":[0,0],\"timeOfDayCorrelation\":\"a\",\"speed\":0,\"unlit\":false,\"lightMapped\":false,\"fadePercent\":0}")?
+    assert plx_t_lj_err(base.clone(), "speed".clone(), std.json.Value.Null.clone()) == "Improper conversion to double from null"
+    let rb = std.json.Value.parse("[true,false]")?
+    assert plx_t_lj_err(base.clone(), "repeat".clone(), rb.clone()) == "Improper conversion to int from bool"
+    let r2 = std.json.Value.parse("[256,-1]")?
+    let r2r = plx_layer_from_json(jp_obj_set(base.clone(), "repeat".clone(), r2.clone()))
+    assert r2r.1.clone() == "" && r2r.0.repeat_x == 0u8 && r2r.0.repeat_y == 255u8
+    let r1 = std.json.Value.parse("[1]")?
+    assert plx_t_lj_err(base.clone(), "repeat".clone(), r1.clone()) == "Json not an array of size 2 in jsonToVec2B"
+    let r3 = std.json.Value.parse("[1,2,3]")?
+    assert plx_t_lj_err(base.clone(), "repeat".clone(), r3.clone()) == "Json not an array of size 2 in jsonToVec2B"
+    let nt = plx_layer_from_json(jp_obj_remove(base.clone(), "textures".clone()))
+    assert nt.1.clone() == "No such key in Json::get(\"textures\")"
+    let tx1 = std.json.Value.parse("[1]")?
+    assert plx_t_lj_err(base.clone(), "textures".clone(), tx1.clone()) == "Cannot convert from int to string"
+    let arr = plx_layer_from_json(std.json.Value.parse("[]")?)
+    assert arr.1.clone() == "Cannot call get with key on Json type array, must be Object type"
+    let pv1 = std.json.Value.parse("[1]")?
+    assert plx_t_lj_err(base.clone(), "parallaxValue".clone(), pv1.clone()) == "Json not an array of size 2 in jsonToVec2F"
+    let nu = plx_layer_from_json(jp_obj_remove(base.clone(), "unlit".clone()))
+    assert nu.1.clone() == "No such key in Json::get(\"unlit\")"
+    assert plx_t_lj_err(base.clone(), "directives".clone(), std.json.Value.from_i64(5i64)) == "Cannot convert from int to string"
+    assert plx_t_lj_err(base.clone(), "speedY".clone(), plx_js("x".clone())) == "Improper conversion to double from string"
+    assert plx_t_lj_err(base.clone(), "tileLimitTop".clone(), plx_js("x".clone())) == "Improper conversion to double from string"
+    assert plx_t_lj_err(base.clone(), "windSpeedMultiplier".clone(), plx_js("x".clone())) == "Improper conversion to double from string"
+    let fn1 = plx_layer_from_json(jp_obj_set(base.clone(), "frameNumber".clone(), std.json.Value.from_f64(1.9)))
+    assert fn1.1.clone() == "" && fn1.0.frame_number == 1u32
+    let fn2 = plx_layer_from_json(jp_obj_set(base.clone(), "frameNumber".clone(), std.json.Value.from_i64(4294967297i64)))
+    assert fn2.0.frame_number == 1u32
+    let fn3 = plx_layer_from_json(jp_obj_set(base.clone(), "frameNumber".clone(), std.json.Value.from_i64(-1i64)))
+    assert fn3.0.frame_number == 4294967295u32
+    let fo1 = plx_layer_from_json(jp_obj_set(base.clone(), "frameOffset".clone(), std.json.Value.from_f64(-1.9)))
+    assert fo1.1.clone() == "" && fo1.0.frame_offset == -1i64
+    let fo2 = plx_layer_from_json(jp_obj_set(base.clone(), "frameOffset".clone(), std.json.Value.from_i64(-4294967295i64)))
+    assert fo2.0.frame_offset == 1i64
+    let fo3 = plx_layer_from_json(jp_obj_set(base.clone(), "frameOffset".clone(), std.json.Value.from_i64(4294967295i64)))
+    assert fo3.0.frame_offset == -1i64
+}
+
+test "bloodbound.E210 parallax asset construct" {
+    let no_w = Vec.new<(str, i64)>()
+    let cfg_a = std.json.Value.parse("{\"verticalOrigin\":2,\"layers\":[{\"kind\":\"mystery\",\"parallax\":2,\"offset\":[3,-4,9],\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":7,\"maxSpeed\":7},{\"kind\":\"skipme\",\"frequency\":-1},{\"kind\":\"two\",\"parallax\":[1,3],\"minSpeed\":[1,1],\"maxSpeed\":[3,3],\"noRandomOffset\":true},{\"kind\":\"tie\",\"parallax\":[2,2],\"minSpeed\":[1,1],\"maxSpeed\":[3,3],\"noRandomOffset\":true,\"nohueshift\":true}]}")?
+    let aw = plx_asset_new("/t.parallax".clone(), 12345u64, 0.0f32, 30.5f32, plx_tree_none(), plx_t_assets("/t.parallax".clone(), cfg_a.clone()), no_w.clone())
+    assert aw.1.clone() == ""
+    let pa = aw.0.clone()
+    assert pa.seed == 12345u64 && pa.vertical_origin == 2.0f32 && pa.hue_shift == 30.5f32 && pa.image_dir.clone() == "/parallax/images/" && pa.layers.len() == 3u64
+    assert pa.tree.is_none()
+    let la = pa.layers[0u64].clone()
+    let lb = pa.layers[1u64].clone()
+    let lc = pa.layers[2u64].clone()
+    assert la.textures.len() == 1u64 && la.textures[0u64].clone() == "/parallax/images/mystery/base/1.png" && dir_string(la.directives.clone()) == ""
+    assert la.offset_x == 3.0f32 && la.offset_y == -4.0f32 && la.speed_x == 7.0f32 && la.speed_y == 0.0f32
+    assert la.parallax_x == 2.0f32 && la.parallax_y == 2.0f32 && la.z_level == 4.0f32 && la.vertical_origin == 2.0f32
+    assert la.repeat_x == 1u8 && la.repeat_y == 0u8 && la.frame_number == 1u32 && la.alpha == 1.0f32 && (la.unlit == false) && (la.light_mapped == false) && (la.follows_wind == false) && la.wind_mult.is_none()
+    assert lb.textures.len() == 1u64 && lb.textures[0u64].clone() == "/parallax/images/two/base/1.png" && dir_string(lb.directives.clone()) == "hueshift=30.5"
+    assert lb.parallax_x == 1.0f32 && lb.parallax_y == 3.0f32 && lb.z_level == 4.0f32 && lb.speed_x == 1.8703344f32 && lb.speed_y == 2.9547095f32
+    assert lc.textures.len() == 1u64 && lc.textures[0u64].clone() == "/parallax/images/tie/base/1.png" && dir_string(lc.directives.clone()) == ""
+    assert lc.speed_x == 2.231515f32 && lc.speed_y == 1.3790836f32 && lc.z_level == 4.0f32
+    let cfg_b = std.json.Value.parse("{\"layers\":[{\"kind\":\"mystery\",\"parallax\":[1,3],\"minSpeed\":[-2,0],\"maxSpeed\":[2,0.5],\"nohueshift\":true}]}")?
+    let widths = plx_t_widths("/parallax/images/mystery/base/1.png".clone(), 1000i64)
+    let bw = plx_t_build(cfg_b.clone(), plx_tree_none(), widths.clone())
+    assert bw.1.clone() == "" && bw.0.layers.len() == 1u64
+    let lb2 = bw.0.layers[0u64].clone()
+    assert lb2.offset_x == 127.0f32 && lb2.offset_y == 0.0f32 && lb2.speed_x == -0.33543587f32 && lb2.speed_y == 0.2693607f32
+    assert dir_string(lb2.directives.clone()) == "" && lb2.parallax_x == 1.0f32 && lb2.parallax_y == 3.0f32 && lb2.z_level == 4.0f32
+    let cfg_eq = std.json.Value.parse("{\"layers\":[{\"kind\":\"eq\",\"parallax\":1,\"frequency\":0.66382986,\"noRandomOffset\":true,\"nohueshift\":true}]}")?
+    let eqw = plx_t_build(cfg_eq.clone(), plx_tree_none(), no_w.clone())
+    assert eqw.1.clone() == "" && eqw.0.layers.len() == 1u64
+    let cfg_lt = std.json.Value.parse("{\"layers\":[{\"kind\":\"eq\",\"parallax\":1,\"frequency\":0.6638298,\"noRandomOffset\":true,\"nohueshift\":true}]}")?
+    let ltw = plx_t_build(cfg_lt.clone(), plx_tree_none(), no_w.clone())
+    assert ltw.1.clone() == "" && ltw.0.layers.len() == 0u64
+    let e_assets0 = Vec.new<(str, Option<std.json.Value>)>()
+    let e_missing = plx_asset_new("/x.parallax".clone(), 1u64, 0.0f32, 0.0f32, plx_tree_none(), e_assets0.clone(), no_w.clone())
+    assert e_missing.1.clone() == "Could not read JSON asset /x.parallax"
+    let e_assets1 = Vec.new<(str, Option<std.json.Value>)>()
+    e_assets1.push(("/x.parallax".clone(), plx_tree_none()))
+    let e_none = plx_asset_new("/x.parallax".clone(), 1u64, 0.0f32, 0.0f32, plx_tree_none(), e_assets1.clone(), no_w.clone())
+    assert e_none.1.clone() == "Error loading asset /x.parallax"
+    let p_empty = plx_t_build(std.json.Value.parse("{}")?, plx_tree_none(), no_w.clone())
+    assert p_empty.1.clone() == "No such key in Json::get(\"layers\")"
+    let p_lobj = plx_t_build(std.json.Value.parse("{\"layers\":{}}")?, plx_tree_none(), no_w.clone())
+    assert p_lobj.1.clone() == "Improper conversion to JsonArray from object"
+    let p_l5 = plx_t_build(std.json.Value.parse("{\"layers\":[5]}")?, plx_tree_none(), no_w.clone())
+    assert p_l5.1.clone() == "Cannot call get with key on Json type int, must be Object type"
+    let p_k5 = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":5}]}")?, plx_tree_none(), no_w.clone())
+    assert p_k5.1.clone() == "Cannot convert from int to string"
+    let p_km = plx_t_build(std.json.Value.parse("{\"layers\":[{}]}")?, plx_tree_none(), no_w.clone())
+    assert p_km.1.clone() == "No such key in Json::get(\"kind\")"
+    let p_fq = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"a\",\"frequency\":\"x\"}]}")?, plx_tree_none(), no_w.clone())
+    assert p_fq.1.clone() == "Improper conversion to double from string"
+    let p_fn = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"a\",\"frequency\":null,\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true}]}")?, plx_tree_none(), no_w.clone())
+    assert p_fn.1.clone() == "" && p_fn.0.layers.len() == 1u64
+    let p_cn = plx_t_build(std.json.Value.Null.clone(), plx_tree_none(), no_w.clone())
+    assert p_cn.1.clone() == "Cannot call get with key on Json type null, must be Object type"
+}
+
+test "bloodbound.E210 parallax build speed and repeat strictness" {
+    let no_w = Vec.new<(str, i64)>()
+    let t0 = plx_tree_none()
+    let a = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"s\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"maxSpeed\":[0,1]}]}")?, t0.clone(), no_w.clone())
+    assert a.1.clone() == "" && a.0.layers.len() == 1u64
+    let la = a.0.layers[0u64].clone()
+    assert la.speed_x == 0.0f32 && la.speed_y == 0.14208813f32
+    let b = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"s\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":null}]}")?, t0.clone(), no_w.clone())
+    assert b.1.clone() == "Improper conversion to double from null"
+    let c = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"s\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":[0]}]}")?, t0.clone(), no_w.clone())
+    assert c.1.clone() == "Json::get(1) out of range"
+    let d = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"s\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":2,\"maxSpeed\":1}]}")?, t0.clone(), no_w.clone())
+    assert d.1.clone() == "Maximum bound in randf must be >= minimum bound!"
+    let e = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"s\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":[0,2],\"maxSpeed\":[1,1]}]}")?, t0.clone(), no_w.clone())
+    assert e.1.clone() == "Maximum bound in randf must be >= minimum bound!"
+    let f = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"r\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"tileLimitTop\":\"bad\",\"tileLimitBottom\":[]}]}")?, t0.clone(), no_w.clone())
+    assert f.1.clone() == "" && f.0.layers.len() == 1u64
+    let lf = f.0.layers[0u64].clone()
+    assert lf.tile_limit_top.is_none() && lf.tile_limit_bottom.is_none() && lf.repeat_x == 1u8 && lf.repeat_y == 0u8
+    let g = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"r\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"repeatY\":true,\"tileLimitTop\":\"bad\"}]}")?, t0.clone(), no_w.clone())
+    assert g.1.clone() == "Improper conversion to double from string"
+    let h = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"r\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"repeatY\":true,\"tileLimitTop\":-4,\"tileLimitBottom\":255.5}]}")?, t0.clone(), no_w.clone())
+    assert h.1.clone() == "" && h.0.layers.len() == 1u64
+    let lh = h.0.layers[0u64].clone()
+    assert lh.repeat_x == 1u8 && lh.repeat_y == 1u8 && lh.tile_limit_top == .Some(-4.0f32) && lh.tile_limit_bottom == .Some(255.5f32)
+    let i2 = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"r\",\"parallax\":1,\"repeatY\":\"true\"}]}")?, t0.clone(), no_w.clone())
+    assert i2.1.clone() == "Improper conversion to bool from string"
+    let w0 = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"w\",\"parallax\":1,\"nohueshift\":true}]}")?, t0.clone(), no_w.clone())
+    assert w0.1.clone() == "Error loading asset /parallax/images/w/base/1.png"
+}
+
+test "bloodbound.E210 parallax tree foliage stem branches" {
+    let no_w = Vec.new<(str, i64)>()
+    let tn = plx_tree_none()
+    let skip = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"foliage/foliage/shrub\",\"parallax\":1},{\"kind\":\"stem/stem/oak\",\"parallax\":1}]}")?, tn.clone(), no_w.clone())
+    assert skip.1.clone() == "" && skip.0.layers.len() == 0u64
+    let t_off: Option<std.json.Value> = .Some(std.json.Value.parse("{\"foliageSettings\":{\"parallaxFoliage\":false}}")?)
+    let flag_off = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"foliage/foliage/shrub\",\"parallax\":1}]}")?, t_off.clone(), no_w.clone())
+    assert flag_off.1.clone() == "" && flag_off.0.layers.len() == 0u64
+    let t_em: Option<std.json.Value> = .Some(std.json.Value.parse("{\"foliageSettings\":{}}")?)
+    let flag_missing = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"foliage/foliage/shrub\",\"parallax\":1}]}")?, t_em.clone(), no_w.clone())
+    assert flag_missing.1.clone() == "" && flag_missing.0.layers.len() == 0u64
+    let t_null: Option<std.json.Value> = .Some(std.json.Value.parse("{\"foliageSettings\":null}")?)
+    let fs_null = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"foliage/foliage/shrub\",\"parallax\":1}]}")?, t_null.clone(), no_w.clone())
+    assert fs_null.1.clone() == "Cannot call get with key on Json type null, must be Object type"
+    let t_empty: Option<std.json.Value> = .Some(std.json.Value.parse("{}")?)
+    let fs_missing = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"foliage/foliage/shrub\",\"parallax\":1}]}")?, t_empty.clone(), no_w.clone())
+    assert fs_missing.1.clone() == "No such key in Json::get(\"foliageSettings\")"
+    let t_fol: Option<std.json.Value> = .Some(std.json.Value.parse("{\"foliageSettings\":{\"parallaxFoliage\":true},\"foliageDirectory\":\"/f/\",\"foliageHueShift\":25.5}")?)
+    let fol = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"foliage/foliage/shrub\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true}]}")?, t_fol.clone(), no_w.clone())
+    assert fol.1.clone() == "" && fol.0.layers.len() == 1u64
+    let lf = fol.0.layers[0u64].clone()
+    assert lf.textures.len() == 1u64 && lf.textures[0u64].clone() == "/f/parallax/shrub/base/1.png" && dir_string(lf.directives.clone()) == "hueshift=25.5"
+    let t_fol2: Option<std.json.Value> = .Some(std.json.Value.parse("{\"foliageSettings\":{\"parallaxFoliage\":true},\"foliageDirectory\":\"/f/\"}")?)
+    let fol_nh = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"foliage/foliage/shrub\",\"parallax\":1,\"noRandomOffset\":true}]}")?, t_fol2.clone(), no_w.clone())
+    assert fol_nh.1.clone() == "No such key in Json::get(\"foliageHueShift\")"
+    let t_st: Option<std.json.Value> = .Some(std.json.Value.parse("{\"stemDirectory\":\"/s/\",\"stemHueShift\":25.5}")?)
+    let stm = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"stem/stem/oak\",\"parallax\":1,\"noRandomOffset\":true}]}")?, t_st.clone(), no_w.clone())
+    assert stm.1.clone() == "" && stm.0.layers.len() == 1u64
+    let ls = stm.0.layers[0u64].clone()
+    assert ls.textures.len() == 1u64 && ls.textures[0u64].clone() == "/s/parallax/oak/base/1.png" && dir_string(ls.directives.clone()) == "hueshift=25.5"
+    let t_st2: Option<std.json.Value> = .Some(std.json.Value.parse("{\"stemDirectory\":\"/s/\"}")?)
+    let stm_nh = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"stem/stem/oak\",\"parallax\":1,\"noRandomOffset\":true}]}")?, t_st2.clone(), no_w.clone())
+    assert stm_nh.1.clone() == "No such key in Json::get(\"stemHueShift\")"
+    let gen = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"g\",\"parallax\":1,\"noRandomOffset\":true,\"directives\":\"brightness=0.5\",\"fadePercent\":0.125,\"frameNumber\":-1,\"frameOffset\":4294967297,\"animationCycle\":2.5,\"minSpeed\":0,\"maxSpeed\":0}]}")?, tn.clone(), no_w.clone())
+    assert gen.1.clone() == "" && gen.0.layers.len() == 1u64
+    let lg = gen.0.layers[0u64].clone()
+    assert dir_string(lg.directives.clone()) == "brightness=0.5?hueshift=30.5"
+    assert lg.fade_percent == 0.125f32 && lg.frame_number == 4294967295u32 && lg.frame_offset == 1i64 && lg.animation_cycle == 2.5f32 && lg.alpha == 1.0f32
+    let ek = plx_t_build(std.json.Value.parse("{\"layers\":[{\"kind\":\"\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true}]}")?, tn.clone(), no_w.clone())
+    assert ek.1.clone() == "" && ek.0.layers.len() == 1u64
+    let lek = ek.0.layers[0u64].clone()
+    assert lek.textures.len() == 1u64 && lek.textures[0u64].clone() == "/parallax/images//base/1.png"
+}
+
+
+test "bloodbound.E210 parallax fade overlay and store" {
+    let no_w = Vec.new<(str, i64)>()
+    let sky = color_rgba_bytes(0x12u8, 0x34u8, 0xABu8, 0x7Fu8)
+    let l0 = plx_layer_default()
+    l0.fade_percent = 0.25f32
+    l0.alpha = 0.5f32
+    l0.directives = dir_parse("brightness=0.5".clone())
+    let f1 = plx_layer_fade(l0.clone(), sky.clone())
+    assert dir_string(f1.directives.clone()) == "brightness=0.5?fade=1234ab=0.25"
+    assert f1.alpha == 0.5f32 && f1.fade_percent == 0.25f32
+    assert dir_string(l0.directives.clone()) == "brightness=0.5"
+    let f2 = plx_layer_fade(f1.clone(), sky.clone())
+    assert dir_string(f2.directives.clone()) == "brightness=0.5?fade=1234ab=0.25?fade=1234ab=0.25"
+    let z0 = plx_layer_default()
+    z0.directives = dir_parse("brightness=0.5".clone())
+    assert dir_string(plx_layer_fade(z0.clone(), sky.clone()).directives.clone()) == "brightness=0.5"
+    let zn = plx_layer_default()
+    zn.fade_percent = -1.0f32
+    zn.directives = dir_parse("brightness=0.5".clone())
+    assert dir_string(plx_layer_fade(zn.clone(), sky.clone()).directives.clone()) == "brightness=0.5"
+    let sc = plx_layer_default()
+    sc.fade_percent = 30.5f32
+    assert dir_string(plx_layer_fade(sc.clone(), sky.clone()).directives.clone()) == "fade=1234ab=30.5"
+    let sky2 = color_rgb_bytes(0xABu8, 0xCDu8, 0xEFu8)
+    assert dir_string(plx_layer_fade(sc.clone(), sky2.clone()).directives.clone()) == "fade=abcdef=30.5"
+    let pcfg = std.json.Value.parse("{\"layers\":[{\"kind\":\"a\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"directives\":\"brightness=0.5\",\"fadePercent\":0.25}]}")?
+    let pb = plx_t_build(pcfg.clone(), plx_tree_none(), no_w.clone())
+    assert pb.1.clone() == "" && pb.0.layers.len() == 1u64
+    let p = pb.0.clone()
+    let faded = plx_fade_to_sky(p.clone(), sky.clone())
+    assert faded.layers.len() == 1u64 && dir_string(faded.layers[0u64].directives.clone()) == "brightness=0.5?fade=1234ab=0.25"
+    assert dir_string(p.layers[0u64].directives.clone()) == "brightness=0.5"
+    assert faded.seed == p.seed && faded.hue_shift == p.hue_shift && faded.vertical_origin == p.vertical_origin
+    let tree = std.json.Value.parse("{\"extra\":[1,2],\"foliageSettings\":{\"parallaxFoliage\":true}}")?
+    let tv: Option<std.json.Value> = .Some(tree.clone())
+    let cfg_a = std.json.Value.parse("{\"verticalOrigin\":2,\"layers\":[{\"kind\":\"a\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true}]}")?
+    let cfg_b = std.json.Value.parse("{\"verticalOrigin\":-3,\"layers\":[{\"kind\":\"b\",\"parallax\":2,\"noRandomOffset\":true}]}")?
+    let assets2 = plx_t_assets2("/a.parallax".clone(), cfg_a.clone(), "/b.parallax".clone(), cfg_b.clone())
+    let p1r = plx_asset_new("/a.parallax".clone(), 10u64, 10.0f32, 30.5f32, tv.clone(), assets2.clone(), no_w.clone())
+    assert p1r.1.clone() == "" && p1r.0.layers.len() == 1u64
+    let p1 = p1r.0.clone()
+    assert p1.vertical_origin == 12.0f32 && p1.seed == 10u64 && p1.hue_shift == 30.5f32
+    let ovr = plx_create_overlay(p1.clone(), "/b.parallax".clone(), assets2.clone(), no_w.clone())
+    assert ovr.1.clone() == "" && ovr.0.layers.len() == 1u64
+    let p2 = ovr.0.clone()
+    assert p2.vertical_origin == 9.0f32 && p2.seed == 10u64 && p2.hue_shift == 30.5f32 && p2.image_dir.clone() == "/parallax/images/"
+    let pt = p2.tree ?? std.json.Value.Null
+    assert p2.tree.is_none() == false && star_json_equal(pt.clone(), tree.clone())
+    assert p2.layers[0u64].textures[0u64].clone() == "/parallax/images/b/base/1.png" && dir_string(p2.layers[0u64].directives.clone()) == "hueshift=30.5"
+    assert p2.layers[0u64].vertical_origin == 9.0f32 && p2.layers[0u64].parallax_x == 2.0f32 && p2.layers[0u64].parallax_y == 2.0f32 && p2.layers[0u64].z_level == 4.0f32
+    assert p1.vertical_origin == 12.0f32 && p1.layers.len() == 1u64 && p1.layers[0u64].textures[0u64].clone() == "/parallax/images/a/base/1.png"
+    let st = plx_store(p2.clone())
+    assert star_json_size(st.clone()) == .Some(6u64)
+    let sk = spt_to_uint(star_json_get_key(st.clone(), "seed".clone()) ?? std.json.Value.Null)
+    assert sk.1.clone() == "" && sk.0 == 10u64
+    let sv = spt_to_double(star_json_get_key(st.clone(), "verticalOrigin".clone()) ?? std.json.Value.Null)
+    assert sv.1.clone() == "" && sv.0 == 9.0
+    let stv = star_json_get_key(st.clone(), "parallaxTreeVariant".clone()) ?? std.json.Value.Null
+    assert star_json_equal(stv.clone(), tree.clone())
+    let sh = spt_to_double(star_json_get_key(st.clone(), "hueShift".clone()) ?? std.json.Value.Null)
+    assert sh.1.clone() == "" && sh.0 == 30.5
+    let sid = spt_to_string(star_json_get_key(st.clone(), "imageDirectory".clone()) ?? std.json.Value.Null)
+    assert sid.1.clone() == "" && sid.0 == "/parallax/images/"
+    let sl = star_json_get_key(st.clone(), "layers".clone()) ?? std.json.Value.Null
+    assert star_json_size(sl.clone()) == .Some(1u64)
+    let p3r = plx_from_json(st.clone())
+    assert p3r.1.clone() == ""
+    let p3 = p3r.0.clone()
+    assert p3.seed == 10u64 && p3.vertical_origin == 9.0f32 && p3.hue_shift == 30.5f32 && p3.image_dir.clone() == "/parallax/images/" && p3.layers.len() == 1u64
+    let pt3 = p3.tree ?? std.json.Value.Null
+    assert star_json_equal(pt3.clone(), tree.clone())
+    assert star_json_equal(plx_store(p3.clone()), st.clone())
+    let st0 = plx_store(pb.0.clone())
+    assert star_json_size(st0.clone()) == .Some(6u64) && star_json_is_null(star_json_get_key(st0.clone(), "parallaxTreeVariant".clone()) ?? std.json.Value.from_i64(0i64))
+    let fe1 = plx_from_json(std.json.Value.parse("{}")?)
+    assert fe1.1.clone() == "No such key in Json::get(\"seed\")"
+    let seed_neg = plx_from_json(std.json.Value.parse("{\"seed\":-1,\"verticalOrigin\":0,\"hueShift\":0,\"imageDirectory\":\"/i/\",\"layers\":[]}")?)
+    assert seed_neg.1.clone() == "" && seed_neg.0.seed == 18446744073709551615u64 && seed_neg.0.tree.is_none()
+    let tree_raw = plx_from_json(std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"parallaxTreeVariant\":{\"k\":1},\"hueShift\":0,\"imageDirectory\":\"/i/\",\"layers\":[]}")?)
+    assert tree_raw.1.clone() == "" && tree_raw.0.tree.is_none() == false
+    let tr = tree_raw.0.tree ?? std.json.Value.Null
+    assert star_json_equal(tr.clone(), std.json.Value.parse("{\"k\":1}")?)
+    let fe3 = plx_from_json(std.json.Value.parse("{\"seed\":\"x\"}")?)
+    assert fe3.1.clone() == "Improper conversion to unsigned int from string"
+    let fe4 = plx_from_json(std.json.Value.parse("{\"seed\":1}")?)
+    assert fe4.1.clone() == "No such key in Json::get(\"verticalOrigin\")"
+    let fe5 = plx_from_json(std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"hueShift\":null}")?)
+    assert fe5.1.clone() == "Improper conversion to double from null"
+    let fe6 = plx_from_json(std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"hueShift\":0,\"imageDirectory\":5}")?)
+    assert fe6.1.clone() == "Cannot convert from int to string"
+    let fe7 = plx_from_json(std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"hueShift\":0,\"imageDirectory\":\"/i/\"}")?)
+    assert fe7.1.clone() == "No such key in Json::get(\"layers\")"
+    let fe8 = plx_from_json(std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"hueShift\":0,\"imageDirectory\":\"/i/\",\"layers\":null}")?)
+    assert fe8.1.clone() == "Improper conversion to JsonArray from null"
+    let fe9 = plx_from_json(std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"hueShift\":0,\"imageDirectory\":\"/i/\",\"layers\":[{}]}")?)
+    assert fe9.1.clone() == "No such key in Json::get(\"textures\")"
+    let lbase = std.json.Value.parse("{\"textures\":[],\"directives\":\"\",\"parallaxValue\":[0,0],\"repeat\":[0,0],\"verticalOrigin\":0,\"zLevel\":0,\"parallaxOffset\":[0,0],\"timeOfDayCorrelation\":\"a\",\"speed\":0,\"unlit\":false,\"lightMapped\":false,\"fadePercent\":0}")?
+    let mint = plx_layer_from_json(lbase.clone())
+    assert mint.1.clone() == "" && mint.0.z_level == 0.0f32 && mint.0.tod.clone() == "a"
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(plx_t_layer_json(lbase.clone(), 2.0, "a".clone()))
+    items.push(plx_t_layer_json(lbase.clone(), 5.0, "b".clone()))
+    items.push(plx_t_layer_json(lbase.clone(), 5.0, "c".clone()))
+    let store = std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"hueShift\":0,\"imageDirectory\":\"/i/\",\"layers\":[]}")?
+    let store2 = jp_obj_set(store.clone(), "layers".clone(), plx_jl(move items))
+    let sr = plx_from_json(store2.clone())
+    assert sr.1.clone() == "" && sr.0.layers.len() == 3u64
+    assert sr.0.layers[0u64].tod.clone() == "b" && sr.0.layers[1u64].tod.clone() == "c" && sr.0.layers[2u64].tod.clone() == "a"
+    assert sr.0.layers[0u64].z_level == 5.0f32 && sr.0.layers[1u64].z_level == 5.0f32 && sr.0.layers[2u64].z_level == 2.0f32
+    assert sr.0.layers[0u64].textures.len() == 1u64 && sr.0.layers[0u64].textures[0u64].clone() == "/p/a.png"
+    let sr_back = plx_from_json(plx_store(sr.0.clone()))
+    assert sr_back.1.clone() == "" && sr_back.0.layers[0u64].tod.clone() == "b" && sr_back.0.layers[2u64].tod.clone() == "a"
+}
+
+
+test "bloodbound.E209 ambient loops precision" {
+    let d1 = amb_noises_from_json(std.json.Value.parse("{\"day\":{\"tracks\":[\"/a.ogg\"]},\"loops\":9007199254740993}")?, "".clone())
+    assert d1.1.clone() == "" && d1.0.loops == 1i64 && d1.0.day.tracks.len() == 1u64
+    let d2 = amb_noises_from_json(std.json.Value.parse("{\"loops\":9007199254740992}")?, "".clone())
+    assert d2.1.clone() == "" && d2.0.loops == 0i64
+    let d3 = amb_noises_from_json(std.json.Value.parse("{\"loops\":-9007199254740991}")?, "".clone())
+    assert d3.1.clone() == "" && d3.0.loops == 1i64
+    let d4 = amb_noises_from_json(std.json.Value.parse("{\"loops\":4294967297}")?, "".clone())
+    assert d4.1.clone() == "" && d4.0.loops == 1i64
+    let d5 = amb_noises_from_json(std.json.Value.parse("{\"loops\":-4294967295}")?, "".clone())
+    assert d5.1.clone() == "" && d5.0.loops == 1i64
+    let d6 = amb_noises_from_json(std.json.Value.parse("{\"loops\":1.5}")?, "".clone())
+    assert d6.1.clone() == "" && d6.0.loops == 1i64
+    let j1 = amb_noises_to_json(d1.0.clone())
+    let jl = spt_to_int(star_json_get_key(j1.clone(), "loops".clone()) ?? std.json.Value.Null)
+    assert jl.1.clone() == "" && jl.0 == 1i64
+    let j2 = amb_noises_to_json(d2.0.clone())
+    let jl2 = spt_to_int(star_json_get_key(j2.clone(), "loops".clone()) ?? std.json.Value.Null)
+    assert jl2.0 == 0i64
+    let tv = Vec.new<str>()
+    tv.push("/a.ogg".clone())
+    let g1 = amb_tg_new(tv.clone())
+    let c1 = amb_noises_new(g1.clone(), amb_tg_empty(), 9007199254740993i64)
+    assert c1.loops == 1i64
+    let c2 = amb_noises_new(g1.clone(), amb_tg_empty(), 4294967297i64)
+    assert c2.loops == 1i64
+    let c3 = amb_noises_new(g1.clone(), amb_tg_empty(), -4294967295i64)
+    assert c3.loops == 1i64
+    let c4 = amb_noises_new(g1.clone(), amb_tg_empty(), 2147483648i64)
+    assert c4.loops == -2147483648i64
+    let c5 = amb_noises_new(g1.clone(), amb_tg_empty(), -2147483649i64)
+    assert c5.loops == 2147483647i64
+    let jc = amb_noises_to_json(c1.clone())
+    let jcl = spt_to_int(star_json_get_key(jc.clone(), "loops".clone()) ?? std.json.Value.Null)
+    assert jcl.1.clone() == "" && jcl.0 == 1i64
+    let s1 = amb_svc_ready(amb_svc_new(), "/a.ogg".clone())
+    let m = amb_mgr_new(4294967297u64)
+    let u1 = amb_update_ambient(m.clone(), s1.clone(), .Some(d1.0.clone()), true, 0.016, 10.0)
+    assert u1.3.clone() == "" && u1.2.is_some()
+    let aid = u1.2 ?? 0u64
+    let i1 = amb_svc_find(u1.1.clone(), aid.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert i1.name.clone() == "/a.ogg" && i1.inst.loops.clone() == 1i64
+    let u2 = amb_update_ambient(m.clone(), s1.clone(), .Some(c1.clone()), true, 0.016, 10.0)
+    assert u2.3.clone() == "" && u2.2.is_some()
+    let aid2 = u2.2 ?? 0u64
+    let i2 = amb_svc_find(u2.1.clone(), aid2.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
+    assert i2.inst.loops.clone() == 1i64
+}
+
