@@ -90,6 +90,35 @@ header.top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-
 .p-active{color:#9be3a7;border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.1)}
 .p-idle{color:var(--muted)}
 .p-review{color:#d9c2ff;border-color:rgba(188,140,255,.5);background:rgba(188,140,255,.1)}
+.p-offline{color:var(--muted)}
+.p-stale{color:#ffb3ad;border-color:rgba(248,81,73,.55);background:rgba(248,81,73,.12)}
+.stale{color:#ffb3ad;font-weight:600}
+.okchip{color:#9be3a7}
+.expr{color:#f0c96b;font-size:11.5px}
+.sprog{display:flex;align-items:center;gap:5px;margin-top:5px;font-size:10.5px;color:var(--muted)}
+.sprog i{flex:1;height:4px;border-radius:3px;background:#1a2532;overflow:hidden;min-width:16px}
+.sprog b{display:block;height:100%;border-radius:3px;background:var(--accent)}
+.stage.st-done .sprog b{background:var(--green)}
+.stage.st-active .sprog b{background:var(--amber)}
+.stage.st-blocked .sprog b{background:var(--red)}
+.dep{font-size:11px;border-radius:999px;padding:1px 8px;border:1px solid var(--line2);overflow-wrap:anywhere}
+.dep.ok{color:#9be3a7;border-color:rgba(63,185,80,.35);background:rgba(63,185,80,.08)}
+.dep.wait{color:#f0c96b;border-color:rgba(210,153,34,.4);background:rgba(210,153,34,.08)}
+.depc{border-radius:4px;padding:0 4px;border:1px solid var(--line2)}
+.depc.done{color:#9be3a7;border-color:rgba(63,185,80,.4)}
+.depc.external{color:#9ecbff;border-color:rgba(88,166,255,.4)}
+.depc.pending{color:#f0c96b;border-color:rgba(210,153,34,.45);background:rgba(210,153,34,.08)}
+.alerts{display:none;margin-bottom:12px;padding:10px 13px;border:1px solid rgba(248,81,73,.55);background:rgba(248,81,73,.09);border-radius:12px;font-size:12.5px;overflow-wrap:anywhere}
+.alerts.on{display:block}
+.alerts .at{color:#ffb3ad;font-weight:650;margin-bottom:4px;letter-spacing:.3px;text-transform:uppercase;font-size:12px}
+.alerts ul{margin:0;padding-left:18px}
+.alerts li{margin:1px 0}
+.panel.next{border-color:rgba(88,166,255,.45);background:linear-gradient(180deg,rgba(88,166,255,.10),rgba(88,166,255,.02)),var(--panel)}
+.panel.next h2{color:#cfe6ff}
+.nextlist{margin:0;padding-left:20px;font-size:13px;color:#dbe7f3}
+.nextlist li{margin:3px 0;overflow-wrap:anywhere}
+.nextlist li:first-child{font-weight:600;color:#eef5fc}
+.agent.stale-item{border-color:rgba(248,81,73,.55);background:linear-gradient(180deg,rgba(248,81,73,.08),var(--panel2))}
 .commit{background:#16222f;border:1px solid #24354a;border-radius:5px;padding:0 5px;color:#9ecbff;font-size:11.5px}
 .t-detail{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line2);font-size:12.5px;color:#c4d0dc;cursor:default}
 .t-detail p{margin:3px 0}
@@ -132,7 +161,7 @@ input.search:focus{border-color:var(--accent)}
 .md th{background:#0f1720;color:#bcd0e3}
 details summary{cursor:pointer;color:var(--accent);font-size:13px;outline:none}
 footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:space-between}
-@media (max-width:620px){.wrap{padding:12px 10px 30px}.cols{grid-template-columns:1fr}.tile .tv{font-size:22px}.fitem{grid-template-columns:52px 1fr}}
+@media (max-width:620px){.wrap{padding:12px 10px 30px}.cols{grid-template-columns:1fr}.tile .tv{font-size:22px}.fitem{grid-template-columns:52px 1fr}.stages{grid-template-columns:repeat(auto-fill,minmax(96px,1fr))}.panel{padding:12px 12px}.tiles{gap:8px}}
 </style>
 </head>
 <body>
@@ -143,6 +172,11 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
 </header>
 <main>
   <section class="tiles" id="tiles"></section>
+  <section class="alerts" id="alerts"></section>
+  <section class="panel next" id="nextpanel" hidden>
+    <h2>Следующий шаг <span class="muted small">из status-board.md</span></h2>
+    <ol class="nextlist" id="nextsteps"></ol>
+  </section>
   <section class="panel">
     <h2>Этапы <span class="muted small" id="stagesub"></span></h2>
     <div class="stages" id="stages"></div>
@@ -209,8 +243,44 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
   function kb(n){ return n >= 1024 ? (n / 1024).toFixed(1) + " КБ" : n + " Б"; }
   function isHttp(){ return location.protocol === "http:" || location.protocol === "https:"; }
   function rawLink(rel, text, title){ if(!isHttp()) return esc(text); return '<a href="/raw?p=' + encodeURIComponent(rel) + '" target="_blank" rel="noopener" title="' + esc(title || rel) + '">' + esc(text) + '</a>'; }
-  function statusLabel(s){ return s === "done" ? "готово" : (s === "claimed" || s === "in_progress") ? "в работе" : s === "blocked" ? "блок" : s === "review" ? "ревью" : s === "active" ? "активен" : s === "idle" ? "ожидает" : "в очереди"; }
+  function statusLabel(s){ return s === "done" ? "готово" : (s === "claimed" || s === "in_progress") ? "в работе" : s === "blocked" ? "блок" : s === "review" ? "ревью" : s === "active" ? "активен" : s === "idle" ? "ожидает" : s === "offline" ? "офлайн" : "в очереди"; }
   function tr(s, n){ s = String(s || ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+  function TTL(){ var n = Number(DATA.leaseTtlMin); return n > 0 ? n : 30; }
+  function sinceMin(iso){ if(!iso) return null; var t = new Date(iso).getTime(); return isNaN(t) ? null : (Date.now() - t) / 60000; }
+  function durMin(m){ m = Math.max(0, m); if(m < 1) return "<1 мин"; if(m < 60) return Math.round(m) + " мин"; var h = m / 60; return (h >= 10 ? Math.round(h) : Math.round(h * 10) / 10) + " ч"; }
+  function leaseInfo(iso){ if(!iso) return null; var left = (new Date(iso).getTime() - Date.now()) / 60000; if(isNaN(left)) return null; return left < 0 ? { stale: true, text: "lease истёк " + durMin(-left) + " назад" } : { stale: false, text: "lease ещё " + durMin(left) }; }
+  function hbStale(iso){ var m = sinceMin(iso); return m != null && m > TTL(); }
+  function leaseChip(iso){ var li = leaseInfo(iso); if(!li) return ""; return '<span class="' + (li.stale ? "stale" : "okchip") + '" title="' + esc(full(iso)) + '">' + esc(li.text) + '</span>'; }
+  function hbChip(iso){ if(!iso) return ""; return '<span class="' + (hbStale(iso) ? "stale" : "") + '" title="' + esc(full(iso)) + '">heartbeat ' + esc(ago(iso)) + (hbStale(iso) ? " · устарел" : "") + '</span>'; }
+  function depChip(t){
+    if(!t.depsTotal) return "";
+    if(t.depsPending && t.depsPending.length) return '<span class="dep wait" title="ожидают выполнения: ' + esc(t.depsPending.join(", ")) + '">deps ' + t.depsDone + '/' + t.depsTotal + ' · ждёт ' + esc(t.depsPending.join(", ")) + '</span>';
+    return '<span class="dep ok" title="все зависимости выполнены">deps ' + t.depsDone + '/' + t.depsTotal + ' ✓</span>';
+  }
+  function activeAlerts(){
+    var out = [], T = TTL(), activeById = {};
+    (DATA.active || []).forEach(function(t){
+      activeById[t.id] = t;
+      var bits = [];
+      var li = leaseInfo(t.lease_until); if(li && li.stale) bits.push(li.text);
+      var m = sinceMin(t.heartbeat); if(m != null && m > T) bits.push("heartbeat " + durMin(m) + " назад");
+      if(bits.length) out.push('задача <b class="mono">' + esc(t.id) + '</b> (' + esc(t.owner || "—") + '): ' + esc(bits.join(" · ")));
+    });
+    (DATA.agents || []).forEach(function(a){
+      if(a.status !== "active") return;
+      var bits = [];
+      var m = sinceMin(a.last_heartbeat); if(m != null && m > T) bits.push("heartbeat " + durMin(m) + " назад");
+      var ct = a.current_task ? activeById[a.current_task] : null;
+      if(ct){ var li = leaseInfo(ct.lease_until); if(li && li.stale) bits.push("по задаче " + ct.id + " " + li.text); }
+      if(bits.length) out.push('агент <b class="mono">' + esc(a.agent_id) + '</b> активен: ' + esc(bits.join(" · ")));
+    });
+    return out;
+  }
+  function staleAgentCount(){
+    var T = TTL(), n = 0;
+    (DATA.agents || []).forEach(function(a){ if(a.status !== "active") return; var m = sinceMin(a.last_heartbeat); if(m != null && m > T) n++; });
+    return n;
+  }
 
   function wrapParts(parts, open, close){ var r = ""; for(var i = 0; i < parts.length; i++){ r += (i % 2 ? open + parts[i] + close : parts[i]); } return r; }
   function inlineMd(s){ s = esc(s); s = wrapParts(s.split("**"), "<b>", "</b>"); s = wrapParts(s.split(String.fromCharCode(96)), "<code>", "</code>"); return s; }
@@ -260,17 +330,29 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
   }
   function renderTiles(){
     var c = DATA.counters || {}, t = DATA.tests, g = DATA.git || {}, h = g.head;
-    var wip = (c.claimed || 0) + (c.in_progress || 0) + ((c.other || 0) > 0 ? 0 : 0);
+    var wip = (DATA.active || []).length || ((c.claimed || 0) + (c.in_progress || 0));
+    var staleAg = staleAgentCount();
     var tiles = [];
-    tiles.push(tile("Задачи", c.done + '<small>/' + c.total + '</small>', "в работе " + ((c.claimed || 0) + (c.in_progress || 0)) + " · в очереди " + (c.todo || 0), c.total ? c.done / c.total * 100 : 0, null, true));
-    tiles.push(tile("Этапы", c.stagesDone + '<small>/' + c.stages + '</small>', "активных " + c.stagesActive, c.stages ? c.stagesDone / c.stages * 100 : 0, null, true));
+    tiles.push(tile("Задачи", (c.done || 0) + '<small>/' + (c.total || 0) + '</small>', "в работе " + wip + " · в очереди " + (c.todo || 0) + (c.ready != null ? " · готовы " + (c.ready || 0) + ", ждут deps " + (c.waiting || 0) : ""), c.total ? c.done / c.total * 100 : 0, null, true));
+    tiles.push(tile("Этапы", (c.stagesDone || 0) + '<small>/' + (c.stages || 0) + '</small>', "активных " + (c.stagesActive || 0), c.stages ? c.stagesDone / c.stages * 100 : 0, null, true));
     if(t) tiles.push(tile("Тесты native", t.passed + '<small>/' + t.total + '</small>', "gate: check · lint · release", t.total ? t.passed / t.total * 100 : 0, t.passed === t.total ? "ok" : "amber", t.passed === t.total));
     else tiles.push(tile("Тесты native", "—", "см. status-board", null));
     tiles.push(tile("Вики", c.wiki, "страниц · растёт с каждым модулем", null, "accent"));
     tiles.push(tile("Отчёты агентов", c.reports, "recon · verify · imp", null));
-    tiles.push(tile("Агенты", c.activeAgents + '<small>/' + c.totalAgents + '</small>', "активны сейчас", c.totalAgents ? c.activeAgents / c.totalAgents * 100 : 0));
+    tiles.push(tile("Агенты", (c.activeAgents || 0) + '<small>/' + (c.totalAgents || 0) + '</small>', "активны сейчас" + (staleAg ? " · heartbeat устарел: " + staleAg : ""), c.totalAgents ? c.activeAgents / c.totalAgents * 100 : 0, staleAg ? "amber" : null));
     if(h) tiles.push(tile("HEAD", '<span class="mono" style="font-size:19px">' + esc(h.short) + '</span>', esc(tr(h.subject, 42)), null));
     $("tiles").innerHTML = tiles.join("");
+  }
+  function renderAlerts(){
+    var el = $("alerts"), list = activeAlerts();
+    el.className = "alerts" + (list.length ? " on" : "");
+    el.innerHTML = list.length ? '<div class="at">Сигналы: lease / heartbeat старше ' + TTL() + ' мин</div><ul>' + list.map(function(x){ return "<li>" + x + "</li>"; }).join("") + "</ul>" : "";
+  }
+  function renderNext(){
+    var steps = DATA.nextSteps || [], panel = $("nextpanel");
+    if(!steps.length){ panel.hidden = true; $("nextsteps").innerHTML = ""; return; }
+    panel.hidden = false;
+    $("nextsteps").innerHTML = steps.map(function(s){ return "<li>" + inlineMd(s.text) + "</li>"; }).join("");
   }
   function renderStages(){
     var c = DATA.counters || {};
@@ -278,8 +360,12 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     $("stages").innerHTML = (DATA.stages || []).map(function(s){
       var mod = String(s.module || "").split("/").pop().trim();
       var com = s.commits && s.commits.length ? s.commits.join(" ") : (s.status === "active" ? "в работе" : "");
+      var pct = s.pct != null ? s.pct : (s.total ? s.doneCount / s.total * 100 : 0);
+      pct = Math.max(0, Math.min(100, pct));
       return '<button class="stage st-' + esc(s.status) + (state.stage === s.stage ? " sel" : "") + '" data-stage="' + esc(s.stage) + '" title="' + esc(s.stage + " · " + s.module + " · " + s.doneCount + "/" + s.total) + '">' +
-        '<div class="sid"><span class="sd"></span>' + esc(s.stage) + '</div><div class="smod">' + esc(mod || "—") + '</div><div class="scom mono">' + esc(com) + '</div></button>';
+        '<div class="sid"><span class="sd"></span>' + esc(s.stage) + '</div><div class="smod">' + esc(mod || "—") + '</div>' +
+        '<div class="sprog"><i><b style="width:' + pct + '%"></b></i><span>' + s.doneCount + '/' + s.total + '</span></div>' +
+        '<div class="scom mono">' + esc(com) + '</div></button>';
     }).join("");
   }
   function stageMap(){ var m = {}; (DATA.stages || []).forEach(function(s){ s.tasks.forEach(function(t){ m[t.id] = s; }); }); return m; }
@@ -292,11 +378,12 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
       if(state.filter === "active") return st === "claimed" || st === "in_progress" || st === "review";
       if(state.filter === "done") return st === "done";
       if(state.filter === "todo") return st === "todo";
+      if(state.filter === "ready") return st === "todo" && (!t.depsPending || t.depsPending.length === 0);
       return true;
     }
     var list = all.filter(function(x){ return match(x.t); });
     var tb = [];
-    [["all", "все"], ["active", "в работе"], ["todo", "в очереди"], ["done", "готово"]].forEach(function(f){
+    [["all", "все"], ["active", "в работе"], ["todo", "в очереди"], ["ready", "готовы к старту"], ["done", "готово"]].forEach(function(f){
       tb.push('<button class="fbtn' + (state.filter === f[0] ? " on" : "") + '" data-filter="' + f[0] + '">' + f[1] + '</button>');
     });
     if(state.stage) tb.push('<button class="fchip" data-stage-clear="1" title="сбросить фильтр этапа">этап ' + esc(state.stage) + ' ×</button>');
@@ -308,15 +395,24 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
         '<div class="t-head"><span class="tid">' + esc(t.id) + '</span><span class="ttitle">' + esc(t.title || "") + '</span><span class="pill p-' + esc(st) + '">' + statusLabel(st) + '</span></div>' +
         '<div class="t-meta"><span class="stage-tag">' + esc(s.stage) + '</span><span>' + esc(s.module || "") + '</span>' +
         '<span>владелец: ' + esc(t.owner || "—") + (t.role ? " · " + esc(t.role) : "") + '</span>' +
-        (t.commit ? '<span>коммит <code class="commit">' + esc(t.commit) + '</code></span>' : "") + '</div>';
+        (t.commit ? '<span>коммит <code class="commit">' + esc(t.commit) + '</code></span>' : "") +
+        (st !== "done" ? depChip(t) : "") + '</div>';
       if(open){
         var d = "";
         if(t.notes) d += "<p>" + inlineMd(t.notes) + "</p>";
         if(t.deferred && t.deferred.length) d += "<p><b>deferred:</b></p><ul>" + t.deferred.map(function(z){ return "<li>" + inlineMd(typeof z === "string" ? z : JSON.stringify(z)) + "</li>"; }).join("") + "</ul>";
         if(t.acceptance && t.acceptance.length) d += "<p><b>acceptance:</b></p><ul>" + t.acceptance.map(function(z){ return "<li>" + inlineMd(z) + "</li>"; }).join("") + "</ul>";
         if(t.artifacts && t.artifacts.length) d += '<p><b>артефакты:</b> ' + t.artifacts.map(function(z){ return '<span class="art">' + rawLink(z, z, z) + '</span>'; }).join("") + '</p>';
-        if(t.deps && t.deps.length) d += '<p class="muted"><b>deps:</b> ' + esc(t.deps.join(", ")) + (t.lease_until ? ' · lease до ' + esc(full(t.lease_until)) : '') + '</p>';
-        if(t.updated_at) d += '<p class="muted small">обновлено: ' + esc(full(t.updated_at)) + (t.heartbeat ? ' · heartbeat: ' + esc(full(t.heartbeat)) : '') + '</p>';
+        if(t.deps && t.deps.length){
+          var ds = t.depStates || t.deps.map(function(id){ return { id: id, state: "pending" }; });
+          var stTitle = { done: "выполнено", external: "внешняя зависимость, закрыта", pending: "ожидает выполнения" };
+          d += '<p><b>deps:</b> ' + ds.map(function(z){ return '<code class="depc ' + esc(z.state) + '" title="' + esc(stTitle[z.state] || "") + '">' + esc(z.id) + (z.state === "pending" ? " …" : " ✓") + '</code>'; }).join(" ") + '</p>';
+        }
+        if(t.lease_until) d += '<p class="small">' + leaseChip(t.lease_until) + ' <span class="muted">· lease до ' + esc(full(t.lease_until)) + '</span></p>';
+        if(t.updated_at || t.heartbeat){
+          d += '<p class="muted small">' + (t.updated_at ? 'обновлено: ' + esc(full(t.updated_at)) : '') +
+            (t.heartbeat ? (t.updated_at ? ' · ' : '') + 'heartbeat: ' + esc(full(t.heartbeat)) + (hbStale(t.heartbeat) ? ' · <span class="stale">устарел (' + esc(ago(t.heartbeat)) + ')</span>' : '') : '') + '</p>';
+        }
         h += '<div class="t-detail">' + (d || '<span class="muted">нет деталей</span>') + '</div>';
       }
       return h + '</div>';
@@ -325,19 +421,32 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
   function renderActive(){
     var act = DATA.active || [];
     $("active").innerHTML = act.length ? act.map(function(t){
-      return '<div class="agent"><div class="an"><span class="tid">' + esc(t.id) + '</span><span>' + esc(t.title || "") + '</span><span class="pill p-' + esc(t.status) + '">' + statusLabel(t.status) + '</span></div>' +
-        '<div class="a-meta">' + esc(t.owner || "—") + ' · ' + esc(t.role_hint || "") + (t.heartbeat ? ' · heartbeat ' + ago(t.heartbeat) : '') + (t.lease_until ? ' · lease до ' + esc(full(t.lease_until)) : '') + '</div>' +
+      var li = leaseInfo(t.lease_until), stale = (li && li.stale) || hbStale(t.heartbeat);
+      return '<div class="agent' + (stale ? " stale-item" : "") + '"><div class="an"><span class="tid">' + esc(t.id) + '</span><span>' + esc(t.title || "") + '</span><span class="pill p-' + esc(t.status) + '">' + statusLabel(t.status) + '</span>' + (stale ? '<span class="pill p-stale">просрочено</span>' : "") + '</div>' +
+        '<div class="a-meta">' + esc(t.owner || "—") + ' · ' + esc(t.role_hint || "") + (t.heartbeat ? ' · ' + hbChip(t.heartbeat) : '') + (t.lease_until ? ' · ' + leaseChip(t.lease_until) : '') + '</div>' +
+        (t.depsTotal ? '<div class="a-meta">' + depChip(t) + '</div>' : '') +
         (t.notes ? '<div class="notes">' + inlineMd(t.notes) + '</div>' : '') + '</div>';
     }).join("") : '<div class="empty">нет активных задач</div>';
     var bl = DATA.blocked || [];
     if(bl.length) $("active").innerHTML += '<h2 style="margin-top:10px">Blocked</h2>' + bl.map(function(t){ return '<div class="agent"><div class="an"><span class="tid">' + esc(t.id) + '</span><span>' + esc(t.title || "") + '</span><span class="pill p-blocked">блок</span></div>' + (t.blocked_reason ? '<div class="notes">' + inlineMd(t.blocked_reason) + '</div>' : '') + '</div>'; }).join("");
   }
   function renderAgents(){
-    var ag = DATA.agents || [], c = DATA.counters || {};
+    var ag = DATA.agents || [], c = DATA.counters || {}, T = TTL(), activeById = {};
+    (DATA.active || []).forEach(function(t){ activeById[t.id] = t; });
     $("agentsub").textContent = "(" + (c.activeAgents || 0) + " активны из " + ag.length + ")";
     $("agents").innerHTML = ag.map(function(a){
-      return '<div class="agent"><div class="an"><span>' + esc(a.agent_id) + '</span><span class="pill p-' + esc(a.status || "idle") + '">' + statusLabel(a.status || "idle") + '</span><span class="muted small">' + esc(a.role || "") + '</span></div>' +
-        '<div class="a-meta">' + esc(a.provider || "") + ' · ' + esc(a.model || "") + (a.current_task ? ' · задача <b class="mono" style="color:var(--accent)">' + esc(a.current_task) + '</b>' : '') + ' · heartbeat ' + ago(a.last_heartbeat) + '</div>' +
+      var st = a.status || "idle";
+      var m = sinceMin(a.last_heartbeat);
+      var hbStaleA = st === "active" && m != null && m > T;
+      var ct = a.current_task ? activeById[a.current_task] : null;
+      var li = ct ? leaseInfo(ct.lease_until) : null;
+      var leaseExp = !!(li && li.stale);
+      var stale = hbStaleA || leaseExp;
+      var badges = "";
+      if(hbStaleA) badges += '<span class="pill p-stale" title="' + esc(full(a.last_heartbeat)) + '">heartbeat ' + esc(durMin(m)) + ' назад</span>';
+      if(leaseExp) badges += '<span class="pill p-stale" title="' + esc(full(ct.lease_until)) + '">lease истёк</span>';
+      return '<div class="agent' + (stale ? " stale-item" : "") + '"><div class="an"><span>' + esc(a.agent_id) + '</span><span class="pill p-' + esc(st) + '">' + statusLabel(st) + '</span><span class="muted small">' + esc(a.role || "") + '</span>' + badges + '</div>' +
+        '<div class="a-meta">' + esc(a.provider || "") + ' · ' + esc(a.model || "") + (a.current_task ? ' · задача <b class="mono" style="color:var(--accent)">' + esc(a.current_task) + '</b>' + (ct ? ' ' + leaseChip(ct.lease_until) : '') : '') + ' · heartbeat ' + ago(a.last_heartbeat) + '</div>' +
         (a.notes ? '<div class="notes">' + inlineMd(a.notes) + '</div>' : '') + '</div>';
     }).join("") || '<div class="empty">агентов нет</div>';
   }
@@ -379,8 +488,8 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     $("footleft").textContent = "снимок собран: " + full(DATA.generatedAt) + " · этапы " + ((DATA.counters || {}).stagesDone || 0) + "/" + ((DATA.counters || {}).stages || 0) + " · Wiki: wiki/00-plan-modules.md";
   }
   function renderAll(){
-    renderHead(); renderTiles(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
-    var d = $("livedot"); if(d) d.className = "dot" + ((DATA.counters || {}).activeAgents ? " amber" : "");
+    renderHead(); renderTiles(); renderAlerts(); renderNext(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
+    var d = $("livedot"); if(d) d.className = "dot" + (activeAlerts().length ? " red" : ((DATA.counters || {}).activeAgents ? " amber" : ""));
   }
   document.addEventListener("click", function(e){
     var el = e.target.closest ? e.target.closest("[data-stage],[data-filter],[data-task],[data-stage-clear]") : null;

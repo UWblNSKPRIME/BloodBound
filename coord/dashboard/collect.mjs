@@ -29,6 +29,36 @@ function statusRank(s) {
   return 0;
 }
 
+export const LEASE_TTL_MIN = 30;
+
+// Lines of a "## <heading>" section of a markdown document (until the next "## ").
+function mdSection(text, headingPrefix) {
+  const lines = String(text || "").split(/\r?\n/);
+  const want = headingPrefix.toLowerCase();
+  const start = lines.findIndex((l) => {
+    const m = /^##\s+(.+?)\s*$/.exec(l);
+    return m && m[1].trim().toLowerCase().startsWith(want);
+  });
+  if (start < 0) return [];
+  const out = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^##\s+/.test(lines[i])) break;
+    out.push(lines[i]);
+  }
+  return out;
+}
+
+function parseNextSteps(statusRaw) {
+  const steps = [];
+  let cur = null;
+  for (const line of mdSection(statusRaw, "Следующий шаг")) {
+    const m = /^\s*(\d+)\.\s+(.*)$/.exec(line);
+    if (m) { cur = { n: Number(m[1]), text: m[2].trim() }; steps.push(cur); }
+    else if (cur && line.trim()) cur.text += " " + line.trim();
+  }
+  return steps.filter((s) => s.text);
+}
+
 export async function collectData(root = BLOODBOUND_ROOT) {
   const coord = path.join(root, "coord");
   const wikiDir = path.join(root, "wiki");
@@ -43,8 +73,30 @@ export async function collectData(root = BLOODBOUND_ROOT) {
     readdir(wikiDir, { withFileTypes: true }).catch(() => []),
   ]);
 
-  let tasks = [], schemaUpdatedAt = null;
-  try { const t = JSON.parse(tasksRaw); tasks = t.tasks || []; schemaUpdatedAt = t.updated_at || null; } catch {}
+  let tasks = [], schemaUpdatedAt = null, externalDone = [];
+  try {
+    const t = JSON.parse(tasksRaw);
+    tasks = t.tasks || [];
+    schemaUpdatedAt = t.updated_at || null;
+    externalDone = Array.isArray(t.external_done) ? t.external_done : [];
+  } catch {}
+  const externalSet = new Set(externalDone);
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
+
+  // Dependency readiness: done (in registry), external (closed before registry) or pending.
+  function depStatesOf(t) {
+    const deps = Array.isArray(t.deps) ? t.deps : [];
+    const states = deps.map((id) => {
+      const d = taskById.get(id);
+      if (d) return { id, state: d.status === "done" ? "done" : "pending" };
+      return { id, state: externalSet.has(id) ? "external" : "pending" };
+    });
+    const pending = states.filter((d) => d.state === "pending").map((d) => d.id);
+    return { deps, depStates: states, depsTotal: deps.length, depsDone: deps.length - pending.length, depsPending: pending };
+  }
+  // Enriched task views (registry fields + readiness); everything downstream reads these.
+  const views = tasks.map((t) => ({ ...t, ...depStatesOf(t) }));
+
   let agents = [];
   try { const a = JSON.parse(agentsRaw); agents = a.agents || []; } catch {}
 
@@ -54,14 +106,14 @@ export async function collectData(root = BLOODBOUND_ROOT) {
 
   const stageOrder = [];
   const stageMap = new Map();
-  for (const t of tasks) {
+  for (const t of views) {
     const s = t.stage || "—";
     if (!stageMap.has(s)) { stageMap.set(s, { stage: s, module: t.module || "", tasks: [], commit: null }); stageOrder.push(s); }
     stageMap.get(s).tasks.push(t);
   }
   const scroll = [], active = [], blocked = [];
-  const counts = { total: tasks.length, done: 0, claimed: 0, in_progress: 0, todo: 0, blocked: 0, other: 0 };
-  for (const t of tasks) {
+  const counts = { total: views.length, done: 0, claimed: 0, in_progress: 0, todo: 0, blocked: 0, other: 0 };
+  for (const t of views) {
     const s = t.status || "todo";
     if (s in counts) counts[s]++; else counts.other++;
     if (s === "claimed" || s === "in_progress" || s === "review") active.push(t);
@@ -76,8 +128,14 @@ export async function collectData(root = BLOODBOUND_ROOT) {
     else if (st.some((x) => x === "blocked")) status = "blocked";
     else if (st.some((x) => x === "claimed" || x === "in_progress" || x === "review")) status = "active";
     const commits = [...new Set(g.tasks.map((t) => t.commit).filter(Boolean))];
-    return { stage: s, module: g.module, status, doneCount: st.filter((x) => x === "done").length, total: g.tasks.length, commits, tasks: g.tasks.map((t) => ({ id: t.id, title: t.title, status: t.status || "todo", owner: t.owner || null, role: t.role_hint || null, commit: t.commit || null })) };
+    const doneCount = st.filter((x) => x === "done").length;
+    return { stage: s, module: g.module, status, doneCount, total: g.tasks.length, pct: g.tasks.length ? Math.round((doneCount / g.tasks.length) * 100) : 0, commits, tasks: g.tasks.map((t) => ({ id: t.id, title: t.title, status: t.status || "todo", owner: t.owner || null, role: t.role_hint || null, commit: t.commit || null, depsTotal: t.depsTotal, depsDone: t.depsDone, depsPending: t.depsPending, depStates: t.depStates })) };
   });
+  // Queue readiness: queued tasks whose deps are all done vs still waiting on deps.
+  const queued = views.filter((t) => (t.status || "todo") === "todo");
+  const readyCount = queued.filter((t) => t.depsPending.length === 0).length;
+  const waitingCount = queued.length - readyCount;
+  const nextSteps = parseNextSteps(statusRaw);
 
   const reports = [];
   for (const f of reportFiles) {
@@ -126,7 +184,10 @@ export async function collectData(root = BLOODBOUND_ROOT) {
     coordMtime: { tasks: tst ? tst.mtime.toISOString() : null, agents: ast ? ast.mtime.toISOString() : null, status: sst ? sst.mtime.toISOString() : null },
     git: { branch, head, recent, dirty },
     tests, sbHead,
-    counters: { ...counts, stages: stages.length, stagesDone: stages.filter((s) => s.status === "done").length, stagesActive: stages.filter((s) => s.status === "active").length, wiki: wiki.length, reports: reports.length, log: log.length, activeAgents: agents.filter((a) => a.status === "active").length, totalAgents: agents.length },
+    leaseTtlMin: LEASE_TTL_MIN,
+    externalDone,
+    nextSteps,
+    counters: { ...counts, stages: stages.length, stagesDone: stages.filter((s) => s.status === "done").length, stagesActive: stages.filter((s) => s.status === "active").length, wiki: wiki.length, reports: reports.length, log: log.length, activeAgents: agents.filter((a) => a.status === "active").length, totalAgents: agents.length, queued: queued.length, ready: readyCount, waiting: waitingCount },
     active, blocked, stages,
     agents: agents.map((a) => ({ ...a })),
     log: logDesc.slice(0, 60),
@@ -137,5 +198,5 @@ export async function collectData(root = BLOODBOUND_ROOT) {
 
 if (import.meta.main) {
   const d = await collectData();
-  console.log(JSON.stringify({ counters: d.counters, head: d.git.head, branch: d.git.branch, dirty: d.git.dirty, tests: d.tests }, null, 1));
+  console.log(JSON.stringify({ counters: d.counters, head: d.git.head, branch: d.git.branch, dirty: d.git.dirty, tests: d.tests, nextSteps: d.nextSteps.length, leaseTtlMin: d.leaseTtlMin }, null, 1));
 }
