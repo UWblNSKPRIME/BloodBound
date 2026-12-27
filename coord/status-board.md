@@ -48,6 +48,11 @@
 - Тесты: 267/267 native (HEAD `223b594`; + `bloodbound.E204 playerlog collections`).
 - `blood check`: ok · `blood lint`: 0 error · `blood build --release --opt 2 -o bloodbound.exe`: ok · dead-name audit E204: все новые имена referenced ≥2, 0 unref.
 
+## Панель прогресса (localhost)
+
+- `http://localhost:7317` — `bun coord/dashboard/serve.mjs` (автообновление каждые 15 с; `/api/data`, `/raw?p=wiki/<file>.md`); статический снимок — `coord/dashboard/index.html` (`bun coord/dashboard/build.mjs`).
+- ORC пересобирает снимок и коммитит `coord/dashboard/` вместе с каждой новой/обновлённой wiki-страницей. Агент `claude-rcn-01` (роль DASH) может пересобирать снимок после своих отчётов и улучшать `coord/dashboard/*` (UI/сборщик); см. `coord/dashboard/README.md`.
+
 ## Правила для пиров
 
 - Захват/продление задачи — только через Оркестратора (`orchestrator-01`); `coord/tasks.json`, `agents.json`, `action-log.jsonl`, `status-board.md` правит только ORC.
