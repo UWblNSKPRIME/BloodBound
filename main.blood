@@ -7631,6 +7631,8 @@ priv fn star_json_opt_double(v: std.json.Value) -> Option<f64> {
 priv fn star_json_opt_int(v: std.json.Value) -> Option<i64> {
     if v is .Null { return .None }
     if v is .Number { .. } {
+        let ii = v.as_i64()
+        if ii is .Some(n) { return .Some(n.clone()) }
         let f = v.as_f64()
         if f is .Some(x) { return .Some(x.to_i64()) }
         return .None
@@ -65556,6 +65558,39 @@ priv fn plx_fmt_cand(cand: i64, ex0: i64, sig: i64) -> str {
     }
     out.clone()
 }
+/// True iff |v| = m*2^e is exactly the midpoint between decimal candidates
+/// cand and cand+1 at scale 10^k (so nearest is ambiguous; ties-to-even applies).
+priv fn plx_fmt_is_tie(m: u64, e: i64, cand: i64, k: i64) -> bool {
+    let odd = (2i64 * cand + 1i64).to_u64()
+    if k >= 0i64 {
+        if k > 10i64 { return false }
+        let p5 = 1u64
+        let t = 0i64
+        while t < k { p5 = p5 * 5u64; t = t + 1i64 }
+        let m2v = m.clone()
+        let t2 = 0i64
+        while m2v > 0u64 && (m2v % 2u64) == 0u64 { m2v = m2v / 2u64; t2 = t2 + 1i64 }
+        if e + 1i64 + t2 != k { return false }
+        return m2v == odd * p5
+    }
+    let q = 0i64 - k
+    if q > 13i64 { return false }
+    let p5 = 1u64
+    let t = 0i64
+    while t < q { p5 = p5 * 5u64; t = t + 1i64 }
+    let m1 = m.clone()
+    let t2 = 0i64
+    while m1 > 0u64 && (m1 % 2u64) == 0u64 { m1 = m1 / 2u64; t2 = t2 + 1i64 }
+    if e + t2 + 1i64 + q != 0i64 { return false }
+    odd == m1 * p5
+}
+/// Picks between adjacent candidates cand and cand+1 nearest to x = m*2^e;
+/// exact midpoint goes to the candidate with even last digit (fmt/Dragonbox).
+priv fn plx_fmt_pick_upper(m: u64, e: i64, x: f64, cand: i64, k: i64) -> bool {
+    if plx_fmt_is_tie(m, e, cand.clone(), k.clone()) { return (cand % 2i64) != 0i64 }
+    let mid = (cand.to_f64() + 0.5) * std.f64.pow(10.0, k.to_f64())
+    x >= mid
+}
 priv fn plx_fmt_f32(v: f32) -> str {
     let bits = v.to_bits()
     let neg = bits >= 2147483648u32
@@ -65569,6 +65604,8 @@ priv fn plx_fmt_f32(v: f32) -> str {
     let av: f32 = if neg { 0.0f32 - v.clone() } else { v.clone() }
     let target = av.to_bits()
     let x: f64 = av.to_f64()
+    let m: u64 = if ebits == 0u32 { mbits.to_u64() } else { (mbits.to_u64() | 8388608u64) }
+    let bexp: i64 = if ebits == 0u32 { -149i64 } else { ebits.to_i64() - 150i64 }
     let ex = std.f64.floor(std.f64.log10(x.clone())).to_i64()
     let p0 = std.f64.pow(10.0, ex.to_f64())
     let e2 = if (x.clone() / p0.clone()) >= 10.0 { ex + 1i64 } else if (x.clone() / p0.clone()) < 1.0 { ex - 1i64 } else { ex.clone() }
@@ -65576,20 +65613,39 @@ priv fn plx_fmt_f32(v: f32) -> str {
     let last = "".clone()
     let done = false
     while sig <= 9i64 && done == false {
-        let sc = std.f64.pow(10.0, (e2.clone() - (sig - 1i64)).to_f64())
-        let q = std.f64.round(x.clone() / sc.clone()).to_i64()
-        let k = 0i64
-        while k < 3i64 && done == false {
-            let cand = if k == 0i64 { q.clone() } else if k == 1i64 { q - 1i64 } else { q + 1i64 }
-            if cand > 0i64 {
+        let k = e2.clone() - (sig - 1i64)
+        let sc = std.f64.pow(10.0, k.to_f64())
+        let lo = std.f64.pow(10.0, (sig - 1i64).to_f64()).to_i64()
+        let hi = lo * 10i64
+        let base = std.f64.floor(x.clone() / sc.clone()).to_i64()
+        let have = false
+        let best = 0i64
+        let bests = "".clone()
+        let j = 0i64
+        while j < 4i64 {
+            let cand = base - 1i64 + j
+            if cand >= lo && cand < hi {
                 let s = plx_fmt_cand(cand.clone(), e2.clone(), sig.clone())
-                last = s.clone()
                 let pf: Option<f64> = try { .Some(std.num.parse_f64(s.clone())?) } catch { std.Malformed { .. } => .None }
-                if pf is .Some(pv) {
-                    if pv.to_f32().to_bits() == target.clone() { done = true }
+                let ok = if pf is .Some(pv) { pv.to_f32().to_bits() == target.clone() } else { false }
+                if ok {
+                    if have == false {
+                        have = true
+                        best = cand.clone()
+                        bests = s.clone()
+                    } else if cand == best + 1i64 {
+                        if plx_fmt_pick_upper(m.clone(), bexp.clone(), x.clone(), best.clone(), k.clone()) {
+                            best = cand.clone()
+                            bests = s.clone()
+                        }
+                    }
                 }
             }
-            k = k + 1i64
+            j = j + 1i64
+        }
+        if have {
+            done = true
+            last = bests.clone()
         }
         sig = sig + 1i64
     }
@@ -65846,6 +65902,8 @@ priv fn plx_sort_layers(ls: Vec<PlxLayer>) -> Vec<PlxLayer> {
 /// buildLayer: p carries seed/height/tree/hue/image dir; p.layers.len() is the
 /// count of already appended layers (RNG seed = seed + count). None = skipped
 /// (tree-gated foliage/stem). Error text is returned instead of a layer.
+@overflow(wrap)
+priv fn plx_seed_add(a: u64, b: u64) -> u64 { a + b }
 priv fn plx_build_layer(p: Plx, layer_settings: std.json.Value, kind: str, widths: Vec<(str, i64)>) -> (Option<PlxLayer>, str) {
     let none_layer: Option<PlxLayer> = .None
     let is_foliage = starts_with_str(kind.clone(), "foliage/".clone())
@@ -65878,7 +65936,7 @@ priv fn plx_build_layer(p: Plx, layer_settings: std.json.Value, kind: str, width
         tex_path.push(str_replace_all(kind.clone(), "stem/".clone(), "".clone()))
         tex_path.push("/".clone())
     }
-    let r = rs_new(p.seed.clone() + p.layers.len())
+    let r = rs_new(plx_seed_add(p.seed.clone(), p.layers.len()))
     let bc = plx_key_i64_def(layer_settings.clone(), "baseCount".clone(), 1i64)
     if bc.1 != "" { return (none_layer.clone(), bc.1.clone()) }
     let bc32 = plx_wrap_i32(bc.0.clone())
@@ -66614,5 +66672,42 @@ test "bloodbound.E209 ambient loops precision" {
     let aid2 = u2.2 ?? 0u64
     let i2 = amb_svc_find(u2.1.clone(), aid2.clone()) ?? AmbAudioInst { id: 0u64, name: "".clone(), inst: mixi_new() }
     assert i2.inst.loops.clone() == 1i64
+}
+
+
+test "bloodbound.E210 parallax verification fixes b1 b2 b3" {
+    let no_w = Vec.new<(str, i64)>()
+    let t0 = plx_tree_none()
+    // B2: exact int64 before narrowing (9007199254740993 = 2^53+1 -> 1)
+    assert star_json_opt_int(std.json.Value.parse("9007199254740993")?) == .Some(9007199254740993i64)
+    let cfg_rep = std.json.Value.parse("{\"layers\":[{\"kind\":\"r\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"repeat\":[9007199254740993,0]}]}")?
+    let rr = plx_t_build(cfg_rep.clone(), t0.clone(), no_w.clone())
+    assert rr.1.clone() == "" && rr.0.layers.len() == 1u64
+    assert rr.0.layers[0u64].repeat_x == 1u8 && rr.0.layers[0u64].repeat_y == 0u8
+    let fnum = std.json.Value.parse("{\"seed\":1,\"verticalOrigin\":0,\"hueShift\":0,\"imageDirectory\":\"/i/\",\"layers\":[{\"textures\":[],\"directives\":\"\",\"frameNumber\":9007199254740993,\"parallaxValue\":[0,0],\"repeat\":[9007199254740993,0],\"verticalOrigin\":0,\"zLevel\":0,\"parallaxOffset\":[0,0],\"timeOfDayCorrelation\":\"a\",\"speed\":0,\"unlit\":false,\"lightMapped\":false,\"fadePercent\":0}]}")?
+    let fr = plx_from_json(fnum.clone())
+    assert fr.1.clone() == "" && fr.0.layers.len() == 1u64
+    assert fr.0.layers[0u64].frame_number == 1u32 && fr.0.layers[0u64].repeat_x == 1u8
+    // B1: layer seed sum wraps (UINT64_MAX + 1 == 0)
+    assert plx_seed_add(18446744073709551615u64, 1u64) == 0u64
+    let cfg_two = std.json.Value.parse("{\"layers\":[{\"kind\":\"a\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":[0,0],\"maxSpeed\":[0,1]},{\"kind\":\"a\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":[0,0],\"maxSpeed\":[0,1]}]}")?
+    let cfg_one = std.json.Value.parse("{\"layers\":[{\"kind\":\"a\",\"parallax\":1,\"noRandomOffset\":true,\"nohueshift\":true,\"minSpeed\":[0,0],\"maxSpeed\":[0,1]}]}")?
+    let ovr = plx_asset_new("/o.parallax".clone(), 18446744073709551615u64, 0.0f32, 0.0f32, t0.clone(), plx_t_assets("/o.parallax".clone(), cfg_two.clone()), no_w.clone())
+    assert ovr.1.clone() == "" && ovr.0.layers.len() == 2u64 && ovr.0.seed == 18446744073709551615u64
+    let zr = plx_asset_new("/o.parallax".clone(), 0u64, 0.0f32, 0.0f32, t0.clone(), plx_t_assets("/o.parallax".clone(), cfg_one.clone()), no_w.clone())
+    assert zr.1.clone() == "" && zr.0.layers.len() == 1u64
+    assert ovr.0.layers[1u64].speed_x == zr.0.layers[0u64].speed_x && ovr.0.layers[1u64].speed_y == zr.0.layers[0u64].speed_y
+    assert zr.0.layers[0u64].speed_y > 0.0f32
+    let ov2 = plx_create_overlay(ovr.0.clone(), "/o.parallax".clone(), plx_t_assets("/o.parallax".clone(), cfg_two.clone()), no_w.clone())
+    assert ov2.1.clone() == "" && ov2.0.layers.len() == 2u64 && ov2.0.layers[1u64].speed_y == zr.0.layers[0u64].speed_y
+    // B3: shortest round-trip nearest with ties-to-even
+    assert plx_fmt_f32(2097152.25f32) == "2097152.2"
+    assert plx_fmt_f32(1.00390625f32) == "1.0039062"
+    assert plx_fmt_f32(0.0f32 - 1.00390625f32) == "-1.0039062"
+    assert plx_fmt_f32(1.0f32) == "1" && plx_fmt_f32(0.25f32) == "0.25" && plx_fmt_f32(30.5f32) == "30.5"
+    let skyv = color_rgba_bytes(0x12u8, 0x34u8, 0xABu8, 0x7Fu8)
+    let lf0 = plx_layer_default()
+    lf0.fade_percent = 2097152.25f32
+    assert dir_string(plx_layer_fade(lf0.clone(), skyv.clone()).directives.clone()) == "fade=1234ab=2097152.2"
 }
 
