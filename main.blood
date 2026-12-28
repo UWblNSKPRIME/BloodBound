@@ -77019,7 +77019,7 @@ priv fn oj_o_cycle(o: std.json.Value) -> f64 { oj_get_f64(o.clone(), "animationC
 priv fn oj_o_dir_affinity(o: std.json.Value) -> Option<i64> {
     if oj_get(o.clone(), "direction") is .Null { return .None }
     let d = oj_get_str(o.clone(), "direction", "left")
-    if d == "right" { .Some(OJ_RIGHT) } else { .Some(OJ_LEFT) }
+    if ef_ci_eq(d.clone(), "right") { .Some(OJ_RIGHT) } else { .Some(OJ_LEFT) }
 }
 priv fn oj_o_interactive_spaces(o: std.json.Value) -> Option<Vec<CellI>> {
     let v = oj_get(o.clone(), "interactiveSpaces")
@@ -77281,7 +77281,7 @@ priv fn oj_new(path: str, config: std.json.Value, parameters: std.json.Value) ->
     let ik_cv = oj_json_merge_query_def("imageKeys".clone(), oj_obj_empty(), ctor_layers.clone())
     image_keys = oj_img_apply_config(image_keys.clone(), ik_cv.clone())
 
-    let health = oj_get_f64(config.clone(), "health", 1.0)
+    let health = oj_get_f64(config.clone(), "health", 1.0).to_f32().to_f64()
     let sm0 = oj_get_bool(config.clone(), "smashable", false)
     let sob = oj_get_bool(config.clone(), "smashOnBreak", sm0)
     let unbr_cfg = oj_get_bool(config.clone(), "unbreakable", false)
@@ -77711,12 +77711,12 @@ priv fn oj_notifs_to_json(ns: Vec<OjNotif>) -> std.json.Value {
 // logged with the reduced request object {damage, sourceEntityId,
 // damageSourceKind}; the Lua table also carries hitType, damageType,
 // knockbackMomentum and statusEffects (StarLuaGameConverters.cpp:364-374) that
-// this model does not track. reply = Some(notifications) returned by the script,
-// honoured only when the script context exists and the call was logged.
-priv fn oj_apply_damage(st0: OjState, src_id: i64, damage_val: f64, kind: str, reply: Option<Vec<OjNotif>>) -> (OjState, Vec<OjNotif>) {
+// this model does not track. Injected replies are honoured only
+// when the script context exists. StarDamage.hpp:83,111-113. Round at each float operation before widening for OjState.
+priv fn oj_apply_damage(st0: OjState, src_id: i64, raw_damage: f64, kind: str, reply: Option<Vec<OjNotif>>) -> (OjState, Vec<OjNotif>) {
     let s = st0.clone()
-    let none = Vec.new<OjNotif>()
-    if s.smashable == false || s.in_world == false || s.health <= 0.0 { return (s.clone(), none.clone()) }
+    let damage_val = raw_damage.to_f32().to_f64()
+    if s.smashable == false || s.in_world == false || s.health <= 0.0 { return (s.clone(), Vec.new<OjNotif>()) }
     let req = oj_obj_empty()
     req = jp_obj_set(req.clone(), "damage".clone(), oj_jv_f64(damage_val))
     req = jp_obj_set(req.clone(), "sourceEntityId".clone(), oj_jv_int(src_id))
@@ -77726,27 +77726,27 @@ priv fn oj_apply_damage(st0: OjState, src_id: i64, damage_val: f64, kind: str, r
     let called = logged.1
     if called {
         if reply is .Some(ns) {
-            let total = 0.0
+            let total = 0.0f32
             let i = 0u64
             while i < ns.len() {
                 let n = ns[i].clone()
-                total = total + n.lost
+                total = total + n.lost.to_f32()
                 i = i + 1u64
             }
-            let dmg = fmin(s.health, total)
-            s.health = s.health - dmg
+            let dmg = if total < s.health.to_f32() { total } else { s.health.to_f32() }
+            s.health = (s.health.to_f32() - dmg).to_f64()
             return (s.clone(), ns.clone())
         }
     }
-    let dmg = fmin(s.health, damage_val)
-    s.health = s.health - dmg
+    let dmg = if damage_val < s.health { damage_val } else { s.health }
+    s.health = (s.health.to_f32() - dmg.to_f32()).to_f64()
     let ht = if s.health <= 0.0 { OJ_KILL } else { OJ_HIT }
     let out = Vec.new<OjNotif>()
     out.push(OjNotif {
         src_id: src_id,
         tgt_id: s.entity_id,
-        x: s.tile_x.to_f64(),
-        y: s.tile_y.to_f64(),
+        x: s.tile_x.to_f32().to_f64(),
+        y: s.tile_y.to_f32().to_f64(),
         dealt: damage_val,
         lost: dmg,
         hit_type: ht,
@@ -78197,48 +78197,48 @@ priv fn oj_load_node_list(raw: std.json.Value, nodes0: Vec<OjNode>) -> (bool, st
     }
     (true, "".clone(), nodes.clone())
 }
-// Object::readStoredData (StarObject.cpp:698-731): atomic — on the first error the
-// input state is returned unchanged with ok=false and the C++ Json/JsonExtra error
-// text. uniqueId: optString (missing/Null -> None; other type throws). direction:
-// getString + DirectionNames.getLeft; an unknown name is UB upstream (deref of an
-// empty Maybe) and is modelled as left here. node arrays: see oj_load_node_list.
+// StarObject.cpp:698-731. Stage the stored orientation before resolving interactive.
+// The value facade returns the original state on failure. C++ diskLoadObject discards
+// the failed instance (StarObjectDatabase.cpp:397-398).
+// DirectionNames uses a case-insensitive EnumMap (StarBiMap.hpp:122-125,218-221,
+// StarMap.hpp:104,189-192). Unknown names fail before reading interactive.
 priv fn oj_read_stored_data(st0: OjState, disk: std.json.Value) -> OjStateRes {
     let s = st0.clone()
     if (disk is .Object { .. }) == false {
-        return oj_res_err("Cannot call get with key on Json type ${star_json_type_name(disk.clone())}, must be Object type", s.clone())
+        return oj_res_err("Cannot call get with key on Json type ${star_json_type_name(disk.clone())}, must be Object type", st0.clone())
     }
     let uid = oj_get(disk.clone(), "uniqueId")
     if uid is .Null { s.unique_id = .None } else {
         let us = pl_to_str(uid.clone())
-        if us.ok == false { return oj_res_err(us.text.clone(), s.clone()) }
+        if us.ok == false { return oj_res_err(us.text.clone(), st0.clone()) }
         s.unique_id = .Some(us.value.clone())
     }
 
     if oj_contains(disk.clone(), "tilePosition".clone()) == false {
-        return oj_res_err("No such key in Json::get(\"tilePosition\")", s.clone())
+        return oj_res_err("No such key in Json::get(\"tilePosition\")", st0.clone())
     }
     let tp = pl_json_vec2i(oj_get(disk.clone(), "tilePosition"))
-    if tp.ok == false { return oj_res_err(tp.text.clone(), s.clone()) }
+    if tp.ok == false { return oj_res_err(tp.text.clone(), st0.clone()) }
 
     if oj_contains(disk.clone(), "orientationIndex".clone()) == false {
-        return oj_res_err("No such key in Json::get(\"orientationIndex\")", s.clone())
+        return oj_res_err("No such key in Json::get(\"orientationIndex\")", st0.clone())
     }
     let oiv = oj_get(disk.clone(), "orientationIndex")
     let oi = OJ_NPOS
     if oiv is .Null { oi = OJ_NPOS } else {
         let oir = pl_to_i64(oiv.clone())
-        if oir.ok == false { return oj_res_err("Json not an int in jsonToSize", s.clone()) }
+        if oir.ok == false { return oj_res_err("Json not an int in jsonToSize", st0.clone()) }
         oi = oir.val
     }
 
     if oj_contains(disk.clone(), "direction".clone()) == false {
-        return oj_res_err("No such key in Json::get(\"direction\")", s.clone())
+        return oj_res_err("No such key in Json::get(\"direction\")", st0.clone())
     }
     let ds = pl_to_str(oj_get(disk.clone(), "direction"))
-    if ds.ok == false { return oj_res_err(ds.text.clone(), s.clone()) }
-    let dir = OJ_LEFT
-    if ds.value == "right" { dir = OJ_RIGHT }
-
+    if ds.ok == false { return oj_res_err(ds.text.clone(), st0.clone()) }
+    let dir = if ef_ci_eq(ds.value.clone(), "right") { OJ_RIGHT } else { OJ_LEFT }
+    if dir == OJ_LEFT && ef_ci_eq(ds.value.clone(), "left") == false { return oj_res_err("Key '${ds.value}' not found in Map::get()", st0.clone()) }
+    s.orient_index = oi
     let inter = s.interactive
     let iv = oj_get(disk.clone(), "interactive")
     if iv is .Null {
@@ -78246,7 +78246,7 @@ priv fn oj_read_stored_data(st0: OjState, disk: std.json.Value) -> OjStateRes {
         inter = if ia is .Null { false } else { true }
     } else {
         let ib = pl_to_bool(iv.clone())
-        if ib.ok == false { return oj_res_err(ib.text.clone(), s.clone()) }
+        if ib.ok == false { return oj_res_err(ib.text.clone(), st0.clone()) }
         inter = ib.val
     }
 
@@ -78254,31 +78254,31 @@ priv fn oj_read_stored_data(st0: OjState, disk: std.json.Value) -> OjStateRes {
     let storage = oj_obj_empty()
     if sv is .Null { storage = oj_obj_empty() } else {
         if sv is .Object { .. } { storage = sv.clone() } else {
-            return oj_res_err("Improper conversion to JsonObject from ${star_json_type_name(sv.clone())}", s.clone())
+            return oj_res_err("Improper conversion to JsonObject from ${star_json_type_name(sv.clone())}", st0.clone())
         }
     }
 
     if oj_contains(disk.clone(), "inputWireNodes".clone()) == false {
-        return oj_res_err("No such key in Json::get(\"inputWireNodes\")", s.clone())
+        return oj_res_err("No such key in Json::get(\"inputWireNodes\")", st0.clone())
     }
     let inr = oj_load_node_list(oj_get(disk.clone(), "inputWireNodes"), s.input_nodes.clone())
-    if inr.0 == false { return oj_res_err(inr.1.clone(), s.clone()) }
+    if inr.0 == false { return oj_res_err(inr.1.clone(), st0.clone()) }
     if oj_contains(disk.clone(), "outputWireNodes".clone()) == false {
-        return oj_res_err("No such key in Json::get(\"outputWireNodes\")", s.clone())
+        return oj_res_err("No such key in Json::get(\"outputWireNodes\")", st0.clone())
     }
     let outr = oj_load_node_list(oj_get(disk.clone(), "outputWireNodes"), s.output_nodes.clone())
-    if outr.0 == false { return oj_res_err(outr.1.clone(), s.clone()) }
+    if outr.0 == false { return oj_res_err(outr.1.clone(), st0.clone()) }
 
     s.tile_x = tp.x
     s.tile_y = tp.y
-    s.orient_index = oi
     s.direction = dir
     s.interactive = inter
     s.script_storage = storage.clone()
     s.input_nodes = inr.2.clone()
     s.output_nodes = outr.2.clone()
     oj_res_ok(s.clone())
-}// ObjectDatabase::diskLoadObject reduced (StarObjectDatabase.cpp:386-428): the
+}
+// ObjectDatabase::diskLoadObject reduced (StarObjectDatabase.cpp:386-428): the
 // object config is supplied by the caller (no asset database). newStore =
 // diskStore, or parameters.genericItemStorage for "perfectlygenericitem" when
 // present. createObject(newStore.name, newStore.parameters) then
@@ -78300,24 +78300,24 @@ priv fn oj_load_disk(disk: std.json.Value, path: str, config: std.json.Value) ->
     if (disk is .Object { .. }) == false {
         return oj_res_err("Cannot call get with key on Json type ${star_json_type_name(disk.clone())}, must be Object type", empty_st.clone())
     }
-    let namev = oj_get(disk.clone(), "name")
-    if namev is .Null { return oj_res_err("No such key in Json::get(\"name\")", empty_st.clone()) }
-    let nr = pl_to_str(namev.clone())
+    let nr = pl_key_str(disk.clone(), "name")
     if nr.ok == false { return oj_res_err(nr.text.clone(), empty_st.clone()) }
-    let pv = oj_get(disk.clone(), "parameters")
-    if pv is .Null { return oj_res_err("No such key in Json::get(\"parameters\")", empty_st.clone()) }
+    // A present null parameter value selects Object's empty map (StarObject.cpp:27-30).
+    let params = pl_obj_key(disk.clone(), "parameters")
+    if params.ok == false { return oj_res_err(params.text.clone(), empty_st.clone()) }
+    let pv = params.val.clone()
     let new_store = disk.clone()
     if nr.value == "perfectlygenericitem" && oj_contains(pv.clone(), "genericItemStorage") {
         new_store = oj_get(pv.clone(), "genericItemStorage")
     }
-    if (new_store is .Object { .. }) == false {
-        return oj_res_err("Cannot call get with key on Json type ${star_json_type_name(new_store.clone())}, must be Object type", empty_st.clone())
+    let name = pl_key_str(new_store.clone(), "name")
+    if name.ok == false { return oj_res_err(name.text.clone(), empty_st.clone()) }
+    let p = pl_obj_key(new_store.clone(), "parameters")
+    if p.ok == false { return oj_res_err(p.text.clone(), empty_st.clone()) }
+    if (p.val is .Null) == false && (p.val is .Object { .. }) == false {
+        return oj_res_err("Improper conversion to JsonObject from ${star_json_type_name(p.val.clone())}", empty_st.clone())
     }
-    let n_name = oj_get(new_store.clone(), "name")
-    let n_params = oj_get(new_store.clone(), "parameters")
-    if n_name is .Null { return oj_res_err("No such key in Json::get(\"name\")", empty_st.clone()) }
-    if n_params is .Null { return oj_res_err("No such key in Json::get(\"parameters\")", empty_st.clone()) }
-    let created = oj_new(path.clone(), config.clone(), n_params.clone())
+    let created = oj_new(path.clone(), config.clone(), p.val.clone())
     oj_read_stored_data(created.clone(), new_store.clone())
 }
 // ----- E220e tests -----
@@ -79777,4 +79777,60 @@ test "bloodbound.E220e object disk load" {
     let bad = oj_t_parse("{\"name\":\"chest\",\"parameters\":{\"p\":1},\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"inputWireNodes\":[]}")
     let e6 = oj_load_disk(bad.clone(), "/o/chest.json".clone(), cfg.clone())
     assert e6.ok == false && e6.text == "No such key in Json::get(\"outputWireNodes\")" && e6.state.name == "chest" && e6.state.health == 40.0
+}
+
+test "bloodbound.E220e regression direction lookup and error precedence" {
+    let s = oj_new("/a.object", oj_obj_empty(), oj_obj_empty())
+    let disk = jp_obj_set(oj_write_stored_data(s.clone()), "direction", oj_jv_str("RiGhT"))
+    let r = oj_read_stored_data(s.clone(), disk.clone())
+    assert r.ok && r.state.direction == OJ_RIGHT
+    let wrong = jp_obj_set(disk.clone(), "direction", oj_jv_str("up"))
+    let bad = oj_read_stored_data(s.clone(), jp_obj_set(wrong.clone(), "interactive", oj_jv_int(1i64)))
+    assert bad.ok == false && bad.text == "Key 'up' not found in Map::get()"
+}
+test "bloodbound.E220e regression stored orientation before interactive default" {
+    let cfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"interactAction\":\"ShowPopup\"},{\"image\":\"b.png\"}]}")
+    let s = oj_new("/a.object", cfg, oj_obj_empty())
+    let disk = oj_t_parse("{\"tilePosition\":[0,1],\"orientationIndex\":0,\"direction\":\"left\",\"inputWireNodes\":[],\"outputWireNodes\":[]}")
+    let a = oj_read_stored_data(s.clone(), disk.clone())
+    assert a.ok && a.state.interactive
+    let b = oj_read_stored_data(a.state.clone(), jp_obj_set(disk.clone(), "orientationIndex", oj_jv_int(1i64)))
+    assert b.ok && b.state.interactive == false
+}
+test "bloodbound.E220e regression invalid store preserves unique binding" {
+    let s = oj_new("/a.object", oj_t_parse("{\"uniqueId\":\"old\"}"), oj_obj_empty())
+    let disk = oj_t_parse("{\"uniqueId\":\"new\",\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"inputWireNodes\":[]}")
+    let bad = oj_read_stored_data(s.clone(), disk)
+    assert bad.ok == false && bad.text == "No such key in Json::get(\"outputWireNodes\")"
+    assert bad.state.unique_id is .Some(uid) && uid == "old"
+}
+test "bloodbound.E220e regression disk null versus absent and inner name type" {
+    let cfg = oj_t_parse("{\"objectName\":\"box\"}")
+    let disk = oj_disk_store(oj_new("/a.object", cfg.clone(), oj_obj_empty()))
+    let r = oj_load_disk(jp_obj_set(disk.clone(), "parameters", std.json.Value.Null), "/a.object", cfg.clone())
+    assert r.ok && star_json_equal(r.state.parameters.clone(), oj_obj_empty())
+    let bad = oj_load_disk(jp_obj_set(disk.clone(), "name", std.json.Value.Null), "/a.object", cfg.clone())
+    assert bad.ok == false && bad.text == "Cannot convert from null to string"
+    let inner = oj_t_parse("{\"name\":\"perfectlygenericitem\",\"parameters\":{\"genericItemStorage\":{\"name\":1,\"parameters\":{}}}}")
+    let wrong = oj_load_disk(inner, "/a.object", cfg.clone())
+    assert wrong.ok == false && wrong.text == "Cannot convert from int to string"
+}
+test "bloodbound.E220e regression float damage kill and script accumulation" {
+    let cfg = oj_t_parse("{\"health\":1,\"smashable\":true,\"scripts\":[\"a.lua\"]}")
+    let w = oj_world(0i64, Vec.new<OjTile>(), Vec.new<OjMatId>())
+    let s = oj_init(oj_new("/a.object", cfg.clone(), oj_obj_empty()), "/a.object", w, 9i64, true, 0i64, 0i64)
+    let hit = oj_apply_damage(s.clone(), 1i64, 0.99999999, "fire", .None)
+    assert oj_should_destroy(hit.0.clone()) && hit.1[0u64].hit_type == OJ_KILL && hit.1[0u64].dealt == 1.0
+    let n = hit.1[0u64].clone()
+    let ns = Vec.new<OjNotif>()
+    n.lost = 16777216.0
+    ns.push(n.clone())
+    n.lost = 1.0
+    ns.push(n.clone())
+    n.lost = -16777216.0
+    ns.push(n.clone())
+    let r = oj_apply_damage(s.clone(), 1i64, 1.0, "fire", .Some(ns.clone()))
+    assert r.0.health == 1.0 && r.1.len() == 3u64
+    let empty = oj_apply_damage(s.clone(), 1i64, 5.0, "fire", .Some(Vec.new<OjNotif>()))
+    assert empty.0.health == 1.0 && empty.1.len() == 0u64
 }
