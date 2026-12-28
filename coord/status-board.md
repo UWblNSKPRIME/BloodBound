@@ -1,54 +1,51 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-28T09:45:00Z
-Ветка: `main` · HEAD: `23672e0` (E212/M13k) поверх `70302f5` (dashboard fixes) / `507c927` (E211 CLOSED) поверх `03df095` (coord r2) / `a6142a6` (comment) / `378aa36` (r2 fix) / `be02746` (r1 fix) / `7f21aa1` (E211-T1).
-Канонический реестр: `coord/tasks.json` (39 задач E198–E232). Этот файл — проекция.
+Обновлено (UTC): 2026-12-28T10:06:49Z
+Ветка: main @ HEAD: 70a1b39 (wiki E212–E215). Код: 6b0a6f6 (E212 r2) / 00582f8 (E214+E215) / 6fb7b85 (E213) / 5fe380c (E204/E207 follow-up). Предыдущие закрытия: 507c927 (E211 CLOSED), 70302f5 (dashboard fixes).
+Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
-- `blood check main.blood` -> ok.
-- `blood test --engine native main.blood` -> 310/310 passed (E212: +3 теста; лог в gate-выводе ORC). Тесты: 310 / 310.
-- `blood lint main.blood` -> 0 errors (21611 warnings, `e212-lint.log`; exit 1 spurious).
-- `blood build --release --opt 2 -o bloodbound.exe` -> ok (`e212-build.log`).
-- `bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` -> `OK 102 sources`, `Loaded /interface/title/starbound.png`, exit 0 (`e212-preview.log`).
+- blood check main.blood -> ok.
+- blood test --engine native main.blood -> **319/319** passed (E212 r2 +3, E213 +3, E214 +3, E215 +3; E204/E207 проверки внутри существующих). Текущие: 319 / 319.
+- VM/native targeted E204+E207 -> 2/2 each.
+- blood lint main.blood -> 0 errors (21721 warnings; exit 1 spurious).
+- blood build --release --opt 2 -o bloodbound.exe -> ok.
+- bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820 -> OK 102 sources, Loaded /interface/title/starbound.png, exit 0.
 
 ## Активные задачи (claimed / in_progress)
 
-| ID | Статус | Владелец | Что дальше |
+| ID | Статус | Владелец | Примечание |
 |---|---|---|---|
-| E216-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + фиксы c473a8d; E216-T2: REJECT (10 блокеров в deferred). Нужны: assets.json/exists-колбэки, порядок патчей (assetPaths/.patchlist/postLoad), кэш контекста, вложенные группы, i64, %q/%g, __eq/xpcall/error, table.sort metamethods, Image. Wiki: wiki/m19a-lua-runtime.md |
-| E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + фиксы c473a8d; E218-T2: REJECT (коллизия pak и PNG-preview исправлены; остаются Workshop-набор, каталоги/регистр, Adam7, дескриптор pak, порядок патчей/postLoad, полный объём WorldStorage/потоки). Wiki: wiki/m05r-runtime-io.md |
+| E212-T1 | review | orchestrator-01 (ORC) | r2 код 6b0a6f6: signed seed bits + int32 octaves. r1 REJECT закрыт исправлениями; ожидает E212-T2 r2 независимую верификацию. |
+| E214-T1 | review | orchestrator-01 (ORC) | KarstCaveSelector 00582f8: слои, сектора, кэши, 3 теста. Ожидает E214-T2. |
+| E215-T1 | review | orchestrator-01 (ORC) | zstd adapter 00582f8: std.compress.zstd, 3 теста. Ожидает E215-T2; consumers deferred. |
+| E216-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E216-T2 REJECT, 10 блокеров deferred. Wiki: wiki/m19a-lua-runtime.md |
+| E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E218-T2 REJECT (pak/PNG/Workshop/Adam7 и др. deferred). Wiki: wiki/m05r-runtime-io.md |
 
-## Активные recon / верификация
+## Независимая проверка / sandbox-агенты
 
-| Агент | Провайдер / модель | Задача | Отчёт |
+| Агент | Провайдер / модель | Задача | Состояние |
 |---|---|---|---|
-| codex-ver-08 | codex / gpt-6.3-astra (effort medium) | E212-T2 — независимая реверификация DisplacementSelector `23672e0` | ожидается `coord/reports/E212-T2--codex-ver-08--r1.md` |
-| codex-imp-01 | codex / gpt-6.3-astra (effort medium) | E213-T1 — sandbox WormCaveSector/WormCaveSelector | ожидается `coord/reports/E213-T1--codex-imp-01--r1.md` |
-| codex-imp-02 | codex / gpt-6.3-astra (effort medium) | E214-T1 — sandbox KarstCaveSelector | ожидается `coord/reports/E214-T1--codex-imp-02--r1.md` |
-| codex-imp-03 | codex / gpt-6.3-astra (effort medium) | E215-T1 — zstd spike (std.compress.zstd) + block/frame/streaming sandbox | ожидается `coord/reports/E215-T1--codex-imp-03--r1.md` |
-| codex-fix-01 | codex / gpt-6.3-astra (effort medium) | E204-T3 + E207-T2 — sandbox точечных фиксов (worldWidth u32, deathCount/order i32, inventoryIcon tests) | ожидается `coord/reports/E204-E207-T3--codex-fix-01--r1.md` |
-| codex-dash-02 | codex / gpt-6.3-astra (effort medium) | DASH-FIX-02 — завершено: дашборд исправен, 185 комбинаций фильтров в headless Chrome, watchdog подтверждён | `coord/reports/DASH-FIX-02--codex-dash-02--r1.md` |
-| codex-ver-07 | codex / gpt-6.3-astra (effort medium) | E211-T2 r4 — завершено **ACCEPT** | `coord/reports/E211-T2--codex-ver-07--r4.md` |
+| codex-ver-08 | codex / gpt-6.3-astra (medium) | E212-T2 r1 DisplacementSelector 23672e0 | REJECT: seed bits, octaves int32. r2 код 6b0a6f6 ожидает r2 verifier |
+| E212-T2 r2 verifier | codex / gpt-6.3-astra (medium) | Независимая проверка 6b0a6f6 | Запускается |
+| E214-T2 verifier | codex / gpt-6.3-astra (medium) | Независимая проверка KarstCaveSelector 00582f8 | Запускается |
+| E215-T2 verifier | codex / gpt-6.3-astra (medium) | Независимая проверка zstd adapter 00582f8 | Запускается |
+| codex-ver-09 | codex / gpt-6.3-astra (medium) | E213-T2 r1 6fb7b85 | **ACCEPT, E213-T1 закрыт** |
+| codex-imp-01/02/03 | codex / gpt-6.3-astra (medium) | E213/E214/E215 sandbox | Влиты: 6fb7b85 / 00582f8 / 00582f8 |
+| codex-fix-01 | codex / gpt-6.3-astra (medium) | E204-T3 + E207-T2 | Патчи применены 5fe380c; check ok, VM/native 2/2, full 319/319 |
+| codex-ver-07 | codex / gpt-6.3-astra (medium) | E211-T2 r4 | **ACCEPT**, E211 закрыт |
 
-## Принятые отчёты (ждут follow-up)
+## Последние результаты
 
-- E212/M13k DisplacementSelector влит: `main.blood` 69488-70128 (+641), код `23672e0`. Gate: check ok, targeted 3/3, full 310/310, lint 0/21611, release ok, preview OK 102 sources exit 0. Wiki `wiki/m13k-displacement.md` (карта C++→Blood, дефолты, yClamp, 8 векторов, 3 теста, deferred/divergences). E212-T2 r1 (codex-ver-08) запущен.
-- E211-T2 r4 (codex-ver-07, `coord/reports/E211-T2--codex-ver-07--r4.md`): **ACCEPT. E211-T1 закрыт.** Б4в устранён: 18 независимых C++ static_assert сверок оригинального fast_float.h совпали с `bps_parse_index` (30000000000000000000 → 11553255926290448384, 28446744073709551616 → 10000000000000000000, 21 значащая цифра после ведущих нулей → 0); подтверждена seed-арифметика 18446744073709551616 − 1700962538518066731 = 16745781535191484885. Blood check/test верификатор не запускал (занят blood.exe); принят gate ORC 307/307 на `014128f`. Ссылки builders в wiki исправлены: 67328/67409/67468/67492.
-- E211-T2 r3 (codex-ver-07, `coord/reports/E211-T2--codex-ver-07--r3.md`): **REJECT** для `378aa36` (HEAD `03df095`, комментарий `a6142a6`). Закрыты Б4а, Б4б, Б5 и SHOULD-FIX seed/defaults; открыт Б4в: fast_float для части 20-значащих индексов возвращает успех с обёрнутым значением (`30000000000000000000` → 11553255926290448384, `28446744073709551616` → 10000000000000000000), Blood возвращал 0; SHOULD-FIX diag/отрицательный seed/ceiling wording/itemToPlace. Исправлено в `014128f`: `bps_parse_index` (66994, `@overflow(wrap)`) повторяет fast_float base-10 (ведущие нули, sig = len-zeros, acc = acc*10+d с оборачиванием, >20 → 0, ==20 → 0 ⇔ acc < 10^19, иначе acc); тесты B/E расширены, gate зелёный; запущена r4. Проверка r3 static_assert с оригинальным fast_float.h (G++ 15.2.0); Blood не запускался.
-- E211-T2 r2 (codex-ver-07, `coord/reports/E211-T2--codex-ver-07--r2.md`): **REJECT** для `be02746` (HEAD `f6d03a9`) — закрыты Б1, Б2, Б3 (в коде), Б6, Б7, Б8, Б9, Б10; оставались Б4а/Б4б/Б4в, Б5 (приоритет health) и SHOULD-FIX. Все исправлены в `378aa36`; тесты B/E расширены, gate зелёный; запущена r3. Проверка r2 статическая (Blood верификатор не запускал).
-- E211-T2 r1 (codex-ver-07, `coord/reports/E211-T2--codex-ver-07--r1.md`): **REJECT** для `7f21aa1` — Б1–Б10 и неблокирующие замечания; исправлено в `be02746`.
-- E211-T1 (orchestrator-01): реализовано `7f21aa1` + r1 `be02746` + r2 `378aa36` + r3 `014128f` (блок 66741-69486: код 66741-68543, helper 68783-68786, 5 тестов E211 68545-69486); wiki `wiki/m13j-biomeplacement.md` (карта 66741-69486, разделы r1/r2/r3/r4), строка E211 в `wiki/00-plan-modules.md`.
-- E210/M13i CLOSED: E210-T2 r3 (codex-ver-06, `coord/reports/E210-T2--codex-ver-06--r3.md`): ACCEPT для 96e6239.
-- E209-T2 r2 (codex-ver-05): ACCEPT для e06b2f5; E209 закрыт.
-- E216-T2 (codex-ver-02): REJECT WIP; 2 пункта исправлены в c473a8d, остальные в E216-T1 deferred.
-- E218-T2 (codex-ver-03): REJECT WIP; 2 пункта исправлены в c473a8d, остальные в E218-T1 deferred.
-- E207-T2: SHOULD-FIX — сузить worldWidth до u32 (StarTerrainDatabase.hpp:22/.cpp:29,37).
-- E204-T3: deathCount/order — точный i32 (as_i64() в star_json_opt_int), inventoryIcon тесты (missing -> "", nonstr -> "").
-- E232-T1: аудит интеграции/Deferred (seams S1-S6, волны W0-W8).
-- E228-T1..E231-T1: recon frontend/network/universe/application (отчёты на диске).
+- E215/M25e: адаптер на std.compress.zstd (Blood 0.0.23): strict one-frame encode/decode, FSE/Huffman block type 2, Tiled tile-byte checks, streaming sender/receiver contexts, malformed/window/checksum tests, libzstd 1.5.7 round trip both ways. Код 00582f8, тесты 70926–71025. Подключение PathEmbed/TCP/P2P и совместимость с живым узлом deferred. Wiki: wiki/m25e-zstd-compressed.md.
+- E214/M13o KarstCaveSelector: ленивые caveDecision/layerHeightVariation/caveHeightVariation/caveFloorVariation, gate seed/y, секторный carve/taper, упорядоченные кэши. Код 00582f8, тесты 70728–70865. Регистрация/сканирование/store-load/композиция deferred. Wiki: wiki/m13o-karstcave.md.
+- E213/M13n WormCaveSelector: **ACCEPT**, модуль закрыт. Проверены XXH64-сектора, XXH32 turn salts, taper/движение, LRU 468750 совпадений. Код 6fb7b85, wiki/m13n-wormcave.md.
+- E212/M13k DisplacementSelector r2: seed JSON сохраняет signed i64 bit pattern, octaves [2^31,2^32) приводятся к int32, NaN/negative/>=2^32 -> 0 documented divergence. Код 6b0a6f6, E212 3/3, full 319/319. Ожидает независимой r2 верификации.
+- E204-T3 + E207-T2 follow-ups: deathCount/order i32, inventoryIcon missing/nonstring fixtures, worldWidth u32 + rotate /2u32. Патчи codex-fix-01 применены, код 5fe380c, wiki follow-up 80fcc74.
+- E211-T2 r4 ACCEPT: E211-T1 закрыт. См. wiki/m13j-biomeplacement.md.
 
 ## Следующие шаги
-1. E212-T2 (codex-ver-08) по `23672e0`: при ACCEPT — закрыть E212 в coord/wiki/dashboard; при REJECT — фиксы и r2.
-2. Принять sandbox-результаты E213/E214/E215 и фиксы E204-T3/E207-T2; слить в main.blood по одному блоку с gate/wiki на каждый; запустить верификаторов.
-3. Затем E219–E227; возврат к блокерам E216/E218 (Lua assets-колбэки/патчи, Workshop-набор, порядок патчей, Adam7, WorldStorage/потоки).
-4. E226/E231 живой клиент: окно/ввод/рендер и загрузка ассетов из Steam; скриншоты; E232-T2 финальный релиз.
+
+1. Завершить независимые E212 r2, E214, E215; при ACCEPT обновить coord/wiki/dashboard, при REJECT исправить и повторить.
+2. Продолжить E219–E227 (E219 movement/physics recon готов); затем вернуться к блокерам E216/E218.
+3. E226/E231 поднять окно/рендер/UI с оригинальными Steam-ресурсами, затем сетевой клиент; скриншоты, E232-T2 финальный release.
