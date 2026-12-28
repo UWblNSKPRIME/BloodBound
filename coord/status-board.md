@@ -1,14 +1,14 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-28T12:12:56.036Z
-Ветка: main @ HEAD: 2a49680 (E219b collisionMove закрыт независимым **ACCEPT** codex-ver-13; E219c gap готов, sandbox codex-impl-24 идёт). Код: E219a collisionSeparate 71027-71230, тесты 71232-71302 (закрыт); E219b collisionMove 71304-71563 (код 71304-71452, тесты 71454-71563; закрыт ACCEPT). E219c gap-анализ (codex-gap-23) идёт.
+Обновлено (UTC): 2026-12-28T12:29:24.967Z
+Ветка: main @ HEAD: cc25ebb (E219c collision candidates интегрирован, ORC-гейты зелёные; ожидает независимой проверки codex-ver-14). Код: E219a collisionSeparate 71027-71302 (закрыт ACCEPT), E219b collisionMove 71304-71563 (закрыт ACCEPT), E219c collision candidates 71565-71878 (код 71565-71651, helper'ы 71653-71692, тесты 71694-71878). E219d: gap готов (codex-gap-25), sandbox-реализация — следующий шаг.
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
 - blood check main.blood -> ok.
-- blood test --engine native main.blood -> **328/328** passed (E219b +7 блоков / 13 векторов + 2 проверки; E219a +2). Предыдущий закрытый gate E219a: 321/321.
+- blood test --engine native main.blood -> **335/335** passed (E219c +7 блоков / 15 векторов поверх 328/328). Targeted bloodbound.E219 -> 16/16 (E219a 2 + E219b 7 + E219c 7).
 - VM/native targeted E204+E207 -> 2/2 each.
-- blood lint main.blood -> 0 errors (21760 warnings, диагностик E219b нет; exit 1 spurious).
+- blood lint main.blood -> 0 errors (21760 warnings, 18075 advice; в диапазоне E219c 71565+ диагностик 0; exit 1 spurious).
 - blood build --release --opt 2 -o bloodbound.exe -> ok.
 - bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820 -> OK 102 sources, Loaded /interface/title/starbound.png, exit 0.
 
@@ -18,7 +18,7 @@
 |---|---|---|---|
 | E216-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E216-T2 REJECT, 10 блокеров deferred. Wiki: wiki/m19a-lua-runtime.md |
 | E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E218-T2 REJECT (pak/PNG/Workshop/Adam7 и др. deferred). Wiki: wiki/m05r-runtime-io.md |
-| E219-T1 (E219a, E219b закрыты ACCEPT; E219c sandbox идёт) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b collisionMove c29bc13 **ACCEPT codex-ver-13 r1** (closure 2a49680); E219c gap готов (codex-gap-23, 15 векторов, 7 блоков), sandbox codex-impl-24 (вне репо); E219d gap готов (codex-gap-25, 21 вектор, 6 групп) |
+| E219-T1 (E219a, E219b закрыты ACCEPT; E219c интегрирован, ожидает codex-ver-14) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b ACCEPT codex-ver-13 (closure 2a49680); E219c collision candidates cc25ebb: check ok, targeted 16/16, full 335/335, lint 0 errors, release/preview ok, wiki готова; независимая проверка codex-ver-14 запущена; E219d gap готов (codex-gap-25) |
 
 ## Независимая проверка / sandbox-агенты
 
@@ -33,7 +33,8 @@
 | codex-ver-12 | codex / gpt-6.3-astra (medium) | E219a collisionSeparate 9884893 | **ACCEPT**: check ok, targeted 2/2, full 321/321, C++ probe 10/10; report E219-T2--codex-ver-12--r1.md |
 | codex-ver-13 | codex / gpt-6.3-astra (medium) | E219b collisionMove c29bc13 | **ACCEPT**: check ok, targeted 9/9, full 328/328, 18/18 независимых C++ проб (оригинальные геометрия/солвер); только некритичные wiki-ниты (исправлены); report E219-T2--codex-ver-13--r1.md |
 | codex-gap-23 | codex / gpt-6.3-astra (medium) | E219c collision candidate construction gap | завершён: два чистых seam (`mv_query_plan` + `mv_query_collisions`), X-only wrap без клиппинга и без сдвига sort-позиций тайлов, moving-снапшоты с f32-центром/ID/фильтрами, 15 векторов, 7 тест-блоков; отчёт E219-T1--codex-gap-23--r1.md |
-| codex-impl-24 | codex / gpt-6.3-astra (medium) | E219c collision candidates sandbox | в работе (ext_6567d335): sandbox `%TEMP%\\opencode\\E219c` вне репо; отчёт E219-T1--codex-impl-24--r1.md |
+| codex-impl-24 | codex / gpt-6.3-astra (medium) | E219c collision candidates sandbox | завершён: 7 блоков / 15 векторов; full check ok, targeted 16/16, full 335/335, isolated 16/16, 0 новых lint; snippet `%TEMP%\\opencode\\E219c\\e219c_snippet.blood` влит cc25ebb; отчёт E219-T1--codex-impl-24--r1.md |
+| codex-ver-14 | codex / gpt-6.3-astra (medium) | E219c collision candidates cc25ebb | запущен: независимая проверка (check, targeted, full, C++ probe), отчёт E219-T2--codex-ver-14--r1.md |
 | codex-gap-25 | codex / gpt-6.3-astra (medium) | E219d tick loop wiring gap | завершён: общий чистый tick-core (injected + snapshot), plan→collect→solve→commit на подшаг, 21 вектор, 6 групп тестов; найдены расхождения M14b (wake сеттеров, залипший sticking, удержание surface-позиции, sv раз в тик); отчёт E219-T1--codex-gap-25--r1.md |
 | codex-gap-21 | codex / gpt-6.3-astra (medium) | E219b collisionMove gap analysis | полный one-substep solver, f32 boundary, ground slope, 13 vectors; report E219-T1--codex-gap-21--r1.md |
 | codex-impl-22 | codex / gpt-6.3-astra (medium) | E219b collisionMove sandbox | завершён: 7 тестов / 13 векторов + 2 проверки; full check exit 0, E219b 7/7, isolated 9/9 native+release; влит c29bc13 |
@@ -43,6 +44,7 @@
 
 ## Последние результаты
 
+- **E219c/M14r3 collision candidates** (интегрирован `cc25ebb`, ожидает вердикта `codex-ver-14`): main.blood:71565-71878 — чистые seam'ы `mv_query_plan(body, movement, cap) -> MvQueryPlan { r#region, tiles, sort_center }` и `mv_query_collisions(r#region, width, blocks, moving, ignored, categories) -> Vec<MvColPoly>`; f32-граница, X-only nearest-image wrap (width 0 → target по контракту; отличие округления от C++ задокументировано и закреплено тестом), террейн в порядке callback'а (пропуск None=1/пустых, сдвиг поданных bounds на d от vertex0, инклюзивное пересечение с Q, sort_pos = floor(space)+(.5,.5) без d, kind сохраняется, ID нет), затем moving-слоты (фильтр ignored и PfrPcf, X-обёрнутая позиция, трансляция локального полигона на позицию, пересчёт bounds, f32-центр, Some(original slot ID), kind даже None); без клиппинга/SAT/дедупликации/velocity. 7 блоков / 15 векторов, 71694-71878. Sandbox codex-impl-24 r1 (отчёт `coord/reports/E219-T1--codex-impl-24--r1.md`): check ok, targeted 16/16, full 335/335, isolated 16/16, 0 новых lint. ORC gate 2026-12-28: check ok, targeted 16/16, full 335/335, lint 0 errors, release ok, preview OK 102 sources exit 0. Wiki: wiki/m14r-collision-candidates.md.
 - **E219a/M14r1 collisionSeparate ЗАКРЫТ ACCEPT** (`codex-ver-12` r1): автономный проход по готовым полигонам, f32-граница PolyF/RectF/Vec2F, обычный/направленный/chooseSign SAT, лимит платформ, ignorePlatforms, сортировка с возвратом списка, Null, сохранение MovingCollisionId, повторная ε² проверка solutionFound. ORC: check ok, targeted 2/2, full 321/321, lint 0 errors, release/preview OK 102 sources. Независимо: check ok, targeted 2/2, full 321/321, C++ probe всех 10 вызовов. Wiki-замечания (округление 0.25000001→0.25, 10 вызовов, sortDistance) исправлены. Отчёт `coord/reports/E219-T2--codex-ver-12--r1.md`. Wiki: wiki/m14r-collision-separate.md.
 - **E219b/M14r2 collisionMove** (ЗАКРЫТ ACCEPT): влито `c29bc13` (main.blood:71304-71563): one-substep solver по готовым мировым полигонам (M:856-993), f32 scale/eps, C без масштаба, P масштабируется один раз, upward с проверками угла (pi/3 f32) и лимита, до 3 ordinary, fallback от оригинала с безусловным ignore платформ, kind не сбрасывается, Null-доминантность, moving ID только от принятого upward; success movement=m+total, correction=total, ground iff total.y>eps; failure zero movement, -m, stuck+ground; ground slope по финальному телу вкл. игнорируемые платформы (M:954-987). Код 71304-71439, helpers 71441-71452, тесты 71454-71563 (7 блоков / 13 векторов + 2 проверки; вектор 9: движение (0,.25) по M:945 — в gap-таблице было 0). ORC gate 2026-12-28: check ok, targeted 9/9, full 328/328, lint 0 errors, release ok, preview OK 102 sources exit 0. Sandbox codex-impl-22 r1 завершён; отчёты `coord/reports/E219-T1--codex-gap-21--r1.md`, `coord/reports/E219-T1--codex-impl-22--r1.md`. Wiki: wiki/m14r-collision-move.md. Независимая проверка codex-ver-13 r1: **ACCEPT** (отчёт `coord/reports/E219-T2--codex-ver-13--r1.md`; 18/18 C++ проб, 328/328, 9/9; некритичные wiki-ниты исправлены). E219b закрыт.
 - **Замечание по окружению**: `blood check` из корня зависал, пока временные файлы лежали в `coord/sandbox/**/*.blood` — workspace member `.` подхватывает их как модули (`rejected unbound_name`). Временники вынесены в `%TEMP%\opencode\E219b-sandbox-backup`, корневой ws-кэш пересобран; check снова проходит за ~1–2 мин.
@@ -58,7 +60,7 @@
 
 ## Следующие шаги
 
-1. E219c: дождаться sandbox-отчёта codex-impl-24, интегрировать snippet после main.blood:71563, ORC-гейты (check, targeted E219, full, lint, release, preview), wiki, независимый верификатор codex-ver-14.
-2. E219d: gap-отчёт codex-gap-25 готов (21 вектор, 6 групп тестов; M14b-расхождения: wake сеттеров, залипший sticking, удержание surface-позиции, sv раз в тик); sandbox-реализация — после E219c.
+1. E219c: дождаться вердикта codex-ver-14 по cc25ebb; при ACCEPT — закрыть E219c (coord/wiki/dashboard, closure-коммит) и запустить sandbox-реализацию E219d.
+2. E219d: gap-отчёт codex-gap-25 готов (21 вектор, 6 групп тестов; M14b-расхождения: wake сеттеров, залипший sticking, удержание surface-позиции, sv раз в тик); sandbox-реализация по нему (вне репо), затем интеграция.
 3. Продолжить E220–E227; затем вернуться к блокерам E216/E218.
 4. E226/E231 поднять окно/рендер/UI с оригинальными Steam-ресурсами, затем сетевой клиент; скриншоты, E232-T2 финальный release.
