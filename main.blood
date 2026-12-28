@@ -74014,3 +74014,448 @@ test "bloodbound.E220b sector hash boundaries" {
     let cl = em_closest_entity(m4.clone(), V2 { x: 16.0, y: 5.0 }, 0.1)
     if cl is .Some(v) { assert v == 3i64 } else { assert false }
 }
+
+// ----- E220c / M15c: EntityFactory dispatcher (net/disk store+load, versioned json) -----
+// StarEntityFactory.cpp:19-30 (EntityStorageIdentifiers), 32-41 (ctor + Root deps), 43-69
+// (netStoreEntity), 71-97 (netLoadEntity), 99-121 (diskStoreEntity), 123-145
+// (diskLoadEntity), 147-152 (loadVersionedJson), 154-159 (storeVersionedJson), 161-167
+// (loadVersionedEntity), 169-171 (storeVersionedEntity); StarEntity.hpp:34-46 (EntityType),
+// StarEntity.cpp:14-25 (EntityTypeNames), StarBiMap.hpp:120-125,214-221 (EnumMap
+// getRight/getLeft), StarVersioningDatabase.hpp:17-45 (VersionedJson).
+// Value model: the factory is a pure dispatcher. EfEntity carries cls (the runtime class
+// used by the C++ as<T> chain: one of EF_TYPE_* or EF_CLASS_OTHER for a subclass outside
+// the dispatch list) and ent_type (what the virtual entityType() returns). Stores dispatch
+// on cls in C++ branch order, while the error text substitutes EntityTypeNames on ent_type.
+// Loaders and stores are stubbed: each returns a token naming the callee and its inputs;
+// the databases/factories are not executed. EnumMap lookups on a missing key throw
+// MapException("Key '<key>' not found in Map::get()") (StarMap.hpp:184,192): in Blood the
+// string key is printed verbatim, an enum key as a decimal number (C++ prints an outputAny
+// placeholder for enum keys). VersioningDatabase is stubbed with EF_STUB_VERSION = 1 for
+// every identifier: storeVersionedJson stamps the current version, loadVersionedJson
+// checks the identifier exactly (case-sensitive, StarVersioningDatabase.cpp:97-100),
+// rejects a newer version and returns the content unchanged for an older version (no Lua
+// update scripts). EnumMap string lookup (getLeft) is ASCII case-insensitive. RecursiveMutex
+// is not modelled (not observable single-threaded).
+priv const EF_TYPE_PLANT: i64 = 0i64
+priv const EF_TYPE_OBJECT: i64 = 1i64
+priv const EF_TYPE_VEHICLE: i64 = 2i64
+priv const EF_TYPE_ITEM_DROP: i64 = 3i64
+priv const EF_TYPE_PLANT_DROP: i64 = 4i64
+priv const EF_TYPE_PROJECTILE: i64 = 5i64
+priv const EF_TYPE_STAGEHAND: i64 = 6i64
+priv const EF_TYPE_MONSTER: i64 = 7i64
+priv const EF_TYPE_NPC: i64 = 8i64
+priv const EF_TYPE_PLAYER: i64 = 9i64
+priv const EF_CLASS_OTHER: i64 = -1i64
+priv const EF_STUB_VERSION: i64 = 1i64
+priv struct EfEntity { cls: i64, ent_type: i64 }
+priv struct EfRes { ok: bool, text: str }
+priv struct EfVJson { identifier: str, version: i64, content: std.json.Value }
+priv struct EfVRes { ok: bool, text: str, content: std.json.Value }
+priv struct EfStoreRes { ok: bool, text: str, vj: EfVJson }
+priv fn ef_ok(v: str) -> EfRes { EfRes { ok: true, text: v.clone() } }
+priv fn ef_err(v: str) -> EfRes { EfRes { ok: false, text: v.clone() } }
+priv fn ef_entity(cls: i64, ent_type: i64) -> EfEntity { EfEntity { cls: cls, ent_type: ent_type } }
+priv fn ef_vjson(identifier: str, version: i64, content: std.json.Value) -> EfVJson { EfVJson { identifier: identifier.clone(), version: version, content: content.clone() } }
+priv fn ef_store_err(msg: str) -> EfStoreRes { EfStoreRes { ok: false, text: msg.clone(), vj: ef_vjson("".clone(), 0i64, std.json.Value.Null) } }
+priv fn ef_store_ok(vj: EfVJson) -> EfStoreRes { EfStoreRes { ok: true, text: "".clone(), vj: vj.clone() } }
+priv fn ef_map_key_missing(key: str) -> EfRes { ef_err("Key '${key}' not found in Map::get()") }
+// CaseInsensitiveStringCompare: ASCII-only fold (star_to_lower_char), compared to lower_lit.
+priv fn ef_ci_eq(s: str, lower_lit: str) -> bool {
+    let a = star_chars_vec(s)
+    let b = star_chars_vec(lower_lit)
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if star_to_lower_char(a[i]) != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+// EntityTypeNames.getRight (StarEntity.cpp:14-25): enum value -> name, None if unmapped.
+priv fn ef_type_name(t: i64) -> Option<str> {
+    if t == EF_TYPE_PLANT { return .Some("plant".clone()) }
+    if t == EF_TYPE_OBJECT { return .Some("object".clone()) }
+    if t == EF_TYPE_VEHICLE { return .Some("vehicle".clone()) }
+    if t == EF_TYPE_ITEM_DROP { return .Some("itemDrop".clone()) }
+    if t == EF_TYPE_PLANT_DROP { return .Some("plantDrop".clone()) }
+    if t == EF_TYPE_PROJECTILE { return .Some("projectile".clone()) }
+    if t == EF_TYPE_STAGEHAND { return .Some("stagehand".clone()) }
+    if t == EF_TYPE_MONSTER { return .Some("monster".clone()) }
+    if t == EF_TYPE_NPC { return .Some("npc".clone()) }
+    if t == EF_TYPE_PLAYER { return .Some("player".clone()) }
+    .None
+}
+// EntityStorageIdentifiers.getRight (StarEntityFactory.cpp:19-30): enum -> identifier.
+priv fn ef_storage_ident(t: i64) -> Option<str> {
+    if t == EF_TYPE_PLAYER { return .Some("PlayerEntity".clone()) }
+    if t == EF_TYPE_MONSTER { return .Some("MonsterEntity".clone()) }
+    if t == EF_TYPE_OBJECT { return .Some("ObjectEntity".clone()) }
+    if t == EF_TYPE_ITEM_DROP { return .Some("ItemDropEntity".clone()) }
+    if t == EF_TYPE_PROJECTILE { return .Some("ProjectileEntity".clone()) }
+    if t == EF_TYPE_PLANT { return .Some("PlantEntity".clone()) }
+    if t == EF_TYPE_PLANT_DROP { return .Some("PlantDropEntity".clone()) }
+    if t == EF_TYPE_NPC { return .Some("NpcEntity".clone()) }
+    if t == EF_TYPE_STAGEHAND { return .Some("StagehandEntity".clone()) }
+    if t == EF_TYPE_VEHICLE { return .Some("VehicleEntity".clone()) }
+    .None
+}
+// EntityStorageIdentifiers.getLeft: identifier -> enum, case-insensitive.
+priv fn ef_storage_type(ident: str) -> Option<i64> {
+    if ef_ci_eq(ident.clone(), "playerentity") { return .Some(EF_TYPE_PLAYER) }
+    if ef_ci_eq(ident.clone(), "monsterentity") { return .Some(EF_TYPE_MONSTER) }
+    if ef_ci_eq(ident.clone(), "objectentity") { return .Some(EF_TYPE_OBJECT) }
+    if ef_ci_eq(ident.clone(), "itemdropentity") { return .Some(EF_TYPE_ITEM_DROP) }
+    if ef_ci_eq(ident.clone(), "projectileentity") { return .Some(EF_TYPE_PROJECTILE) }
+    if ef_ci_eq(ident.clone(), "plantentity") { return .Some(EF_TYPE_PLANT) }
+    if ef_ci_eq(ident.clone(), "plantdropentity") { return .Some(EF_TYPE_PLANT_DROP) }
+    if ef_ci_eq(ident.clone(), "npcentity") { return .Some(EF_TYPE_NPC) }
+    if ef_ci_eq(ident.clone(), "stagehandentity") { return .Some(EF_TYPE_STAGEHAND) }
+    if ef_ci_eq(ident.clone(), "vehicleentity") { return .Some(EF_TYPE_VEHICLE) }
+    .None
+}
+// netStoreEntity (StarEntityFactory.cpp:43-69): as<T> chain on the runtime class; Vehicle
+// goes through m_vehicleDatabase, every other type calls member netStore(rules).
+priv fn ef_net_store(e: EfEntity, rules: str) -> EfRes {
+    if e.cls == EF_TYPE_PLAYER { return ef_ok("player.netStore(${rules})") }
+    if e.cls == EF_TYPE_MONSTER { return ef_ok("monster.netStore(${rules})") }
+    if e.cls == EF_TYPE_OBJECT { return ef_ok("object.netStore(${rules})") }
+    if e.cls == EF_TYPE_PLANT { return ef_ok("plant.netStore(${rules})") }
+    if e.cls == EF_TYPE_PLANT_DROP { return ef_ok("plantDrop.netStore(${rules})") }
+    if e.cls == EF_TYPE_PROJECTILE { return ef_ok("projectile.netStore(${rules})") }
+    if e.cls == EF_TYPE_ITEM_DROP { return ef_ok("itemDrop.netStore(${rules})") }
+    if e.cls == EF_TYPE_NPC { return ef_ok("npc.netStore(${rules})") }
+    if e.cls == EF_TYPE_STAGEHAND { return ef_ok("stagehand.netStore(${rules})") }
+    if e.cls == EF_TYPE_VEHICLE { return ef_ok("vehicleDatabase.netStore(${rules})") }
+    let nm = ef_type_name(e.ent_type.clone())
+    if nm is .None { return ef_map_key_missing(num_i64_str(e.ent_type.clone())) }
+    ef_err("Don't know how to make net store for entity type '${nm ?? ""}'")
+}
+// diskStoreEntity (StarEntityFactory.cpp:99-121): no Projectile and no PlantDrop branch.
+priv fn ef_disk_store(e: EfEntity) -> EfRes {
+    if e.cls == EF_TYPE_PLAYER { return ef_ok("player.diskStore()") }
+    if e.cls == EF_TYPE_MONSTER { return ef_ok("monster.diskStore()") }
+    if e.cls == EF_TYPE_OBJECT { return ef_ok("object.diskStore()") }
+    if e.cls == EF_TYPE_PLANT { return ef_ok("plant.diskStore()") }
+    if e.cls == EF_TYPE_ITEM_DROP { return ef_ok("itemDrop.diskStore()") }
+    if e.cls == EF_TYPE_NPC { return ef_ok("npc.diskStore()") }
+    if e.cls == EF_TYPE_STAGEHAND { return ef_ok("stagehand.diskStore()") }
+    if e.cls == EF_TYPE_VEHICLE { return ef_ok("vehicleDatabase.diskStore()") }
+    let nm = ef_type_name(e.ent_type.clone())
+    if nm is .None { return ef_map_key_missing(num_i64_str(e.ent_type.clone())) }
+    ef_err("Don't know how to make disk store for entity type '${nm ?? ""}'")
+}
+// netLoadEntity (StarEntityFactory.cpp:71-97): all ten types; PlayerFactory, Monster,
+// Object, Projectile, Npc and Vehicle databases vs direct Plant/PlantDrop/ItemDrop/Stagehand
+// constructors. The else branch is unreachable for valid enum values: an unmapped value
+// fails in EntityTypeNames.getRight -> MapException first.
+priv fn ef_net_load(t: i64, bytes: str, rules: str) -> EfRes {
+    if t == EF_TYPE_PLAYER { return ef_ok("playerFactory.netLoadPlayer(${bytes},${rules})") }
+    if t == EF_TYPE_MONSTER { return ef_ok("monsterDatabase.netLoadMonster(${bytes},${rules})") }
+    if t == EF_TYPE_OBJECT { return ef_ok("objectDatabase.netLoadObject(${bytes},${rules})") }
+    if t == EF_TYPE_PLANT { return ef_ok("Plant(${bytes},${rules})") }
+    if t == EF_TYPE_PLANT_DROP { return ef_ok("PlantDrop(${bytes},${rules})") }
+    if t == EF_TYPE_PROJECTILE { return ef_ok("projectileDatabase.netLoadProjectile(${bytes},${rules})") }
+    if t == EF_TYPE_ITEM_DROP { return ef_ok("ItemDrop(${bytes},${rules})") }
+    if t == EF_TYPE_NPC { return ef_ok("npcDatabase.netLoadNpc(${bytes},${rules})") }
+    if t == EF_TYPE_STAGEHAND { return ef_ok("Stagehand(${bytes},${rules})") }
+    if t == EF_TYPE_VEHICLE { return ef_ok("vehicleDatabase.netLoad(${bytes},${rules})") }
+    ef_map_key_missing(num_i64_str(t.clone()))
+}
+// diskLoadEntity (StarEntityFactory.cpp:123-145): Projectile and PlantDrop rejected.
+priv fn ef_disk_load(t: i64, store: std.json.Value) -> EfRes {
+    let js = store.clone().encode()
+    if t == EF_TYPE_PLAYER { return ef_ok("playerFactory.diskLoadPlayer(${js})") }
+    if t == EF_TYPE_MONSTER { return ef_ok("monsterDatabase.diskLoadMonster(${js})") }
+    if t == EF_TYPE_OBJECT { return ef_ok("objectDatabase.diskLoadObject(${js})") }
+    if t == EF_TYPE_PLANT { return ef_ok("Plant(${js})") }
+    if t == EF_TYPE_ITEM_DROP { return ef_ok("ItemDrop(${js})") }
+    if t == EF_TYPE_NPC { return ef_ok("npcDatabase.diskLoadNpc(${js})") }
+    if t == EF_TYPE_STAGEHAND { return ef_ok("Stagehand(${js})") }
+    if t == EF_TYPE_VEHICLE { return ef_ok("vehicleDatabase.diskLoad(${js})") }
+    let nm = ef_type_name(t.clone())
+    if nm is .None { return ef_map_key_missing(num_i64_str(t.clone())) }
+    ef_err("Don't know how to create entity type '${nm ?? ""}' from disk store")
+}
+// storeVersionedJson (StarEntityFactory.cpp:154-159): identifier from EntityStorageIdentifiers,
+// makeCurrentVersionedJson stamps the current version (stub 1) and keeps the content.
+priv fn ef_store_versioned_json(t: i64, content: std.json.Value) -> EfStoreRes {
+    let ident = ef_storage_ident(t.clone())
+    if ident is .None { return ef_store_err("Key '${num_i64_str(t.clone())}' not found in Map::get()") }
+    ef_store_ok(ef_vjson(ident ?? "", EF_STUB_VERSION, content.clone()))
+}
+// loadVersionedJson (StarEntityFactory.cpp:147-152 -> StarVersioningDatabase.cpp:287-292):
+// expectIdentifier is case-sensitive; newer-than-current is rejected; an older version is
+// upgraded (stub: content unchanged, version ignored afterwards).
+priv fn ef_load_versioned_json(vj: EfVJson, expected: str) -> EfVRes {
+    if vj.identifier != expected.clone() {
+        return EfVRes { ok: false, text: "VersionedJson identifier mismatch, expected '${expected}' but got '${vj.identifier}'", content: std.json.Value.Null }
+    }
+    if vj.version > EF_STUB_VERSION {
+        return EfVRes { ok: false, text: "VersionedJson with identifier '${expected}' and version ${num_i64_str(vj.version.clone())} is newer than current version of ${num_i64_str(EF_STUB_VERSION)}, cannot load", content: std.json.Value.Null }
+    }
+    EfVRes { ok: true, text: "".clone(), content: vj.content.clone() }
+}
+// loadVersionedEntity (StarEntityFactory.cpp:161-167): identifier -> type (getLeft,
+// case-insensitive) -> loadVersionedJson with the canonical identifier -> diskLoadEntity.
+priv fn ef_load_versioned_entity(vj: EfVJson) -> EfRes {
+    let ty = ef_storage_type(vj.identifier.clone())
+    if ty is .None { return ef_map_key_missing(vj.identifier.clone()) }
+    let t = ty ?? 0i64
+    let ident = ef_storage_ident(t.clone())
+    if ident is .None { return ef_map_key_missing(num_i64_str(t.clone())) }
+    let loaded = ef_load_versioned_json(vj.clone(), ident ?? "")
+    if loaded.ok == false { return ef_err(loaded.text.clone()) }
+    ef_disk_load(t.clone(), loaded.content.clone())
+}
+// storeVersionedEntity (StarEntityFactory.cpp:169-171): identifier/version from
+// entityType(), payload from diskStoreEntity(entity) (runtime class). Stub payload is the
+// Json string of the disk-store token. Payload is evaluated before the identifier lookup.
+priv fn ef_store_versioned_entity(e: EfEntity) -> EfStoreRes {
+    let ds = ef_disk_store(e.clone())
+    if ds.ok == false { return ef_store_err(ds.text.clone()) }
+    ef_store_versioned_json(e.ent_type.clone(), std.json.Value.Str { value: ds.text.clone() })
+}
+
+// ----- E220c tests: EntityFactory dispatcher -----
+test "bloodbound.E220c entity type names and storage identifiers" {
+    assert ef_type_name(EF_TYPE_PLANT) is .Some(v1) && v1 == "plant"
+    assert ef_type_name(EF_TYPE_OBJECT) is .Some(v2) && v2 == "object"
+    assert ef_type_name(EF_TYPE_VEHICLE) is .Some(v3) && v3 == "vehicle"
+    assert ef_type_name(EF_TYPE_ITEM_DROP) is .Some(v4) && v4 == "itemDrop"
+    assert ef_type_name(EF_TYPE_PLANT_DROP) is .Some(v5) && v5 == "plantDrop"
+    assert ef_type_name(EF_TYPE_PROJECTILE) is .Some(v6) && v6 == "projectile"
+    assert ef_type_name(EF_TYPE_STAGEHAND) is .Some(v7) && v7 == "stagehand"
+    assert ef_type_name(EF_TYPE_MONSTER) is .Some(v8) && v8 == "monster"
+    assert ef_type_name(EF_TYPE_NPC) is .Some(v9) && v9 == "npc"
+    assert ef_type_name(EF_TYPE_PLAYER) is .Some(v10) && v10 == "player"
+    assert ef_type_name(10i64) is .None
+    assert ef_type_name(-1i64) is .None
+    assert ef_storage_ident(EF_TYPE_PLAYER) is .Some(i1) && i1 == "PlayerEntity"
+    assert ef_storage_ident(EF_TYPE_MONSTER) is .Some(i2) && i2 == "MonsterEntity"
+    assert ef_storage_ident(EF_TYPE_OBJECT) is .Some(i3) && i3 == "ObjectEntity"
+    assert ef_storage_ident(EF_TYPE_ITEM_DROP) is .Some(i4) && i4 == "ItemDropEntity"
+    assert ef_storage_ident(EF_TYPE_PROJECTILE) is .Some(i5) && i5 == "ProjectileEntity"
+    assert ef_storage_ident(EF_TYPE_PLANT) is .Some(i6) && i6 == "PlantEntity"
+    assert ef_storage_ident(EF_TYPE_PLANT_DROP) is .Some(i7) && i7 == "PlantDropEntity"
+    assert ef_storage_ident(EF_TYPE_NPC) is .Some(i8) && i8 == "NpcEntity"
+    assert ef_storage_ident(EF_TYPE_STAGEHAND) is .Some(i9) && i9 == "StagehandEntity"
+    assert ef_storage_ident(EF_TYPE_VEHICLE) is .Some(i10) && i10 == "VehicleEntity"
+    assert ef_storage_ident(10i64) is .None
+    // getLeft: case-insensitive on the string side (StarBiMap.hpp:120-125, 219-221).
+    assert ef_storage_type("PlayerEntity") is .Some(t1) && t1 == 9i64
+    assert ef_storage_type("playerentity") is .Some(t2) && t2 == 9i64
+    assert ef_storage_type("PLAYERENTITY") is .Some(t3) && t3 == 9i64
+    assert ef_storage_type("pLaYeReNtItY") is .Some(t4) && t4 == 9i64
+    assert ef_storage_type("NpcEntity") is .Some(t5) && t5 == 8i64
+    assert ef_storage_type("plantdropentity") is .Some(t6) && t6 == 4i64
+    assert ef_storage_type("projectileENTITY") is .Some(t7) && t7 == 5i64
+    assert ef_storage_type("vehicleEntity") is .Some(t8) && t8 == 2i64
+    assert ef_storage_type("PlayerEntit") is .None
+    assert ef_storage_type("Player Entity") is .None
+    assert ef_storage_type("") is .None
+    // round-trip every identifier
+    let t = 0i64
+    while t < 10i64 {
+        let id = ef_storage_ident(t.clone()) ?? ""
+        let back = ef_storage_type(id.clone())
+        assert back is .Some(b) && b == t
+        let nm = ef_type_name(t.clone()) ?? ""
+        assert nm.len() > 0u64
+        t = t + 1i64
+    }
+}
+test "bloodbound.E220c net store and load dispatch all ten types" {
+    let r = "RULES".clone()
+    assert ef_net_store(ef_entity(EF_TYPE_PLAYER, EF_TYPE_PLAYER), r.clone()).text == "player.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_MONSTER, EF_TYPE_MONSTER), r.clone()).text == "monster.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_OBJECT, EF_TYPE_OBJECT), r.clone()).text == "object.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_PLANT, EF_TYPE_PLANT), r.clone()).text == "plant.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_PLANT_DROP, EF_TYPE_PLANT_DROP), r.clone()).text == "plantDrop.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_PROJECTILE, EF_TYPE_PROJECTILE), r.clone()).text == "projectile.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_ITEM_DROP, EF_TYPE_ITEM_DROP), r.clone()).text == "itemDrop.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_NPC, EF_TYPE_NPC), r.clone()).text == "npc.netStore(RULES)"
+    assert ef_net_store(ef_entity(EF_TYPE_STAGEHAND, EF_TYPE_STAGEHAND), r.clone()).text == "stagehand.netStore(RULES)"
+    // Vehicle is the only store routed through m_vehicleDatabase (StarEntityFactory.cpp:64-65).
+    let nv = ef_net_store(ef_entity(EF_TYPE_VEHICLE, EF_TYPE_VEHICLE), r.clone())
+    assert nv.ok == true && nv.text == "vehicleDatabase.netStore(RULES)"
+    let b = "B".clone()
+    assert ef_net_load(EF_TYPE_PLAYER, b.clone(), r.clone()).text == "playerFactory.netLoadPlayer(B,RULES)"
+    assert ef_net_load(EF_TYPE_MONSTER, b.clone(), r.clone()).text == "monsterDatabase.netLoadMonster(B,RULES)"
+    assert ef_net_load(EF_TYPE_OBJECT, b.clone(), r.clone()).text == "objectDatabase.netLoadObject(B,RULES)"
+    assert ef_net_load(EF_TYPE_PLANT, b.clone(), r.clone()).text == "Plant(B,RULES)"
+    assert ef_net_load(EF_TYPE_PLANT_DROP, b.clone(), r.clone()).text == "PlantDrop(B,RULES)"
+    assert ef_net_load(EF_TYPE_PROJECTILE, b.clone(), r.clone()).text == "projectileDatabase.netLoadProjectile(B,RULES)"
+    assert ef_net_load(EF_TYPE_ITEM_DROP, b.clone(), r.clone()).text == "ItemDrop(B,RULES)"
+    assert ef_net_load(EF_TYPE_NPC, b.clone(), r.clone()).text == "npcDatabase.netLoadNpc(B,RULES)"
+    assert ef_net_load(EF_TYPE_STAGEHAND, b.clone(), r.clone()).text == "Stagehand(B,RULES)"
+    assert ef_net_load(EF_TYPE_VEHICLE, b.clone(), r.clone()).text == "vehicleDatabase.netLoad(B,RULES)"
+    let t = 0i64
+    while t < 10i64 {
+        let s = ef_net_store(ef_entity(t.clone(), t.clone()), r.clone())
+        assert s.ok == true && s.text.len() > 0u64
+        let l = ef_net_load(t.clone(), b.clone(), r.clone())
+        assert l.ok == true && l.text.len() > 0u64
+        t = t + 1i64
+    }
+    // Store dispatches on the runtime class (as<T> chain), not on entityType().
+    let mism = ef_net_store(ef_entity(EF_TYPE_PLAYER, EF_TYPE_MONSTER), r.clone())
+    assert mism.ok == true && mism.text == "player.netStore(RULES)"
+    // Unknown runtime class -> else error; the name comes from entityType().
+    let unk = ef_net_store(ef_entity(EF_CLASS_OTHER, EF_TYPE_PLAYER), r.clone())
+    assert unk.ok == false && unk.text == "Don't know how to make net store for entity type 'player'"
+    let unk2 = ef_net_store(ef_entity(EF_CLASS_OTHER, EF_TYPE_ITEM_DROP), r.clone())
+    assert unk2.ok == false && unk2.text == "Don't know how to make net store for entity type 'itemDrop'"
+    // Unmapped entityType() fails in EntityTypeNames.getRight before formatting the error.
+    let bad = ef_net_store(ef_entity(EF_CLASS_OTHER, 10i64), r.clone())
+    assert bad.ok == false && bad.text == "Key '10' not found in Map::get()"
+    // netLoad else branch is unreachable for valid enum values (0..9 all covered).
+    let nb = ef_net_load(10i64, b.clone(), r.clone())
+    assert nb.ok == false && nb.text == "Key '10' not found in Map::get()"
+    let nb2 = ef_net_load(-1i64, b.clone(), r.clone())
+    assert nb2.ok == false && nb2.text == "Key '-1' not found in Map::get()"
+}
+test "bloodbound.E220c disk store and load prohibit projectile and plantDrop" {
+    assert ef_disk_store(ef_entity(EF_TYPE_PLAYER, EF_TYPE_PLAYER)).text == "player.diskStore()"
+    assert ef_disk_store(ef_entity(EF_TYPE_MONSTER, EF_TYPE_MONSTER)).text == "monster.diskStore()"
+    assert ef_disk_store(ef_entity(EF_TYPE_OBJECT, EF_TYPE_OBJECT)).text == "object.diskStore()"
+    assert ef_disk_store(ef_entity(EF_TYPE_PLANT, EF_TYPE_PLANT)).text == "plant.diskStore()"
+    assert ef_disk_store(ef_entity(EF_TYPE_ITEM_DROP, EF_TYPE_ITEM_DROP)).text == "itemDrop.diskStore()"
+    assert ef_disk_store(ef_entity(EF_TYPE_NPC, EF_TYPE_NPC)).text == "npc.diskStore()"
+    assert ef_disk_store(ef_entity(EF_TYPE_STAGEHAND, EF_TYPE_STAGEHAND)).text == "stagehand.diskStore()"
+    assert ef_disk_store(ef_entity(EF_TYPE_VEHICLE, EF_TYPE_VEHICLE)).text == "vehicleDatabase.diskStore()"
+    // No disk branch for Projectile and PlantDrop (StarEntityFactory.cpp:118-120).
+    let p = ef_disk_store(ef_entity(EF_TYPE_PROJECTILE, EF_TYPE_PROJECTILE))
+    assert p.ok == false && p.text == "Don't know how to make disk store for entity type 'projectile'"
+    let pd = ef_disk_store(ef_entity(EF_TYPE_PLANT_DROP, EF_TYPE_PLANT_DROP))
+    assert pd.ok == false && pd.text == "Don't know how to make disk store for entity type 'plantDrop'"
+    // Unknown runtime class: name taken from entityType(); e.g. Projectile runtime that
+    // declares Player produces the 'player' error text.
+    let q = ef_disk_store(ef_entity(EF_CLASS_OTHER, EF_TYPE_PLAYER))
+    assert q.ok == false && q.text == "Don't know how to make disk store for entity type 'player'"
+    let q2 = ef_disk_store(ef_entity(EF_TYPE_PROJECTILE, EF_TYPE_PLAYER))
+    assert q2.ok == false && q2.text == "Don't know how to make disk store for entity type 'player'"
+    let u = ef_disk_store(ef_entity(EF_CLASS_OTHER, 10i64))
+    assert u.ok == false && u.text == "Key '10' not found in Map::get()"
+    // diskLoadEntity supports the same eight types and rejects the same two.
+    let s = std.json.Value.Str { value: "S".clone() }
+    let js = s.clone().encode()
+    let b = "B".clone()
+    assert ef_disk_load(EF_TYPE_PLAYER, s.clone()).text == "playerFactory.diskLoadPlayer(${js})"
+    assert ef_disk_load(EF_TYPE_MONSTER, s.clone()).text == "monsterDatabase.diskLoadMonster(${js})"
+    assert ef_disk_load(EF_TYPE_OBJECT, s.clone()).text == "objectDatabase.diskLoadObject(${js})"
+    assert ef_disk_load(EF_TYPE_PLANT, s.clone()).text == "Plant(${js})"
+    assert ef_disk_load(EF_TYPE_ITEM_DROP, s.clone()).text == "ItemDrop(${js})"
+    assert ef_disk_load(EF_TYPE_NPC, s.clone()).text == "npcDatabase.diskLoadNpc(${js})"
+    assert ef_disk_load(EF_TYPE_STAGEHAND, s.clone()).text == "Stagehand(${js})"
+    assert ef_disk_load(EF_TYPE_VEHICLE, s.clone()).text == "vehicleDatabase.diskLoad(${js})"
+    let lp = ef_disk_load(EF_TYPE_PROJECTILE, s.clone())
+    assert lp.ok == false && lp.text == "Don't know how to create entity type 'projectile' from disk store"
+    let lpd = ef_disk_load(EF_TYPE_PLANT_DROP, s.clone())
+    assert lpd.ok == false && lpd.text == "Don't know how to create entity type 'plantDrop' from disk store"
+    let lb = ef_disk_load(10i64, s.clone())
+    assert lb.ok == false && lb.text == "Key '10' not found in Map::get()"
+    let ln = ef_disk_load(EF_TYPE_VEHICLE, std.json.Value.from_i64(7i64))
+    assert ln.ok == true && ln.text == "vehicleDatabase.diskLoad(7)"
+}
+test "bloodbound.E220c versioned json store and load" {
+    let content = std.json.Value.Str { value: "payload".clone() }
+    let st = ef_store_versioned_json(EF_TYPE_NPC, content.clone())
+    assert st.ok == true && st.vj.identifier == "NpcEntity" && st.vj.version == 1i64
+    assert star_json_equal(st.vj.content.clone(), content.clone())
+    // Every identifier maps to the current version.
+    let t = 0i64
+    while t < 10i64 {
+        let s = ef_store_versioned_json(t.clone(), content.clone())
+        assert s.ok == true && s.vj.identifier == (ef_storage_ident(t.clone()) ?? "")
+        assert s.vj.version == 1i64
+        t = t + 1i64
+    }
+    let bad = ef_store_versioned_json(10i64, content.clone())
+    assert bad.ok == false && bad.text == "Key '10' not found in Map::get()"
+    // loadVersionedJson: identifier must match exactly (case-sensitive).
+    let ok1 = ef_load_versioned_json(st.vj.clone(), "NpcEntity")
+    assert ok1.ok == true && star_json_equal(ok1.content.clone(), content.clone())
+    let mm = ef_load_versioned_json(st.vj.clone(), "MonsterEntity")
+    assert mm.ok == false && mm.text == "VersionedJson identifier mismatch, expected 'MonsterEntity' but got 'NpcEntity'"
+    // getLeft is case-insensitive, expectIdentifier is not: lowercase identifier passes
+    // the BiMap lookup but fails the identifier check.
+    let lower = ef_vjson("npcentity".clone(), 1i64, content.clone())
+    let mm2 = ef_load_versioned_json(lower.clone(), "NpcEntity")
+    assert mm2.ok == false && mm2.text == "VersionedJson identifier mismatch, expected 'NpcEntity' but got 'npcentity'"
+    // Identifiers differ from EntityTypeNames: 'NpcEntity' is not 'npc'.
+    let mm3 = ef_load_versioned_json(st.vj.clone(), "npc")
+    assert mm3.ok == false && mm3.text == "VersionedJson identifier mismatch, expected 'npc' but got 'NpcEntity'"
+    // Newer version is rejected.
+    let newer = ef_vjson("NpcEntity".clone(), 2i64, content.clone())
+    let nv = ef_load_versioned_json(newer.clone(), "NpcEntity")
+    assert nv.ok == false && nv.text == "VersionedJson with identifier 'NpcEntity' and version 2 is newer than current version of 1, cannot load"
+    // Older version: upgrade stub returns the content unchanged.
+    let older = ef_vjson("NpcEntity".clone(), 0i64, content.clone())
+    let ov = ef_load_versioned_json(older.clone(), "NpcEntity")
+    assert ov.ok == true && star_json_equal(ov.content.clone(), content.clone())
+    // Non-string JSON content passes through unchanged.
+    let num = std.json.Value.from_i64(42i64)
+    let sn = ef_store_versioned_json(EF_TYPE_PLANT, num.clone())
+    let ln = ef_load_versioned_json(sn.vj.clone(), "PlantEntity")
+    assert ln.ok == true && star_json_equal(ln.content.clone(), num.clone())
+}
+test "bloodbound.E220c versioned entity store load and dispatch quirks" {
+    // storeVersionedEntity: identifier from entityType(), payload from runtime class.
+    let pl = ef_store_versioned_entity(ef_entity(EF_TYPE_PLANT, EF_TYPE_PLANT))
+    assert pl.ok == true && pl.vj.identifier == "PlantEntity" && pl.vj.version == 1i64
+    let tok = std.json.Value.Str { value: "plant.diskStore()".clone() }
+    assert star_json_equal(pl.vj.content.clone(), tok.clone())
+    // Round trip: identifier -> Plant -> Plant constructor with the stored JSON.
+    let js = tok.clone().encode()
+    let ld = ef_load_versioned_entity(pl.vj.clone())
+    assert ld.ok == true && ld.text == "Plant(${js})"
+    // All eight disk-capable types round-trip.
+    let disk_ok = [0i64, 1i64, 3i64, 8i64, 7i64, 9i64, 6i64, 2i64]
+    let i = 0u64
+    while i < disk_ok.len() {
+        let t = disk_ok[i].clone()
+        let s = ef_store_versioned_entity(ef_entity(t.clone(), t.clone()))
+        assert s.ok == true && s.vj.identifier == (ef_storage_ident(t.clone()) ?? "")
+        let l = ef_load_versioned_entity(s.vj.clone())
+        assert l.ok == true && l.text.len() > 0u64
+        i = i + 1u64
+    }
+    // Projectile / PlantDrop: storing fails in diskStoreEntity before any versioning.
+    let ps = ef_store_versioned_entity(ef_entity(EF_TYPE_PROJECTILE, EF_TYPE_PROJECTILE))
+    assert ps.ok == false && ps.text == "Don't know how to make disk store for entity type 'projectile'"
+    let pds = ef_store_versioned_entity(ef_entity(EF_TYPE_PLANT_DROP, EF_TYPE_PLANT_DROP))
+    assert pds.ok == false && pds.text == "Don't know how to make disk store for entity type 'plantDrop'"
+    // Loading crafted Projectile / PlantDrop versioned JSON fails in diskLoadEntity.
+    let any = std.json.Value.Str { value: "X".clone() }
+    let pj = ef_load_versioned_entity(ef_vjson("ProjectileEntity".clone(), 1i64, any.clone()))
+    assert pj.ok == false && pj.text == "Don't know how to create entity type 'projectile' from disk store"
+    let pdj = ef_load_versioned_entity(ef_vjson("PlantDropEntity".clone(), 1i64, any.clone()))
+    assert pdj.ok == false && pdj.text == "Don't know how to create entity type 'plantDrop' from disk store"
+    // Unknown identifier -> getLeft MapException.
+    let uk = ef_load_versioned_entity(ef_vjson("DragonEntity".clone(), 1i64, any.clone()))
+    assert uk.ok == false && uk.text == "Key 'DragonEntity' not found in Map::get()"
+    // Lowercase identifier: getLeft succeeds, then canonical identifier mismatches.
+    let lc = ef_load_versioned_entity(ef_vjson("playerentity".clone(), 1i64, any.clone()))
+    assert lc.ok == false && lc.text == "VersionedJson identifier mismatch, expected 'PlayerEntity' but got 'playerentity'"
+    // Version check reaches loadVersionedJson before diskLoadEntity.
+    let nvj = ef_load_versioned_entity(ef_vjson("NpcEntity".clone(), 5i64, any.clone()))
+    assert nvj.ok == false && nvj.text == "VersionedJson with identifier 'NpcEntity' and version 5 is newer than current version of 1, cannot load"
+    // Quirk: declared type and runtime class may disagree. ItemDrop runtime class that
+    // reports Plant is stored as PlantEntity with the itemDrop payload; loading feeds that
+    // payload to the Plant constructor.
+    let q = ef_store_versioned_entity(ef_entity(EF_TYPE_ITEM_DROP, EF_TYPE_PLANT))
+    assert q.ok == true && q.vj.identifier == "PlantEntity"
+    let qp = std.json.Value.Str { value: "itemDrop.diskStore()".clone() }
+    assert star_json_equal(q.vj.content.clone(), qp.clone())
+    let qjs = qp.clone().encode()
+    let ql = ef_load_versioned_entity(q.vj.clone())
+    assert ql.ok == true && ql.text == "Plant(${qjs})"
+    // Quirk: unknown runtime class that reports Player fails diskStoreEntity with 'player'.
+    let q2 = ef_store_versioned_entity(ef_entity(EF_CLASS_OTHER, EF_TYPE_PLAYER))
+    assert q2.ok == false && q2.text == "Don't know how to make disk store for entity type 'player'"
+    // Unmapped entityType() with a known runtime class: diskStore succeeds, then the
+    // identifier lookup (getRight) fails.
+    let q3 = ef_store_versioned_entity(ef_entity(EF_TYPE_PLANT, 12i64))
+    assert q3.ok == false && q3.text == "Key '12' not found in Map::get()"
+}
