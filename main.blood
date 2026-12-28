@@ -76580,3 +76580,3201 @@ test "bloodbound.E220d plant damage tiles and base damage position" {
     let rw = pl_damage_tiles(sw10.clone(), posWr.clone(), 0.0, 0.0, td_damage(TD_PLANTISH, 1.0), w10.clone(), ms.clone())
     assert rw.ok == true && rw.state.dmg_x == 0.0 && rw.state.dmg_y == 1.0
 }
+
+// ----- E220e / M15e: Object + ObjectDatabase + Lua/Wire value core -----
+// OpenStarbound truth: game/StarObject.cpp:27-134,136-154,156-278,347-429,459-565,
+// 687-770,772-889,906-926,1160-1252,1427-1437; game/StarObjectDatabase.cpp:34-105,
+// 117-317,454-601; core/StarJson.cpp:1038-1066, core/StarJson.hpp:330-363;
+// core/StarJsonExtra.hpp:297-316, core/StarJsonExtra.cpp:7-15,212-226;
+// core/StarAssetPath.cpp:129-136; game/scripting/StarLuaComponents.hpp:148-188,
+// 273-411; core/StarPeriodic.hpp; game/StarWiring.hpp; game/StarDamage.cpp:244-281;
+// game/StarDamageTypes.hpp:13-14; game/StarGameTypes.hpp:16-20,62-65,121-131;
+// game/StarInteractionTypes.hpp:36-46.
+// Scope: pure value model. Assets (fetchJson, image decode, sound/particle/animator),
+// Lua VM execution, World/entity removal, TreasureDatabase, DataStream/net, rendering
+// and ClientEntityMode are deferred (see wiki m15e). World tile queries are injected
+// through OjWorld; Lua callbacks are logged and their return values injected by callers.
+
+// ----- JSON merge / query / conversion helpers -----
+priv fn oj_json_merge_nulling(base: std.json.Value, merger: std.json.Value) -> std.json.Value {
+    if base is .Object { .. } {
+        if merger is .Object { keys, values } {
+            let out = base.clone()
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys.get(i).clone()
+                let mv = values.get(i).clone()
+                if mv is .Null {
+                    out = jp_obj_remove(out.clone(), k.clone())
+                } else {
+                    let cur = star_json_get_key(out.clone(), k.clone())
+                    if cur is .Some(x) {
+                        out = jp_obj_set(out.clone(), k.clone(), oj_json_merge_nulling(x.clone(), mv.clone()))
+                    } else {
+                        out = jp_obj_set(out.clone(), k.clone(), mv.clone())
+                    }
+                }
+                i = i + 1u64
+            }
+            return out.clone()
+        }
+    }
+    merger.clone()
+}
+// jsonMergeQueryImpl(key, first, rest...) (StarJson.hpp:340-351): fold from last to
+// first; a non-null non-Object override wins outright, otherwise jsonMerge(
+// base.query(key, Null), value). Missing key behaves like Json Null.
+priv fn oj_json_merge_query_impl(key: str, layers: Vec<std.json.Value>) -> std.json.Value {
+    // Recursive C++ shape (StarJson.hpp:341-351):
+    //   value = impl(rest...); if (value && !Object) return value;
+    //   return jsonMerge(base.query(key, Null), value);
+    // The early return applies to the accumulated deeper value only; a non-Object
+    // base is simply not an Object merge base (jsonMerge then returns the merger).
+    let n = layers.len()
+    let value = std.json.Value.Null
+    let i = n
+    while i > 0u64 {
+        if (value is .Null) == false && (value is .Object { .. }) == false {
+            return value.clone()
+        }
+        let cur = layers[i - 1u64].clone()
+        let q = star_json_get_key(cur.clone(), key.clone()) ?? std.json.Value.Null
+        value = star_json_merge(q.clone(), value.clone())
+        i = i - 1u64
+    }
+    value.clone()
+}
+priv fn oj_json_merge_query_def(key: str, def: std.json.Value, layers: Vec<std.json.Value>) -> std.json.Value {
+    let v = oj_json_merge_query_impl(key.clone(), layers.clone())
+    if v is .Null { def.clone() } else { v.clone() }
+}
+priv fn oj_obj_empty() -> std.json.Value { std.json.object().finish() }
+priv fn oj_jv_int(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+priv fn oj_jv_u64(v: u64) -> std.json.Value { std.json.Value.from_i64(v.to_i64()) }
+priv fn oj_jv_f64(v: f64) -> std.json.Value { std.json.Value.from_f64(v) }
+priv fn oj_jv_bool(v: bool) -> std.json.Value {
+    if v { std.json.Value.Bool { value: true } } else { std.json.Value.Bool { value: false } }
+}
+priv fn oj_jv_str(v: str) -> std.json.Value { std.json.Value.Str { value: v.clone() } }
+priv fn oj_jv_list(items: buf<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.clone() } }
+
+// Lenient config accessors: missing key, Null or wrong type yield the default.
+// Upstream get*/opt* throw on wrong non-null types (JsonException); type errors
+// are intentionally collapsed in this value model (documented in wiki m15e).
+priv fn oj_val_bool(v: std.json.Value, def: bool) -> bool {
+    if v is .Bool { .. } { v.as_bool() ?? def } else { def }
+}
+priv fn oj_val_f64(v: std.json.Value, def: f64) -> f64 {
+    if v is .Number { .. } { star_json_opt_double(v.clone()) ?? def } else { def }
+}
+priv fn oj_val_i64(v: std.json.Value, def: i64) -> i64 {
+    if v is .Number { .. } { star_json_opt_int(v.clone()) ?? def } else { def }
+}
+priv fn oj_val_u64(v: std.json.Value, def: u64) -> u64 {
+    if v is .Number { .. } { star_json_opt_uint(v.clone()) ?? def } else { def }
+}
+priv fn oj_val_str(v: std.json.Value, def: str) -> str {
+    if v is .Str { value } { value.clone() } else { def.clone() }
+}
+priv fn oj_json_str(v: std.json.Value) -> str {
+    if v is .Str { value } { return value.clone() }
+    if v is .Bool { value } { if value { return "true".clone() } else { return "false".clone() } }
+    if v is .Number { .. } {
+        let iv = v.as_i64()
+        if iv is .Some(x) { return "${x}" }
+        let fv = v.as_f64()
+        if fv is .Some(y) { return "${y}" }
+        return "0".clone()
+    }
+    "".clone()
+}
+priv fn oj_contains(v: std.json.Value, key: str) -> bool {
+    if v is .Object { .. } {
+        let e = v.get_view(key)
+        if e is .Some(_) { return true }
+    }
+    false
+}
+priv fn oj_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v is .Object { .. } {
+        let e = v.get_view(key)
+        if e is .Some(x) { return x.to_owned() }
+    }
+    std.json.Value.Null
+}
+priv fn oj_get_bool(v: std.json.Value, key: str, def: bool) -> bool { oj_val_bool(oj_get(v.clone(), key.clone()), def) }
+priv fn oj_get_f64(v: std.json.Value, key: str, def: f64) -> f64 { oj_val_f64(oj_get(v.clone(), key.clone()), def) }
+priv fn oj_get_i64(v: std.json.Value, key: str, def: i64) -> i64 { oj_val_i64(oj_get(v.clone(), key.clone()), def) }
+priv fn oj_get_u64(v: std.json.Value, key: str, def: u64) -> u64 { oj_val_u64(oj_get(v.clone(), key.clone()), def) }
+priv fn oj_get_str(v: std.json.Value, key: str, def: str) -> str { oj_val_str(oj_get(v.clone(), key.clone()), def) }
+// AssetPath::relativeTo(sourcePath, givenPath): leading '/' is absolute; otherwise
+// directory(sourcePath) (up to and including the last '/') + givenPath.
+priv fn oj_asset_relative(source: str, given: str) -> str {
+    if starts_with_str(given.clone(), "/".clone()) { return given.clone() }
+    let bs = bytes_of_str(source.clone())
+    let i = bs.len()
+    let last = 0i64
+    let found = false
+    while i > 0u64 && found == false {
+        i = i - 1u64
+        if bs[i] == 47u8 { last = i.to_i64() + 1i64; found = true }
+    }
+    if last <= 0i64 { return given.clone() }
+    let dir = slice_str(source.clone(), 0u64, last.to_u64())
+    let out = std.text.Builder.new()
+    let db = bytes_of_str(dir.clone())
+    let j = 0u64
+    while j < db.len() { out.push_byte(db[j]); j = j + 1u64 }
+    let gb = bytes_of_str(given.clone())
+    let k = 0u64
+    while k < gb.len() { out.push_byte(gb[k]); k = k + 1u64 }
+    out.finish()
+}
+// TeamTypeNames (StarDamageTypes.cpp:19-27): lowercase names; unknown -> Null(0).
+priv fn oj_team_from_name(s: str) -> i64 {
+    if s == "friendly" { return 1i64 }
+    if s == "enemy" { return 2i64 }
+    if s == "pvp" { return 3i64 }
+    if s == "passive" { return 4i64 }
+    if s == "ghostly" { return 5i64 }
+    if s == "environment" { return 6i64 }
+    if s == "indiscriminate" { return 7i64 }
+    if s == "assistant" { return 8i64 }
+    0i64
+}
+priv fn oj_dir_name(d: i64) -> str { if d == 1i64 { "right".clone() } else { "left".clone() } }
+priv fn oj_icon_in() -> str { "/interface/wires/inbound.png".clone() }
+priv fn oj_icon_out() -> str { "/interface/wires/outbound.png".clone() }
+priv fn oj_red() -> StarColor { color_rgbaf(1.0f32, 0.0f32, 0.0f32, 1.0f32) }
+
+// ----- value types -----
+priv const OJ_DIR_IN: i64 = 0i64
+priv const OJ_DIR_OUT: i64 = 1i64
+priv const OJ_LEFT: i64 = 0i64
+priv const OJ_RIGHT: i64 = 1i64
+priv const OJ_HIT: i64 = 0i64
+priv const OJ_KILL: i64 = 4i64
+priv const OJ_NPOS: i64 = -1i64
+priv const OJ_LAYER_FG: i64 = 0i64
+priv const OJ_LAYER_BG: i64 = 1i64
+priv const OJ_TEAM_NULL: i64 = 0i64
+priv const OJ_TEAM_ENVIRONMENT: i64 = 6i64
+
+priv struct OjConn { ex: i64, ey: i64, node: u64 }
+priv struct OjNode { x: i64, y: i64, color: StarColor, icon: str, connections: Vec<OjConn>, state: bool }
+priv struct OjCall { name: str, args: std.json.Value }
+priv struct OjKV { k: str, v: str }
+priv struct OjAnchor { layer: i64, x: i64, y: i64, tilled: bool, soil: bool, has_mat: bool, mat_name: str }
+priv struct OjAnchorsRes { ok: bool, text: str, anchors: Vec<OjAnchor> }
+priv struct OjTile { x: i64, y: i64, layer: i64, material: i64, tilled: bool, soil: bool, occupied: bool, protected: bool }
+priv struct OjMatId { name: str, id: i64 }
+priv struct OjWorld { w: i64, tiles: Vec<OjTile>, mat_ids: Vec<OjMatId> }
+priv struct OjRect { x1: f64, y1: f64, x2: f64, y2: f64 }
+priv struct OjInteractAction { action: str, entity_id: i64, data: std.json.Value }
+priv struct OjDmgReq { src_id: i64, damage: f64, kind: str }
+priv struct OjNotif { src_id: i64, tgt_id: i64, x: f64, y: f64, dealt: f64, lost: f64, hit_type: i64, kind: str, material: str }
+priv struct OjRead { ex: i64, ey: i64, node: u64, level: bool }
+priv struct OjDropPlan { kind: i64, pool: str, opt_index: u64, opt_items: Vec<std.json.Value>, obj_name: str, obj_params: std.json.Value, obj_uses_params: bool }
+priv struct OjDestroyRes { ok: bool, text: str, state: OjState, plan: OjDropPlan }
+priv struct OjStateRes { ok: bool, text: str, state: OjState }
+
+priv struct OjState {
+    name: str,
+    config: std.json.Value,
+    parameters: std.json.Value,
+    orients: Vec<std.json.Value>,
+    orient_index: i64,
+    health: f64,
+    broken: bool,
+    unbreakable: bool,
+    interactive: bool,
+    smashable: bool,
+    smash_on_break: bool,
+    has_object_item: bool,
+    retain_params: bool,
+    dmg_material_kind: str,
+    dmg_team_type: i64,
+    dmg_team: u64,
+    smash_drop_options: Vec<Vec<std.json.Value>>,
+    break_drop_options: Vec<Vec<std.json.Value>>,
+    entity_id: i64,
+    tile_x: i64,
+    tile_y: i64,
+    direction: i64,
+    unique_id: Option<str>,
+    image_keys: Vec<OjKV>,
+    input_nodes: Vec<OjNode>,
+    output_nodes: Vec<OjNode>,
+    scripts: Vec<str>,
+    script_delta: u64,
+    script_counter: u64,
+    script_storage: std.json.Value,
+    script_log: Vec<OjCall>,
+    script_initialized: bool,
+    is_master: bool,
+    in_world: bool,
+    anim_timer: f64,
+    current_frame: i64,
+    dmg_status: TdStatus,
+    dmg_params: TdParams,
+    biome_placed: bool
+}
+
+// ----- OjWorld stub helpers -----
+priv fn oj_mat_id(name: str, id: i64) -> OjMatId { OjMatId { name: name.clone(), id: id } }
+priv fn oj_otile(x: i64, y: i64, layer: i64, material: i64) -> OjTile {
+    let occ = te_connectable(material.clone())
+    OjTile { x: x, y: y, layer: layer, material: material, tilled: false, soil: false, occupied: occ, protected: false }
+}
+priv fn oj_otile_full(x: i64, y: i64, layer: i64, material: i64, tilled: bool, soil: bool, occupied: bool, protected: bool) -> OjTile {
+    OjTile { x: x, y: y, layer: layer, material: material, tilled: tilled, soil: soil, occupied: occupied, protected: protected }
+}
+priv fn oj_world(w: i64, tiles: Vec<OjTile>, mat_ids: Vec<OjMatId>) -> OjWorld {
+    OjWorld { w: w, tiles: tiles.clone(), mat_ids: mat_ids.clone() }
+}
+priv fn oj_world_tile(w: OjWorld, x: i64, y: i64, layer: i64) -> OjTile {
+    let wx = te_xwrap(w.w, x)
+    let i = 0u64
+    let found = false
+    let out = OjTile { x: 0i64, y: 0i64, layer: layer.clone(), material: TE_MAT_NULL, tilled: false, soil: false, occupied: false, protected: false }
+    while i < w.tiles.len() {
+        let t = w.tiles[i].clone()
+        if t.layer == layer && te_xwrap(w.w, t.x) == wx && t.y == y {
+            out = t.clone()
+            found = true
+        }
+        i = i + 1u64
+    }
+    if found { out.clone() } else { OjTile { x: wx, y: y, layer: layer, material: TE_MAT_NULL, tilled: false, soil: false, occupied: false, protected: false } }
+}
+priv fn oj_world_material(w: OjWorld, x: i64, y: i64, layer: i64) -> i64 { oj_world_tile(w.clone(), x, y, layer).material }
+priv fn oj_world_mat_name_id(w: OjWorld, name: str) -> Option<i64> {
+    let i = 0u64
+    while i < w.mat_ids.len() {
+        let m = w.mat_ids[i].clone()
+        if m.name == name { return .Some(m.id) }
+        i = i + 1u64
+    }
+    .None
+}
+// WorldGeometry::diff(Vec2F, Vec2F) (StarWorldGeometry.hpp:210-227):
+// x uses wrapDiffF (pfmod + half wrap), y is a plain subtraction.
+priv fn oj_fdiff(w: OjWorld, x1: f64, x2: f64) -> f64 {
+    if w.w <= 0i64 { return x1 - x2 }
+    let size = w.w.to_f64()
+    let a = pfmod_f64(x1, size)
+    let b = pfmod_f64(x2, size)
+    let d = a - b
+    let half = size / 2.0
+    if d > half { d - size } else { if d < -half { d + size } else { d } }
+}
+
+// ----- orientation parsing (StarObjectDatabase.cpp:117-317) -----
+priv fn oj_parse_orientations(config_list: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if (config_list is .List { .. }) == false { return out }
+    let s = 0u64
+    while s < config_list.len() {
+        let it = config_list.at_view(s)
+        if it is .Some(iv) {
+            let c = iv.to_owned()
+            if c is .Object { .. } && oj_contains(c.clone(), "dualImage") {
+                let left = jp_obj_set(jp_obj_set(jp_obj_set(c.clone(), "image".clone(), oj_get(c.clone(), "dualImage")), "flipImages".clone(), oj_jv_bool(true)), "direction".clone(), oj_jv_str("left"))
+                let right = jp_obj_set(jp_obj_set(c.clone(), "image".clone(), oj_get(c.clone(), "dualImage")), "direction".clone(), oj_jv_str("right"))
+                out.push(left)
+                out.push(right)
+            } else if c is .Object { .. } && oj_contains(c.clone(), "leftImage") {
+                let left = jp_obj_set(jp_obj_set(c.clone(), "image".clone(), oj_get(c.clone(), "leftImage")), "direction".clone(), oj_jv_str("left"))
+                let right = jp_obj_set(jp_obj_set(c.clone(), "image".clone(), oj_get(c.clone(), "rightImage")), "direction".clone(), oj_jv_str("right"))
+                out.push(left)
+                out.push(right)
+            } else {
+                out.push(c.clone())
+            }
+        }
+        s = s + 1u64
+    }
+    out
+}
+priv fn oj_orient_spaces(o: std.json.Value) -> Vec<CellI> {
+    let out = Vec.new<CellI>()
+    let sp = oj_get(o.clone(), "spaces")
+    if sp is .List { items } {
+        // spaceScan (imageMetadataDatabase->imageSpaces) is deferred: explicit
+        // spaces are used as-is (see wiki m15e).
+        let i = 0u64
+        while i < items.len() {
+            let v = items.get(i).clone()
+            let r = pl_json_vec2i(v.clone())
+            if r.ok { out.push(CellI { x: r.x, y: r.y }) }
+            i = i + 1u64
+        }
+    } else {
+        out.push(CellI { x: 0i64, y: 0i64 })
+    }
+    out
+}
+priv fn oj_bb_add(minx: i64, miny: i64, maxx: i64, maxy: i64, p: CellI) -> (i64, i64, i64, i64) {
+    let ax = if p.x < minx { p.x } else { minx }
+    let ay = if p.y < miny { p.y } else { miny }
+    let bx = if p.x > maxx { p.x } else { maxx }
+    let by = if p.y > maxy { p.y } else { maxy }
+    (ax, ay, bx, by)
+}
+// bounds tuple -> RectI: (xMin,yMin,xMax,yMax).
+priv fn oj_bb_of_spaces(spaces: Vec<CellI>) -> (i64, i64, i64, i64) {
+    // RectI::boundBoxOfPoints(empty) = RectI::null() (StarRect.hpp:272-274,301-308):
+    // min = INT_MAX, max = INT_MIN.
+    if spaces.len() == 0u64 { return (2147483647i64, 2147483647i64, -2147483648i64, -2147483648i64) }
+    let p0 = spaces[0u64].clone()
+    let b = (p0.x, p0.y, p0.x, p0.y)
+    let i = 1u64
+    let acc = b
+    while i < spaces.len() {
+        acc = oj_bb_add(acc.0, acc.1, acc.2, acc.3, spaces[i].clone())
+        i = i + 1u64
+    }
+    acc
+}
+priv fn oj_anchors_ok(a: Vec<OjAnchor>) -> OjAnchorsRes { OjAnchorsRes { ok: true, text: "".clone(), anchors: a.clone() } }
+priv fn oj_anchors_err(msg: str) -> OjAnchorsRes { OjAnchorsRes { ok: false, text: msg.clone(), anchors: Vec.new<OjAnchor>() } }
+// ObjectDatabase::parseOrientations anchor section (StarObjectDatabase.cpp:220-262).
+priv fn oj_orient_anchors(o: std.json.Value) -> OjAnchorsRes {
+    let spaces = oj_orient_spaces(o.clone())
+    let bb = oj_bb_of_spaces(spaces.clone())
+    let tilled = oj_get_bool(o.clone(), "requireTilledAnchors", false)
+    let soil = oj_get_bool(o.clone(), "requireSoilAnchors", false)
+    let am = oj_get(o.clone(), "anchorMaterial")
+    let has_mat = if am is .Null { false } else { true }
+    let mat_name = if am is .Str { value } { value.clone() } else { "".clone() }
+    let out = Vec.new<OjAnchor>()
+    let arr = oj_get(o.clone(), "anchors")
+    if arr is .List { items } {
+        let k = 0u64
+        while k < items.len() {
+            let typ = oj_json_str(items.get(k).clone())
+            if typ == "left" {
+                let i = 0u64
+                while i < spaces.len() {
+                    let sp = spaces[i].clone()
+                    if sp.x == bb.0 { out.push(OjAnchor { layer: OJ_LAYER_FG, x: sp.x - 1i64, y: sp.y, tilled: tilled, soil: soil, has_mat: has_mat, mat_name: mat_name.clone() }) }
+                    i = i + 1u64
+                }
+            } else if typ == "bottom" {
+                let i = 0u64
+                while i < spaces.len() {
+                    let sp = spaces[i].clone()
+                    if sp.y == bb.1 { out.push(OjAnchor { layer: OJ_LAYER_FG, x: sp.x, y: sp.y - 1i64, tilled: tilled, soil: soil, has_mat: has_mat, mat_name: mat_name.clone() }) }
+                    i = i + 1u64
+                }
+            } else if typ == "right" {
+                let i = 0u64
+                while i < spaces.len() {
+                    let sp = spaces[i].clone()
+                    if sp.x == bb.2 { out.push(OjAnchor { layer: OJ_LAYER_FG, x: sp.x + 1i64, y: sp.y, tilled: tilled, soil: soil, has_mat: has_mat, mat_name: mat_name.clone() }) }
+                    i = i + 1u64
+                }
+            } else if typ == "top" {
+                let i = 0u64
+                while i < spaces.len() {
+                    let sp = spaces[i].clone()
+                    if sp.y == bb.3 { out.push(OjAnchor { layer: OJ_LAYER_FG, x: sp.x, y: sp.y + 1i64, tilled: tilled, soil: soil, has_mat: has_mat, mat_name: mat_name.clone() }) }
+                    i = i + 1u64
+                }
+            } else if typ == "background" {
+                let i = 0u64
+                while i < spaces.len() {
+                    let sp = spaces[i].clone()
+                    out.push(OjAnchor { layer: OJ_LAYER_BG, x: sp.x, y: sp.y, tilled: tilled, soil: soil, has_mat: has_mat, mat_name: mat_name.clone() })
+                    i = i + 1u64
+                }
+            } else {
+                return oj_anchors_err("Unknown anchor type: ${typ}")
+            }
+            k = k + 1u64
+        }
+    }
+    let bg = oj_get(o.clone(), "bgAnchors")
+    if bg is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let r = pl_json_vec2i(items.get(i).clone())
+            if r.ok { out.push(OjAnchor { layer: OJ_LAYER_BG, x: r.x, y: r.y, tilled: tilled, soil: soil, has_mat: has_mat, mat_name: mat_name.clone() }) }
+            i = i + 1u64
+        }
+    }
+    let fg = oj_get(o.clone(), "fgAnchors")
+    if fg is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let r = pl_json_vec2i(items.get(i).clone())
+            if r.ok { out.push(OjAnchor { layer: OJ_LAYER_FG, x: r.x, y: r.y, tilled: tilled, soil: soil, has_mat: has_mat, mat_name: mat_name.clone() }) }
+            i = i + 1u64
+        }
+    }
+    oj_anchors_ok(out)
+}
+priv fn oj_o_frames(o: std.json.Value) -> i64 { oj_get_i64(o.clone(), "frames", 1i64) }
+priv fn oj_o_cycle(o: std.json.Value) -> f64 { oj_get_f64(o.clone(), "animationCycle", 1.0) }
+priv fn oj_o_dir_affinity(o: std.json.Value) -> Option<i64> {
+    if oj_get(o.clone(), "direction") is .Null { return .None }
+    let d = oj_get_str(o.clone(), "direction", "left")
+    if d == "right" { .Some(OJ_RIGHT) } else { .Some(OJ_LEFT) }
+}
+priv fn oj_o_interactive_spaces(o: std.json.Value) -> Option<Vec<CellI>> {
+    let v = oj_get(o.clone(), "interactiveSpaces")
+    if v is .List { items } {
+        let out = Vec.new<CellI>()
+        let i = 0u64
+        while i < items.len() {
+            let r = pl_json_vec2i(items.get(i).clone())
+            if r.ok { out.push(CellI { x: r.x, y: r.y }) }
+            i = i + 1u64
+        }
+        return .Some(out)
+    }
+    .None
+}
+// ObjectOrientation::placementValid (StarObjectDatabase.cpp:34-44): no world -> false;
+// every space must be free in foreground and not protected.
+priv fn oj_placement_valid(w: Option<OjWorld>, pos_x: i64, pos_y: i64, spaces: Vec<CellI>) -> bool {
+    if w is .Some(world) {
+        let i = 0u64
+        while i < spaces.len() {
+            let sp = spaces[i].clone()
+            let t = oj_world_tile(world.clone(), pos_x + sp.x, pos_y + sp.y, OJ_LAYER_FG)
+            if t.occupied || t.protected { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    false
+}
+// ObjectOrientation::anchorsValid (StarObjectDatabase.cpp:46-83).
+priv fn oj_anchors_valid_raw(world: OjWorld, pos_x: i64, pos_y: i64, anchors: Vec<OjAnchor>, anchor_any: bool) -> bool {
+    if anchors.len() == 0u64 { return true }
+    let any_valid = false
+    let i = 0u64
+    while i < anchors.len() {
+        let a = anchors[i].clone()
+        let ax = pos_x + a.x
+        let ay = pos_y + a.y
+        let t = oj_world_tile(world.clone(), ax, ay, a.layer)
+        let ok = true
+        if te_connectable(t.material.clone()) == false { ok = false }
+        if ok && a.tilled && t.tilled == false { ok = false }
+        if ok && a.soil && t.soil == false { ok = false }
+        if ok && a.has_mat {
+            let mid = oj_world_mat_name_id(world.clone(), a.mat_name.clone())
+            if mid is .Some(m) { if t.material != m { ok = false } } else { ok = false }
+        }
+        if ok {
+            any_valid = true
+        } else if anchor_any == false {
+            return false
+        }
+        i = i + 1u64
+    }
+    any_valid
+}
+priv fn oj_orient_anchors_valid(world: OjWorld, pos_x: i64, pos_y: i64, o: std.json.Value) -> bool {
+    let ar = oj_orient_anchors(o.clone())
+    if ar.ok == false { return false }
+    let any = oj_get_bool(o.clone(), "anchorAny", false)
+    oj_anchors_valid_raw(world, pos_x, pos_y, ar.anchors.clone(), any)
+}
+// ObjectConfig::findValidOrientation (StarObjectDatabase.cpp:85-105): matching
+// direction affinity pass first, then any valid orientation; NPos if none.
+priv fn oj_find_valid_orientation(orients: Vec<std.json.Value>, world: OjWorld, pos_x: i64, pos_y: i64, direction: i64) -> i64 {
+    let n = orients.len()
+    let i = 0u64
+    while i < n {
+        let o = orients[i].clone()
+        let aff = oj_o_dir_affinity(o.clone())
+        if aff is .Some(d) {
+            if d == direction {
+                let spaces = oj_orient_spaces(o.clone())
+                if oj_placement_valid(.Some(world.clone()), pos_x, pos_y, spaces.clone()) && oj_orient_anchors_valid(world.clone(), pos_x, pos_y, o.clone()) {
+                    return i.to_i64()
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < n {
+        let o = orients[j].clone()
+        let spaces = oj_orient_spaces(o.clone())
+        if oj_placement_valid(.Some(world.clone()), pos_x, pos_y, spaces.clone()) && oj_orient_anchors_valid(world.clone(), pos_x, pos_y, o.clone()) {
+            return j.to_i64()
+        }
+        j = j + 1u64
+    }
+    OJ_NPOS
+}
+
+// ----- construction from config + parameters (StarObject.cpp:27-134, StarObjectDatabase.cpp:454-601) -----
+priv fn oj_parse_scripts(v: std.json.Value, path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let e = items.get(i).clone()
+            if e is .Str { value } {
+                out.push(oj_asset_relative(path.clone(), value.clone()))
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+priv fn oj_parse_nodes(nodes_json: std.json.Value, cfgs_json: std.json.Value, dir: i64) -> Vec<OjNode> {
+    let out = Vec.new<OjNode>()
+    if (nodes_json is .List { .. }) == false { return out }
+    let cfgs = cfgs_json
+    let i = 0u64
+    while i < nodes_json.len() {
+        let ent = nodes_json.at_view(i)
+        if ent is .None { i = i + 1u64; continue }
+        let pos = pl_json_vec2i(ent ?? nodes_json)
+        if pos.ok {
+            let cfg = if cfgs is .List { items } {
+                if i < items.len() {
+                    let cv = items.get(i).clone()
+                    if cv is .Object { .. } { cv.clone() } else { oj_obj_empty() }
+                } else { oj_obj_empty() }
+            } else { oj_obj_empty() }
+            let cj = oj_get(cfg.clone(), "color")
+            let cdef_l: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            cdef_l.push(oj_jv_int(255i64))
+            cdef_l.push(oj_jv_int(0i64))
+            cdef_l.push(oj_jv_int(0i64))
+            let cdef = oj_jv_list(cdef_l)
+            let cval = if cj is .Null { cdef } else { cj }
+            let cr = part_json_to_color(cval.clone())
+            let col = if cr.1 == "" { cr.0 } else { oj_red() }
+            let icon = if dir == OJ_DIR_IN {
+                if oj_contains(cfg.clone(), "icon") { oj_get_str(cfg.clone(), "icon", oj_icon_in()) } else { oj_icon_in() }
+            } else {
+                if oj_contains(cfg.clone(), "icon") { oj_get_str(cfg.clone(), "icon", oj_icon_out()) } else { oj_icon_out() }
+            }
+            out.push(OjNode { x: pos.x, y: pos.y, color: col, icon: icon, connections: Vec.new<OjConn>(), state: false })
+        }
+        i = i + 1u64
+    }
+    out
+}
+priv fn oj_parse_drop_options(v: std.json.Value, is_break: bool) -> Vec<Vec<std.json.Value>> {
+    let out = Vec.new<Vec<std.json.Value>>()
+    if v is .List { items: groups } {
+        let gi = 0u64
+        while gi < groups.len() {
+            let g = groups.get(gi).clone()
+            let grp = Vec.new<std.json.Value>()
+            if g is .List { items } {
+                let j = 0u64
+                while j < items.len() {
+                    grp.push(items.get(j).clone())
+                    j = j + 1u64
+                }
+            }
+            out.push(grp)
+            gi = gi + 1u64
+        }
+    }
+    if is_break && out.len() == 0u64 { out.push(Vec.new<std.json.Value>()) }
+    out
+}
+// ObjectDatabase::readConfig tileDamageParameters (StarObjectDatabase.cpp:525-528):
+// damageTable object -> TileDamageParameters; string path (including the default
+// "/objects/defaultParameters.config:damageTable") needs Assets::fetchJson, deferred.
+// Top-level health / harvestLevel override totalHealth / requiredHarvestLevel.
+priv fn oj_dmg_params(config: std.json.Value) -> TdParams {
+    let dt = oj_get(config.clone(), "damageTable")
+    let p = td_params_default()
+    let p = p
+    if dt is .Object { .. } {
+        let r = td_params_from_json(dt.clone())
+        if r.ok { p = r.params.clone() }
+    }
+    let h = oj_get(config.clone(), "health")
+    if h is .Number { .. } {
+        let hv = star_json_opt_double(h.clone())
+        if hv is .Some(x) { p.total_health = x }
+    }
+    let hl = oj_get(config.clone(), "harvestLevel")
+    if hl is .Number { .. } {
+        let hu = star_json_opt_uint(hl.clone())
+        if hu is .Some(x) { p.harvest_level = x }
+    }
+    p
+}
+priv fn oj_layers2(a: std.json.Value, b: std.json.Value) -> Vec<std.json.Value> {
+    let l = Vec.new<std.json.Value>()
+    l.push(a.clone())
+    l.push(b.clone())
+    l
+}
+priv fn oj_layers3(a: std.json.Value, b: std.json.Value, c: std.json.Value) -> Vec<std.json.Value> {
+    let l = Vec.new<std.json.Value>()
+    l.push(a.clone())
+    l.push(b.clone())
+    l.push(c.clone())
+    l
+}
+priv fn oj_img_set_vec(keys: Vec<OjKV>, k: str, v: str) -> Vec<OjKV> {
+    let out = Vec.new<OjKV>()
+    let replaced = false
+    let i = 0u64
+    while i < keys.len() {
+        let kv = keys[i].clone()
+        if kv.k == k {
+            out.push(OjKV { k: k.clone(), v: v.clone() })
+            replaced = true
+        } else {
+            out.push(kv.clone())
+        }
+        i = i + 1u64
+    }
+    if replaced == false { out.push(OjKV { k: k.clone(), v: v.clone() }) }
+    out
+}
+priv fn oj_img_apply_config(base: Vec<OjKV>, cv: std.json.Value) -> Vec<OjKV> {
+    // cv is the already-resolved imageKeys map (configValue("imageKeys")).
+    let out = base.clone()
+    let it = cv.clone()
+    if it is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() {
+            out = oj_img_set_vec(out.clone(), keys[i].clone(), oj_json_str(values[i].clone()))
+            i = i + 1u64
+        }
+    }
+    out
+}
+// Object(ObjectConfigConstPtr config, Json const& parameters) (StarObject.cpp:27-134).
+priv fn oj_new(path: str, config: std.json.Value, parameters: std.json.Value) -> OjState {
+    let params = if parameters is .Object { .. } { parameters.clone() } else { oj_obj_empty() }
+    let empty_list = oj_jv_list(std.buf.new<std.json.Value>())
+    // customOrientations merge into the RAW config orientation entries before
+    // parseOrientations (dualImage/leftImage expansion) (StarObject.cpp:32-39).
+    let raw_orients = oj_get(config.clone(), "orientations")
+    let orients = oj_parse_orientations(raw_orients.clone())
+    let custom = oj_get(params.clone(), "customOrientations")
+    if custom is .List { items: citems } {
+        if raw_orients is .List { items: ritems } {
+            let base: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let bi = 0u64
+            while bi < ritems.len() { base.push(ritems.get(bi).clone()); bi = bi + 1u64 }
+            let ci = 0u64
+            while ci < citems.len() && ci < base.len() {
+                base[ci] = oj_json_merge_nulling(base[ci].clone(), citems.get(ci).clone())
+                ci = ci + 1u64
+            }
+            orients = oj_parse_orientations(oj_jv_list(base))
+        }
+    }
+    let ctor_layers = oj_layers2(config.clone(), params.clone())
+    let color_cv = oj_json_merge_query_def("color".clone(), oj_jv_str("default"), ctor_layers.clone())
+    let image_keys = Vec.new<OjKV>()
+    image_keys = oj_img_set_vec(image_keys.clone(), "color".clone(), oj_json_str(color_cv.clone()))
+    let ik_cv = oj_json_merge_query_def("imageKeys".clone(), oj_obj_empty(), ctor_layers.clone())
+    image_keys = oj_img_apply_config(image_keys.clone(), ik_cv.clone())
+
+    let health = oj_get_f64(config.clone(), "health", 1.0)
+    let sm0 = oj_get_bool(config.clone(), "smashable", false)
+    let sob = oj_get_bool(config.clone(), "smashOnBreak", sm0)
+    let unbr_cfg = oj_get_bool(config.clone(), "unbreakable", false)
+    // readConfig forces smashable=false only when the CONFIG unbreakable is set;
+    // unbreakable itself is config->unbreakable || configValue("unbreakable", false)
+    // (StarObjectDatabase.cpp:517-523, StarObject.cpp:53).
+    let unbr_q = oj_json_merge_query_impl("unbreakable".clone(), ctor_layers.clone())
+    let unbr = if unbr_cfg { true } else { oj_val_bool(unbr_q.clone(), false) }
+    let smashable = if unbr_cfg { false } else { sm0 }
+    let has_item = oj_get_bool(config.clone(), "hasObjectItem", true)
+    let retain = oj_get_bool(config.clone(), "retainObjectParametersInItem", false)
+    let dmg_kind = oj_get_str(config.clone(), "damageMaterialKind", "solid")
+
+    let dmg_team_type = OJ_TEAM_NULL
+    let dmg_team = 0u64
+    if oj_contains(config.clone(), "damageTeam") {
+        let dteam = oj_get(config.clone(), "damageTeam")
+        let tname = oj_get_str(dteam.clone(), "type", "environment")
+        dmg_team_type = oj_team_from_name(tname.clone())
+        dmg_team = oj_get_u64(dteam.clone(), "team", 0u64)
+    }
+    if dmg_team_type == OJ_TEAM_NULL {
+        dmg_team_type = OJ_TEAM_ENVIRONMENT
+    }
+
+    let inter_cv = oj_json_merge_query_impl("interactAction".clone(), ctor_layers.clone())
+    let interactive = if inter_cv is .Null { false } else { true }
+    let oq = oj_json_merge_query_def("offeredQuests".clone(), empty_list.clone(), ctor_layers.clone())
+    let tq = oj_json_merge_query_def("turnInQuests".clone(), empty_list.clone(), ctor_layers.clone())
+    let oq_n = 0u64
+    let tq_n = 0u64
+    if oq is .List { items } { oq_n = items.len() }
+    if tq is .List { items } { tq_n = items.len() }
+    if oq_n > 0u64 || tq_n > 0u64 { interactive = true }
+
+    let uid_cv = oj_json_merge_query_impl("uniqueId".clone(), ctor_layers.clone())
+    let unique_id: Option<str> = if uid_cv is .Null {
+        .None
+    } else {
+        if uid_cv is .Str { value } { .Some(value.clone()) } else { .None }
+    }
+
+    let in_nodes_cv = oj_json_merge_query_def("inputNodes".clone(), empty_list.clone(), ctor_layers.clone())
+    let in_cfg_cv = oj_json_merge_query_def("inputNodesConfig".clone(), empty_list.clone(), ctor_layers.clone())
+    let out_nodes_cv = oj_json_merge_query_def("outputNodes".clone(), empty_list.clone(), ctor_layers.clone())
+    let out_cfg_cv = oj_json_merge_query_def("outputNodesConfig".clone(), empty_list.clone(), ctor_layers.clone())
+    let input_nodes = oj_parse_nodes(in_nodes_cv.clone(), in_cfg_cv.clone(), OJ_DIR_IN)
+    let output_nodes = oj_parse_nodes(out_nodes_cv.clone(), out_cfg_cv.clone(), OJ_DIR_OUT)
+
+    let scripts = oj_parse_scripts(oj_get(config.clone(), "scripts"), path.clone())
+    let smash_opts = oj_parse_drop_options(oj_get(config.clone(), "smashDropOptions"), false)
+    let break_opts = if oj_contains(config.clone(), "breakDropOptions") {
+        oj_parse_drop_options(oj_get(config.clone(), "breakDropOptions"), true)
+    } else {
+        Vec.new<Vec<std.json.Value>>()
+    }
+    let biome_placed = oj_get_bool(config.clone(), "biomePlaced", false)
+    let dmg_params = oj_dmg_params(config.clone())
+
+    OjState {
+        name: oj_get_str(config.clone(), "objectName", ""),
+        config: config.clone(),
+        parameters: params.clone(),
+        orients: orients.clone(),
+        orient_index: OJ_NPOS,
+        health: health,
+        broken: false,
+        unbreakable: unbr,
+        interactive: interactive,
+        smashable: smashable,
+        smash_on_break: sob,
+        has_object_item: has_item,
+        retain_params: retain,
+        dmg_material_kind: dmg_kind,
+        dmg_team_type: dmg_team_type,
+        dmg_team: dmg_team,
+        smash_drop_options: smash_opts.clone(),
+        break_drop_options: break_opts.clone(),
+        entity_id: 0i64,
+        tile_x: 0i64,
+        tile_y: 0i64,
+        direction: OJ_LEFT,
+        unique_id: unique_id,
+        image_keys: image_keys.clone(),
+        input_nodes: input_nodes.clone(),
+        output_nodes: output_nodes.clone(),
+        scripts: scripts.clone(),
+        script_delta: 1u64,
+        script_counter: 0u64,
+        script_storage: oj_obj_empty(),
+        script_log: Vec.new<OjCall>(),
+        script_initialized: false,
+        is_master: false,
+        in_world: false,
+        anim_timer: 0.0,
+        current_frame: -1i64,
+        dmg_status: td_status_new(),
+        dmg_params: dmg_params.clone(),
+        biome_placed: biome_placed
+    }
+}
+
+// ----- configValue + orientation state -----
+priv fn oj_current_orient(st: OjState) -> Option<std.json.Value> {
+    if st.orient_index >= 0i64 && st.orient_index.to_u64() < st.orients.len() {
+        return .Some(st.orients[st.orient_index.to_u64()].clone())
+    }
+    .None
+}
+// Object::configValue(name, def) (StarObject.cpp:687-692):
+// jsonMergeQueryDef(name, def, config, [orientation.config], parameters).
+priv fn oj_config_value(st: OjState, name: str, def: std.json.Value) -> std.json.Value {
+    let cur = oj_current_orient(st.clone())
+    let layers = if cur is .Some(o) {
+        oj_layers3(st.config.clone(), o.clone(), st.parameters.clone())
+    } else {
+        oj_layers2(st.config.clone(), st.parameters.clone())
+    }
+    oj_json_merge_query_def(name.clone(), def.clone(), layers)
+}
+priv fn oj_set_orientation_index(st: OjState, idx: i64) -> OjState {
+    let s = st.clone()
+    s.orient_index = idx
+    s
+}
+priv fn oj_set_tile_position(st: OjState, x: i64, y: i64) -> OjState {
+    let s = st.clone()
+    s.tile_x = x
+    s.tile_y = y
+    s
+}
+priv fn oj_set_direction(st: OjState, d: i64) -> OjState {
+    let s = st.clone()
+    s.direction = d
+    s
+}
+priv fn oj_image_key(st: OjState, name: str) -> Option<str> {
+    let i = 0u64
+    while i < st.image_keys.len() {
+        let kv = st.image_keys[i].clone()
+        if kv.k == name { return .Some(kv.v.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+// Object::setImageKey (StarObject.cpp:876-889): always updates local m_imageKeys;
+// m_netImageKeys update (!isSlave) is represented only by local map here.
+priv fn oj_set_image_key(st: OjState, name: str, value: str) -> OjState {
+    let s = st.clone()
+    s.image_keys = oj_img_set_vec(st.image_keys.clone(), name.clone(), value.clone())
+    s
+}
+priv fn oj_apply_affinity(st0: OjState) -> OjState {
+    let s = st0.clone()
+    let o = oj_current_orient(s.clone())
+    if o is .Some(ov) {
+        let aff = oj_o_dir_affinity(ov.clone())
+        if aff is .Some(d) {
+            let s2 = s.clone()
+            s2.direction = d
+            return s2
+        }
+    }
+    s
+}
+// Object::init (StarObject.cpp:156-257), reduced to value state: orientation
+// selection if unset, color/imageKeys/scripts/scriptDelta for master, script init,
+// and xTilePosition wrap. Animator/callbacks/light/liquid timers are deferred.
+priv fn oj_init(st0: OjState, path: str, w: OjWorld, entity_id: i64, master: bool, tx: i64, ty: i64) -> OjState {
+    let s0 = st0.clone()
+    s0.entity_id = entity_id
+    s0.is_master = master
+    s0.in_world = true
+    s0.tile_x = tx
+    s0.tile_y = ty
+    let s = s0.clone()
+    if s.orient_index == OJ_NPOS {
+        let idx = oj_find_valid_orientation(s.orients.clone(), w.clone(), s.tile_x.clone(), s.tile_y.clone(), s.direction.clone())
+        s.orient_index = idx
+        s = oj_apply_affinity(s.clone())
+    } else {
+        s = oj_apply_affinity(s.clone())
+    }
+    if s.is_master {
+        let color_cv = oj_config_value(s.clone(), "color", oj_jv_str("default"))
+        s = oj_set_image_key(s.clone(), "color".clone(), oj_json_str(color_cv.clone()))
+        let ik_cv = oj_config_value(s.clone(), "imageKeys", oj_obj_empty())
+        s.image_keys = oj_img_apply_config(s.image_keys.clone(), ik_cv.clone())
+        let scripts_cv = oj_config_value(s.clone(), "scripts", oj_jv_list(std.buf.new<std.json.Value>()))
+        if scripts_cv is .List { .. } {
+            s.scripts = oj_parse_scripts(scripts_cv.clone(), path.clone())
+        }
+        let delta_cv = oj_config_value(s.clone(), "scriptDelta", oj_jv_int(5i64))
+        let dv = oj_val_u64(delta_cv.clone(), 5u64)
+        s = oj_script_set_delta(s.clone(), dv)
+        s.script_initialized = true
+        if s.scripts.len() > 0u64 {
+            s.script_log.push(OjCall { name: "init".clone(), args: std.json.Value.Null })
+        }
+    }
+    s.tile_x = te_xwrap(w.w, s.tile_x)
+    s
+}
+priv fn oj_uninit(st0: OjState) -> OjState {
+    let s = st0.clone()
+    if s.is_master {
+        if s.script_initialized && s.scripts.len() > 0u64 {
+            s.script_log.push(OjCall { name: "uninit".clone(), args: std.json.Value.Null })
+        }
+        s.script_initialized = false
+    }
+    s.in_world = false
+    s
+}
+priv fn oj_script_update_ready(st: OjState) -> bool {
+    if st.script_delta == 0u64 { return false }
+    st.script_counter == 0u64
+}
+// Periodic::setStepCount (StarPeriodic.hpp): clamp counter to [0, delta-1] or 0.
+priv fn oj_script_set_delta(st0: OjState, delta: u64) -> OjState {
+    let s = st0.clone()
+    s.script_delta = delta
+    if delta != 0u64 {
+        let hi = delta - 1u64
+        if s.script_counter > hi { s.script_counter = hi }
+    } else {
+        s.script_counter = 0u64
+    }
+    s
+}
+priv fn oj_script_log_call(st0: OjState, name: str, args: std.json.Value) -> (OjState, bool) {
+    let s = st0.clone()
+    if s.script_initialized && s.scripts.len() > 0u64 {
+        s.script_log.push(OjCall { name: name.clone(), args: args.clone() })
+        return (s, true)
+    }
+    (s, false)
+}
+// LuaBaseComponent::invoke stub: callbacks are treated as present whenever the
+// initialized context was built from at least one script; reply is injected.
+priv fn oj_call(st0: OjState, name: str, args: std.json.Value, reply: Option<std.json.Value>) -> (OjState, Option<std.json.Value>) {
+    let r = oj_script_log_call(st0.clone(), name.clone(), args.clone())
+    if r.1 { (r.0.clone(), reply.clone()) } else { (r.0.clone(), .None) }
+}
+// LuaUpdatableComponent::update + Periodic::tick (StarLuaComponents.hpp:387-411):
+// updateDt(dt) = stepCount * dt; when tick fires invoke "update" with that value.
+priv fn oj_script_tick(st0: OjState, dt: f64) -> OjState {
+    let s = st0.clone()
+    let delta = s.script_delta
+    if delta == 0u64 { return s }
+    if s.script_counter == 0u64 {
+        s.script_counter = delta - 1u64
+        let arg = oj_jv_f64(delta.to_f64() * dt)
+        let l: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        l.push(arg.clone())
+        let r = oj_script_log_call(s.clone(), "update".clone(), oj_jv_list(l))
+        s = r.0.clone()
+    } else {
+        s.script_counter = s.script_counter - 1u64
+    }
+    s
+}
+
+// ----- spaces / anchors / volume (StarObject.cpp:347-389,906-926,1205-1244) -----
+// Object::updateOrientation (StarObject.cpp:347-355): findValidOrientation then
+// apply directionAffinity. materialSpaces / emission timers are deferred.
+priv fn oj_update_orientation(st0: OjState, w: OjWorld) -> OjState {
+    let s = st0.clone()
+    s.orient_index = oj_find_valid_orientation(s.orients.clone(), w.clone(), s.tile_x, s.tile_y, s.direction)
+    oj_apply_affinity(s.clone())
+}
+// Object::setTilePosition (StarObject.cpp:330-337): only acts when the position
+// changes, and re-runs updateOrientation when in world. (oj_set_tile_position in
+// impl2 is the raw net-state setter used by init/readStoredData.)
+priv fn oj_set_tile_position_full(st0: OjState, w: OjWorld, x: i64, y: i64) -> OjState {
+    let s = st0.clone()
+    if s.tile_x != x || s.tile_y != y {
+        s.tile_x = x
+        s.tile_y = y
+        if s.in_world { s = oj_update_orientation(s.clone(), w.clone()) }
+    }
+    s
+}
+priv fn oj_spaces(st: OjState) -> Vec<CellI> {
+    let out = Vec.new<CellI>()
+    let o = oj_current_orient(st.clone())
+    if o is .Some(ov) { return oj_orient_spaces(ov.clone()) }
+    out
+}
+// Object::anchorPositions (StarObject.cpp:357-366): anchor.position + tilePosition.
+priv fn oj_anchor_positions(st: OjState) -> Vec<CellI> {
+    let out = Vec.new<CellI>()
+    let o = oj_current_orient(st.clone())
+    if o is .Some(ov) {
+        let ar = oj_orient_anchors(ov.clone())
+        let i = 0u64
+        while i < ar.anchors.len() {
+            let a = ar.anchors[i].clone()
+            out.push(CellI { x: a.x + st.tile_x, y: a.y + st.tile_y })
+            i = i + 1u64
+        }
+    }
+    out
+}
+// Object::roots (StarObject.cpp:379-388): only when config rooting is true;
+// anchor positions relative to the object origin.
+priv fn oj_roots(st: OjState) -> Vec<CellI> {
+    let out = Vec.new<CellI>()
+    if oj_get_bool(st.config.clone(), "rooting", false) == false { return out }
+    let o = oj_current_orient(st.clone())
+    if o is .Some(ov) {
+        let ar = oj_orient_anchors(ov.clone())
+        let i = 0u64
+        while i < ar.anchors.len() {
+            let a = ar.anchors[i].clone()
+            out.push(CellI { x: a.x, y: a.y })
+            i = i + 1u64
+        }
+    }
+    out
+}
+// Object::volume (StarObject.cpp:906-915): RectF(boundBox) extended by +1 on max;
+// no orientation -> RectF(0, 0, 1, 1).
+priv fn oj_volume(st: OjState) -> OjRect {
+    let o = oj_current_orient(st.clone())
+    if o is .Some(ov) {
+        let bb = oj_bb_of_spaces(oj_orient_spaces(ov.clone()))
+        return OjRect { x1: bb.0.to_f64(), y1: bb.1.to_f64(), x2: bb.2.to_f64() + 1.0, y2: bb.3.to_f64() + 1.0 }
+    }
+    OjRect { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
+}
+priv const OJ_F64_MAX: f64 = 1.7976931348623157e308
+// RectF::null() (StarRect.hpp:272-274): min = max finite, max = lowest finite.
+priv fn oj_rect_null() -> OjRect { OjRect { x1: OJ_F64_MAX, y1: OJ_F64_MAX, x2: -OJ_F64_MAX, y2: -OJ_F64_MAX } }
+// Object::interactiveBoundBox (StarObject.cpp:1205-1213).
+priv fn oj_interactive_bound_box(st: OjState) -> OjRect {
+    let o = oj_current_orient(st.clone())
+    if o is .Some(ov) {
+        let bb = oj_bb_of_spaces(oj_orient_spaces(ov.clone()))
+        return OjRect { x1: bb.0.to_f64(), y1: bb.1.to_f64(), x2: bb.2.to_f64() + 1.0, y2: bb.3.to_f64() + 1.0 }
+    }
+    oj_rect_null()
+}
+priv fn oj_is_interactive(st: OjState) -> bool { st.interactive }
+// Object::interactiveSpaces (StarObject.cpp:1238-1244): orientation
+// interactiveSpaces if set, else spaces() (empty without orientation).
+priv fn oj_interactive_spaces(st: OjState) -> Vec<CellI> {
+    let o = oj_current_orient(st.clone())
+    if o is .Some(ov) {
+        let isp = oj_o_interactive_spaces(ov.clone())
+        if isp is .Some(v) { return v.clone() }
+    }
+    oj_spaces(st.clone())
+}
+priv fn oj_biome_placed(st: OjState) -> bool { st.biome_placed }
+
+// ----- breaking / damage (StarObject.cpp:459-487,772-776,1176-1203) -----
+priv fn oj_can_be_damaged(st: OjState) -> bool { st.unbreakable == false }
+// queryHit gate (StarObject.cpp:1160-1163); the hitPoly intersection against a
+// DamageSource needs World collision geometry and is deferred.
+priv fn oj_can_query_hit(st: OjState) -> bool { st.smashable && st.in_world && st.health > 0.0 && st.unbreakable == false }
+priv fn oj_break_object(st0: OjState, smash: bool) -> OjState {
+    let s = st0.clone()
+    s.broken = true
+    if smash { s.health = 0.0 }
+    s
+}
+// Object::checkBroken (StarObject.cpp:472-483). Without a world anchorsValid is
+// always false (StarObjectDatabase.cpp:46-48).
+priv fn oj_check_broken(st0: OjState, world: Option<OjWorld>) -> (OjState, bool) {
+    let s = st0.clone()
+    if s.broken == false && s.unbreakable == false {
+        let o = oj_current_orient(s.clone())
+        if o is .Some(ov) {
+            let ok = false
+            if world is .Some(wv) { ok = oj_orient_anchors_valid(wv.clone(), s.tile_x, s.tile_y, ov.clone()) }
+            if ok == false { s.broken = true }
+        } else {
+            s.broken = true
+        }
+    }
+    (s.clone(), s.broken)
+}
+priv fn oj_should_destroy(st: OjState) -> bool { st.broken || st.health <= 0.0 }
+// Object::damageTiles (StarObject.cpp:459-466).
+priv fn oj_damage_tiles(st0: OjState, dmg: TdDamage) -> (OjState, bool) {
+    let s = st0.clone()
+    if s.unbreakable { return (s.clone(), false) }
+    s.dmg_status = td_status_damage(s.dmg_status.clone(), s.dmg_params.clone(), dmg.clone())
+    if td_status_dead(s.dmg_status.clone()) { s.broken = true }
+    (s.clone(), s.broken)
+}
+priv fn oj_hit_type_name(h: i64) -> str {
+    if h == 0i64 { return "Hit".clone() }
+    if h == 1i64 { return "StrongHit".clone() }
+    if h == 2i64 { return "WeakHit".clone() }
+    if h == 3i64 { return "ShieldHit".clone() }
+    if h == 4i64 { return "Kill".clone() }
+    "Hit".clone()
+}
+// DamageNotification::toJson (StarDamage.cpp:272-281).
+priv fn oj_notif_json(src_id: i64, tgt_id: i64, px: f64, py: f64, dealt: f64, lost: f64, hit_type: i64, kind: str, material: str) -> std.json.Value {
+    let pos: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    pos.push(oj_jv_f64(px))
+    pos.push(oj_jv_f64(py))
+    let o = oj_obj_empty()
+    o = jp_obj_set(o.clone(), "sourceEntityId".clone(), oj_jv_int(src_id))
+    o = jp_obj_set(o.clone(), "targetEntityId".clone(), oj_jv_int(tgt_id))
+    o = jp_obj_set(o.clone(), "position".clone(), oj_jv_list(pos))
+    o = jp_obj_set(o.clone(), "damageDealt".clone(), oj_jv_f64(dealt))
+    o = jp_obj_set(o.clone(), "healthLost".clone(), oj_jv_f64(lost))
+    o = jp_obj_set(o.clone(), "hitType".clone(), oj_jv_str(oj_hit_type_name(hit_type)))
+    o = jp_obj_set(o.clone(), "damageSourceKind".clone(), oj_jv_str(kind.clone()))
+    o = jp_obj_set(o.clone(), "targetMaterialKind".clone(), oj_jv_str(material.clone()))
+    o
+}
+priv fn oj_notif_to_json(n: OjNotif) -> std.json.Value {
+    oj_notif_json(n.src_id, n.tgt_id, n.x, n.y, n.dealt, n.lost, n.hit_type, n.kind.clone(), n.material.clone())
+}
+priv fn oj_notifs_to_json(ns: Vec<OjNotif>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < ns.len() { out.push(oj_notif_to_json(ns[i].clone())); i = i + 1u64 }
+    oj_jv_list(out)
+}
+// Object::applyDamage (StarObject.cpp:1176-1203). The applyDamageRequest call is
+// logged with the reduced request object {damage, sourceEntityId,
+// damageSourceKind}; the Lua table also carries hitType, damageType,
+// knockbackMomentum and statusEffects (StarLuaGameConverters.cpp:364-374) that
+// this model does not track. reply = Some(notifications) returned by the script,
+// honoured only when the script context exists and the call was logged.
+priv fn oj_apply_damage(st0: OjState, src_id: i64, damage_val: f64, kind: str, reply: Option<Vec<OjNotif>>) -> (OjState, Vec<OjNotif>) {
+    let s = st0.clone()
+    let none = Vec.new<OjNotif>()
+    if s.smashable == false || s.in_world == false || s.health <= 0.0 { return (s.clone(), none.clone()) }
+    let req = oj_obj_empty()
+    req = jp_obj_set(req.clone(), "damage".clone(), oj_jv_f64(damage_val))
+    req = jp_obj_set(req.clone(), "sourceEntityId".clone(), oj_jv_int(src_id))
+    req = jp_obj_set(req.clone(), "damageSourceKind".clone(), oj_jv_str(kind.clone()))
+    let logged = oj_script_log_call(s.clone(), "applyDamageRequest".clone(), req.clone())
+    s = logged.0.clone()
+    let called = logged.1
+    if called {
+        if reply is .Some(ns) {
+            let total = 0.0
+            let i = 0u64
+            while i < ns.len() {
+                let n = ns[i].clone()
+                total = total + n.lost
+                i = i + 1u64
+            }
+            let dmg = fmin(s.health, total)
+            s.health = s.health - dmg
+            return (s.clone(), ns.clone())
+        }
+    }
+    let dmg = fmin(s.health, damage_val)
+    s.health = s.health - dmg
+    let ht = if s.health <= 0.0 { OJ_KILL } else { OJ_HIT }
+    let out = Vec.new<OjNotif>()
+    out.push(OjNotif {
+        src_id: src_id,
+        tgt_id: s.entity_id,
+        x: s.tile_x.to_f64(),
+        y: s.tile_y.to_f64(),
+        dealt: damage_val,
+        lost: dmg,
+        hit_type: ht,
+        kind: kind.clone(),
+        material: s.dmg_material_kind.clone()
+    })
+    (s.clone(), out.clone())
+}
+
+// ----- destroy / drop plan (StarObject.cpp:489-531) -----
+priv fn oj_drop_plan_none() -> OjDropPlan {
+    OjDropPlan {
+        kind: 0i64,
+        pool: "".clone(),
+        opt_index: 0u64,
+        opt_items: Vec.new<std.json.Value>(),
+        obj_name: "".clone(),
+        obj_params: std.json.Value.Null,
+        obj_uses_params: false
+    }
+}
+// Object::destroy: sound/particles/treasure instantiation are deferred; the
+// plan describes which drop branch would run.
+//   kind 0 = nothing, 1 = treasure pool (pool), 2 = randFrom option group
+//   (opt_index = rand_choice % groups, opt_items = chosen group),
+//   3 = object item drop (obj_name, obj_params when retained, obj_uses_params).
+// rand_choice stands in for Random::randFrom. Master-only: "die" is invoked
+// with Bool(health <= 0) first. doSmash = health<=0 || configValue(
+// "smashOnBreak", config->smashOnBreak).toBool().
+priv fn oj_destroy(st0: OjState, rand_choice: u64) -> (OjState, OjDropPlan) {
+    let s = st0.clone()
+    let sob_cv = oj_config_value(s.clone(), "smashOnBreak".clone(), oj_jv_bool(s.smash_on_break))
+    let sob = oj_val_bool(sob_cv.clone(), s.smash_on_break)
+    let do_smash = if s.health <= 0.0 { true } else { sob }
+    let plan = oj_drop_plan_none()
+    if s.is_master == false { return (s.clone(), plan.clone()) }
+    let logged = oj_script_log_call(s.clone(), "die".clone(), oj_jv_bool(s.health <= 0.0))
+    s = logged.0.clone()
+    if do_smash {
+        let pool_cv = oj_config_value(s.clone(), "smashDropPool".clone(), oj_jv_str(""))
+        let pool = oj_json_str(pool_cv.clone())
+        if pool != "" {
+            plan.kind = 1i64
+            plan.pool = pool.clone()
+        } else if s.smash_drop_options.len() > 0u64 {
+            let idx = rand_choice % s.smash_drop_options.len()
+            plan.kind = 2i64
+            plan.opt_index = idx
+            plan.opt_items = s.smash_drop_options[idx].clone()
+        }
+    } else {
+        let pool_cv = oj_config_value(s.clone(), "breakDropPool".clone(), oj_jv_str(""))
+        let pool = oj_json_str(pool_cv.clone())
+        if pool != "" {
+            plan.kind = 1i64
+            plan.pool = pool.clone()
+        } else if s.break_drop_options.len() > 0u64 {
+            let idx = rand_choice % s.break_drop_options.len()
+            plan.kind = 2i64
+            plan.opt_index = idx
+            plan.opt_items = s.break_drop_options[idx].clone()
+        } else if s.has_object_item {
+            let retain_cv = oj_config_value(s.clone(), "retainObjectParametersInItem".clone(), oj_jv_bool(s.retain_params))
+            let retain = oj_val_bool(retain_cv.clone(), s.retain_params)
+            plan.kind = 3i64
+            plan.obj_name = s.name.clone()
+            plan.obj_uses_params = retain
+            if retain {
+                let params = jp_obj_remove(s.parameters.clone(), "owner".clone())
+                params = jp_obj_set(params.clone(), "scriptStorage".clone(), s.script_storage.clone())
+                plan.obj_params = params.clone()
+            } else {
+                plan.obj_params = std.json.Value.Null
+            }
+        }
+    }
+    (s.clone(), plan.clone())
+}
+
+// ----- update (StarObject.cpp:391-429) -----
+// Master only: tile damage recover, frame selection clamped to [0, frames-1]
+// via setImageKey("frame", ...), animation timer, script tick. Liquid check,
+// animator, light flicker, emission timers and client scripted animator are
+// deferred. Timer uses pfmod_f64 in place of std::fmod (equal for timer >= 0 and
+// cycle > 0; fmod(x, 0) = NaN in C++ vs pfmod(x, 0) = x). frames < 1 is clamped
+// to 1 (C++ clamp with frames - 1 = -1 is undefined).
+priv fn oj_update(st0: OjState, dt: f64) -> OjState {
+    let s = st0.clone()
+    if s.in_world == false { return s }
+    if s.is_master {
+        s.dmg_status = td_status_recover(s.dmg_status.clone(), s.dmg_params.clone(), dt)
+        let o = oj_current_orient(s.clone())
+        if o is .Some(ov) {
+            let fr = oj_o_frames(ov.clone())
+            if fr < 1i64 { fr = 1i64 }
+            let cycle = oj_o_cycle(ov.clone())
+            let value = s.anim_timer / cycle * fr.to_f64()
+            let frame = clamp_i64(std.f64.floor(value).to_i64(), 0i64, fr - 1i64)
+            if s.current_frame != frame {
+                s.current_frame = frame
+                s = oj_set_image_key(s.clone(), "frame".clone(), "${frame}")
+            }
+            s.anim_timer = pfmod_f64(s.anim_timer + dt, cycle)
+        }
+        s = oj_script_tick(s.clone(), dt)
+    }
+    s
+}
+
+// ----- wire nodes (StarObject.cpp:778-874) -----
+priv struct OjWireRes { ok: bool, text: str, state: OjState }
+priv fn oj_node_count(st: OjState, dir: i64) -> u64 {
+    if dir == OJ_DIR_IN { st.input_nodes.len() } else { st.output_nodes.len() }
+}
+priv fn oj_node_pos(st: OjState, dir: i64, idx: u64) -> Option<CellI> {
+    if dir == OJ_DIR_IN {
+        if idx < st.input_nodes.len() {
+            let n = st.input_nodes[idx].clone()
+            return .Some(CellI { x: n.x, y: n.y })
+        }
+    } else {
+        if idx < st.output_nodes.len() {
+            let n = st.output_nodes[idx].clone()
+            return .Some(CellI { x: n.x, y: n.y })
+        }
+    }
+    .None
+}
+priv fn oj_node_state(st: OjState, dir: i64, idx: u64) -> Option<bool> {
+    if dir == OJ_DIR_IN {
+        if idx < st.input_nodes.len() { return .Some(st.input_nodes[idx].clone().state) }
+    } else {
+        if idx < st.output_nodes.len() { return .Some(st.output_nodes[idx].clone().state) }
+    }
+    .None
+}
+priv fn oj_node_icon(st: OjState, dir: i64, idx: u64) -> Option<str> {
+    if dir == OJ_DIR_IN {
+        if idx < st.input_nodes.len() { return .Some(st.input_nodes[idx].clone().icon.clone()) }
+    } else {
+        if idx < st.output_nodes.len() { return .Some(st.output_nodes[idx].clone().icon.clone()) }
+    }
+    .None
+}
+priv fn oj_node_color(st: OjState, dir: i64, idx: u64) -> Option<StarColor> {
+    if dir == OJ_DIR_IN {
+        if idx < st.input_nodes.len() { return .Some(st.input_nodes[idx].clone().color.clone()) }
+    } else {
+        if idx < st.output_nodes.len() { return .Some(st.output_nodes[idx].clone().color.clone()) }
+    }
+    .None
+}
+priv fn oj_conn_eq(a: OjConn, b: OjConn) -> bool { a.ex == b.ex && a.ey == b.ey && a.node == b.node }
+priv fn oj_conns_contains(cs: Vec<OjConn>, c: OjConn) -> bool {
+    let i = 0u64
+    while i < cs.len() {
+        if oj_conn_eq(cs[i].clone(), c.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+// List::update: only append when not already contained.
+priv fn oj_conns_append(cs: Vec<OjConn>, c: OjConn) -> Vec<OjConn> {
+    let out = cs.clone()
+    if oj_conns_contains(cs.clone(), c.clone()) == false { out.push(c.clone()) }
+    out
+}
+// List::remove: removes every element equal to the given value.
+priv fn oj_conns_remove(cs: Vec<OjConn>, c: OjConn) -> Vec<OjConn> {
+    let out = Vec.new<OjConn>()
+    let i = 0u64
+    while i < cs.len() {
+        if oj_conn_eq(cs[i].clone(), c.clone()) == false { out.push(cs[i].clone()) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn oj_node_connections(st: OjState, dir: i64, idx: u64) -> Option<Vec<OjConn>> {
+    if dir == OJ_DIR_IN {
+        if idx < st.input_nodes.len() { return .Some(st.input_nodes[idx].clone().connections.clone()) }
+    } else {
+        if idx < st.output_nodes.len() { return .Some(st.output_nodes[idx].clone().connections.clone()) }
+    }
+    .None
+}
+// Object::addNodeConnection (StarObject.cpp:819-844). Empty node list logs and
+// returns before invoking the callback (ok=false, text = exact Logger message).
+// Out-of-range nodeIndex in C++ throws from List::at; modelled as ok=false with
+// a model error text. The callback fires even when the connection already
+// existed (List::update returns false, invoke still runs).
+priv fn oj_add_node_connection(st0: OjState, dir: i64, idx: u64, conn: OjConn) -> OjWireRes {
+    let s = st0.clone()
+    if dir == OJ_DIR_IN {
+        if s.input_nodes.len() == 0u64 {
+            return OjWireRes { ok: false, text: "Tried to add wire connection to input node on object with no input nodes".clone(), state: s.clone() }
+        }
+        if idx >= s.input_nodes.len() {
+            return OjWireRes { ok: false, text: "Input wire node index ${idx} out of range".clone(), state: s.clone() }
+        }
+        let nodes = s.input_nodes.clone()
+        let n = nodes[idx].clone()
+        n.connections = oj_conns_append(n.connections.clone(), conn.clone())
+        nodes[idx] = n.clone()
+        s.input_nodes = nodes.clone()
+    } else {
+        if s.output_nodes.len() == 0u64 {
+            return OjWireRes { ok: false, text: "Tried to add wire connection to output node on object with no output nodes".clone(), state: s.clone() }
+        }
+        if idx >= s.output_nodes.len() {
+            return OjWireRes { ok: false, text: "Output wire node index ${idx} out of range".clone(), state: s.clone() }
+        }
+        let nodes = s.output_nodes.clone()
+        let n = nodes[idx].clone()
+        n.connections = oj_conns_append(n.connections.clone(), conn.clone())
+        nodes[idx] = n.clone()
+        s.output_nodes = nodes.clone()
+    }
+    let logged = oj_script_log_call(s.clone(), "onNodeConnectionChange".clone(), std.json.Value.Null)
+    s = logged.0.clone()
+    OjWireRes { ok: true, text: "".clone(), state: s.clone() }
+}
+// Object::removeNodeConnection (StarObject.cpp:846-857).
+priv fn oj_remove_node_connection(st0: OjState, dir: i64, idx: u64, conn: OjConn) -> OjWireRes {
+    let s = st0.clone()
+    if dir == OJ_DIR_IN {
+        if idx >= s.input_nodes.len() {
+            return OjWireRes { ok: false, text: "Input wire node index ${idx} out of range".clone(), state: s.clone() }
+        }
+        let nodes = s.input_nodes.clone()
+        let n = nodes[idx].clone()
+        n.connections = oj_conns_remove(n.connections.clone(), conn.clone())
+        nodes[idx] = n.clone()
+        s.input_nodes = nodes.clone()
+    } else {
+        if idx >= s.output_nodes.len() {
+            return OjWireRes { ok: false, text: "Output wire node index ${idx} out of range".clone(), state: s.clone() }
+        }
+        let nodes = s.output_nodes.clone()
+        let n = nodes[idx].clone()
+        n.connections = oj_conns_remove(n.connections.clone(), conn.clone())
+        nodes[idx] = n.clone()
+        s.output_nodes = nodes.clone()
+    }
+    let logged = oj_script_log_call(s.clone(), "onNodeConnectionChange".clone(), std.json.Value.Null)
+    s = logged.0.clone()
+    OjWireRes { ok: true, text: "".clone(), state: s.clone() }
+}
+// Object::evaluate (StarObject.cpp:859-874): OR over readInputConnection for
+// each input node; on state change invoke onInputNodeChange {node, level}.
+// reads injects WireCoordinator::readInputConnection(connection) results: the
+// first read entry with the same (ex, ey, node) supplies the level, unmatched
+// connections read false.
+priv fn oj_read_level(reads: Vec<OjRead>, c: OjConn) -> bool {
+    let i = 0u64
+    while i < reads.len() {
+        let r = reads[i].clone()
+        if r.ex == c.ex && r.ey == c.ey && r.node == c.node { return r.level }
+        i = i + 1u64
+    }
+    false
+}
+priv fn oj_evaluate(st0: OjState, reads: Vec<OjRead>) -> OjState {
+    let s = st0.clone()
+    let i = 0u64
+    while i < s.input_nodes.len() {
+        let n = s.input_nodes.clone()[i].clone()
+        let next_state = false
+        let k = 0u64
+        while k < n.connections.len() {
+            if oj_read_level(reads.clone(), n.connections[k].clone()) { next_state = true }
+            k = k + 1u64
+        }
+        if n.state != next_state {
+            n.state = next_state
+            let nodes = s.input_nodes.clone()
+            nodes[i] = n.clone()
+            s.input_nodes = nodes.clone()
+            let args = oj_obj_empty()
+            args = jp_obj_set(args.clone(), "node".clone(), oj_jv_int(i.to_i64()))
+            args = jp_obj_set(args.clone(), "level".clone(), oj_jv_bool(next_state))
+            let logged = oj_script_log_call(s.clone(), "onInputNodeChange".clone(), args.clone())
+            s = logged.0.clone()
+        }
+        i = i + 1u64
+    }
+    s
+}
+
+// ----- interact (StarObject.cpp:1219-1236) -----
+// diff = world geometry diff(sourcePosition, position()) (x wraps, y plain).
+// Callback replies: None = missing callback result -> fall back to
+// interactAction/interactData config; Some(Null) = explicit cancel (default
+// action); Some(String) = action with Null data; Some(Array) = [action, data]
+// with missing data = Null (lenient; C++ Json::get(1) on a 1-element array may
+// throw). Other reply types return the default action (C++ throws from
+// getString(0)). Action strings of non-string array elements use lenient
+// oj_json_str.
+priv fn oj_interact(st0: OjState, w: OjWorld, src_x: f64, src_y: f64, source_id: i64, reply: Option<std.json.Value>) -> (OjState, OjInteractAction) {
+    let s = st0.clone()
+    let empty = OjInteractAction { action: "".clone(), entity_id: 0i64, data: std.json.Value.Null }
+    let dx = oj_fdiff(w.clone(), src_x, s.tile_x.to_f64())
+    let dy = src_y - s.tile_y.to_f64()
+    let srcs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    srcs.push(oj_jv_f64(dx))
+    srcs.push(oj_jv_f64(dy))
+    let args = oj_obj_empty()
+    args = jp_obj_set(args.clone(), "source".clone(), oj_jv_list(srcs))
+    args = jp_obj_set(args.clone(), "sourceId".clone(), oj_jv_int(source_id))
+    let logged = oj_script_log_call(s.clone(), "onInteraction".clone(), args.clone())
+    s = logged.0.clone()
+    let called = logged.1
+    if called {
+        if reply is .Some(rv) {
+            if rv is .Null { return (s.clone(), empty.clone()) }
+            if rv is .Str { value } {
+                return (s.clone(), OjInteractAction { action: value.clone(), entity_id: s.entity_id, data: std.json.Value.Null })
+            }
+            if rv is .List { items } {
+                let action = "".clone()
+                let data = std.json.Value.Null
+                if items.len() >= 1u64 { action = oj_json_str(items.get(0u64).clone()) }
+                if items.len() >= 2u64 { data = items.get(1u64).clone() }
+                return (s.clone(), OjInteractAction { action: action.clone(), entity_id: s.entity_id, data: data.clone() })
+            }
+            return (s.clone(), empty.clone())
+        }
+    }
+    let ia = oj_config_value(s.clone(), "interactAction".clone(), std.json.Value.Null)
+    if ia is .Null { return (s.clone(), empty.clone()) }
+    let idata = oj_config_value(s.clone(), "interactData".clone(), std.json.Value.Null)
+    (s.clone(), OjInteractAction { action: oj_json_str(ia.clone()), entity_id: s.entity_id, data: idata.clone() })
+}
+
+// ----- stored data (StarObject.cpp:136-138,698-770) + diskLoadObject -----
+priv fn oj_store_nodes_json(nodes: Vec<OjNode>) -> std.json.Value {
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < nodes.len() {
+        let n = nodes[i].clone()
+        let conns: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let k = 0u64
+        while k < n.connections.len() {
+            let c = n.connections[k].clone()
+            let pair: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            pair.push(oj_jv_int(c.ex))
+            pair.push(oj_jv_int(c.ey))
+            let item: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            item.push(oj_jv_list(pair))
+            item.push(oj_jv_u64(c.node))
+            conns.push(oj_jv_list(item))
+            k = k + 1u64
+        }
+        let no = oj_obj_empty()
+        no = jp_obj_set(no.clone(), "connections".clone(), oj_jv_list(conns))
+        no = jp_obj_set(no.clone(), "state".clone(), oj_jv_bool(n.state))
+        arr.push(no.clone())
+        i = i + 1u64
+    }
+    oj_jv_list(arr)
+}
+// Object::writeStoredData (StarObject.cpp:733-770): keys uniqueId (toMaybe),
+// tilePosition, orientationIndex (NPos -> Null), direction ("left"/"right"),
+// scriptStorage, interactive, inputWireNodes, outputWireNodes
+// ([{connections: [[[x,y],node],...], state}]).
+priv fn oj_write_stored_data(st: OjState) -> std.json.Value {
+    let o = oj_obj_empty()
+    let uid = std.json.Value.Null
+    if st.unique_id is .Some(u) { uid = oj_jv_str(u.clone()) }
+    o = jp_obj_set(o.clone(), "uniqueId".clone(), uid.clone())
+    let tp: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tp.push(oj_jv_int(st.tile_x))
+    tp.push(oj_jv_int(st.tile_y))
+    o = jp_obj_set(o.clone(), "tilePosition".clone(), oj_jv_list(tp))
+    let oi = if st.orient_index == OJ_NPOS { std.json.Value.Null } else { oj_jv_int(st.orient_index) }
+    o = jp_obj_set(o.clone(), "orientationIndex".clone(), oi.clone())
+    o = jp_obj_set(o.clone(), "direction".clone(), oj_jv_str(oj_dir_name(st.direction)))
+    o = jp_obj_set(o.clone(), "scriptStorage".clone(), st.script_storage.clone())
+    o = jp_obj_set(o.clone(), "interactive".clone(), oj_jv_bool(st.interactive))
+    o = jp_obj_set(o.clone(), "inputWireNodes".clone(), oj_store_nodes_json(st.input_nodes.clone()))
+    o = jp_obj_set(o.clone(), "outputWireNodes".clone(), oj_store_nodes_json(st.output_nodes.clone()))
+    o
+}
+// Object::diskStore (StarObject.cpp:136-138): writeStoredData + name + parameters.
+priv fn oj_disk_store(st: OjState) -> std.json.Value {
+    let o = oj_write_stored_data(st.clone())
+    o = jp_obj_set(o.clone(), "name".clone(), oj_jv_str(st.name.clone()))
+    o = jp_obj_set(o.clone(), "parameters".clone(), st.parameters.clone())
+    o
+}
+priv fn oj_res_err(text: str, st: OjState) -> OjStateRes { OjStateRes { ok: false, text: text.clone(), state: st.clone() } }
+priv fn oj_res_ok(st: OjState) -> OjStateRes { OjStateRes { ok: true, text: "".clone(), state: st.clone() } }
+// readStoredData node arrays (StarObject.cpp:708-730): diskStore.getArray(name)
+// (missing key -> "No such key"; Null/other -> toArray error); per existing node
+// entry.getArray("connections") + entry.getBool("state"); each connection
+// [jsonToVec2I(conn.get(0)), conn.get(1).toUInt()]. Extra disk entries and missing
+// disk entries are ignored (loop runs over the object's own node count).
+priv fn oj_load_node_list(raw: std.json.Value, nodes0: Vec<OjNode>) -> (bool, str, Vec<OjNode>) {
+    let nodes = nodes0.clone()
+    if (raw is .List { items }) {
+        let i = 0u64
+        while i < nodes.len() {
+            if i < items.len() {
+                let entry = items.get(i).clone()
+                if (entry is .Object { .. }) == false {
+                    return (false, "Cannot call get with key on Json type ${star_json_type_name(entry.clone())}, must be Object type".clone(), nodes.clone())
+                }
+                if oj_contains(entry.clone(), "connections".clone()) == false {
+                    return (false, "No such key in Json::get(\"connections\")".clone(), nodes.clone())
+                }
+                let ce = oj_get(entry.clone(), "connections")
+                let cs = Vec.new<OjConn>()
+                if ce is .List { items: carr } {
+                    let k = 0u64
+                    while k < carr.len() {
+                        let pair = carr.get(k).clone()
+                        if (pair is .List { .. }) == false {
+                            return (false, "Cannot call get with index on Json type ${star_json_type_name(pair.clone())}, must be Array type".clone(), nodes.clone())
+                        }
+                        let v0 = star_json_at(pair.clone(), 0u64)
+                        if v0 is .None { return (false, "Json::get(0) out of range".clone(), nodes.clone()) }
+                        let loc = pl_json_vec2i(v0 ?? pair.clone())
+                        if loc.ok == false { return (false, loc.text.clone(), nodes.clone()) }
+                        let v1 = star_json_at(pair.clone(), 1u64)
+                        if v1 is .None { return (false, "Json::get(1) out of range".clone(), nodes.clone()) }
+                        let nd = pl_to_u64(v1 ?? pair.clone())
+                        if nd.ok == false { return (false, nd.text.clone(), nodes.clone()) }
+                        cs.push(OjConn { ex: loc.x, ey: loc.y, node: nd.val })
+                        k = k + 1u64
+                    }
+                } else {
+                    return (false, "Improper conversion to JsonArray from ${star_json_type_name(ce.clone())}".clone(), nodes.clone())
+                }
+                if oj_contains(entry.clone(), "state".clone()) == false {
+                    return (false, "No such key in Json::get(\"state\")".clone(), nodes.clone())
+                }
+                let stv = oj_get(entry.clone(), "state")
+                let sb = pl_to_bool(stv.clone())
+                if sb.ok == false { return (false, sb.text.clone(), nodes.clone()) }
+                let n = nodes[i].clone()
+                n.connections = cs.clone()
+                n.state = sb.val
+                nodes[i] = n.clone()
+            }
+            i = i + 1u64
+        }
+    } else {
+        return (false, "Improper conversion to JsonArray from ${star_json_type_name(raw.clone())}".clone(), nodes.clone())
+    }
+    (true, "".clone(), nodes.clone())
+}
+// Object::readStoredData (StarObject.cpp:698-731): atomic — on the first error the
+// input state is returned unchanged with ok=false and the C++ Json/JsonExtra error
+// text. uniqueId: optString (missing/Null -> None; other type throws). direction:
+// getString + DirectionNames.getLeft; an unknown name is UB upstream (deref of an
+// empty Maybe) and is modelled as left here. node arrays: see oj_load_node_list.
+priv fn oj_read_stored_data(st0: OjState, disk: std.json.Value) -> OjStateRes {
+    let s = st0.clone()
+    if (disk is .Object { .. }) == false {
+        return oj_res_err("Cannot call get with key on Json type ${star_json_type_name(disk.clone())}, must be Object type", s.clone())
+    }
+    let uid = oj_get(disk.clone(), "uniqueId")
+    if uid is .Null { s.unique_id = .None } else {
+        let us = pl_to_str(uid.clone())
+        if us.ok == false { return oj_res_err(us.text.clone(), s.clone()) }
+        s.unique_id = .Some(us.value.clone())
+    }
+
+    if oj_contains(disk.clone(), "tilePosition".clone()) == false {
+        return oj_res_err("No such key in Json::get(\"tilePosition\")", s.clone())
+    }
+    let tp = pl_json_vec2i(oj_get(disk.clone(), "tilePosition"))
+    if tp.ok == false { return oj_res_err(tp.text.clone(), s.clone()) }
+
+    if oj_contains(disk.clone(), "orientationIndex".clone()) == false {
+        return oj_res_err("No such key in Json::get(\"orientationIndex\")", s.clone())
+    }
+    let oiv = oj_get(disk.clone(), "orientationIndex")
+    let oi = OJ_NPOS
+    if oiv is .Null { oi = OJ_NPOS } else {
+        let oir = pl_to_i64(oiv.clone())
+        if oir.ok == false { return oj_res_err("Json not an int in jsonToSize", s.clone()) }
+        oi = oir.val
+    }
+
+    if oj_contains(disk.clone(), "direction".clone()) == false {
+        return oj_res_err("No such key in Json::get(\"direction\")", s.clone())
+    }
+    let ds = pl_to_str(oj_get(disk.clone(), "direction"))
+    if ds.ok == false { return oj_res_err(ds.text.clone(), s.clone()) }
+    let dir = OJ_LEFT
+    if ds.value == "right" { dir = OJ_RIGHT }
+
+    let inter = s.interactive
+    let iv = oj_get(disk.clone(), "interactive")
+    if iv is .Null {
+        let ia = oj_config_value(s.clone(), "interactAction".clone(), std.json.Value.Null)
+        inter = if ia is .Null { false } else { true }
+    } else {
+        let ib = pl_to_bool(iv.clone())
+        if ib.ok == false { return oj_res_err(ib.text.clone(), s.clone()) }
+        inter = ib.val
+    }
+
+    let sv = oj_get(disk.clone(), "scriptStorage")
+    let storage = oj_obj_empty()
+    if sv is .Null { storage = oj_obj_empty() } else {
+        if sv is .Object { .. } { storage = sv.clone() } else {
+            return oj_res_err("Improper conversion to JsonObject from ${star_json_type_name(sv.clone())}", s.clone())
+        }
+    }
+
+    if oj_contains(disk.clone(), "inputWireNodes".clone()) == false {
+        return oj_res_err("No such key in Json::get(\"inputWireNodes\")", s.clone())
+    }
+    let inr = oj_load_node_list(oj_get(disk.clone(), "inputWireNodes"), s.input_nodes.clone())
+    if inr.0 == false { return oj_res_err(inr.1.clone(), s.clone()) }
+    if oj_contains(disk.clone(), "outputWireNodes".clone()) == false {
+        return oj_res_err("No such key in Json::get(\"outputWireNodes\")", s.clone())
+    }
+    let outr = oj_load_node_list(oj_get(disk.clone(), "outputWireNodes"), s.output_nodes.clone())
+    if outr.0 == false { return oj_res_err(outr.1.clone(), s.clone()) }
+
+    s.tile_x = tp.x
+    s.tile_y = tp.y
+    s.orient_index = oi
+    s.direction = dir
+    s.interactive = inter
+    s.script_storage = storage.clone()
+    s.input_nodes = inr.2.clone()
+    s.output_nodes = outr.2.clone()
+    oj_res_ok(s.clone())
+}// ObjectDatabase::diskLoadObject reduced (StarObjectDatabase.cpp:386-428): the
+// object config is supplied by the caller (no asset database). newStore =
+// diskStore, or parameters.genericItemStorage for "perfectlygenericitem" when
+// present. createObject(newStore.name, newStore.parameters) then
+// readStoredData(newStore). Rebuilder / perfectlygenericitem fallback deferred:
+// on error the freshly created object state is returned with ok=false.
+priv fn oj_load_disk(disk: std.json.Value, path: str, config: std.json.Value) -> OjStateRes {
+    let empty_st = OjState {
+        name: "".clone(), config: oj_obj_empty(), parameters: oj_obj_empty(), orients: Vec.new<std.json.Value>(),
+        orient_index: OJ_NPOS, health: 1.0, broken: false, unbreakable: false, interactive: false, smashable: false,
+        smash_on_break: false, has_object_item: true, retain_params: false, dmg_material_kind: "solid".clone(),
+        dmg_team_type: OJ_TEAM_ENVIRONMENT, dmg_team: 0u64, smash_drop_options: Vec.new<Vec<std.json.Value>>(),
+        break_drop_options: Vec.new<Vec<std.json.Value>>(), entity_id: 0i64, tile_x: 0i64, tile_y: 0i64,
+        direction: OJ_LEFT, unique_id: .None, image_keys: Vec.new<OjKV>(), input_nodes: Vec.new<OjNode>(),
+        output_nodes: Vec.new<OjNode>(), scripts: Vec.new<str>(), script_delta: 1u64, script_counter: 0u64,
+        script_storage: oj_obj_empty(), script_log: Vec.new<OjCall>(), script_initialized: false,
+        is_master: false, in_world: false, anim_timer: 0.0, current_frame: -1i64, dmg_status: td_status_new(),
+        dmg_params: td_params_default(), biome_placed: false
+    }
+    if (disk is .Object { .. }) == false {
+        return oj_res_err("Cannot call get with key on Json type ${star_json_type_name(disk.clone())}, must be Object type", empty_st.clone())
+    }
+    let namev = oj_get(disk.clone(), "name")
+    if namev is .Null { return oj_res_err("No such key in Json::get(\"name\")", empty_st.clone()) }
+    let nr = pl_to_str(namev.clone())
+    if nr.ok == false { return oj_res_err(nr.text.clone(), empty_st.clone()) }
+    let pv = oj_get(disk.clone(), "parameters")
+    if pv is .Null { return oj_res_err("No such key in Json::get(\"parameters\")", empty_st.clone()) }
+    let new_store = disk.clone()
+    if nr.value == "perfectlygenericitem" && oj_contains(pv.clone(), "genericItemStorage") {
+        new_store = oj_get(pv.clone(), "genericItemStorage")
+    }
+    if (new_store is .Object { .. }) == false {
+        return oj_res_err("Cannot call get with key on Json type ${star_json_type_name(new_store.clone())}, must be Object type", empty_st.clone())
+    }
+    let n_name = oj_get(new_store.clone(), "name")
+    let n_params = oj_get(new_store.clone(), "parameters")
+    if n_name is .Null { return oj_res_err("No such key in Json::get(\"name\")", empty_st.clone()) }
+    if n_params is .Null { return oj_res_err("No such key in Json::get(\"parameters\")", empty_st.clone()) }
+    let created = oj_new(path.clone(), config.clone(), n_params.clone())
+    oj_read_stored_data(created.clone(), new_store.clone())
+}
+// ----- E220e tests -----
+priv fn oj_t_parse(text: str) -> std.json.Value { star_json_parse(text.clone()) ?? std.json.Value.Null }
+priv fn oj_t_orient_index(o: std.json.Value) -> i64 {
+    let os = Vec.new<std.json.Value>()
+    os.push(o.clone())
+    let w = oj_world(0i64, Vec.new<OjTile>(), Vec.new<OjMatId>())
+    let r = oj_find_valid_orientation(os.clone(), w.clone(), 0i64, 0i64, OJ_LEFT)
+    r
+}
+
+test "bloodbound.E220e object json merge and query" {
+    let base = oj_t_parse("{\"a\":{\"x\":1,\"y\":2},\"b\":[1,2],\"c\":\"keep\"}")
+    let merger = oj_t_parse("{\"a\":{\"y\":20,\"z\":30},\"b\":null,\"d\":true}")
+    let m = oj_json_merge_nulling(base.clone(), merger.clone())
+    assert oj_contains(m.clone(), "b") == false
+    let a = oj_get(m.clone(), "a")
+    assert oj_get_i64(a.clone(), "x", 0i64) == 1i64 && oj_get_i64(a.clone(), "y", 0i64) == 20i64 && oj_get_i64(a.clone(), "z", 0i64) == 30i64
+    assert oj_get_str(m.clone(), "c", "") == "keep" && oj_get_bool(m.clone(), "d", false) == true
+    // non-object override replaces the whole value
+    let m2 = oj_json_merge_nulling(oj_t_parse("{\"a\":{\"x\":1}}"), oj_t_parse("{\"a\":5}"))
+    assert oj_get_i64(m2.clone(), "a", 0i64) == 5i64
+    // null merger returns Null (StarJson.cpp:1065)
+    let m3 = oj_json_merge_nulling(base.clone(), std.json.Value.Null)
+    assert m3 is .Null && oj_contains(m3.clone(), "a") == false
+    // new key added
+    let m4 = oj_json_merge_nulling(oj_t_parse("{\"a\":1}"), oj_t_parse("{\"n\":{\"k\":[1]}}"))
+    assert oj_contains(m4.clone(), "n") == true
+
+    // jsonMergeQueryImpl: layers [config, orientation, parameters]; folds last->first
+    let l1 = oj_t_parse("{\"k\":\"low\",\"obj\":{\"x\":1,\"y\":1},\"n\":5,\"both\":\"cfg\"}")
+    let l2 = oj_t_parse("{\"k\":\"mid\",\"obj\":{\"y\":2},\"m\":7}")
+    let l3 = oj_t_parse("{\"k\":\"high\",\"obj\":{\"z\":3},\"n\":null}")
+    let layers = Vec.new<std.json.Value>()
+    layers.push(l1.clone())
+    layers.push(l2.clone())
+    layers.push(l3.clone())
+    assert oj_json_str(oj_json_merge_query_impl("k".clone(), layers.clone())) == "high"
+    assert oj_json_str(oj_json_merge_query_impl("both".clone(), layers.clone())) == "cfg"
+    let qo = oj_json_merge_query_impl("obj".clone(), layers.clone())
+    assert oj_get_i64(qo.clone(), "x", 0i64) == 1i64 && oj_get_i64(qo.clone(), "y", 0i64) == 2i64 && oj_get_i64(qo.clone(), "z", 0i64) == 3i64
+    assert oj_val_i64(oj_json_merge_query_impl("m".clone(), layers.clone()), 0i64) == 7i64
+    // higher-layer Null falls through to lower layer
+    assert oj_val_i64(oj_json_merge_query_impl("n".clone(), layers.clone()), 0i64) == 5i64
+    assert oj_json_merge_query_impl("missing".clone(), layers.clone()) is .Null
+    // def used only when result is Null
+    assert oj_val_str(oj_json_merge_query_def("missing".clone(), oj_jv_str("D"), layers.clone()), "") == "D"
+    assert oj_val_str(oj_json_merge_query_def("k".clone(), oj_jv_str("D"), layers.clone()), "") == "high"
+    // single non-object in higher layer wins over object in earlier layer
+    let bl = Vec.new<std.json.Value>()
+    bl.push(oj_t_parse("{\"flag\":{\"a\":1}}"))
+    bl.push(oj_t_parse("{\"flag\":true}"))
+    assert oj_val_bool(oj_json_merge_query_impl("flag".clone(), bl.clone()), false) == true
+    // single non-object in earlier layer loses to object in later layer (merger object overrides base)
+    let bl2 = Vec.new<std.json.Value>()
+    bl2.push(oj_t_parse("{\"flag\":true}"))
+    bl2.push(oj_t_parse("{\"flag\":{\"a\":1}}"))
+    let qf = oj_json_merge_query_impl("flag".clone(), bl2.clone())
+    assert oj_contains(qf.clone(), "a") == true
+
+    // lenient accessors
+    assert oj_get_bool(std.json.Value.Null, "k", true) == true
+    assert oj_get_i64(oj_t_parse("{\"k\":\"s\"}"), "k", 9i64) == 9i64
+    assert oj_get_f64(oj_t_parse("{\"k\":2.5}"), "k", 0.0) == 2.5
+    // optUInt on negative Int wraps via (uint64_t)(int64_t) (StarJson.cpp:210-218)
+    assert oj_get_u64(oj_t_parse("{\"k\":-3}"), "k", 4u64) == 18446744073709551613u64
+    assert oj_get_str(oj_t_parse("{\"k\":5}"), "k", "d") == "d"
+    assert oj_get_str(oj_t_parse("{\"k\":\"v\"}"), "k", "d") == "v"
+    assert oj_get_i64(oj_t_parse("{\"k\":7}"), "missing", 3i64) == 3i64
+    assert oj_json_str(oj_t_parse("true")) == "true" && oj_json_str(oj_t_parse("false")) == "false"
+    assert oj_json_str(oj_t_parse("12")) == "12" && oj_json_str(oj_t_parse("\"x\"")) == "x"
+    assert oj_json_str(std.json.Value.Null) == ""
+    // asset path relativeTo: directory up to and including the last '/'
+    assert oj_asset_relative("/objects/chest/chest.json".clone(), "a.lua".clone()) == "/objects/chest/a.lua"
+    assert oj_asset_relative("/objects/chest/chest.json".clone(), "/b.lua".clone()) == "/b.lua"
+    assert oj_asset_relative("plain.json".clone(), "a.lua".clone()) == "a.lua"
+    assert oj_dir_name(OJ_LEFT) == "left" && oj_dir_name(OJ_RIGHT) == "right"
+    assert oj_icon_in() == "/interface/wires/inbound.png" && oj_icon_out() == "/interface/wires/outbound.png"
+}
+
+test "bloodbound.E220e object orientations anchors spaces" {
+    let cfg = oj_t_parse("{\"orientations\":[{\"dualImage\":\"d.png\",\"frames\":2},{\"leftImage\":\"l.png\",\"rightImage\":\"r.png\"},{\"image\":\"s.png\",\"direction\":\"right\"}]}")
+    let os = oj_parse_orientations(oj_get(cfg.clone(), "orientations"))
+    assert os.len() == 5u64
+    let o0 = os[0u64].clone()
+    assert oj_get_str(o0.clone(), "image", "") == "d.png" && oj_get_str(o0.clone(), "direction", "") == "left"
+    assert oj_get_bool(o0.clone(), "flipImages", false) == true && oj_get_i64(o0.clone(), "frames", 0i64) == 2i64
+    let o1 = os[1u64].clone()
+    assert oj_get_str(o1.clone(), "image", "") == "d.png" && oj_get_str(o1.clone(), "direction", "") == "right"
+    assert oj_contains(o1.clone(), "flipImages") == false
+    assert oj_get_str(os[2u64].clone(), "image", "") == "l.png" && oj_get_str(os[2u64].clone(), "direction", "") == "left"
+    assert oj_get_str(os[3u64].clone(), "image", "") == "r.png" && oj_get_str(os[3u64].clone(), "direction", "") == "right"
+    let aff = oj_o_dir_affinity(os[4u64].clone())
+    if aff is .Some(av) { assert av == OJ_RIGHT } else { assert false }
+    assert oj_o_dir_affinity(os[0u64].clone()) is .Some(_)
+    assert oj_o_dir_affinity(oj_t_parse("{\"image\":\"x\"}")) is .None
+    // non-list -> empty
+    assert oj_parse_orientations(std.json.Value.Null).len() == 0u64
+
+    // spaces: explicit list, absent -> {(0,0)}, empty explicit -> empty
+    let sp = oj_orient_spaces(oj_t_parse("{\"spaces\":[[0,0],[1,0],[0,1]]}"))
+    assert sp.len() == 3u64 && sp[1u64].x == 1i64 && sp[2u64].y == 1i64
+    let spd = oj_orient_spaces(oj_t_parse("{\"image\":\"x\"}"))
+    assert spd.len() == 1u64 && spd[0u64].x == 0i64 && spd[0u64].y == 0i64
+    assert oj_orient_spaces(oj_t_parse("{\"spaces\":[]}")).len() == 0u64
+    // boundBoxOfPoints
+    let bb = oj_bb_of_spaces(sp.clone())
+    assert bb.0 == 0i64 && bb.1 == 0i64 && bb.2 == 1i64 && bb.3 == 1i64
+    let bbe = oj_bb_of_spaces(Vec.new<CellI>())
+    assert bbe.0 == 2147483647i64 && bbe.1 == 2147483647i64 && bbe.2 == -2147483648i64 && bbe.3 == -2147483648i64
+
+    // anchors: side anchors derived from space edges
+    let ao = oj_t_parse("{\"spaces\":[[0,0],[1,0],[0,1]],\"anchors\":[\"left\",\"bottom\",\"right\",\"top\",\"background\"],\"requireTilledAnchors\":true,\"requireSoilAnchors\":true,\"anchorMaterial\":\"dirt\",\"bgAnchors\":[[2,2]],\"fgAnchors\":[[-1,-1]]}")
+    let ar = oj_orient_anchors(ao.clone())
+    assert ar.ok == true && ar.text == ""
+    // left: (0,0),(0,1) -> (-1,0),(-1,1); bottom: (0,0),(1,0) -> (0,-1),(1,-1); right: (1,0) -> (2,0);
+    // top: (0,1) -> (0,2); background: all 3; bgAnchors (2,2); fgAnchors (-1,-1)
+    assert ar.anchors.len() == 11u64
+    let a0 = ar.anchors[0u64].clone()
+    assert a0.layer == OJ_LAYER_FG && a0.x == -1i64 && a0.y == 0i64 && a0.tilled && a0.soil && a0.has_mat && a0.mat_name == "dirt"
+    let a1 = ar.anchors[1u64].clone()
+    assert a1.x == -1i64 && a1.y == 1i64
+    let a2 = ar.anchors[2u64].clone()
+    assert a2.x == 0i64 && a2.y == -1i64
+    let a3 = ar.anchors[3u64].clone()
+    assert a3.x == 1i64 && a3.y == -1i64
+    let a4 = ar.anchors[4u64].clone()
+    assert a4.x == 2i64 && a4.y == 0i64
+    let a5 = ar.anchors[5u64].clone()
+    assert a5.x == 0i64 && a5.y == 2i64
+    let a6 = ar.anchors[6u64].clone()
+    assert a6.layer == OJ_LAYER_BG && a6.x == 0i64 && a6.y == 0i64
+    let a8 = ar.anchors[8u64].clone()
+    assert a8.layer == OJ_LAYER_BG && a8.x == 0i64 && a8.y == 1i64
+    let a9 = ar.anchors[9u64].clone()
+    assert a9.layer == OJ_LAYER_BG && a9.x == 2i64 && a9.y == 2i64
+    let a10 = ar.anchors[10u64].clone()
+    assert a10.layer == OJ_LAYER_FG && a10.x == -1i64 && a10.y == -1i64
+    // unknown anchor type error text
+    let bad = oj_orient_anchors(oj_t_parse("{\"anchors\":[\"diagonal\"]}"))
+    assert bad.ok == false && bad.text == "Unknown anchor type: diagonal" && bad.anchors.len() == 0u64
+    // default single space (0,0) with bottom anchor -> (0,-1)
+    let dflt = oj_orient_anchors(oj_t_parse("{\"anchors\":[\"bottom\"]}"))
+    assert dflt.ok == true && dflt.anchors.len() == 1u64 && dflt.anchors[0u64].x == 0i64 && dflt.anchors[0u64].y == -1i64
+    assert dflt.anchors[0u64].tilled == false && dflt.anchors[0u64].has_mat == false
+    // interactiveSpaces
+    let isp = oj_o_interactive_spaces(oj_t_parse("{\"interactiveSpaces\":[[1,1],[2,2]]}"))
+    if isp is .Some(iv) { assert iv.len() == 2u64 && iv[1u64].x == 2i64 } else { assert false }
+    assert oj_o_interactive_spaces(oj_t_parse("{\"image\":\"x\"}")) is .None
+    // frames / animationCycle defaults
+    assert oj_o_frames(oj_t_parse("{}")) == 1i64 && oj_o_cycle(oj_t_parse("{}")) == 1.0
+    assert oj_o_frames(oj_t_parse("{\"frames\":4,\"animationCycle\":2.5}")) == 4i64
+    assert oj_o_cycle(oj_t_parse("{\"frames\":4,\"animationCycle\":2.5}")) == 2.5
+}
+
+test "bloodbound.E220e object placement anchors valid orientation" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    mt.push(oj_mat_id("stone".clone(), 6i64))
+    let ft = Vec.new<OjTile>()
+    ft.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    ft.push(oj_otile(11i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, ft.clone(), mt.clone())
+    let one = Vec.new<CellI>()
+    one.push(CellI { x: 0i64, y: 0i64 })
+    // no world -> false
+    assert oj_placement_valid(.None, 10i64, 5i64, one.clone()) == false
+    // occupied tile (material 5 is connectable) -> invalid; free tile -> valid
+    assert oj_placement_valid(.Some(w.clone()), 10i64, 5i64, one.clone()) == false
+    assert oj_placement_valid(.Some(w.clone()), 10i64, 6i64, one.clone()) == true
+    // spaces (0,0),(1,0) at (10,6) -> tiles (10,6),(11,6): both free
+    let two = Vec.new<CellI>()
+    two.push(CellI { x: 0i64, y: 0i64 })
+    two.push(CellI { x: 1i64, y: 0i64 })
+    assert oj_placement_valid(.Some(w.clone()), 10i64, 6i64, two.clone()) == true
+    assert oj_placement_valid(.Some(w.clone()), 10i64, 5i64, two.clone()) == false
+    // second space on occupied tile (11,5)
+    let two2 = Vec.new<CellI>()
+    two2.push(CellI { x: 0i64, y: 0i64 })
+    two2.push(CellI { x: 1i64, y: -1i64 })
+    assert oj_placement_valid(.Some(w.clone()), 10i64, 6i64, two2.clone()) == false
+    // protected tile blocks placement even when not occupied
+    let pt = Vec.new<OjTile>()
+    pt.push(oj_otile_full(10i64, 6i64, OJ_LAYER_FG, TE_MAT_EMPTY, false, false, false, true))
+    let wp = oj_world(100i64, pt.clone(), mt.clone())
+    assert oj_placement_valid(.Some(wp.clone()), 10i64, 6i64, one.clone()) == false
+
+    // anchors: bottom anchor at (10,5) material 5 connected; at pos (10,7) anchor (10,6) missing -> TE_MAT_NULL
+    let bo = oj_t_parse("{\"anchors\":[\"bottom\"]}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, bo.clone()) == true
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 7i64, bo.clone()) == false
+    // anchorAny allows one valid anchor
+    let anyo = oj_t_parse("{\"anchors\":[\"bottom\",\"top\"],\"anchorAny\":true}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, anyo.clone()) == true
+    let all_o = oj_t_parse("{\"anchors\":[\"bottom\",\"top\"]}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, all_o.clone()) == false
+    // both anchors valid: bottom at (10,5) and top at (10,7) for pos (10,6)
+    let both_t = Vec.new<OjTile>()
+    both_t.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    both_t.push(oj_otile(10i64, 7i64, OJ_LAYER_FG, 6i64))
+    let wboth = oj_world(100i64, both_t.clone(), mt.clone())
+    assert oj_orient_anchors_valid(wboth.clone(), 10i64, 6i64, all_o.clone()) == true
+    // anchorMaterial filter
+    let mato = oj_t_parse("{\"anchors\":[\"bottom\"],\"anchorMaterial\":\"dirt\"}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, mato.clone()) == true
+    let mato2 = oj_t_parse("{\"anchors\":[\"bottom\"],\"anchorMaterial\":\"stone\"}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, mato2.clone()) == false
+    let mato3 = oj_t_parse("{\"anchors\":[\"bottom\"],\"anchorMaterial\":\"missingmat\"}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, mato3.clone()) == false
+    // requireTilledAnchors / requireSoilAnchors
+    let tillo = oj_t_parse("{\"anchors\":[\"bottom\"],\"requireTilledAnchors\":true}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, tillo.clone()) == false
+    let soilt = Vec.new<OjTile>()
+    soilt.push(oj_otile_full(10i64, 5i64, OJ_LAYER_FG, 5i64, true, false, true, false))
+    let wtill = oj_world(100i64, soilt.clone(), mt.clone())
+    assert oj_orient_anchors_valid(wtill.clone(), 10i64, 6i64, tillo.clone()) == true
+    let soolo = oj_t_parse("{\"anchors\":[\"bottom\"],\"requireSoilAnchors\":true}")
+    assert oj_orient_anchors_valid(wtill.clone(), 10i64, 6i64, soolo.clone()) == false
+    let soilt2 = Vec.new<OjTile>()
+    soilt2.push(oj_otile_full(10i64, 5i64, OJ_LAYER_FG, 5i64, false, true, true, false))
+    let wsoil = oj_world(100i64, soilt2.clone(), mt.clone())
+    assert oj_orient_anchors_valid(wsoil.clone(), 10i64, 6i64, soolo.clone()) == true
+    // background-layer anchor requires background tile at (10,6)
+    let bgo = oj_t_parse("{\"anchors\":[\"background\"]}")
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, bgo.clone()) == false
+    let bgt = Vec.new<OjTile>()
+    bgt.push(oj_otile(10i64, 6i64, OJ_LAYER_BG, 6i64))
+    let wbg = oj_world(100i64, bgt.clone(), mt.clone())
+    assert oj_orient_anchors_valid(wbg.clone(), 10i64, 6i64, bgo.clone()) == true
+    // unknown anchor type -> orientation never valid
+    assert oj_orient_anchors_valid(w.clone(), 10i64, 6i64, oj_t_parse("{\"anchors\":[\"weird\"]}")) == false
+
+    // findValidOrientation: affinity pass first, then any valid
+    let os = Vec.new<std.json.Value>()
+    os.push(oj_t_parse("{\"image\":\"neutral\",\"anchors\":[\"bottom\"]}"))
+    os.push(oj_t_parse("{\"image\":\"lefty\",\"direction\":\"left\",\"anchors\":[\"bottom\"]}"))
+    assert oj_find_valid_orientation(os.clone(), w.clone(), 10i64, 6i64, OJ_LEFT) == 1i64
+    assert oj_find_valid_orientation(os.clone(), w.clone(), 10i64, 6i64, OJ_RIGHT) == 0i64
+    // invalid orientation skipped (unsupported top anchor)
+    let os2 = Vec.new<std.json.Value>()
+    os2.push(oj_t_parse("{\"image\":\"top\",\"direction\":\"right\",\"anchors\":[\"top\"]}"))
+    os2.push(oj_t_parse("{\"image\":\"lefty\",\"direction\":\"left\",\"anchors\":[\"bottom\"]}"))
+    assert oj_find_valid_orientation(os2.clone(), w.clone(), 10i64, 6i64, OJ_RIGHT) == 1i64
+    // placement also must be valid: space (0,0) at (10,5) occupied
+    let os3 = Vec.new<std.json.Value>()
+    os3.push(oj_t_parse("{\"image\":\"a\",\"direction\":\"left\"}"))
+    assert oj_find_valid_orientation(os3.clone(), w.clone(), 10i64, 5i64, OJ_LEFT) == OJ_NPOS
+    // no orientations -> NPos
+    assert oj_find_valid_orientation(Vec.new<std.json.Value>(), w.clone(), 10i64, 6i64, OJ_LEFT) == OJ_NPOS
+}
+
+test "bloodbound.E220e object new defaults and config" {
+    let cfg = oj_t_parse("{\"objectName\":\"chest\",\"health\":50,\"smashable\":true,\"hasObjectItem\":false,\"retainObjectParametersInItem\":true,\"damageMaterialKind\":\"wood\",\"damageTeam\":{\"type\":\"enemy\",\"team\":3},\"color\":\"red\",\"scripts\":[\"a.lua\",\"/b.lua\"],\"inputNodes\":[[0,0],[1,1]],\"inputNodesConfig\":[{\"icon\":\"custom.png\",\"color\":[255,0,0,255]},{}],\"outputNodes\":[[0,-1]],\"outputNodesConfig\":[{\"icon\":\"o.png\",\"color\":[0,0,255,255]}],\"orientations\":[{\"image\":\"c.png\",\"frames\":3,\"animationCycle\":1.5,\"spaces\":[[0,0],[1,0]]}],\"smashDropOptions\":[[\"i1\"],[\"i2\"]],\"uniqueId\":\"u1\"}")
+    let st = oj_new("/objects/chest/chest.json".clone(), cfg.clone(), oj_t_parse("{}"))
+    assert st.name == "chest" && st.health == 50.0 && st.smashable == true && st.smash_on_break == true
+    assert st.unbreakable == false && st.has_object_item == false && st.retain_params == true
+    assert st.dmg_material_kind == "wood" && st.dmg_team_type == 2i64 && st.dmg_team == 3u64
+    assert st.orients.len() == 1u64 && st.orient_index == OJ_NPOS && st.direction == OJ_LEFT
+    assert st.interactive == false && st.broken == false && st.biome_placed == false
+    assert st.script_delta == 1u64 && st.script_counter == 0u64 && st.current_frame == -1i64
+    assert st.script_initialized == false && st.is_master == false && st.in_world == false
+    assert st.entity_id == 0i64 && st.tile_x == 0i64 && st.tile_y == 0i64 && st.anim_timer == 0.0
+    let ck = oj_image_key(st.clone(), "color".clone())
+    if ck is .Some(cv) { assert cv == "red" } else { assert false }
+    assert oj_image_key(st.clone(), "missing".clone()) is .None
+    if st.unique_id is .Some(uv) { assert uv == "u1" } else { assert false }
+    assert st.scripts.len() == 2u64 && st.scripts[0u64] == "/objects/chest/a.lua" && st.scripts[1u64] == "/b.lua"
+    assert st.smash_drop_options.len() == 2u64 && oj_json_str(st.smash_drop_options[1u64][0u64].clone()) == "i2"
+    assert st.break_drop_options.len() == 0u64
+    // nodes
+    assert oj_node_count(st.clone(), OJ_DIR_IN) == 2u64 && oj_node_count(st.clone(), OJ_DIR_OUT) == 1u64
+    assert oj_node_count(st.clone(), 5i64) == 1u64
+    let p0 = oj_node_pos(st.clone(), OJ_DIR_IN, 0u64)
+    if p0 is .Some(p) { assert p.x == 0i64 && p.y == 0i64 } else { assert false }
+    assert oj_node_pos(st.clone(), OJ_DIR_IN, 2u64) is .None
+    assert oj_node_icon(st.clone(), OJ_DIR_IN, 0u64) is .Some(_)
+    let ic0 = oj_node_icon(st.clone(), OJ_DIR_IN, 0u64)
+    if ic0 is .Some(i) { assert i == "custom.png" } else { assert false }
+    let ic1 = oj_node_icon(st.clone(), OJ_DIR_IN, 1u64)
+    if ic1 is .Some(i) { assert i == "/interface/wires/inbound.png" } else { assert false }
+    let oc0 = oj_node_icon(st.clone(), OJ_DIR_OUT, 0u64)
+    if oc0 is .Some(i) { assert i == "o.png" } else { assert false }
+    let c0 = oj_node_color(st.clone(), OJ_DIR_IN, 0u64)
+    if c0 is .Some(c) { assert c.r > 0.99f32 && c.g < 0.01f32 && c.b < 0.01f32 && c.a > 0.99f32 } else { assert false }
+    let c1 = oj_node_color(st.clone(), OJ_DIR_IN, 1u64)
+    if c1 is .Some(c) { assert c.r > 0.99f32 && c.g < 0.01f32 && c.b < 0.01f32 } else { assert false }
+    let c2 = oj_node_color(st.clone(), OJ_DIR_OUT, 0u64)
+    if c2 is .Some(c) { assert c.b > 0.99f32 && c.r < 0.01f32 } else { assert false }
+    assert oj_node_state(st.clone(), OJ_DIR_IN, 0u64) is .Some(_)
+    let ns = oj_node_state(st.clone(), OJ_DIR_IN, 0u64)
+    if ns is .Some(sv) { assert sv == false } else { assert false }
+    assert oj_node_state(st.clone(), OJ_DIR_OUT, 1u64) is .None
+
+    // defaults with empty config
+    let d = oj_new("/o/d.json".clone(), oj_t_parse("{}"), std.json.Value.Null)
+    assert d.name == "" && d.health == 1.0 && d.smashable == false && d.smash_on_break == false
+    assert d.unbreakable == false && d.has_object_item == true && d.retain_params == false
+    assert d.dmg_material_kind == "solid" && d.dmg_team_type == OJ_TEAM_ENVIRONMENT && d.dmg_team == 0u64
+    assert d.orients.len() == 0u64 && d.image_keys.len() == 1u64 && d.unique_id is .None
+    let dc = oj_image_key(d.clone(), "color".clone())
+    if dc is .Some(cv) { assert cv == "default" } else { assert false }
+
+    // unbreakable in config forces smashable false; smashOnBreak default uses raw smashable
+    let u1 = oj_new("/o/u.json".clone(), oj_t_parse("{\"unbreakable\":true,\"smashable\":true}"), oj_t_parse("{}"))
+    assert u1.unbreakable == true && u1.smashable == false && u1.smash_on_break == true
+    // unbreakable from parameters via ctor configValue: keeps config smashable (C++ only readConfig forces false)
+    let u2 = oj_new("/o/u.json".clone(), oj_t_parse("{\"smashable\":true}"), oj_t_parse("{\"unbreakable\":true}"))
+    assert u2.unbreakable == true && u2.smashable == true
+    let u3 = oj_new("/o/u.json".clone(), oj_t_parse("{\"smashable\":true}"), oj_t_parse("{\"unbreakable\":false}"))
+    assert u3.unbreakable == false && u3.smashable == true
+    // smashOnBreak explicit false with smashable true
+    let u4 = oj_new("/o/u.json".clone(), oj_t_parse("{\"smashable\":true,\"smashOnBreak\":false}"), oj_t_parse("{}"))
+    assert u4.smashable == true && u4.smash_on_break == false
+    // damageTeam type "null" falls back to Environment; absent -> Environment team 0
+    let t1 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"null\",\"team\":5}}"), oj_t_parse("{}"))
+    assert t1.dmg_team_type == OJ_TEAM_ENVIRONMENT
+    let t2 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"passive\"}}"), oj_t_parse("{}"))
+    assert t2.dmg_team_type == 4i64 && t2.dmg_team == 0u64
+    let t3 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"pvp\",\"team\":2}}"), oj_t_parse("{}"))
+    assert t3.dmg_team_type == 3i64 && t3.dmg_team == 2u64
+
+    // parameters: color + imageKeys via merge query; imageKeys converted to strings
+    let p1 = oj_new("/o/p.json".clone(), oj_t_parse("{\"color\":\"red\",\"imageKeys\":{\"a\":\"1\",\"color\":\"blue\"}}"), oj_t_parse("{\"imageKeys\":{\"b\":2,\"color\":\"green\"}}"))
+    let pk = oj_image_key(p1.clone(), "color".clone())
+    if pk is .Some(cv) { assert cv == "green" } else { assert false }
+    let pa = oj_image_key(p1.clone(), "a".clone())
+    if pa is .Some(av) { assert av == "1" } else { assert false }
+    let pb = oj_image_key(p1.clone(), "b".clone())
+    if pb is .Some(bv) { assert bv == "2" } else { assert false }
+    // color from parameters only
+    let p2 = oj_new("/o/p.json".clone(), oj_t_parse("{}"), oj_t_parse("{\"color\":\"teal\"}"))
+    let pk2 = oj_image_key(p2.clone(), "color".clone())
+    if pk2 is .Some(cv) { assert cv == "teal" } else { assert false }
+
+    // customOrientations merged into RAW entries before dualImage expansion
+    let ccfg = oj_t_parse("{\"orientations\":[{\"dualImage\":\"d.png\",\"anchors\":[\"bottom\"],\"frames\":2},{\"image\":\"s.png\"}]}")
+    let cst = oj_new("/o/c.json".clone(), ccfg.clone(), oj_t_parse("{\"customOrientations\":[{\"anchors\":[\"top\"],\"frames\":null}]}"))
+    assert cst.orients.len() == 3u64
+    assert oj_get_str(cst.orients[0u64].clone(), "direction", "") == "left" && oj_get_str(cst.orients[1u64].clone(), "direction", "") == "right"
+    assert oj_get_str(cst.orients[0u64].clone(), "image", "") == "d.png" && oj_get_str(cst.orients[1u64].clone(), "image", "") == "d.png"
+    let ca0 = oj_orient_anchors(cst.orients[0u64].clone())
+    assert ca0.ok == true && ca0.anchors.len() == 1u64 && ca0.anchors[0u64].y == 1i64
+    let ca1 = oj_orient_anchors(cst.orients[1u64].clone())
+    assert ca1.ok == true && ca1.anchors[0u64].y == 1i64
+    // frames:null removed from merged entry -> default 1
+    assert oj_o_frames(cst.orients[0u64].clone()) == 1i64 && oj_o_frames(cst.orients[1u64].clone()) == 1i64
+
+    // interactive via interactAction (config or parameters) and offeredQuests/turnInQuests
+    let i1 = oj_new("/o/i.json".clone(), oj_t_parse("{\"interactAction\":\"OpenContainer\"}"), oj_t_parse("{}"))
+    assert i1.interactive == true
+    let i2 = oj_new("/o/i.json".clone(), oj_t_parse("{}"), oj_t_parse("{\"interactAction\":\"Talk\"}"))
+    assert i2.interactive == true
+    // null merger keeps base interactAction (jsonMerge, StarJson.cpp:1048)
+    let i3 = oj_new("/o/i.json".clone(), oj_t_parse("{\"interactAction\":\"Talk\"}"), oj_t_parse("{\"interactAction\":null}"))
+    assert i3.interactive == true
+    let i3b = oj_new("/o/i.json".clone(), oj_t_parse("{}"), oj_t_parse("{\"interactAction\":null}"))
+    assert i3b.interactive == false
+    let i4 = oj_new("/o/i.json".clone(), oj_t_parse("{\"offeredQuests\":[{\"quest\":\"q\"}]}"), oj_t_parse("{}"))
+    assert i4.interactive == true
+    let i5 = oj_new("/o/i.json".clone(), oj_t_parse("{\"turnInQuests\":[\"q\"]}"), oj_t_parse("{}"))
+    assert i5.interactive == true
+    let i6 = oj_new("/o/i.json".clone(), oj_t_parse("{\"offeredQuests\":[]}"), oj_t_parse("{}"))
+    assert i6.interactive == false
+
+    // breakDropOptions: set-but-empty yields one empty group; absent yields none
+    let b1 = oj_new("/o/b.json".clone(), oj_t_parse("{\"breakDropOptions\":[]}"), oj_t_parse("{}"))
+    assert b1.break_drop_options.len() == 1u64 && b1.break_drop_options[0u64].len() == 0u64
+    let b2 = oj_new("/o/b.json".clone(), oj_t_parse("{\"breakDropOptions\":[[\"x\",\"y\"],[]]}"), oj_t_parse("{}"))
+    assert b2.break_drop_options.len() == 2u64 && b2.break_drop_options[0u64].len() == 2u64 && b2.break_drop_options[1u64].len() == 0u64
+
+    // damageTable + health/harvestLevel overrides
+    let d1 = oj_new("/o/d.json".clone(), oj_t_parse("{\"health\":25,\"harvestLevel\":3,\"damageTable\":{\"damageFactors\":{\"plantish\":2.0},\"damageRecovery\":4.0,\"harvestLevel\":1,\"maximumEffectTime\":2.0,\"totalHealth\":10.0}}"), oj_t_parse("{}"))
+    assert d1.dmg_params.total_health == 25.0 && d1.dmg_params.harvest_level == 3u64 && d1.dmg_params.recovery == 4.0
+    assert d1.dmg_params.effect_time == 2.0
+    let f = td_factor_get(d1.dmg_params.clone(), TD_PLANTISH)
+    if f is .Some(fv) { assert fv == 2.0 } else { assert false }
+    // no damageTable: default params with health override
+    let d2 = oj_new("/o/d.json".clone(), oj_t_parse("{\"health\":7}"), oj_t_parse("{}"))
+    assert d2.dmg_params.total_health == 7.0 && d2.dmg_params.harvest_level == td_params_default().harvest_level
+    // biomePlaced flag
+    assert oj_biome_placed(oj_new("/o/b.json".clone(), oj_t_parse("{\"biomePlaced\":true}"), oj_t_parse("{}"))) == true
+    assert oj_biome_placed(oj_new("/o/b.json".clone(), oj_t_parse("{}"), oj_t_parse("{}"))) == false
+}
+
+test "bloodbound.E220e object init uninit affinity scripts" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    wt.push(oj_otile(11i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+
+    // orientation selection on init when index is NPos; affinity applies otherwise
+    let cfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"direction\":\"left\",\"anchors\":[\"bottom\"]},{\"image\":\"b.png\",\"direction\":\"right\",\"anchors\":[\"bottom\"]}]}")
+    let st0 = oj_new("/o/x.json".clone(), cfg.clone(), oj_t_parse("{}"))
+    assert st0.orient_index == OJ_NPOS && st0.in_world == false && st0.is_master == false
+    let s1 = oj_init(st0.clone(), "/o/x.json".clone(), w.clone(), 7i64, true, 10i64, 6i64)
+    assert s1.orient_index == 0i64 && s1.direction == OJ_LEFT && s1.entity_id == 7i64
+    assert s1.is_master == true && s1.in_world == true && s1.tile_x == 10i64 && s1.tile_y == 6i64
+    // non-master also picks an orientation
+    let s2 = oj_init(st0.clone(), "/o/x.json".clone(), w.clone(), 9i64, false, 10i64, 6i64)
+    assert s2.orient_index == 0i64 && s2.is_master == false && s2.in_world == true
+    // existing index is kept; affinity updates direction (StarObject.cpp:163-166)
+    let st_r = oj_set_orientation_index(st0.clone(), 1i64)
+    let s3 = oj_init(st_r.clone(), "/o/x.json".clone(), w.clone(), 8i64, true, 10i64, 6i64)
+    assert s3.orient_index == 1i64 && s3.direction == OJ_RIGHT
+    // no valid orientation -> NPos, direction unchanged
+    let s4 = oj_init(st0.clone(), "/o/x.json".clone(), w.clone(), 8i64, true, 50i64, 50i64)
+    assert s4.orient_index == OJ_NPOS && s4.direction == OJ_LEFT
+    // x wraps at the end of init (StarObject.cpp:238)
+    let sx = oj_init(st0.clone(), "/o/x.json".clone(), w.clone(), 1i64, true, 103i64, 4i64)
+    assert sx.tile_x == 3i64 && sx.tile_y == 4i64
+    let sxn = oj_init(st0.clone(), "/o/x.json".clone(), w.clone(), 1i64, true, -2i64, 4i64)
+    assert sxn.tile_x == 98i64 && sxn.tile_y == 4i64
+
+    // master init applies color/imageKeys/scripts/scriptDelta from configValue layers
+    let mcfg = oj_t_parse("{\"color\":\"blue\",\"scripts\":[\"s.lua\"],\"scriptDelta\":3,\"orientations\":[{\"image\":\"x.png\",\"color\":\"green\",\"imageKeys\":{\"k\":\"v\"},\"scripts\":[\"o.lua\"]}]}")
+    let m0 = oj_new("/o/sub/m.json".clone(), mcfg.clone(), oj_t_parse("{}"))
+    // ctor-time image keys: ctor colors only (config+params, no orientation layer yet)
+    let ic0 = oj_image_key(m0.clone(), "color".clone())
+    if ic0 is .Some(v) { assert v == "blue" } else { assert false }
+    let ik0 = oj_image_key(m0.clone(), "k".clone())
+    if ik0 is .Some(_) { assert false } else { assert true }
+    assert m0.scripts.len() == 1u64 && m0.scripts[0u64] == "/o/sub/s.lua"
+    let m1 = oj_init(m0.clone(), "/o/sub/m.json".clone(), w.clone(), 5i64, true, 10i64, 6i64)
+    let ic1 = oj_image_key(m1.clone(), "color".clone())
+    if ic1 is .Some(v) { assert v == "green" } else { assert false }
+    let ik1 = oj_image_key(m1.clone(), "k".clone())
+    if ik1 is .Some(v) { assert v == "v" } else { assert false }
+    assert m1.scripts.len() == 1u64 && m1.scripts[0u64] == "/o/sub/o.lua"
+    assert m1.script_delta == 3u64 && m1.script_initialized == true && m1.script_counter == 0u64
+    assert m1.script_log.len() == 1u64 && m1.script_log[0u64].clone().name == "init" && m1.script_log[0u64].clone().args is .Null
+    // params override scriptDelta; 0 keeps 0
+    let m2 = oj_init(oj_new("/o/sub/m.json".clone(), mcfg.clone(), oj_t_parse("{\"scriptDelta\":7}")).clone(), "/o/sub/m.json".clone(), w.clone(), 5i64, true, 10i64, 6i64)
+    assert m2.script_delta == 7u64
+    let m3 = oj_init(oj_new("/o/sub/m.json".clone(), mcfg.clone(), oj_t_parse("{\"scriptDelta\":0}")).clone(), "/o/sub/m.json".clone(), w.clone(), 5i64, true, 10i64, 6i64)
+    assert m3.script_delta == 0u64
+    // non-List scripts configValue keeps ctor scripts
+    let m4 = oj_init(oj_new("/o/sub/m.json".clone(), mcfg.clone(), oj_t_parse("{\"scripts\":\"nope\"}")).clone(), "/o/sub/m.json".clone(), w.clone(), 5i64, true, 10i64, 6i64)
+    assert m4.scripts.len() == 1u64 && m4.scripts[0u64] == "/o/sub/s.lua"
+    // default scriptDelta is 5 when not configured
+    let dcfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"feet\":[\"bottom\"],\"anchors\":[\"bottom\"]}]}")
+    let d0 = oj_init(oj_new("/o/d.json".clone(), dcfg.clone(), oj_t_parse("{}")).clone(), "/o/d.json".clone(), w.clone(), 1i64, true, 10i64, 6i64)
+    assert d0.script_delta == 5u64 && d0.script_initialized == true && d0.script_log.len() == 0u64
+    // scripts param array wins over config scripts and is made relative to the object path
+    let p0 = oj_init(oj_new("/o/sub/m.json".clone(), mcfg.clone(), oj_t_parse("{\"scripts\":[\"p.lua\",\"/abs.lua\"]}")).clone(), "/o/sub/m.json".clone(), w.clone(), 5i64, true, 10i64, 6i64)
+    assert p0.scripts.len() == 2u64 && p0.scripts[0u64] == "/o/sub/p.lua" && p0.scripts[1u64] == "/abs.lua"
+
+    // non-master init: no color/imageKeys/scripts/scriptDelta/script init, orientation still picked
+    let n1 = oj_init(m0.clone(), "/o/sub/m.json".clone(), w.clone(), 6i64, false, 10i64, 6i64)
+    let nic = oj_image_key(n1.clone(), "color".clone())
+    if nic is .Some(v) { assert v == "blue" } else { assert false }
+    let nik = oj_image_key(n1.clone(), "k".clone())
+    if nik is .Some(_) { assert false } else { assert true }
+    assert n1.scripts.len() == 1u64 && n1.scripts[0u64] == "/o/sub/s.lua"
+    assert n1.script_delta == 1u64 && n1.script_initialized == false && n1.script_log.len() == 0u64
+    assert n1.orient_index == 0i64
+
+    // uninit: master logs uninit only when initialized with scripts, clears initialized, leaves world
+    let u1 = oj_uninit(m1.clone())
+    assert u1.in_world == false && u1.script_initialized == false
+    assert u1.script_log.len() == 2u64 && u1.script_log[1u64].clone().name == "uninit"
+    let u2 = oj_uninit(u1.clone())
+    assert u2.script_log.len() == 2u64
+    let u3 = oj_uninit(n1.clone())
+    assert u3.in_world == false && u3.script_log.len() == 0u64
+    let u4 = oj_uninit(d0.clone())
+    assert u4.script_log.len() == 0u64 && u4.script_initialized == false
+}
+
+test "bloodbound.E220e object config value and image keys" {
+    let cfg = oj_t_parse("{\"color\":\"cc\",\"a\":{\"x\":9,\"z\":3},\"b\":\"cb\",\"n\":5,\"flag\":true,\"z\":null}")
+    let params = oj_t_parse("{\"a\":{\"y\":7},\"n\":null,\"flag\":false,\"b\":{\"nested\":1}}")
+    let ors = Vec.new<std.json.Value>()
+    ors.push(oj_t_parse("{\"color\":\"oc\",\"a\":{\"x\":1,\"y\":2},\"onlyO\":5,\"b\":\"ob\"}"))
+    let st = OjState {
+        name: "t".clone(), config: cfg.clone(), parameters: params.clone(), orients: ors.clone(),
+        orient_index: OJ_NPOS, health: 1.0, broken: false, unbreakable: false, interactive: false, smashable: false,
+        smash_on_break: false, has_object_item: true, retain_params: false, dmg_material_kind: "solid".clone(),
+        dmg_team_type: OJ_TEAM_ENVIRONMENT, dmg_team: 0u64, smash_drop_options: Vec.new<Vec<std.json.Value>>(),
+        break_drop_options: Vec.new<Vec<std.json.Value>>(), entity_id: 0i64, tile_x: 0i64, tile_y: 0i64,
+        direction: OJ_LEFT, unique_id: .None, image_keys: Vec.new<OjKV>(), input_nodes: Vec.new<OjNode>(),
+        output_nodes: Vec.new<OjNode>(), scripts: Vec.new<str>(), script_delta: 1u64, script_counter: 0u64,
+        script_storage: oj_obj_empty(), script_log: Vec.new<OjCall>(), script_initialized: false,
+        is_master: false, in_world: false, anim_timer: 0.0, current_frame: -1i64, dmg_status: td_status_new(),
+        dmg_params: td_params_default(), biome_placed: false
+    }
+    // NPos: two layers config + params
+    assert oj_val_str(oj_config_value(st.clone(), "color".clone(), std.json.Value.Null), "") == "cc"
+    let a2 = oj_config_value(st.clone(), "a".clone(), std.json.Value.Null)
+    assert oj_get_i64(a2.clone(), "x", 0i64) == 9i64 && oj_get_i64(a2.clone(), "y", 0i64) == 7i64 && oj_get_i64(a2.clone(), "z", 0i64) == 3i64
+    // with orientation: config < orientation < params
+    let so = oj_set_orientation_index(st.clone(), 0i64)
+    assert oj_val_str(oj_config_value(so.clone(), "color".clone(), std.json.Value.Null), "") == "oc"
+    let a3 = oj_config_value(so.clone(), "a".clone(), std.json.Value.Null)
+    assert oj_get_i64(a3.clone(), "x", 0i64) == 1i64 && oj_get_i64(a3.clone(), "y", 0i64) == 7i64 && oj_get_i64(a3.clone(), "z", 0i64) == 3i64
+    assert oj_val_i64(oj_config_value(so.clone(), "onlyO".clone(), std.json.Value.Null), 0i64) == 5i64
+    // non-object base in a middle layer loses to an object merger from params
+    let b3 = oj_config_value(so.clone(), "b".clone(), std.json.Value.Null)
+    assert oj_get_i64(b3.clone(), "nested", 0i64) == 1i64
+    // params Null falls through to config, boolean false is honored
+    assert oj_val_i64(oj_config_value(so.clone(), "n".clone(), std.json.Value.Null), 0i64) == 5i64
+    assert oj_val_bool(oj_config_value(so.clone(), "flag".clone(), oj_jv_bool(true)), true) == false
+    // Null everywhere -> default
+    assert oj_val_str(oj_config_value(so.clone(), "z".clone(), oj_jv_str("D")), "") == "D"
+    assert oj_val_str(oj_config_value(so.clone(), "missing".clone(), oj_jv_str("D")), "") == "D"
+    // orientation index out of range behaves as no orientation
+    let sx = oj_set_orientation_index(st.clone(), 5i64)
+    assert oj_val_str(oj_config_value(sx.clone(), "color".clone(), std.json.Value.Null), "") == "cc"
+
+    // setImageKey (StarObject.cpp:876-889): add / overwrite / lookup miss
+    let is0 = oj_new("/o/i.json".clone(), oj_t_parse("{\"color\":\"red\"}"), oj_t_parse("{}"))
+    assert is0.image_keys.len() == 1u64
+    let c0 = oj_image_key(is0.clone(), "color".clone())
+    if c0 is .Some(v) { assert v == "red" } else { assert false }
+    let f0 = oj_image_key(is0.clone(), "frame".clone())
+    if f0 is .Some(_) { assert false } else { assert true }
+    let is1 = oj_set_image_key(is0.clone(), "color".clone(), "blue".clone())
+    assert is1.image_keys.len() == 1u64
+    let c1 = oj_image_key(is1.clone(), "color".clone())
+    if c1 is .Some(v) { assert v == "blue" } else { assert false }
+    let is2 = oj_set_image_key(is1.clone(), "frame".clone(), "2".clone())
+    assert is2.image_keys.len() == 2u64
+    let f2 = oj_image_key(is2.clone(), "frame".clone())
+    if f2 is .Some(v) { assert v == "2" } else { assert false }
+    // default color key is the literal "default" (configValue("color", "default"))
+    let isd = oj_new("/o/i.json".clone(), oj_t_parse("{}"), oj_t_parse("{}"))
+    let cd = oj_image_key(isd.clone(), "color".clone())
+    if cd is .Some(v) { assert v == "default" } else { assert false }
+}
+
+test "bloodbound.E220e object update frames and script tick" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let cfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"frames\":4,\"animationCycle\":2.0,\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"],\"damageTable\":{\"damageFactors\":{\"plantish\":1.0},\"damageRecovery\":0.5,\"harvestLevel\":1,\"maximumEffectTime\":1.5,\"totalHealth\":10.0}}")
+    let st0 = oj_new("/o/u.json".clone(), cfg.clone(), oj_t_parse("{}"))
+    let s0 = oj_init(st0.clone(), "/o/u.json".clone(), w.clone(), 3i64, true, 10i64, 6i64)
+    assert s0.script_delta == 5u64 && s0.script_log.len() == 1u64 && s0.anim_timer == 0.0 && s0.current_frame == -1i64
+    // not in world: update is a no-op
+    let nowhere = oj_update(st0.clone(), 0.25)
+    assert nowhere.current_frame == -1i64 && nowhere.anim_timer == 0.0 && nowhere.script_log.len() == 0u64
+
+    // eight updates of 0.25: frame = clamp(floor(timer/2*4), 0, 3) before advancing timer
+    let s1 = oj_update(s0.clone(), 0.25)
+    assert s1.current_frame == 0i64 && s1.anim_timer == 0.25
+    let f1 = oj_image_key(s1.clone(), "frame".clone())
+    if f1 is .Some(v) { assert v == "0" } else { assert false }
+    let s2 = oj_update(s1.clone(), 0.25)
+    assert s2.current_frame == 0i64 && s2.anim_timer == 0.5
+    let s3 = oj_update(s2.clone(), 0.25)
+    assert s3.current_frame == 1i64 && s3.anim_timer == 0.75
+    let s4 = oj_update(s3.clone(), 0.25)
+    assert s4.current_frame == 1i64 && s4.anim_timer == 1.0
+    let s5 = oj_update(s4.clone(), 0.25)
+    assert s5.current_frame == 2i64 && s5.anim_timer == 1.25
+    let s6 = oj_update(s5.clone(), 0.25)
+    assert s6.current_frame == 2i64 && s6.anim_timer == 1.5
+    let s7 = oj_update(s6.clone(), 0.25)
+    assert s7.current_frame == 3i64 && s7.anim_timer == 1.75
+    let s8 = oj_update(s7.clone(), 0.25)
+    assert s8.current_frame == 3i64 && s8.anim_timer == 0.0
+    let f8 = oj_image_key(s8.clone(), "frame".clone())
+    if f8 is .Some(v) { assert v == "3" } else { assert false }
+    // script tick: Periodic delta 5, counter starts 0 -> fires on updates 1 and 6 with dt 5*0.25
+    assert s8.script_log.len() == 3u64
+    assert s8.script_log[1u64].clone().name == "update" && s8.script_log[2u64].clone().name == "update"
+    let ua = star_json_at(s8.script_log[1u64].clone().args.clone(), 0u64)
+    if ua is .Some(v) { assert oj_val_f64(v.clone(), 0.0) == 1.25 } else { assert false }
+    let ua2 = star_json_at(s8.script_log[2u64].clone().args.clone(), 0u64)
+    if ua2 is .Some(v) { assert oj_val_f64(v.clone(), 0.0) == 1.25 } else { assert false }
+    assert s8.script_counter == 2u64
+
+    // scriptDelta 0: frame/timer still update, script does not tick
+    let z0 = oj_script_set_delta(s0.clone(), 0u64)
+    let z1 = oj_update(z0.clone(), 0.25)
+    assert z1.current_frame == 0i64 && z1.anim_timer == 0.25 && z1.script_log.len() == 1u64 && z1.script_counter == 0u64
+
+    // Periodic::setStepCount clamp (StarPeriodic.hpp)
+    let c1 = oj_script_set_delta(s8.clone(), 1u64)
+    assert c1.script_delta == 1u64 && c1.script_counter == 0u64
+    let c2 = oj_script_set_delta(s8.clone(), 5u64)
+    assert c2.script_counter == 2u64 && c2.script_delta == 5u64
+    let c3 = oj_script_set_delta(s8.clone(), 0u64)
+    assert c3.script_counter == 0u64 && c3.script_delta == 0u64
+
+    // non-master in world: no frames, no timer, no script tick
+    let n0 = oj_init(st0.clone(), "/o/u.json".clone(), w.clone(), 4i64, false, 10i64, 6i64)
+    let n1 = oj_update(n0.clone(), 0.25)
+    assert n1.current_frame == -1i64 && n1.anim_timer == 0.0 && n1.script_log.len() == 0u64 && n1.script_counter == 0u64
+    let nf = oj_image_key(n1.clone(), "frame".clone())
+    if nf is .Some(_) { assert false } else { assert true }
+}
+
+test "bloodbound.E220e object tile damage break gates" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    wt.push(oj_otile(11i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let cfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"damageTable\":{\"damageFactors\":{\"plantish\":1.0},\"damageRecovery\":0.5,\"harvestLevel\":1,\"maximumEffectTime\":1.5,\"totalHealth\":10.0}}")
+    let s0 = oj_init(oj_new("/o/d.json".clone(), cfg.clone(), oj_t_parse("{}")), "/o/d.json".clone(), w.clone(), 3i64, true, 10i64, 6i64)
+    assert s0.dmg_params.total_health == 10.0 && s0.dmg_params.recovery == 0.5 && s0.dmg_params.harvest_level == 1u64
+
+    // damageTiles: delta = factor*amount/totalHealth; harvested; effect time
+    let dmg4 = TdDamage { dtype: TD_PLANTISH, amount: 4.0, harvest: 1u64 }
+    let r1 = oj_damage_tiles(s0.clone(), dmg4.clone())
+    let d1 = r1.0
+    assert r1.1 == false && d1.broken == false
+    assert d1.dmg_status.pct > 0.399999 && d1.dmg_status.pct < 0.400001
+    assert d1.dmg_status.effect_time == 1.5 && d1.dmg_status.harvested == true && d1.dmg_status.dtype == TD_PLANTISH
+    // harvest below required level
+    let dmg_h0 = TdDamage { dtype: TD_PLANTISH, amount: 0.5, harvest: 0u64 }
+    let h0 = oj_damage_tiles(s0.clone(), dmg_h0.clone())
+    assert h0.0.dmg_status.harvested == false && h0.0.dmg_status.pct > 0.049999 && h0.0.dmg_status.pct < 0.050001
+    // zero factor: delta 0 keeps old effect time but sets dtype and harvested
+    let dmg_fire = TdDamage { dtype: TD_FIRE, amount: 5.0, harvest: 3u64 }
+    let zf = oj_damage_tiles(d1.clone(), dmg_fire.clone())
+    assert zf.0.dmg_status.pct == d1.dmg_status.pct && zf.0.dmg_status.effect_time == 1.5
+    assert zf.0.dmg_status.dtype == TD_FIRE && zf.0.dmg_status.harvested == true && zf.0.broken == false
+    let zf0 = oj_damage_tiles(s0.clone(), dmg_fire.clone())
+    assert zf0.0.dmg_status.pct == 0.0 && zf0.0.dmg_status.effect_time == 0.0 && zf0.0.dmg_status.harvested == true
+
+    // update: master recovers pct by recovery*dt/totalHealth and effect time by dt
+    let u1 = oj_update(d1.clone(), 1.0)
+    assert u1.dmg_status.pct > 0.349999 && u1.dmg_status.pct < 0.350001
+    assert u1.dmg_status.effect_time > 0.499999 && u1.dmg_status.effect_time < 0.500001
+    // default animationCycle is 1.0 and default frames 1: timer wraps to 0, frame stays 0
+    assert u1.broken == false && u1.dmg_status.dtype == TD_PLANTISH && u1.anim_timer == 0.0 && u1.current_frame == 0i64
+
+    // lethal damage marks broken; dead status is not recovered
+    let dmg20 = TdDamage { dtype: TD_PLANTISH, amount: 20.0, harvest: 2u64 }
+    let r2 = oj_damage_tiles(s0.clone(), dmg20.clone())
+    assert r2.1 == true && r2.0.broken == true && r2.0.dmg_status.pct == 1.0 && r2.0.dmg_status.dtype == TD_PLANTISH
+    let u2 = oj_update(r2.0.clone(), 0.5)
+    assert u2.dmg_status.pct == 1.0 && u2.dmg_status.effect_time == 1.5 && u2.broken == true
+
+    // unbreakable: damageTiles is a no-op returning false
+    let ucfg = oj_t_parse("{\"unbreakable\":true,\"smashable\":true,\"health\":5,\"damageTable\":{\"damageFactors\":{\"plantish\":1.0},\"damageRecovery\":0.5,\"harvestLevel\":1,\"maximumEffectTime\":1.5,\"totalHealth\":10.0}}")
+    let su = oj_init(oj_new("/o/u.json".clone(), ucfg.clone(), oj_t_parse("{}")), "/o/u.json".clone(), w.clone(), 4i64, true, 10i64, 6i64)
+    assert su.unbreakable == true && su.smashable == false
+    let ru = oj_damage_tiles(su.clone(), dmg20.clone())
+    assert ru.1 == false && ru.0.broken == false && ru.0.dmg_status.pct == 0.0
+
+    // reset-to-healthy on recovery <= 0: total 8, recovery 0.5, amount 1 -> pct 0.125; dt 0.5 steps 0.03125
+    let c8 = oj_t_parse("{\"damageTable\":{\"damageFactors\":{\"plantish\":1.0},\"damageRecovery\":0.5,\"harvestLevel\":1,\"maximumEffectTime\":1.5,\"totalHealth\":8.0}}")
+    let e0 = oj_init(oj_new("/o/e.json".clone(), c8.clone(), oj_t_parse("{}")), "/o/e.json".clone(), w.clone(), 6i64, true, 10i64, 6i64)
+    let e1 = oj_damage_tiles(e0.clone(), TdDamage { dtype: TD_PLANTISH, amount: 1.0, harvest: 1u64 })
+    assert e1.0.dmg_status.pct == 0.125 && e1.0.dmg_status.harvested == true
+    let e2 = oj_update(e1.0.clone(), 0.5)
+    assert e2.dmg_status.pct == 0.09375 && e2.dmg_status.dtype == TD_PLANTISH && e2.dmg_status.effect_time == 1.0
+    let e3 = oj_update(e2.clone(), 0.5)
+    assert e3.dmg_status.pct == 0.0625
+    let e4 = oj_update(e3.clone(), 0.5)
+    assert e4.dmg_status.pct == 0.03125
+    let e5 = oj_update(e4.clone(), 0.5)
+    assert e5.dmg_status.pct == 0.0 && e5.dmg_status.effect_time == 0.0 && e5.dmg_status.dtype == TD_PROTECTED && e5.dmg_status.harvested == true
+    // healthy status is skipped by recover
+    let e6 = oj_update(e5.clone(), 0.5)
+    assert e6.dmg_status.pct == 0.0 && e6.dmg_status.harvested == true
+    // Protected status at pct 1.0 is not dead and recovers without losing its type
+    let prot = TdStatus { pct: 1.0, effect_time: 0.0, harvested: false, dtype: TD_PROTECTED }
+    assert td_status_dead(prot.clone()) == false
+    let protr = td_status_recover(prot.clone(), e0.dmg_params.clone(), 0.5)
+    assert protr.pct == 0.96875 && protr.dtype == TD_PROTECTED
+
+    // canBeDamaged / canQueryHit gates
+    let scfg = oj_t_parse("{\"smashable\":true}")
+    let q0 = oj_new("/o/q.json".clone(), scfg.clone(), oj_t_parse("{}"))
+    assert oj_can_be_damaged(q0.clone()) == true && oj_can_query_hit(q0.clone()) == false
+    let q1 = oj_init(q0.clone(), "/o/q.json".clone(), w.clone(), 8i64, true, 50i64, 50i64)
+    assert oj_can_query_hit(q1.clone()) == true
+    let q2 = oj_break_object(q1.clone(), true)
+    assert q2.health == 0.0 && oj_can_query_hit(q2.clone()) == false && oj_can_be_damaged(q2.clone()) == true
+    let q3 = oj_new("/o/q.json".clone(), scfg.clone(), oj_t_parse("{\"unbreakable\":true}"))
+    assert q3.unbreakable == true && q3.smashable == true
+    let q4 = oj_init(q3.clone(), "/o/q.json".clone(), w.clone(), 8i64, true, 50i64, 50i64)
+    assert oj_can_be_damaged(q4.clone()) == false && oj_can_query_hit(q4.clone()) == false
+    // smashable missing -> queryHit false even in world
+    let ns = oj_init(oj_new("/o/q.json".clone(), oj_t_parse("{}"), oj_t_parse("{}")), "/o/q.json".clone(), w.clone(), 8i64, true, 50i64, 50i64)
+    assert oj_can_query_hit(ns.clone()) == false
+
+    // breakObject / shouldDestroy
+    let b1 = oj_break_object(s0.clone(), false)
+    assert b1.broken == true && b1.health == s0.health && oj_should_destroy(b1.clone()) == true
+    let b2 = oj_break_object(s0.clone(), true)
+    assert b2.broken == true && b2.health == 0.0
+    assert oj_should_destroy(s0.clone()) == false
+    let hz = oj_new("/o/h.json".clone(), oj_t_parse("{\"health\":0}"), oj_t_parse("{}"))
+    assert oj_should_destroy(hz.clone()) == true && hz.broken == false
+
+    // checkBroken (StarObject.cpp:472-483)
+    let cb0 = oj_check_broken(s0.clone(), .Some(w.clone()))
+    assert cb0.1 == false && cb0.0.broken == false
+    let cb1 = oj_check_broken(s0.clone(), .None)
+    assert cb1.1 == true && cb1.0.broken == true
+    let wother = oj_world(100i64, Vec.new<OjTile>(), mt.clone())
+    let cb2 = oj_check_broken(s0.clone(), .Some(wother.clone()))
+    assert cb2.1 == true
+    // unbreakable object is never marked broken by checkBroken
+    let cub = oj_check_broken(su.clone(), .None)
+    assert cub.1 == false && cub.0.broken == false
+    // already broken stays broken even with valid anchors
+    let cb3 = oj_check_broken(b1.clone(), .Some(w.clone()))
+    assert cb3.1 == true
+    // no orientation -> broken regardless of world
+    let no = oj_init(oj_new("/o/d.json".clone(), cfg.clone(), oj_t_parse("{}")), "/o/d.json".clone(), w.clone(), 9i64, true, 50i64, 50i64)
+    assert no.orient_index == OJ_NPOS
+    let cbn = oj_check_broken(no.clone(), .Some(w.clone()))
+    assert cbn.1 == true
+
+    // setTilePosition (StarObject.cpp:330-337): re-orients only when moved while in world
+    let mv0 = oj_set_tile_position_full(s0.clone(), w.clone(), 10i64, 6i64)
+    assert mv0.tile_x == 10i64 && mv0.tile_y == 6i64 && mv0.orient_index == 0i64
+    let mv1 = oj_set_tile_position_full(s0.clone(), w.clone(), 50i64, 6i64)
+    assert mv1.tile_x == 50i64 && mv1.tile_y == 6i64 && mv1.orient_index == OJ_NPOS
+    let mv2 = oj_set_tile_position_full(mv1.clone(), w.clone(), 10i64, 6i64)
+    assert mv2.tile_x == 10i64 && mv2.orient_index == 0i64
+    // direction change: affinity pass does not match, fallback pass still picks the orientation
+    let dr = oj_set_direction(s0.clone(), OJ_RIGHT)
+    let mv3 = oj_set_tile_position_full(dr.clone(), w.clone(), 10i64, 6i64)
+    assert mv3.orient_index == 0i64
+    let mv4 = oj_set_tile_position_full(dr.clone(), w.clone(), 11i64, 6i64)
+    // orientation without "direction" keeps the requested direction
+    assert mv4.tile_x == 11i64 && mv4.orient_index == 0i64 && mv4.direction == OJ_RIGHT
+    // not in world: raw position change, no orientation refresh
+    let mv5 = oj_set_tile_position_full(oj_new("/o/d.json".clone(), cfg.clone(), oj_t_parse("{}")), w.clone(), 50i64, 50i64)
+    assert mv5.tile_x == 50i64 && mv5.tile_y == 50i64 && mv5.orient_index == OJ_NPOS
+    // anchors/spaces helpers after init
+    let sp = oj_spaces(s0.clone())
+    assert sp.len() == 1u64 && sp[0u64].x == 0i64 && sp[0u64].y == 0i64
+    let ap = oj_anchor_positions(s0.clone())
+    assert ap.len() == 1u64 && ap[0u64].x == 10i64 && ap[0u64].y == 5i64
+    let rts = oj_roots(s0.clone())
+    assert rts.len() == 0u64
+    let rcfg = oj_t_parse("{\"rooting\":true,\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}]}")
+    let rs = oj_init(oj_new("/o/r.json".clone(), rcfg.clone(), oj_t_parse("{}")), "/o/r.json".clone(), w.clone(), 3i64, true, 10i64, 6i64)
+    let rts2 = oj_roots(rs.clone())
+    assert rts2.len() == 1u64 && rts2[0u64].x == 0i64 && rts2[0u64].y == -1i64
+    let vol = oj_volume(s0.clone())
+    assert vol.x1 == 0.0 && vol.y1 == 0.0 && vol.x2 == 1.0 && vol.y2 == 1.0
+    let vol0 = oj_volume(no.clone())
+    assert vol0.x1 == 0.0 && vol0.y1 == 0.0 && vol0.x2 == 1.0 && vol0.y2 == 1.0
+    let ibb = oj_interactive_bound_box(s0.clone())
+    assert ibb.x1 == 0.0 && ibb.x2 == 1.0 && ibb.y2 == 1.0
+    let ibb0 = oj_interactive_bound_box(no.clone())
+    assert ibb0.x1 > 1.0e300 && ibb0.x2 < -1.0e300
+    assert oj_is_interactive(s0.clone()) == false
+    let isp = oj_interactive_spaces(s0.clone())
+    assert isp.len() == 1u64
+}
+
+test "bloodbound.E220e object apply damage notifications" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let cfg = oj_t_parse("{\"smashable\":true,\"health\":10,\"damageMaterialKind\":\"wood\",\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"],\"rooting\":true}")
+    let s0 = oj_init(oj_new("/o/a.json".clone(), cfg.clone(), oj_t_parse("{}")), "/o/a.json".clone(), w.clone(), 21i64, true, 10i64, 6i64)
+    assert s0.health == 10.0 && s0.script_log.len() == 1u64
+
+    // hit: health reduced by damage, default notification built from the request
+    let r1 = oj_apply_damage(s0.clone(), 7i64, 4.0, "explosive".clone(), .None)
+    let a1 = r1.0
+    assert a1.health == 6.0 && r1.1.len() == 1u64
+    let n1 = r1.1[0u64].clone()
+    assert n1.src_id == 7i64 && n1.tgt_id == 21i64 && n1.x == 10.0 && n1.y == 6.0
+    assert n1.dealt == 4.0 && n1.lost == 4.0 && n1.hit_type == OJ_HIT
+    assert n1.kind == "explosive" && n1.material == "wood"
+    // applyDamageRequest logged with the reduced request table; rooting has no effect on damage
+    assert a1.script_log.len() == 2u64 && a1.script_log[1u64].clone().name == "applyDamageRequest"
+    let req = a1.script_log[1u64].clone().args.clone()
+    assert oj_get_f64(req.clone(), "damage", 0.0) == 4.0 && oj_get_i64(req.clone(), "sourceEntityId", 0i64) == 7i64
+    assert oj_get_str(req.clone(), "damageSourceKind", "") == "explosive"
+
+    // kill: damage dealt stays unclamped, lost is capped at remaining health
+    let r2 = oj_apply_damage(s0.clone(), 7i64, 25.0, "explosive".clone(), .None)
+    assert r2.0.health == 0.0 && r2.1.len() == 1u64
+    let n2 = r2.1[0u64].clone()
+    assert n2.dealt == 25.0 && n2.lost == 10.0 && n2.hit_type == OJ_KILL
+    // health <= 0 gate: no further damage and no applyDamageRequest
+    let r3 = oj_apply_damage(r2.0.clone(), 8i64, 3.0, "x".clone(), .None)
+    assert r3.1.len() == 0u64 && r3.0.health == 0.0 && r3.0.script_log.len() == 2u64
+
+    // smashable false / not in world gates
+    let ns = oj_init(oj_new("/o/a.json".clone(), oj_t_parse("{\"health\":10}"), oj_t_parse("{}")), "/o/n.json".clone(), w.clone(), 22i64, true, 10i64, 6i64)
+    let rns = oj_apply_damage(ns.clone(), 1i64, 3.0, "x".clone(), .None)
+    assert rns.1.len() == 0u64 && rns.0.health == 10.0
+    let nw = oj_new("/o/a.json".clone(), cfg.clone(), oj_t_parse("{}"))
+    let rnw = oj_apply_damage(nw.clone(), 1i64, 3.0, "x".clone(), .None)
+    assert rnw.1.len() == 0u64 && rnw.0.health == 10.0 && rnw.0.script_log.len() == 0u64
+
+    // script reply: Some(notifications) -> sum healthLost, subtract min(health, total), return the reply
+    let rep = Vec.new<OjNotif>()
+    rep.push(OjNotif { src_id: 1i64, tgt_id: 21i64, x: 1.0, y: 2.0, dealt: 2.0, lost: 2.0, hit_type: OJ_HIT, kind: "k".clone(), material: "m".clone() })
+    rep.push(OjNotif { src_id: 2i64, tgt_id: 21i64, x: 3.0, y: 4.0, dealt: 3.0, lost: 3.0, hit_type: OJ_HIT, kind: "k".clone(), material: "m".clone() })
+    let rr = oj_apply_damage(s0.clone(), 9i64, 4.0, "x".clone(), .Some(rep.clone()))
+    assert rr.0.health == 5.0 && rr.1.len() == 2u64 && rr.1[0u64].clone().lost == 2.0 && rr.1[1u64].clone().src_id == 2i64
+    assert rr.0.script_log.len() == 2u64 && rr.0.script_log[1u64].clone().name == "applyDamageRequest"
+    // reply sum exceeding health caps at current health
+    let rep2 = Vec.new<OjNotif>()
+    rep2.push(OjNotif { src_id: 1i64, tgt_id: 21i64, x: 1.0, y: 2.0, dealt: 7.0, lost: 7.0, hit_type: OJ_HIT, kind: "k".clone(), material: "m".clone() })
+    rep2.push(OjNotif { src_id: 2i64, tgt_id: 21i64, x: 1.0, y: 2.0, dealt: 8.0, lost: 8.0, hit_type: OJ_HIT, kind: "k".clone(), material: "m".clone() })
+    let rr2 = oj_apply_damage(s0.clone(), 1i64, 1.0, "x".clone(), .Some(rep2.clone()))
+    assert rr2.0.health == 0.0 && rr2.1.len() == 2u64
+    // uninitialized script context (non-master): reply ignored, default notification
+    let nm = oj_init(oj_new("/o/a.json".clone(), cfg.clone(), oj_t_parse("{}")), "/o/a.json".clone(), w.clone(), 23i64, false, 10i64, 6i64)
+    let rnm = oj_apply_damage(nm.clone(), 1i64, 4.0, "x".clone(), .Some(rep.clone()))
+    assert rnm.0.health == 6.0 && rnm.1.len() == 1u64 && rnm.1[0u64].clone().lost == 4.0 && rnm.1[0u64].clone().dealt == 4.0
+    assert rnm.0.script_log.len() == 0u64
+    // unbreakable via parameters does not stop applyDamage (C++ applyDamage has no unbreakable gate)
+    let ur = oj_apply_damage(oj_init(oj_new("/o/a.json".clone(), cfg.clone(), oj_t_parse("{\"unbreakable\":true}")), "/o/a.json".clone(), w.clone(), 24i64, true, 10i64, 6i64), 1i64, 4.0, "x".clone(), .None)
+    assert ur.0.unbreakable == true && ur.0.health == 6.0 && ur.1.len() == 1u64
+
+    // hit type names + notification JSON keys (StarDamage.cpp:272-281)
+    assert oj_hit_type_name(0i64) == "Hit" && oj_hit_type_name(1i64) == "StrongHit" && oj_hit_type_name(2i64) == "WeakHit"
+    assert oj_hit_type_name(3i64) == "ShieldHit" && oj_hit_type_name(4i64) == "Kill" && oj_hit_type_name(9i64) == "Hit"
+    let js = oj_notifs_to_json(r1.1.clone())
+    let j0 = star_json_at(js.clone(), 0u64)
+    if j0 is .Some(nj) {
+        assert oj_get_i64(nj.clone(), "sourceEntityId", 0i64) == 7i64
+        assert oj_get_i64(nj.clone(), "targetEntityId", 0i64) == 21i64
+        let pos = star_json_at(oj_get(nj.clone(), "position"), 0u64)
+        if pos is .Some(px) { assert oj_val_f64(px.clone(), 0.0) == 10.0 } else { assert false }
+        let pos1 = star_json_at(oj_get(nj.clone(), "position"), 1u64)
+        if pos1 is .Some(py) { assert oj_val_f64(py.clone(), 0.0) == 6.0 } else { assert false }
+        assert oj_get_f64(nj.clone(), "damageDealt", 0.0) == 4.0 && oj_get_f64(nj.clone(), "healthLost", 0.0) == 4.0
+        assert oj_get_str(nj.clone(), "hitType", "") == "Hit"
+        assert oj_get_str(nj.clone(), "damageSourceKind", "") == "explosive"
+        assert oj_get_str(nj.clone(), "targetMaterialKind", "") == "wood"
+    } else { assert false }
+    let jk = star_json_at(oj_notifs_to_json(r2.1.clone()), 0u64)
+    if jk is .Some(nj) { assert oj_get_str(nj.clone(), "hitType", "") == "Kill" && oj_get_f64(nj.clone(), "damageDealt", 0.0) == 25.0 && oj_get_f64(nj.clone(), "healthLost", 0.0) == 10.0 } else { assert false }
+}
+
+test "bloodbound.E220e object destroy drop plan" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let base = "\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]"
+    let owned = oj_obj_empty()
+
+    // non-master: nothing happens, no die invoke
+    let ncfg = oj_t_parse("{\"objectName\":\"chest\",\"health\":5,\"smashable\":true,\"smashDropPool\":\"/p/s\",\"breakDropPool\":\"/p/b\",\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let nst = oj_init(oj_new("/o/c.json".clone(), ncfg.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 1i64, false, 10i64, 6i64)
+    let dn = oj_destroy(nst.clone(), 1u64)
+    assert dn.1.kind == 0i64 && dn.0.script_log.len() == 0u64
+
+    // smash branch: smashOnBreak defaults to smashable -> smashDropOptions with index = rand % groups
+    let c1 = oj_t_parse("{\"objectName\":\"chest\",\"health\":5,\"smashable\":true,\"smashDropOptions\":[[\"a\"],[\"b\",\"c\"]],\"hasObjectItem\":true,\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let s1 = oj_init(oj_new("/o/c.json".clone(), c1.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 2i64, true, 10i64, 6i64)
+    let d1 = oj_destroy(s1.clone(), 3u64)
+    let p1 = d1.1
+    assert p1.kind == 2i64 && p1.opt_index == 1u64 && p1.opt_items.len() == 2u64 && oj_json_str(p1.opt_items[0u64].clone()) == "b" && oj_json_str(p1.opt_items[1u64].clone()) == "c"
+    assert d1.0.script_log.len() == 2u64 && d1.0.script_log[1u64].clone().name == "die"
+    assert oj_val_bool(d1.0.script_log[1u64].clone().args.clone(), true) == false
+    let d1b = oj_destroy(s1.clone(), 2u64)
+    assert d1b.1.kind == 2i64 && d1b.1.opt_index == 0u64 && d1b.1.opt_items.len() == 1u64 && oj_json_str(d1b.1.opt_items[0u64].clone()) == "a"
+    // smashDropPool from parameters wins over options
+    let d1c = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c1.clone(), oj_t_parse("{\"smashDropPool\":\"/p/smash\"}")), "/o/c.json".clone(), w.clone(), 2i64, true, 10i64, 6i64), 0u64)
+    assert d1c.1.kind == 1i64 && d1c.1.pool == "/p/smash"
+    // config pool with parameters pool "" -> empty pool falls through to smashDropOptions (config-only)
+    let c2 = oj_t_parse("{\"objectName\":\"chest\",\"health\":5,\"smashable\":true,\"smashDropPool\":\"/p/cfg\",\"smashDropOptions\":[[\"a\"],[\"b\",\"c\"]],\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let d2a = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c2.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 2i64, true, 10i64, 6i64), 0u64)
+    assert d2a.1.kind == 1i64 && d2a.1.pool == "/p/cfg"
+    let d2b = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c2.clone(), oj_t_parse("{\"smashDropPool\":\"\"}")), "/o/c.json".clone(), w.clone(), 2i64, true, 10i64, 6i64), 1u64)
+    assert d2b.1.kind == 2i64 && d2b.1.opt_index == 1u64
+    // smash branch never falls back to break pool/options/object item
+    let c3 = oj_t_parse("{\"objectName\":\"chest\",\"health\":5,\"smashable\":true,\"breakDropPool\":\"/p/b\",\"breakDropOptions\":[[\"x\"]],\"hasObjectItem\":true,\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let d3 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c3.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 2i64, true, 10i64, 6i64), 0u64)
+    assert d3.1.kind == 0i64 && d3.1.pool == "" && d3.1.obj_name == ""
+
+    // break branch: smashOnBreak false -> breakDropPool / breakDropOptions / object item
+    let c4 = oj_t_parse("{\"objectName\":\"crate\",\"health\":5,\"smashable\":true,\"smashOnBreak\":false,\"smashDropOptions\":[[\"s\"]],\"breakDropPool\":\"/p/break\",\"breakDropOptions\":[[\"x\",\"y\"],[\"z\"]],\"hasObjectItem\":true,\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let s4 = oj_init(oj_new("/o/c.json".clone(), c4.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64)
+    let d4 = oj_destroy(s4.clone(), 0u64)
+    assert d4.1.kind == 1i64 && d4.1.pool == "/p/break"
+    assert oj_val_bool(d4.0.script_log[1u64].clone().args.clone(), true) == false
+    // params breakDropPool "" -> breakDropOptions (config-only)
+    let d4b = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c4.clone(), oj_t_parse("{\"breakDropPool\":\"\"}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 5u64)
+    assert d4b.1.kind == 2i64 && d4b.1.opt_index == 1u64 && d4b.1.opt_items.len() == 1u64 && oj_json_str(d4b.1.opt_items[0u64].clone()) == "z"
+    // breakDropOptions empty groups still count (configured set yields groups)
+    let c5 = oj_t_parse("{\"objectName\":\"crate\",\"health\":5,\"smashable\":false,\"smashOnBreak\":false,\"breakDropOptions\":[[\"only\"]],\"hasObjectItem\":true,\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let d5 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c5.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 7u64)
+    assert d5.1.kind == 2i64 && d5.1.opt_index == 0u64 && oj_json_str(d5.1.opt_items[0u64].clone()) == "only"
+    // object item drop without retained parameters
+    let c6 = oj_t_parse("{\"objectName\":\"crate\",\"health\":5,\"smashable\":false,\"smashOnBreak\":false,\"hasObjectItem\":true,\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let d6 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c6.clone(), oj_t_parse("{\"keep\":\"me\"}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 0u64)
+    assert d6.1.kind == 3i64 && d6.1.obj_name == "crate" && d6.1.obj_uses_params == false && d6.1.obj_params is .Null
+    // retainObjectParametersInItem from params: parameters minus "owner" plus scriptStorage
+    let d7 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c6.clone(), oj_t_parse("{\"owner\":123,\"keep\":\"me\",\"retainObjectParametersInItem\":true}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 0u64)
+    assert d7.1.kind == 3i64 && d7.1.obj_uses_params == true && d7.1.obj_name == "crate"
+    let op = d7.1.obj_params.clone()
+    assert oj_contains(op.clone(), "owner") == false && oj_get_str(op.clone(), "keep", "") == "me"
+    let ss = oj_get(op.clone(), "scriptStorage")
+    assert ss is .Object { .. }
+    // retainObjectParametersInItem from config
+    let c7 = oj_t_parse("{\"objectName\":\"crate\",\"health\":5,\"hasObjectItem\":true,\"retainObjectParametersInItem\":true,\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let d8 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c7.clone(), oj_t_parse("{\"owner\":9,\"k\":\"v\"}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 0u64)
+    assert d8.1.kind == 3i64 && d8.1.obj_uses_params == true && oj_contains(d8.1.obj_params.clone(), "owner") == false && oj_get_str(d8.1.obj_params.clone(), "k", "") == "v"
+    // hasObjectItem false -> nothing
+    let c8 = oj_t_parse("{\"objectName\":\"crate\",\"health\":5,\"hasObjectItem\":false,\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let d9 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c8.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 0u64)
+    assert d9.1.kind == 0i64
+    // smashOnBreak overridden to true via params switches a break-only config to the smash branch
+    let d10 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c4.clone(), oj_t_parse("{\"smashOnBreak\":true}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 0u64)
+    assert d10.1.kind == 2i64 && oj_json_str(d10.1.opt_items[0u64].clone()) == "s"
+    // health 0 forces the smash branch and die(true), even with smashable/smashOnBreak false
+    let c9 = oj_t_parse("{\"objectName\":\"z\",\"health\":0,\"smashable\":false,\"smashOnBreak\":false,\"smashDropOptions\":[[\"q\"]],\"breakDropPool\":\"/p/b\",\"orientations\":[{\"image\":\"c.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let d11 = oj_destroy(oj_init(oj_new("/o/c.json".clone(), c9.clone(), oj_t_parse("{}")), "/o/c.json".clone(), w.clone(), 3i64, true, 10i64, 6i64), 0u64)
+    assert d11.1.kind == 2i64 && oj_json_str(d11.1.opt_items[0u64].clone()) == "q"
+    assert oj_val_bool(d11.0.script_log[1u64].clone().args.clone(), false) == true
+    // break-drop "hasObjectItem" but smashOnBreak false & health 0 still smashes
+    let sm0 = oj_new("/o/c.json".clone(), c9.clone(), oj_t_parse("{}"))
+    assert sm0.smash_on_break == false && sm0.health == 0.0
+}
+
+test "bloodbound.E220e object wire nodes evaluate" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let cfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"],\"inputNodes\":[[0,0],[1,0]],\"inputNodesConfig\":[{\"icon\":\"custom.png\",\"color\":[0,255,0,255]},{}],\"outputNodes\":[[0,-1]],\"outputNodesConfig\":[{}]}")
+    let s0 = oj_init(oj_new("/o/w.json".clone(), cfg.clone(), oj_t_parse("{}")), "/o/w.json".clone(), w.clone(), 30i64, true, 10i64, 6i64)
+    assert oj_node_count(s0.clone(), OJ_DIR_IN) == 2u64 && oj_node_count(s0.clone(), OJ_DIR_OUT) == 1u64
+    let p0 = oj_node_pos(s0.clone(), OJ_DIR_IN, 0u64)
+    if p0 is .Some(p) { assert p.x == 0i64 && p.y == 0i64 } else { assert false }
+    let p1 = oj_node_pos(s0.clone(), OJ_DIR_IN, 1u64)
+    if p1 is .Some(p) { assert p.x == 1i64 && p.y == 0i64 } else { assert false }
+    let po = oj_node_pos(s0.clone(), OJ_DIR_OUT, 0u64)
+    if po is .Some(p) { assert p.x == 0i64 && p.y == -1i64 } else { assert false }
+    let ic0 = oj_node_icon(s0.clone(), OJ_DIR_IN, 0u64)
+    if ic0 is .Some(i) { assert i == "custom.png" } else { assert false }
+    let ic1 = oj_node_icon(s0.clone(), OJ_DIR_IN, 1u64)
+    if ic1 is .Some(i) { assert i == "/interface/wires/inbound.png" } else { assert false }
+    let oc0 = oj_node_icon(s0.clone(), OJ_DIR_OUT, 0u64)
+    if oc0 is .Some(i) { assert i == "/interface/wires/outbound.png" } else { assert false }
+    let c0 = oj_node_color(s0.clone(), OJ_DIR_IN, 0u64)
+    if c0 is .Some(c) { assert c.r < 0.01f32 && c.g > 0.99f32 && c.b < 0.01f32 && c.a > 0.99f32 } else { assert false }
+    let c1 = oj_node_color(s0.clone(), OJ_DIR_IN, 1u64)
+    if c1 is .Some(c) { assert c.r > 0.99f32 && c.g < 0.01f32 && c.b < 0.01f32 && c.a > 0.99f32 } else { assert false }
+    // initial state false, no connections
+    let ns0 = oj_node_state(s0.clone(), OJ_DIR_IN, 0u64)
+    if ns0 is .Some(v) { assert v == false } else { assert false }
+    let nc0 = oj_node_connections(s0.clone(), OJ_DIR_IN, 0u64)
+    if nc0 is .Some(cs) { assert cs.len() == 0u64 } else { assert false }
+    assert oj_node_state(s0.clone(), OJ_DIR_IN, 5u64) is .None && oj_node_pos(s0.clone(), OJ_DIR_IN, 5u64) is .None
+
+    // add connection, duplicate ignored, second added; callback logged each time
+    let cA = OjConn { ex: 100i64, ey: 5i64, node: 2u64 }
+    let cB = OjConn { ex: 200i64, ey: 7i64, node: 0u64 }
+    let w1 = oj_add_node_connection(s0.clone(), OJ_DIR_IN, 0u64, cA.clone())
+    assert w1.ok == true && w1.text == "" && w1.state.script_log.len() == 2u64 && w1.state.script_log[1u64].clone().name == "onNodeConnectionChange"
+    let w1c = oj_node_connections(w1.state.clone(), OJ_DIR_IN, 0u64)
+    if w1c is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].ex == 100i64 && cs[0u64].ey == 5i64 && cs[0u64].node == 2u64 } else { assert false }
+    let w2 = oj_add_node_connection(w1.state.clone(), OJ_DIR_IN, 0u64, cA.clone())
+    assert w2.ok == true && w2.state.script_log.len() == 3u64
+    let w2c = oj_node_connections(w2.state.clone(), OJ_DIR_IN, 0u64)
+    if w2c is .Some(cs) { assert cs.len() == 1u64 } else { assert false }
+    let w3 = oj_add_node_connection(w2.state.clone(), OJ_DIR_IN, 0u64, cB.clone())
+    let w3c = oj_node_connections(w3.state.clone(), OJ_DIR_IN, 0u64)
+    if w3c is .Some(cs) { assert cs.len() == 2u64 && cs[1u64].ex == 200i64 && cs[1u64].ey == 7i64 && cs[1u64].node == 0u64 } else { assert false }
+    assert w3.state.script_log.len() == 4u64
+    // output side
+    let wo = oj_add_node_connection(w3.state.clone(), OJ_DIR_OUT, 0u64, OjConn { ex: 5i64, ey: 6i64, node: 1u64 })
+    assert wo.ok == true && wo.state.script_log.len() == 5u64
+    let woc = oj_node_connections(wo.state.clone(), OJ_DIR_OUT, 0u64)
+    if woc is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].node == 1u64 } else { assert false }
+    // out-of-range node index
+    let wx = oj_add_node_connection(w3.state.clone(), OJ_DIR_IN, 5u64, cA.clone())
+    assert wx.ok == false && wx.text == "Input wire node index 5 out of range" && wx.state.script_log.len() == 4u64
+    let wy = oj_add_node_connection(w3.state.clone(), OJ_DIR_OUT, 2u64, cA.clone())
+    assert wy.ok == false && wy.text == "Output wire node index 2 out of range"
+
+    // empty node lists: logged-and-returned, no callback
+    let ecfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let e0 = oj_init(oj_new("/o/e.json".clone(), ecfg.clone(), oj_t_parse("{}")), "/o/e.json".clone(), w.clone(), 31i64, true, 10i64, 6i64)
+    let we1 = oj_add_node_connection(e0.clone(), OJ_DIR_IN, 0u64, cA.clone())
+    assert we1.ok == false && we1.text == "Tried to add wire connection to input node on object with no input nodes" && we1.state.script_log.len() == 1u64
+    let we2 = oj_add_node_connection(e0.clone(), OJ_DIR_OUT, 0u64, cA.clone())
+    assert we2.ok == false && we2.text == "Tried to add wire connection to output node on object with no output nodes" && we2.state.script_log.len() == 1u64
+    let we3 = oj_remove_node_connection(e0.clone(), OJ_DIR_IN, 0u64, cA.clone())
+    assert we3.ok == false && we3.text == "Input wire node index 0 out of range"
+
+    // remove: existing removed once, absent still invokes callback, out-of-range fails
+    let rm1 = oj_remove_node_connection(w3.state.clone(), OJ_DIR_IN, 0u64, cA.clone())
+    assert rm1.ok == true && rm1.state.script_log.len() == 5u64
+    let rm1c = oj_node_connections(rm1.state.clone(), OJ_DIR_IN, 0u64)
+    if rm1c is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].ex == 200i64 } else { assert false }
+    let rm2 = oj_remove_node_connection(rm1.state.clone(), OJ_DIR_IN, 0u64, cA.clone())
+    assert rm2.ok == true && rm2.state.script_log.len() == 6u64
+    let rm2c = oj_node_connections(rm2.state.clone(), OJ_DIR_IN, 0u64)
+    if rm2c is .Some(cs) { assert cs.len() == 1u64 } else { assert false }
+    let rmx = oj_remove_node_connection(w3.state.clone(), OJ_DIR_IN, 3u64, cA.clone())
+    assert rmx.ok == false && rmx.text == "Input wire node index 3 out of range" && rmx.state.script_log.len() == 4u64
+    let rmy = oj_remove_node_connection(w3.state.clone(), OJ_DIR_OUT, 1u64, cA.clone())
+    assert rmy.ok == false && rmy.text == "Output wire node index 1 out of range"
+
+    // evaluate: OR over readInputConnection for each input node (state before: node0 cA+cB, node1 none)
+    let reads = Vec.new<OjRead>()
+    reads.push(OjRead { ex: 200i64, ey: 7i64, node: 0u64, level: true })
+    let ev1 = oj_evaluate(w3.state.clone(), reads.clone())
+    let es0 = oj_node_state(ev1.clone(), OJ_DIR_IN, 0u64)
+    if es0 is .Some(v) { assert v == true } else { assert false }
+    let es1 = oj_node_state(ev1.clone(), OJ_DIR_IN, 1u64)
+    if es1 is .Some(v) { assert v == false } else { assert false }
+    assert ev1.script_log.len() == 5u64 && ev1.script_log[4u64].clone().name == "onInputNodeChange"
+    let ca = ev1.script_log[4u64].clone().args.clone()
+    assert oj_get_i64(ca.clone(), "node", -1i64) == 0i64 && oj_get_bool(ca.clone(), "level", false) == true
+    // same reads again: no state change, no callback
+    let ev2 = oj_evaluate(ev1.clone(), reads.clone())
+    assert ev2.script_log.len() == 5u64
+    // output node untouched by evaluate
+    let os0 = oj_node_state(ev2.clone(), OJ_DIR_OUT, 0u64)
+    if os0 is .Some(v) { assert v == false } else { assert false }
+    // first matching read wins; no matching read -> false -> node 0 drops back to false
+    let reads2 = Vec.new<OjRead>()
+    reads2.push(OjRead { ex: 100i64, ey: 5i64, node: 2u64, level: false })
+    reads2.push(OjRead { ex: 100i64, ey: 5i64, node: 2u64, level: true })
+    let ev3 = oj_evaluate(ev2.clone(), reads2.clone())
+    let es3 = oj_node_state(ev3.clone(), OJ_DIR_IN, 0u64)
+    if es3 is .Some(v) { assert v == false } else { assert false }
+    assert ev3.script_log.len() == 6u64 && ev3.script_log[5u64].clone().name == "onInputNodeChange"
+    let cb = ev3.script_log[5u64].clone().args.clone()
+    assert oj_get_i64(cb.clone(), "node", -1i64) == 0i64 && oj_get_bool(cb.clone(), "level", true) == false
+    // empty reads: stays false, no callback
+    let ev4 = oj_evaluate(ev3.clone(), Vec.new<OjRead>())
+    assert ev4.script_log.len() == 6u64
+    // empty node list / no-script object: state still changes, nothing logged
+    let u0 = oj_new("/o/u.json".clone(), cfg.clone(), oj_t_parse("{}"))
+    let uw = oj_add_node_connection(u0.clone(), OJ_DIR_IN, 0u64, cA.clone())
+    assert uw.ok == true && uw.state.script_log.len() == 0u64
+    let ureads = Vec.new<OjRead>()
+    ureads.push(OjRead { ex: 100i64, ey: 5i64, node: 2u64, level: true })
+    let uev = oj_evaluate(uw.state.clone(), ureads.clone())
+    let ues = oj_node_state(uev.clone(), OJ_DIR_IN, 0u64)
+    if ues is .Some(v) { assert v == true } else { assert false }
+    assert uev.script_log.len() == 0u64
+    let ue0 = oj_evaluate(e0.clone(), Vec.new<OjRead>())
+    assert ue0.script_log.len() == 1u64
+}
+
+test "bloodbound.E220e object interact" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let cfg = oj_t_parse("{\"interactAction\":\"Talk\",\"interactData\":{\"k\":1},\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let s0 = oj_init(oj_new("/o/i.json".clone(), cfg.clone(), oj_t_parse("{}")), "/o/i.json".clone(), w.clone(), 40i64, true, 10i64, 6i64)
+    assert s0.interactive == true && s0.orient_index == 0i64
+
+    // reply None -> configValue fallback (config layer: whole object vs object; orientation wins non-object)
+    let r1 = oj_interact(s0.clone(), w.clone(), 12.5, 4.5, 99i64, .None)
+    assert r1.1.action == "Talk" && r1.1.entity_id == 40i64
+    assert oj_get_i64(r1.1.data.clone(), "k", 0i64) == 1i64
+    assert r1.0.script_log.len() == 2u64 && r1.0.script_log[1u64].clone().name == "onInteraction"
+    let ia = r1.0.script_log[1u64].clone().args.clone()
+    let spx = star_json_at(oj_get(ia.clone(), "source"), 0u64)
+    if spx is .Some(v) { assert oj_val_f64(v.clone(), 0.0) == 2.5 } else { assert false }
+    let spy = star_json_at(oj_get(ia.clone(), "source"), 1u64)
+    if spy is .Some(v) { assert oj_val_f64(v.clone(), 0.0) == -1.5 } else { assert false }
+    assert oj_get_i64(ia.clone(), "sourceId", 0i64) == 99i64
+
+    // x diff wraps at half the world width; y is plain
+    let r2 = oj_interact(s0.clone(), w.clone(), -1.5, 6.0, 5i64, .None)
+    let ia2 = r2.0.script_log[1u64].clone().args.clone()
+    let wxy = star_json_at(oj_get(ia2.clone(), "source"), 0u64)
+    if wxy is .Some(v) { assert oj_val_f64(v.clone(), 0.0) == -11.5 } else { assert false }
+    let wyy = star_json_at(oj_get(ia2.clone(), "source"), 1u64)
+    if wyy is .Some(v) { assert oj_val_f64(v.clone(), 0.0) == 0.0 } else { assert false }
+
+    // reply Some(Null) -> explicit empty action (cancel)
+    let r3 = oj_interact(s0.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(std.json.Value.Null))
+    assert r3.1.action == "" && r3.1.entity_id == 0i64 && r3.1.data is .Null
+    // reply Some(String) -> action + own entity id + Null data
+    let r4 = oj_interact(s0.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(oj_jv_str("Open")))
+    assert r4.1.action == "Open" && r4.1.entity_id == 40i64 && r4.1.data is .Null
+    // reply Some(Array [action, data])
+    let ad = std.buf.new<std.json.Value>()
+    ad.push(oj_jv_str("Use"))
+    ad.push(oj_t_parse("{\"a\":1}"))
+    let r5 = oj_interact(s0.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(oj_jv_list(ad.clone())))
+    assert r5.1.action == "Use" && r5.1.entity_id == 40i64 && oj_get_i64(r5.1.data.clone(), "a", 0i64) == 1i64
+    // 1-element array -> data Null; non-string action element converted leniently
+    let ad1 = std.buf.new<std.json.Value>()
+    ad1.push(oj_jv_str("Only"))
+    let r6 = oj_interact(s0.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(oj_jv_list(ad1.clone())))
+    assert r6.1.action == "Only" && r6.1.data is .Null
+    let ad2 = std.buf.new<std.json.Value>()
+    ad2.push(oj_jv_int(5i64))
+    ad2.push(oj_jv_str("d"))
+    let r7 = oj_interact(s0.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(oj_jv_list(ad2.clone())))
+    assert r7.1.action == "5" && r7.1.entity_id == 40i64 && oj_val_str(r7.1.data.clone(), "") == "d"
+    // other reply types -> default empty action
+    let r8 = oj_interact(s0.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(oj_jv_int(5i64)))
+    assert r8.1.action == "" && r8.1.entity_id == 0i64 && r8.1.data is .Null
+    let r9 = oj_interact(s0.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(oj_jv_bool(true)))
+    assert r9.1.action == "" && r9.1.entity_id == 0i64
+
+    // orientation layer interactAction / interactData merge: non-object action in orientation wins; objects merge
+    let cfg2 = oj_t_parse("{\"interactAction\":\"Talk\",\"interactData\":{\"k\":1,\"o\":false},\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"],\"interactAction\":\"OrientAct\",\"interactData\":{\"o\":true}}],\"scripts\":[\"s.lua\"]}")
+    let s2 = oj_init(oj_new("/o/i.json".clone(), cfg2.clone(), oj_t_parse("{}")), "/o/i.json".clone(), w.clone(), 41i64, true, 10i64, 6i64)
+    let q1 = oj_interact(s2.clone(), w.clone(), 10.0, 6.0, 1i64, .None)
+    assert q1.1.action == "OrientAct" && q1.1.entity_id == 41i64
+    assert oj_get_i64(q1.1.data.clone(), "k", 0i64) == 1i64 && oj_get_bool(q1.1.data.clone(), "o", false) == true
+    // params override action; interactData missing -> Null data
+    let s3 = oj_init(oj_new("/o/i.json".clone(), cfg2.clone(), oj_t_parse("{\"interactAction\":\"ParamAct\"}")), "/o/i.json".clone(), w.clone(), 42i64, true, 10i64, 6i64)
+    let q2 = oj_interact(s3.clone(), w.clone(), 10.0, 6.0, 1i64, .None)
+    assert q2.1.action == "ParamAct" && q2.1.entity_id == 42i64
+
+    // no interactAction at all -> default action, but callback still logged
+    let cfg3 = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"]}")
+    let s4 = oj_init(oj_new("/o/i.json".clone(), cfg3.clone(), oj_t_parse("{}")), "/o/i.json".clone(), w.clone(), 43i64, true, 10i64, 6i64)
+    assert s4.interactive == false
+    let q3 = oj_interact(s4.clone(), w.clone(), 10.0, 6.0, 1i64, .None)
+    assert q3.1.action == "" && q3.1.entity_id == 0i64 && q3.1.data is .Null
+    assert q3.0.script_log.len() == 2u64 && q3.0.script_log[1u64].clone().name == "onInteraction"
+
+    // non-master / uninitialized script context: reply ignored, fallback applies, nothing logged
+    let s5 = oj_init(oj_new("/o/i.json".clone(), cfg.clone(), oj_t_parse("{}")), "/o/i.json".clone(), w.clone(), 44i64, false, 10i64, 6i64)
+    let q4 = oj_interact(s5.clone(), w.clone(), 10.0, 6.0, 1i64, .Some(oj_jv_str("Open")))
+    assert q4.1.action == "Talk" && q4.1.entity_id == 44i64 && q4.0.script_log.len() == 0u64
+    let q5 = oj_interact(oj_new("/o/i.json".clone(), cfg.clone(), oj_t_parse("{}")), w.clone(), 10.0, 6.0, 1i64, .Some(std.json.Value.Null))
+    assert q5.1.action == "Talk" && q5.1.entity_id == 0i64 && q5.0.script_log.len() == 0u64
+}
+
+test "bloodbound.E220e object stored data roundtrip and errors" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let cfg = oj_t_parse("{\"objectName\":\"chest\",\"health\":40,\"interactAction\":\"Talk\",\"uniqueId\":\"u1\",\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"scripts\":[\"s.lua\"],\"inputNodes\":[[0,0],[1,0]],\"outputNodes\":[[0,-1]]}")
+    let s0 = oj_init(oj_new("/o/s.json".clone(), cfg.clone(), oj_t_parse("{\"p\":1}")), "/o/s.json".clone(), w.clone(), 55i64, true, 10i64, 6i64)
+    // add connections and flip one input node state through evaluate
+    let cA = OjConn { ex: 100i64, ey: 5i64, node: 2u64 }
+    let cB = OjConn { ex: 200i64, ey: 7i64, node: 0u64 }
+    let cC = OjConn { ex: 5i64, ey: 6i64, node: 1u64 }
+    let w1 = oj_add_node_connection(oj_add_node_connection(oj_add_node_connection(s0.clone(), OJ_DIR_IN, 0u64, cA.clone()).state.clone(), OJ_DIR_IN, 1u64, cB.clone()).state.clone(), OJ_DIR_OUT, 0u64, cC.clone()).state.clone()
+    let rds = Vec.new<OjRead>()
+    rds.push(OjRead { ex: 200i64, ey: 7i64, node: 0u64, level: true })
+    let ev = oj_evaluate(w1.clone(), rds.clone())
+    let st = oj_set_direction(ev.clone(), OJ_RIGHT)
+    st.script_storage = oj_t_parse("{\"k\":\"v\",\"n\":2}")
+
+    // writeStoredData keys (StarObject.cpp:733-770)
+    let wr = oj_write_stored_data(st.clone())
+    assert oj_get_str(wr.clone(), "uniqueId", "") == "u1"
+    let tp = oj_get(wr.clone(), "tilePosition")
+    let tpx = star_json_at(tp.clone(), 0u64)
+    let tpy = star_json_at(tp.clone(), 1u64)
+    if tpx is .Some(v) { assert oj_val_i64(v.clone(), 0i64) == 10i64 } else { assert false }
+    if tpy is .Some(v) { assert oj_val_i64(v.clone(), 0i64) == 6i64 } else { assert false }
+    assert oj_get_i64(wr.clone(), "orientationIndex", -9i64) == 0i64
+    assert oj_get_str(wr.clone(), "direction", "") == "right"
+    assert oj_get_str(oj_get(wr.clone(), "scriptStorage"), "k", "") == "v"
+    assert oj_get_bool(wr.clone(), "interactive", false) == true
+    let iwn = oj_get(wr.clone(), "inputWireNodes")
+    let iwn0 = star_json_at(iwn.clone(), 0u64)
+    if iwn0 is .Some(n0) {
+        let cs = oj_get(n0.clone(), "connections")
+        let cs0 = star_json_at(cs.clone(), 0u64)
+        assert oj_get_bool(n0.clone(), "state", true) == false
+        if cs0 is .Some(c) {
+            let pair = star_json_at(c.clone(), 0u64)
+            if pair is .Some(p) {
+                let px = star_json_at(p.clone(), 0u64)
+                let py = star_json_at(p.clone(), 1u64)
+                if px is .Some(v) { assert oj_val_i64(v.clone(), 0i64) == 100i64 } else { assert false }
+                if py is .Some(v) { assert oj_val_i64(v.clone(), 0i64) == 5i64 } else { assert false }
+            } else { assert false }
+            let nd = star_json_at(c.clone(), 1u64)
+            if nd is .Some(v) { assert oj_val_i64(v.clone(), -1i64) == 2i64 } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    let iwn1 = star_json_at(iwn.clone(), 1u64)
+    if iwn1 is .Some(n1) { assert oj_get_bool(n1.clone(), "state", false) == true } else { assert false }
+    let own = oj_get(wr.clone(), "outputWireNodes")
+    let own0 = star_json_at(own.clone(), 0u64)
+    if own0 is .Some(n0) {
+        let cs = oj_get(n0.clone(), "connections")
+        let cs0 = star_json_at(cs.clone(), 0u64)
+        if cs0 is .Some(c) {
+            let pair = star_json_at(c.clone(), 0u64)
+            if pair is .Some(p) {
+                let px = star_json_at(p.clone(), 0u64)
+                if px is .Some(v) { assert oj_val_i64(v.clone(), 0i64) == 5i64 } else { assert false }
+            } else { assert false }
+            let nd = star_json_at(c.clone(), 1u64)
+            if nd is .Some(v) { assert oj_val_i64(v.clone(), -1i64) == 1i64 } else { assert false }
+        } else { assert false }
+    } else { assert false }
+
+    // roundtrip into a freshly constructed object (same config so node counts match)
+    let fresh = oj_new("/o/s.json".clone(), cfg.clone(), oj_t_parse("{\"p\":1}"))
+    let rr = oj_read_stored_data(fresh.clone(), wr.clone())
+    assert rr.ok == true && rr.text == ""
+    let rs = rr.state
+    assert rs.tile_x == 10i64 && rs.tile_y == 6i64 && rs.orient_index == 0i64 && rs.direction == OJ_RIGHT
+    if rs.unique_id is .Some(u) { assert u == "u1" } else { assert false }
+    assert rs.interactive == true && oj_get_str(rs.script_storage.clone(), "k", "") == "v" && oj_get_i64(rs.script_storage.clone(), "n", 0i64) == 2i64
+    let ns1 = oj_node_state(rs.clone(), OJ_DIR_IN, 1u64)
+    if ns1 is .Some(v) { assert v == true } else { assert false }
+    let rcs = oj_node_connections(rs.clone(), OJ_DIR_OUT, 0u64)
+    if rcs is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].ex == 5i64 && cs[0u64].ey == 6i64 && cs[0u64].node == 1u64 } else { assert false }
+    let rcs0 = oj_node_connections(rs.clone(), OJ_DIR_IN, 0u64)
+    if rcs0 is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].ex == 100i64 && cs[0u64].node == 2u64 } else { assert false }
+    // untouched fields stay from the fresh object
+    assert rs.health == 40.0 && rs.name == "chest" && rs.is_master == false && rs.in_world == false && rs.entity_id == 0i64
+    // readStoredData does not wrap tile x (raw net-state setter)
+    let wr2 = jp_obj_set(wr.clone(), "tilePosition".clone(), oj_t_parse("[105,7]"))
+    let rr2 = oj_read_stored_data(fresh.clone(), wr2.clone())
+    assert rr2.ok == true && rr2.state.tile_x == 105i64 && rr2.state.tile_y == 7i64
+
+    // write: NPos orientation -> Null; no uniqueId -> Null; default direction left
+    let bare = oj_new("/o/b.json".clone(), oj_t_parse("{}"), oj_t_parse("{}"))
+    let wb = oj_write_stored_data(bare.clone())
+    assert oj_contains(wb.clone(), "uniqueId") == true && oj_get(wb.clone(), "uniqueId") is .Null
+    assert oj_get(wb.clone(), "orientationIndex") is .Null
+    assert oj_get_str(wb.clone(), "direction", "") == "left"
+    assert oj_get_bool(wb.clone(), "interactive", true) == false
+    let wbs = oj_get(wb.clone(), "scriptStorage")
+    assert wbs is .Object { .. }
+    let wbi = oj_get(wb.clone(), "inputWireNodes")
+    assert wbi is .List { .. }
+
+    // diskStore adds name + parameters
+    let ds = oj_disk_store(st.clone())
+    assert oj_get_str(ds.clone(), "name", "") == "chest"
+    assert oj_get_i64(oj_get(ds.clone(), "parameters"), "p", 0i64) == 1i64
+    assert oj_get_str(ds.clone(), "direction", "") == "right"
+
+    // ---- readStoredData error texts (Json/JsonExtra helpers) ----
+    let base = oj_t_parse("{\"uniqueId\":\"u\",\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"interactive\":false,\"scriptStorage\":{},\"inputWireNodes\":[],\"outputWireNodes\":[]}")
+    assert oj_read_stored_data(fresh.clone(), base.clone()).ok == true
+    let e1 = oj_read_stored_data(fresh.clone(), oj_t_parse("[]"))
+    assert e1.ok == false && e1.text == "Cannot call get with key on Json type array, must be Object type" && e1.state.tile_x == 0i64
+    let e2 = oj_read_stored_data(fresh.clone(), std.json.Value.Null)
+    assert e2.ok == false && e2.text == "Cannot call get with key on Json type null, must be Object type"
+    let e3 = oj_read_stored_data(fresh.clone(), oj_t_parse("{\"uniqueId\":5}"))
+    assert e3.ok == false && e3.text == "Cannot convert from int to string"
+    let nd1 = oj_t_parse("{\"orientationIndex\":null,\"direction\":\"left\",\"inputWireNodes\":[],\"outputWireNodes\":[]}")
+    let e4 = oj_read_stored_data(fresh.clone(), nd1.clone())
+    assert e4.ok == false && e4.text == "No such key in Json::get(\"tilePosition\")"
+    let nd2 = oj_t_parse("{\"tilePosition\":[1,2],\"direction\":\"left\",\"inputWireNodes\":[],\"outputWireNodes\":[]}")
+    let e5 = oj_read_stored_data(fresh.clone(), nd2.clone())
+    assert e5.ok == false && e5.text == "No such key in Json::get(\"orientationIndex\")"
+    let nd3 = oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"inputWireNodes\":[],\"outputWireNodes\":[]}")
+    let e6 = oj_read_stored_data(fresh.clone(), nd3.clone())
+    assert e6.ok == false && e6.text == "No such key in Json::get(\"direction\")"
+    let nd4 = oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"inputWireNodes\":[]}")
+    let e7 = oj_read_stored_data(fresh.clone(), nd4.clone())
+    assert e7.ok == false && e7.text == "No such key in Json::get(\"outputWireNodes\")"
+    let nd5 = oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"outputWireNodes\":[]}")
+    let e8 = oj_read_stored_data(fresh.clone(), nd5.clone())
+    assert e8.ok == false && e8.text == "No such key in Json::get(\"inputWireNodes\")"
+
+    // tilePosition
+    let tp1 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "tilePosition".clone(), oj_t_parse("\"abc\"")))
+    assert tp1.ok == false && tp1.text == "Json not an array of size 2 in jsonToVec2I"
+    let tp2 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "tilePosition".clone(), oj_t_parse("[1]")))
+    assert tp2.ok == false && tp2.text == "Json not an array of size 2 in jsonToVec2I"
+    let tp3 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "tilePosition".clone(), oj_t_parse("[1,2,3]")))
+    assert tp3.ok == false && tp3.text == "Json not an array of size 2 in jsonToVec2I"
+    let tp4 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "tilePosition".clone(), oj_t_parse("[\"a\",2]")))
+    assert tp4.ok == false && tp4.text == "Improper conversion to int from string"
+    let tp5 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "tilePosition".clone(), oj_t_parse("[1,true]")))
+    assert tp5.ok == false && tp5.text == "Improper conversion to int from bool"
+    // floats truncate toward zero via toInt (StarJson.cpp:200-208)
+    let tp6 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "tilePosition".clone(), oj_t_parse("[1.9,-2.7]")))
+    assert tp6.ok == true && tp6.state.tile_x == 1i64 && tp6.state.tile_y == -2i64
+
+    // orientationIndex: Null -> NPos; Int -> value; Float truncates via canConvert(Int)+toUInt; others error
+    let oi1 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "orientationIndex".clone(), oj_jv_int(3i64)))
+    assert oi1.ok == true && oi1.state.orient_index == 3i64
+    let oi2 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "orientationIndex".clone(), oj_jv_f64(2.9)))
+    assert oi2.ok == true && oi2.state.orient_index == 2i64
+    let oi3 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "orientationIndex".clone(), oj_t_parse("\"abc\"")))
+    assert oi3.ok == false && oi3.text == "Json not an int in jsonToSize"
+    let oi4 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "orientationIndex".clone(), oj_t_parse("true")))
+    assert oi4.ok == false && oi4.text == "Json not an int in jsonToSize"
+    let oi5 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "orientationIndex".clone(), oj_t_parse("[]")))
+    assert oi5.ok == false && oi5.text == "Json not an int in jsonToSize"
+
+    // direction: non-string errors; "right" -> Right
+    let dr1 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "direction".clone(), oj_jv_int(1i64)))
+    assert dr1.ok == false && dr1.text == "Cannot convert from int to string"
+    // present-but-null direction still goes through getString -> toString and throws
+    let dr2 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "direction".clone(), oj_t_parse("null")))
+    assert dr2.ok == false && dr2.text == "Cannot convert from null to string"
+    let dr3 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "direction".clone(), oj_t_parse("\"right\"")))
+    assert dr3.ok == true && dr3.state.direction == OJ_RIGHT
+
+    // interactive: missing uses configValue("interactAction") non-null; non-bool errors
+    let fresh_a = oj_new("/o/a.json".clone(), oj_t_parse("{\"interactAction\":\"Talk\",\"inputNodes\":[[0,0],[1,0]],\"outputNodes\":[[0,-1]]}"), oj_t_parse("{}"))
+    let in1 = oj_read_stored_data(fresh_a.clone(), oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"inputWireNodes\":[],\"outputWireNodes\":[]}"))
+    assert in1.ok == true && in1.state.interactive == true
+    let in2 = oj_read_stored_data(fresh_a.clone(), oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"interactive\":null,\"inputWireNodes\":[],\"outputWireNodes\":[]}"))
+    assert in2.ok == true && in2.state.interactive == true
+    let in3 = oj_read_stored_data(fresh_a.clone(), oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"interactive\":false,\"inputWireNodes\":[],\"outputWireNodes\":[]}"))
+    assert in3.ok == true && in3.state.interactive == false
+    let in4 = oj_read_stored_data(fresh_a.clone(), oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"interactive\":\"yes\",\"inputWireNodes\":[],\"outputWireNodes\":[]}"))
+    assert in4.ok == false && in4.text == "Improper conversion to bool from string"
+
+    // scriptStorage: missing/Null -> {}; non-object errors
+    let ss1 = oj_read_stored_data(fresh.clone(), oj_t_parse("{\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"scriptStorage\":null,\"inputWireNodes\":[],\"outputWireNodes\":[]}"))
+    assert ss1.ok == true && ss1.state.script_storage is .Object { .. }
+    let ss2 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "scriptStorage".clone(), oj_jv_int(4i64)))
+    assert ss2.ok == false && ss2.text == "Improper conversion to JsonObject from int"
+
+    // wire node list structure errors (fresh: 2 input nodes, 1 output node)
+    let wk1 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("{}")))
+    assert wk1.ok == false && wk1.text == "Improper conversion to JsonArray from object"
+    let wk2 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("null")))
+    assert wk2.ok == false && wk2.text == "Improper conversion to JsonArray from null"
+    let wk3 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[5]")))
+    assert wk3.ok == false && wk3.text == "Cannot call get with key on Json type int, must be Object type"
+    let wk4 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"state\":true}]")))
+    assert wk4.ok == false && wk4.text == "No such key in Json::get(\"connections\")"
+    let wk5 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":5,\"state\":true}]")))
+    assert wk5.ok == false && wk5.text == "Improper conversion to JsonArray from int"
+    let wk6 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[5],\"state\":true}]")))
+    assert wk6.ok == false && wk6.text == "Cannot call get with index on Json type int, must be Array type"
+    let wk7 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[[]],\"state\":true}]")))
+    assert wk7.ok == false && wk7.text == "Json::get(0) out of range"
+    let wk8 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[[[1,2]]],\"state\":true}]")))
+    assert wk8.ok == false && wk8.text == "Json::get(1) out of range"
+    let wk9 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[[\"a\",0]],\"state\":true}]")))
+    assert wk9.ok == false && wk9.text == "Json not an array of size 2 in jsonToVec2I"
+    let wk10 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[[[1],0]],\"state\":true}]")))
+    assert wk10.ok == false && wk10.text == "Json not an array of size 2 in jsonToVec2I"
+    let wk11 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[[[1,\"a\"],0]],\"state\":true}]")))
+    assert wk11.ok == false && wk11.text == "Improper conversion to int from string"
+    let wk12 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[[[1,2],\"x\"]],\"state\":true}]")))
+    assert wk12.ok == false && wk12.text == "Improper conversion to unsigned int from string"
+    let wk13 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[]}]")))
+    assert wk13.ok == false && wk13.text == "No such key in Json::get(\"state\")"
+    let wk14 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[],\"state\":\"y\"}]")))
+    assert wk14.ok == false && wk14.text == "Improper conversion to bool from string"
+    // connections are parsed before state: bad connection wins over missing state
+    let wk15 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[5]}]")))
+    assert wk15.ok == false && wk15.text == "Cannot call get with index on Json type int, must be Array type"
+    // output list errors (outputWireNodes non-array)
+    let wo1 = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "outputWireNodes".clone(), oj_t_parse("[{\"connections\":5,\"state\":false}]")))
+    assert wo1.ok == false && wo1.text == "Improper conversion to JsonArray from int"
+
+    // atomicity: error returns the input state unchanged
+    let atomic = oj_read_stored_data(st.clone(), oj_t_parse("{\"uniqueId\":\"zz\",\"tilePosition\":[1,2],\"orientationIndex\":3,\"direction\":\"left\",\"interactive\":false,\"scriptStorage\":{\"q\":1},\"inputWireNodes\":[{\"connections\":[],\"state\":true},{\"connections\":[]}],\"outputWireNodes\":[]}"))
+    assert atomic.ok == false && atomic.state.tile_x == 10i64 && atomic.state.tile_y == 6i64 && atomic.state.orient_index == 0i64
+    assert atomic.state.direction == OJ_RIGHT && atomic.state.interactive == true && oj_get_str(atomic.state.script_storage.clone(), "k", "") == "v"
+    let aic = oj_node_connections(atomic.state.clone(), OJ_DIR_IN, 0u64)
+    if aic is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].ex == 100i64 } else { assert false }
+
+    // shorter arrays: existing entries beyond disk length are left untouched; extra disk entries ignored
+    let short = oj_read_stored_data(st.clone(), oj_t_parse("{\"uniqueId\":\"u1\",\"tilePosition\":[20,6],\"orientationIndex\":0,\"direction\":\"right\",\"interactive\":true,\"scriptStorage\":{},\"inputWireNodes\":[{\"connections\":[],\"state\":false}],\"outputWireNodes\":[{\"connections\":[],\"state\":true}]}"))
+    assert short.ok == true && short.state.tile_x == 20i64
+    let s1c = oj_node_connections(short.state.clone(), OJ_DIR_IN, 0u64)
+    if s1c is .Some(cs) { assert cs.len() == 0u64 } else { assert false }
+    let s2c = oj_node_connections(short.state.clone(), OJ_DIR_IN, 1u64)
+    if s2c is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].ex == 200i64 } else { assert false }
+    let s2s = oj_node_state(short.state.clone(), OJ_DIR_IN, 1u64)
+    if s2s is .Some(v) { assert v == true } else { assert false }
+    let sof = oj_node_state(short.state.clone(), OJ_DIR_OUT, 0u64)
+    if sof is .Some(v) { assert v == true } else { assert false }
+    // disk entries beyond the object's own node count are never inspected (3rd entry is garbage)
+    let extra = oj_read_stored_data(st.clone(), oj_t_parse("{\"uniqueId\":\"u1\",\"tilePosition\":[20,6],\"orientationIndex\":0,\"direction\":\"right\",\"interactive\":true,\"scriptStorage\":{},\"inputWireNodes\":[{\"connections\":[],\"state\":false},{\"connections\":[],\"state\":false},5],\"outputWireNodes\":[{\"connections\":[],\"state\":false},{\"connections\":5}]}"))
+    assert extra.ok == true && extra.state.tile_x == 20i64
+    let ec0 = oj_node_connections(extra.state.clone(), OJ_DIR_IN, 0u64)
+    if ec0 is .Some(cs) { assert cs.len() == 0u64 } else { assert false }
+    // object with zero nodes accepts arbitrary disk arrays
+    let zero = oj_new("/o/z.json".clone(), oj_t_parse("{}"), oj_t_parse("{}"))
+    let zr = oj_read_stored_data(zero.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[5,6]")).clone())
+    assert zr.ok == true
+    let zr2 = oj_read_stored_data(zero.clone(), jp_obj_set(jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[5]")).clone(), "outputWireNodes".clone(), oj_t_parse("[[{\"connections\":[[[9,9],9]],\"state\":true}]]")))
+    assert zr2.ok == true
+    // connection node index Float truncates via toUInt
+    let ftr = oj_read_stored_data(fresh.clone(), jp_obj_set(base.clone(), "inputWireNodes".clone(), oj_t_parse("[{\"connections\":[[[3,4],2.9]],\"state\":true}]")))
+    assert ftr.ok == true
+    let ftrc = oj_node_connections(ftr.state.clone(), OJ_DIR_IN, 0u64)
+    if ftrc is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].node == 2u64 && cs[0u64].ex == 3i64 && cs[0u64].ey == 4i64 } else { assert false }
+}
+
+test "bloodbound.E220e object disk load" {
+    let cfg = oj_t_parse("{\"objectName\":\"chest\",\"health\":40,\"orientations\":[{\"image\":\"a.png\",\"anchors\":[\"bottom\"]}],\"inputNodes\":[[0,0],[1,0]],\"outputNodes\":[[0,-1]]}")
+    let params = oj_t_parse("{\"p\":1,\"uniqueId\":\"uid-9\"}")
+    let st0 = oj_new("/o/chest.json".clone(), cfg.clone(), params.clone())
+    let st1 = oj_set_tile_position(oj_set_orientation_index(oj_set_direction(st0.clone(), OJ_RIGHT), 0i64), 15i64, -3i64)
+    st1.interactive = true
+    st1.script_storage = oj_t_parse("{\"flag\":true}")
+    let aw = oj_add_node_connection(st1.clone(), OJ_DIR_IN, 1u64, OjConn { ex: 77i64, ey: -1i64, node: 4u64 })
+    let st2 = aw.state
+    let disk = oj_disk_store(st2.clone())
+    assert oj_get_str(disk.clone(), "name", "") == "chest" && oj_get_i64(oj_get(disk.clone(), "parameters"), "p", 0i64) == 1i64
+
+    // roundtrip through diskLoadObject (StarObjectDatabase.cpp:386-428)
+    let ld = oj_load_disk(disk.clone(), "/o/chest.json".clone(), cfg.clone())
+    assert ld.ok == true && ld.text == ""
+    let ls = ld.state
+    assert ls.name == "chest" && ls.health == 40.0 && ls.tile_x == 15i64 && ls.tile_y == -3i64 && ls.orient_index == 0i64
+    assert ls.direction == OJ_RIGHT && ls.interactive == true && oj_get_bool(ls.script_storage.clone(), "flag", false) == true
+    if ls.unique_id is .Some(u) { assert u == "uid-9" } else { assert false }
+    let lc = oj_node_connections(ls.clone(), OJ_DIR_IN, 1u64)
+    if lc is .Some(cs) { assert cs.len() == 1u64 && cs[0u64].ex == 77i64 && cs[0u64].ey == -1i64 && cs[0u64].node == 4u64 } else { assert false }
+    assert ls.is_master == false && ls.in_world == false && ls.entity_id == 0i64
+    assert oj_get_i64(ls.parameters.clone(), "p", 0i64) == 1i64
+
+    // perfectlygenericitem: newStore = parameters.genericItemStorage
+    let inner = oj_disk_store(st2.clone())
+    let outer_parts = oj_obj_empty()
+    outer_parts = jp_obj_set(outer_parts.clone(), "genericItemStorage".clone(), inner.clone())
+    let outer = oj_obj_empty()
+    outer = jp_obj_set(outer.clone(), "name".clone(), oj_jv_str("perfectlygenericitem"))
+    outer = jp_obj_set(outer.clone(), "parameters".clone(), outer_parts.clone())
+    let gi = oj_load_disk(outer.clone(), "/o/chest.json".clone(), cfg.clone())
+    assert gi.ok == true && gi.state.name == "chest" && gi.state.tile_x == 15i64 && gi.state.direction == OJ_RIGHT && gi.state.orient_index == 0i64
+    // non-generic name with genericItemStorage param: the disk store itself is used
+    let ng = oj_load_disk(oj_t_parse("{\"name\":\"chest\",\"parameters\":{\"p\":2,\"genericItemStorage\":{\"name\":\"other\",\"parameters\":{}}},\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"inputWireNodes\":[],\"outputWireNodes\":[]}"), "/o/chest.json".clone(), cfg.clone())
+    assert ng.ok == true && ng.state.name == "chest" && ng.state.tile_x == 1i64 && oj_get_i64(ng.state.parameters.clone(), "p", 0i64) == 2i64
+    // generic with inner store carrying its own parameters
+    let inner2 = oj_disk_store(st2.clone())
+    inner2 = jp_obj_set(inner2.clone(), "parameters".clone(), oj_t_parse("{\"q\":5}"))
+    let gi2 = oj_load_disk(oj_t_parse("{\"name\":\"perfectlygenericitem\",\"parameters\":{\"genericItemStorage\":{}}}").clone(), "/o/chest.json".clone(), cfg.clone())
+    assert gi2.ok == false && gi2.text == "No such key in Json::get(\"name\")"
+    // generic with valid inner store whose parameters differ
+    let g3 = oj_load_disk(jp_obj_set(outer.clone(), "parameters".clone(), jp_obj_set(oj_obj_empty(), "genericItemStorage".clone(), inner2.clone())).clone(), "/o/chest.json".clone(), cfg.clone())
+    assert g3.ok == true && oj_get_i64(g3.state.parameters.clone(), "q", 0i64) == 5i64 && g3.state.tile_x == 15i64
+    // generic with non-object genericItemStorage
+    let g4 = oj_load_disk(oj_t_parse("{\"name\":\"perfectlygenericitem\",\"parameters\":{\"genericItemStorage\":5}}"), "/o/chest.json".clone(), cfg.clone())
+    assert g4.ok == false && g4.text == "Cannot call get with key on Json type int, must be Object type"
+
+    // errors: missing keys and wrong types
+    let e1 = oj_load_disk(oj_t_parse("{\"parameters\":{}}"), "/o/chest.json".clone(), cfg.clone())
+    assert e1.ok == false && e1.text == "No such key in Json::get(\"name\")" && e1.state.name == "" && e1.state.health == 1.0
+    let e2 = oj_load_disk(oj_t_parse("{\"name\":\"chest\"}"), "/o/chest.json".clone(), cfg.clone())
+    assert e2.ok == false && e2.text == "No such key in Json::get(\"parameters\")"
+    let e3 = oj_load_disk(oj_t_parse("{\"name\":5,\"parameters\":{}}"), "/o/chest.json".clone(), cfg.clone())
+    assert e3.ok == false && e3.text == "Cannot convert from int to string"
+    let e4 = oj_load_disk(oj_t_parse("[]"), "/o/chest.json".clone(), cfg.clone())
+    assert e4.ok == false && e4.text == "Cannot call get with key on Json type array, must be Object type"
+    let e5 = oj_load_disk(std.json.Value.Null, "/o/chest.json".clone(), cfg.clone())
+    assert e5.ok == false && e5.text == "Cannot call get with key on Json type null, must be Object type"
+    // inner store missing name / parameters
+    let g5 = oj_load_disk(oj_t_parse("{\"name\":\"perfectlygenericitem\",\"parameters\":{\"genericItemStorage\":{\"parameters\":{}}}}"), "/o/chest.json".clone(), cfg.clone())
+    assert g5.ok == false && g5.text == "No such key in Json::get(\"name\")"
+    let g6 = oj_load_disk(oj_t_parse("{\"name\":\"perfectlygenericitem\",\"parameters\":{\"genericItemStorage\":{\"name\":\"chest\"}}}"), "/o/chest.json".clone(), cfg.clone())
+    assert g6.ok == false && g6.text == "No such key in Json::get(\"parameters\")"
+    // created object is returned when readStoredData fails inside load (ok=false, name from disk)
+    let bad = oj_t_parse("{\"name\":\"chest\",\"parameters\":{\"p\":1},\"tilePosition\":[1,2],\"orientationIndex\":null,\"direction\":\"left\",\"inputWireNodes\":[]}")
+    let e6 = oj_load_disk(bad.clone(), "/o/chest.json".clone(), cfg.clone())
+    assert e6.ok == false && e6.text == "No such key in Json::get(\"outputWireNodes\")" && e6.state.name == "chest" && e6.state.health == 40.0
+}
