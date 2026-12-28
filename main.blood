@@ -70456,3 +70456,513 @@ test "bloodbound.E213 wormcave parser errors and parameters" {
     assert wcsel_get(scaled.0, 1i64, 1i64).0 == 1.0f32
     assert wcsel_get(scaled.0, 3i64, 3i64).0 == -1.0f32
 }
+// ===== E214/M13o: KarstCaveSelector (game/terrain/StarKarstCave.hpp:10-59, .cpp:10-112) =====
+// Terminal selector. E212 supplies the parameter model. No database or child lookup.
+priv struct KcsLayer { y: i64, decision: PerlinF, variation: PerlinF, height: PerlinF, floor: PerlinF }
+priv struct KcsSector { origin: Vec2IPair, values: Vec<f32>, peak: f32 }
+priv struct KcsSel {
+    typ: str, cfg: std.json.Value, params: TrnSelParams,
+    size: i64, resolution: i64, density: f32, buffer: i64, taper: f32,
+    layer_cap: u64, sector_cap: u64, layers: Vec<KcsLayer>, sectors: Vec<KcsSector>
+}
+// StarJson.cpp:498-503,1026-1036. Null and missing select the default.
+priv fn kcs_uint(cfg: std.json.Value, key: str, def: u64) -> (u64, str) {
+    let g = spt_key_get_or(cfg.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (def, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def, "".clone()) }
+    spt_to_uint(v.clone())
+}
+// StarKarstCave.cpp:10-30. Check raw keys now, parse their contents on layer miss.
+priv fn kcs_build(cfg: std.json.Value, params: TrnSelParams) -> (KcsSel, str) {
+    let sel = KcsSel { typ: "karstcave".clone(), cfg: cfg.clone(), params: params.clone(),
+        size: 64i64, resolution: 0i64, density: 0.0f32, buffer: 0i64, taper: 0.0f32,
+        layer_cap: 16u64, sector_cap: 16u64, layers: Vec.new<KcsLayer>(), sectors: Vec.new<KcsSector>() }
+    let sz = kcs_uint(cfg.clone(), "sectorSize".clone(), 64u64)
+    if sz.1 != "" { return (sel.clone(), sz.1.clone()) }
+    let res = bps_kint_req(cfg.clone(), "layerResolution".clone())
+    if res.1 != "" { return (sel.clone(), res.1.clone()) }
+    let den = dsp_f32_req(cfg.clone(), "layerDensity".clone())
+    if den.1 != "" { return (sel.clone(), den.1.clone()) }
+    let buf = bps_kint_req(cfg.clone(), "bufferHeight".clone())
+    if buf.1 != "" { return (sel.clone(), buf.1.clone()) }
+    let tp = dsp_f32_req(cfg.clone(), "caveTaperPoint".clone())
+    if tp.1 != "" { return (sel.clone(), tp.1.clone()) }
+    let raw0 = spt_key_get(cfg.clone(), "caveDecision".clone())
+    if raw0.1 != "" { return (sel.clone(), raw0.1.clone()) }
+    let raw1 = spt_key_get(cfg.clone(), "layerHeightVariation".clone())
+    if raw1.1 != "" { return (sel.clone(), raw1.1.clone()) }
+    let raw2 = spt_key_get(cfg.clone(), "caveHeightVariation".clone())
+    if raw2.1 != "" { return (sel.clone(), raw2.1.clone()) }
+    let raw3 = spt_key_get(cfg.clone(), "caveFloorVariation".clone())
+    if raw3.1 != "" { return (sel.clone(), raw3.1.clone()) }
+    let lc = kcs_uint(cfg.clone(), "layerPerlinsCacheSize".clone(), 16u64)
+    if lc.1 != "" { return (sel.clone(), lc.1.clone()) }
+    let sc = kcs_uint(cfg.clone(), "sectorCacheSize".clone(), 16u64)
+    if sc.1 != "" { return (sel.clone(), sc.1.clone()) }
+    sel.size = plx_wrap_i32((sz.0 & 4294967295u64).to_i64())
+    sel.resolution = plx_wrap_i32(res.0)
+    sel.density = den.0
+    sel.buffer = plx_wrap_i32(buf.0)
+    sel.taper = tp.0
+    sel.layer_cap = if lc.0 == 0u64 { 1u64 } else { lc.0 }
+    sel.sector_cap = if sc.0 == 0u64 { 1u64 } else { sc.0 }
+    (sel.clone(), "".clone())
+}
+// StarStaticRandom.hpp:19-49,73-77 and StarXXHash.hpp:59-98,118-120.
+priv fn kcs_seed_bytes(seed: u64) -> Vec<u8> {
+    let lo = ds_w_u32le(Vec.new<u8>(), (seed & 4294967295u64).to_u32())
+    ds_w_u32le(lo, (seed >> 32u64).to_u32())
+}
+priv fn kcs_gate(seed: u64, y: i64) -> f32 {
+    let key = ds_w_u32le(kcs_seed_bytes(seed), (y & 4294967295i64).to_u32())
+    bps_sr_float(bps_xxh32_seeded(key, 2938728349u32))
+}
+priv fn kcs_seed(y: i64, seed: u64, label: str) -> u64 {
+    let first = ds_w_u32le(Vec.new<u8>(), (y & 4294967295i64).to_u32())
+    let key = ds_append(first, kcs_seed_bytes(seed))
+    xxh64(ds_append(key, bytes_of_str(label.clone())), 1997293021376312589u64)
+}
+// StarPerlin.hpp:183-203, StarJson.cpp:750-754. Override seed before strict E211 parsing.
+priv fn kcs_perlin(sel: KcsSel, y: i64, key: str, label: str) -> (PerlinF, str) {
+    let v = star_json_get_key(sel.cfg.clone(), key.clone()) ?? std.json.Value.Null
+    let seed = kcs_seed(y, sel.params.seed, label.clone())
+    if (v is .Object { .. }) == false { return perlinf_from_json_seed(v.clone(), seed) }
+    bps_perlinf_store(jp_obj_set(v.clone(), "seed".clone(), std.json.Value.from_u64(seed)))
+}
+// StarLruCache.hpp:71-77,128-138. Both vectors are oldest first. Prune BEFORE lookup.
+// StarKarstCave.cpp:103-112. Publish only a complete layer, always at the back.
+priv fn kcs_layer(mut sel: KcsSel, y: i64) -> str {
+    let keep = Vec.new<KcsLayer>()
+    let i = if sel.layers.len() >= sel.layer_cap { 1u64 } else { 0u64 }
+    let hit = sel.layers.len()
+    while i < sel.layers.len() {
+        if sel.layers[i].y == y { hit = i } else { keep.push(sel.layers[i].clone()) }
+        i = i + 1u64
+    }
+    if hit < sel.layers.len() {
+        keep.push(sel.layers[hit].clone())
+        sel.layers = keep
+        return "".clone()
+    }
+    sel.layers = keep
+    let p0 = kcs_perlin(sel, y, "caveDecision".clone(), "CaveDecision".clone())
+    if p0.1 != "" { return p0.1.clone() }
+    let p1 = kcs_perlin(sel, y, "layerHeightVariation".clone(), "LayerHeightVariation".clone())
+    if p1.1 != "" { return p1.1.clone() }
+    let p2 = kcs_perlin(sel, y, "caveHeightVariation".clone(), "CaveHeightVariation".clone())
+    if p2.1 != "" { return p2.1.clone() }
+    let p3 = kcs_perlin(sel, y, "caveFloorVariation".clone(), "CaveFloorVariation".clone())
+    if p3.1 != "" { return p3.1.clone() }
+    sel.layers.push(KcsLayer { y: y, decision: p0.0.clone(), variation: p1.0.clone(), height: p2.0.clone(), floor: p3.0.clone() })
+    "".clone()
+}
+// StarKarstCave.cpp:81-101. Raw storage is row major. Keep the sign of empty zero.
+priv fn kcs_cell(sec: KcsSector, size: i64, x: i64, y: i64) -> f32 {
+    let v = sec.values[((x - sec.origin.x) + size * (y - sec.origin.y)).to_u64()]
+    if v > 0.0f32 { v } else { -sec.peak }
+}
+// StarKarstCave.cpp:50-78, StarMathCommon.hpp:13. Round the angle before sin/cos.
+priv fn kcs_carve(mut sec: KcsSector, size: i64, width: i64, taper: f32, layer: KcsLayer) -> str {
+    let x = sec.origin.x
+    while x < sec.origin.x + size {
+        let angle = (2.0 * PI * x.to_f64() / width.to_f64()).to_f32()
+        let nx = ((angle.cos() * width.to_f32()).to_f64() / (2.0 * PI)).to_f32()
+        let ny = ((angle.sin() * width.to_f32()).to_f64() / (2.0 * PI)).to_f32()
+        let d = perlinf_get2_err(layer.decision, nx, ny)
+        if d.1 != "" { return d.1.clone() }
+        if d.0 > 0.0f32 {
+            let factor = 1.0f32
+            if d.0 < taper { factor = (0.5 * PI * d.0.to_f64() / taper.to_f64()).sin().to_f32() }
+            let v = perlinf_get2_err(layer.variation, nx, ny)
+            if v.1 != "" { return v.1.clone() }
+            let base = dsp_f2i(layer.y.to_f32() + v.0)
+            let h = perlinf_get2_err(layer.height, nx, ny)
+            if h.1 != "" { return h.1.clone() }
+            let top = dsp_f2i(base.to_f32() + h.0 * factor)
+            let f = perlinf_get2_err(layer.floor, nx, ny)
+            if f.1 != "" { return f.1.clone() }
+            let bottom = dsp_f2i(base.to_f32() + f.0 * factor)
+            let half = (top - bottom + 1i64).to_f32().abs() / 2.0f32
+            let mid = (bottom + top).to_f32() / 2.0f32
+            if half > sec.peak { sec.peak = half }
+            // x already inside. Intersect the half-open span with this sector after updating peak.
+            let py = bottom
+            if py < sec.origin.y { py = sec.origin.y }
+            while py < top && py < sec.origin.y + size {
+                let value = half - (mid - py.to_f32()).abs()
+                if value > kcs_cell(sec, size, x, py) {
+                    sec.values[((x - sec.origin.x) + size * (py - sec.origin.y)).to_u64()] = value
+                }
+                py = py + 1i64
+            }
+        }
+        x = x + 1i64
+    }
+    "".clone()
+}
+// StarKarstCave.cpp:39-51. Invalid arithmetic diagnostics are local to the Blood port.
+priv fn kcs_sector(mut sel: KcsSel, origin: Vec2IPair) -> str {
+    let size = sel.size
+    let sec = KcsSector { origin: origin.clone(), values: Vec.new<f32>(), peak: 0.0f32 }
+    while sec.values.len() < (size * size).to_u64() { sec.values.push(0.0f32) }
+    let y = origin.y - sel.buffer
+    let width = plx_wrap_i32(sel.params.world_width.to_i64())
+    let chance = sel.density * sel.resolution.to_f32()
+    while y < origin.y + size + sel.buffer {
+        if sel.resolution == 0i64 { return "karstcave: zero layerResolution".clone() }
+        if y % sel.resolution == 0i64 && kcs_gate(sel.params.seed, y) <= chance {
+            let err = kcs_layer(mut sel, y)
+            if err != "" { return err.clone() }
+            if width == 0i64 { return "karstcave: zero worldWidth".clone() }
+            let e = kcs_carve(mut sec, size, width, sel.taper, sel.layers[sel.layers.len() - 1u64])
+            if e != "" { return e.clone() }
+        }
+        y = y + 1i64
+    }
+    sel.sectors.push(sec.clone())
+    "".clone()
+}
+// StarKarstCave.cpp:32-37, StarMathCommon.hpp:201-205, StarLruCache.hpp:128-138.
+priv fn kcs_get(mut sel: KcsSel, x: i64, y: i64) -> (f32, str) {
+    let size = sel.size
+    if size <= 0i64 { return (0.0f32, "karstcave: nonpositive sectorSize".clone()) }
+    let key = Vec2IPair { x: x - pmod_i64(x, size), y: y - pmod_i64(y, size) }
+    let keep = Vec.new<KcsSector>()
+    let i = if sel.sectors.len() >= sel.sector_cap { 1u64 } else { 0u64 }
+    let hit = sel.sectors.len()
+    while i < sel.sectors.len() {
+        let pos = sel.sectors[i].origin.clone()
+        if pos.x == key.x && pos.y == key.y { hit = i } else { keep.push(sel.sectors[i].clone()) }
+        i = i + 1u64
+    }
+    if hit < sel.sectors.len() {
+        keep.push(sel.sectors[hit].clone())
+        sel.sectors = keep
+    } else {
+        sel.sectors = keep
+        let err = kcs_sector(mut sel, key.clone())
+        if err != "" { return (0.0f32, err.clone()) }
+    }
+    (kcs_cell(sel.sectors[sel.sectors.len() - 1u64], size, x, y), "".clone())
+}
+
+// Test fixtures. StarKarstCave.cpp:14-29, StarPerlin.hpp:540-555 (zero octaves -> bias).
+priv fn kcs_params() -> TrnSelParams {
+    TrnSelParams { world_width: 64u32, base_height: 17.0f32, seed: 72623859790382856u64, commonality: 0.125f32 }
+}
+priv fn kcs_bias(b: f32) -> std.json.Value {
+    let o = jp_obj_set(aps_empty_obj(), "type".clone(), std.json.Value.Str("perlin".clone()))
+    let p = jp_obj_set(o.clone(), "octaves".clone(), std.json.Value.from_u64(0u64))
+    jp_obj_set(p.clone(), "bias".clone(), plx_jf(b))
+}
+priv fn kcs_fixture(d: f32, v: f32, h: f32, f: f32) -> std.json.Value {
+    let o = jp_obj_set(aps_empty_obj(), "sectorSize".clone(), std.json.Value.from_u64(4u64))
+    o = jp_obj_set(o.clone(), "layerResolution".clone(), std.json.Value.from_u64(4u64))
+    o = jp_obj_set(o.clone(), "layerDensity".clone(), plx_jf(1.0f32))
+    o = jp_obj_set(o.clone(), "bufferHeight".clone(), std.json.Value.from_u64(0u64))
+    o = jp_obj_set(o.clone(), "caveTaperPoint".clone(), plx_jf(1.0f32))
+    o = jp_obj_set(o.clone(), "caveDecision".clone(), kcs_bias(d))
+    o = jp_obj_set(o.clone(), "layerHeightVariation".clone(), kcs_bias(v))
+    o = jp_obj_set(o.clone(), "caveHeightVariation".clone(), kcs_bias(h))
+    jp_obj_set(o.clone(), "caveFloorVariation".clone(), kcs_bias(f))
+}
+
+test "bloodbound.E214 karstcave seed and wrapping noise" {
+    let p = kcs_params()
+    let cfg = kcs_fixture(1.0f32, 0.0f32, 3.0f32, -1.0f32)
+    assert kcs_gate(p.seed, -4i64) == 0.32635462284088135f32
+    let threshold = jp_obj_set(cfg.clone(), "layerDensity".clone(), plx_jf(0.08158865571022034f32))
+    let a = kcs_build(threshold.clone(), p.clone()).0
+    assert kcs_get(mut a, -1i64, -4i64).0 == 1.5f32
+    assert a.layers.len() == 1u64
+    assert a.layers[0u64].decision.seed == 16776618667735380648u64
+    assert a.layers[0u64].variation.seed == 15883178395501742005u64
+    assert a.layers[0u64].height.seed == 2335819777750108579u64
+    assert a.layers[0u64].floor.seed == 7481132601473701193u64
+    let below = jp_obj_set(cfg.clone(), "layerDensity".clone(), plx_jf(0.08158864825963974f32))
+    let lower = kcs_build(below.clone(), p.clone()).0
+    assert kcs_get(mut lower, -1i64, -4i64).0.to_bits() == 2147483648u32
+    let other = p.clone()
+    other.seed = 72623859790382857u64
+    assert kcs_gate(other.seed, -4i64) == 0.42638060450553894f32
+    let b = kcs_build(threshold.clone(), other.clone()).0
+    assert kcs_get(mut b, -1i64, -4i64).0.to_bits() == 2147483648u32
+    assert b.layers.len() == 0u64
+    let noisy = std.json.Value.parse("{\"type\":\"perlin\",\"seed\":42,\"amplitude\":6,\"bias\":3}")?
+    let live = jp_obj_set(cfg.clone(), "caveHeightVariation".clone(), noisy.clone())
+    let s = kcs_build(live.clone(), p.clone()).0
+    let repeat = kcs_build(live.clone(), p.clone()).0
+    let alt = kcs_build(live.clone(), other.clone()).0
+    // For layer -4, ceilings x=0..3 are [0,0,-1,-1] and [0,-1,0,0].
+    let x = 0i64
+    while x < 4i64 {
+        let expected = if x < 2i64 { 1.5f32 } else { -3.0f32 }
+        let changed = if x == 1i64 { -3.0f32 } else { 1.5f32 }
+        assert kcs_get(mut s, x, -1i64).0 == expected
+        assert kcs_get(mut repeat, x, -1i64).0 == expected
+        assert kcs_get(mut alt, x, -1i64).0 == changed
+        x = x + 1i64
+    }
+    assert s.layers[0u64].height.seed == 2335819777750108579u64
+    assert alt.layers[0u64].height.seed == 16953500982355909951u64
+}
+
+test "bloodbound.E214 karstcave sector boundaries and cache" {
+    let cfg = kcs_fixture(1.0f32, 0.0f32, 3.0f32, -1.0f32)
+    let limited = jp_obj_set(cfg.clone(), "sectorCacheSize".clone(), std.json.Value.from_u64(2u64))
+    let s = kcs_build(limited.clone(), kcs_params()).0
+    assert kcs_get(mut s, 0i64, 0i64).0 == 1.5f32
+    assert kcs_get(mut s, 3i64, 1i64).0 == 2.5f32
+    assert kcs_get(mut s, 3i64, 2i64).0 == 1.5f32
+    assert kcs_get(mut s, 3i64, 3i64).0 == -2.5f32
+    assert s.sectors[0u64].values[15u64].to_bits() == 0u32
+    assert kcs_get(mut s, 4i64, 0i64).0 == 1.5f32
+    assert s.sectors.len() == 2u64 && s.layers.len() == 1u64
+    assert s.sectors[0u64].origin.x == 0i64 && s.sectors[1u64].origin.x == 4i64
+    assert kcs_get(mut s, 4i64, 0i64).0 == 1.5f32
+    assert s.sectors.len() == 1u64 && s.sectors[0u64].origin.x == 4i64
+    assert kcs_get(mut s, 0i64, 0i64).0 == 1.5f32
+    assert s.sectors[0u64].origin.x == 4i64 && s.sectors[1u64].origin.x == 0i64
+    let neg = kcs_build(kcs_fixture(1.0f32, 0.75f32, 1.75f32, -0.75f32), kcs_params()).0
+    assert kcs_get(mut neg, -1i64, -4i64).0 == -1.5f32
+    assert neg.sectors[0u64].origin.x == -4i64 && neg.sectors[0u64].origin.y == -4i64
+    assert kcs_get(mut neg, -1i64, -3i64).0 == 0.5f32
+    assert kcs_get(mut neg, -1i64, -2i64).0 == 1.5f32
+    assert kcs_get(mut neg, -1i64, -1i64).0 == -1.5f32
+    let tapered = kcs_build(kcs_fixture(0.5f32, 0.0f32, 4.0f32, -4.0f32), kcs_params()).0
+    assert kcs_get(mut tapered, 0i64, 0i64).0 == 2.5f32
+    assert kcs_get(mut tapered, 0i64, 2i64).0 == -2.5f32
+    let rev = kcs_build(kcs_fixture(1.0f32, 0.0f32, -2.0f32, 2.0f32), kcs_params()).0
+    assert kcs_get(mut rev, 0i64, 2i64).0 == -1.5f32
+    let equal = kcs_build(kcs_fixture(1.0f32, 0.0f32, 2.0f32, 2.0f32), kcs_params()).0
+    assert kcs_get(mut equal, 0i64, 2i64).0 == -0.5f32
+    let outside = kcs_build(kcs_fixture(1.0f32, 0.0f32, 10.0f32, 8.0f32), kcs_params()).0
+    assert kcs_get(mut outside, 0i64, 0i64).0 == -1.5f32
+    let overlap = jp_obj_set(cfg.clone(), "layerResolution".clone(), std.json.Value.from_u64(2u64))
+    let ov = kcs_build(overlap.clone(), kcs_params()).0
+    assert kcs_get(mut ov, 0i64, 1i64).0 == 2.5f32
+    assert kcs_get(mut ov, 0i64, 3i64).0 == 2.5f32
+    let wide = kcs_fixture(1.0f32, 0.0f32, 5.0f32, -1.0f32)
+    wide = jp_obj_set(wide.clone(), "layerResolution".clone(), std.json.Value.from_u64(8u64))
+    wide = jp_obj_set(wide.clone(), "bufferHeight".clone(), std.json.Value.from_u64(4u64))
+    wide = jp_obj_set(wide.clone(), "layerPerlinsCacheSize".clone(), std.json.Value.from_u64(2u64))
+    let w = kcs_build(wide.clone(), kcs_params()).0
+    assert kcs_get(mut w, 0i64, 4i64).0 == 1.5f32
+    assert kcs_get(mut w, 0i64, 5i64).0 == -3.5f32
+    assert kcs_get(mut w, 0i64, 7i64).0 == 0.5f32
+    assert w.layers.len() == 2u64 && w.layers[0u64].y == 0i64 && w.layers[1u64].y == 8i64
+    assert kcs_get(mut w, 0i64, 8i64).0 == 1.5f32
+    assert w.layers.len() == 1u64 && w.layers[0u64].y == 8i64
+}
+
+test "bloodbound.E214 karstcave parser parameters and errors" {
+    let p = dsp_params_from_json(dsp_params_to_json(kcs_params()))
+    assert p.1 == "" && p.0.world_width == 64u32 && p.0.seed == 72623859790382856u64
+    let cfg = kcs_fixture(0.0f32, 0.0f32, 3.0f32, -1.0f32)
+    let base = kcs_build(jp_obj_remove(cfg.clone(), "sectorSize".clone()), p.0.clone())
+    assert base.1 == "" && base.0.typ == "karstcave" && base.0.size == 64i64
+    assert base.0.params.base_height == 17.0f32 && base.0.params.commonality == 0.125f32
+    assert base.0.layer_cap == 16u64 && base.0.sector_cap == 16u64
+    assert base.0.layers.len() == 0u64 && base.0.sectors.len() == 0u64
+    let zero = jp_obj_set(cfg.clone(), "sectorCacheSize".clone(), std.json.Value.from_u64(0u64))
+    zero = jp_obj_set(zero.clone(), "layerPerlinsCacheSize".clone(), std.json.Value.from_u64(0u64))
+    zero = jp_obj_set(zero.clone(), "sectorSize".clone(), std.json.Value.Null)
+    let z = kcs_build(zero.clone(), p.0.clone())
+    assert z.0.sector_cap == 1u64 && z.0.layer_cap == 1u64 && z.0.size == 64i64
+    let missing = kcs_build(aps_empty_obj(), p.0.clone())
+    assert missing.1 == "No such key in Json::get(\"layerResolution\")"
+    let wrong = jp_obj_set(cfg.clone(), "layerDensity".clone(), std.json.Value.Null)
+    assert kcs_build(wrong.clone(), p.0.clone()).1 == "Improper conversion to double from null"
+    let bad = jp_obj_set(cfg.clone(), "sectorCacheSize".clone(), std.json.Value.Str("bad".clone()))
+    assert kcs_build(bad.clone(), p.0.clone()).1 == "Improper conversion to unsigned int from string"
+    let absent = jp_obj_remove(bad.clone(), "caveFloorVariation".clone())
+    assert kcs_build(absent.clone(), p.0.clone()).1 == "No such key in Json::get(\"caveFloorVariation\")"
+    let rawnull = jp_obj_set(cfg.clone(), "caveFloorVariation".clone(), std.json.Value.Null)
+    let n = kcs_build(rawnull.clone(), p.0.clone())
+    assert n.1 == ""
+    let nullcfg = n.0.clone()
+    assert kcs_get(mut nullcfg, 0i64, 0i64).1 == "Improper conversion to JsonObject from null"
+    let lazy = jp_obj_set(cfg.clone(), "caveFloorVariation".clone(), aps_empty_obj())
+    let init = kcs_build(lazy.clone(), p.0.clone())
+    assert init.1 == ""
+    let deferred = init.0.clone()
+    assert kcs_get(mut deferred, 0i64, 0i64).1 == "No such key in Json::get(\"type\")"
+    assert deferred.layers.len() == 0u64 && deferred.sectors.len() == 0u64
+    let skip = jp_obj_set(lazy.clone(), "layerDensity".clone(), plx_jf(-1.0f32))
+    let skipped = kcs_build(skip.clone(), p.0.clone()).0
+    let empty = kcs_get(mut skipped, 0i64, 0i64)
+    assert empty.1 == "" && empty.0.to_bits() == 2147483648u32 && skipped.layers.len() == 0u64
+    let invalid = std.json.Value.parse("{\"frequency\":\"bad\"}")?
+    let early = kcs_build(jp_obj_set(cfg.clone(), "caveDecision".clone(), invalid.clone()), p.0.clone()).0
+    assert kcs_get(mut early, 0i64, 0i64).1 == "Improper conversion to double from string"
+    let uninit = std.json.Value.parse("{\"type\":\"uninitialized\"}")?
+    let off = jp_obj_set(cfg.clone(), "caveFloorVariation".clone(), uninit.clone())
+    let idle = kcs_build(off.clone(), p.0.clone()).0
+    assert kcs_get(mut idle, 0i64, 0i64).1 == ""
+    assert idle.layers.len() == 1u64 && idle.sectors.len() == 1u64
+    let on = jp_obj_set(off.clone(), "caveDecision".clone(), kcs_bias(1.0f32))
+    let active = kcs_build(on.clone(), p.0.clone()).0
+    assert kcs_get(mut active, 0i64, 0i64).1 == "::get called on uninitialized Perlin"
+    assert active.layers.len() == 1u64 && active.sectors.len() == 0u64
+}
+// ----- E215 / M25e: std.compress.zstd adapter (begin) -----
+// One standard frame, known FCS and caller budget. Empty writes mirror StarZSTDCompression.cpp:105-134.
+priv fn e215_encode(src: [u8]) -> Vec<u8> fails { std.compress.zstd.EncodeError } {
+    let dst: Vec<u8> = []
+    if src.len == 0u64 { return dst }
+    let enc = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions {
+        window_log: 23, checksum: false, content_size: .Some(src.len)
+    })
+    enc.push(src, mut dst)
+    enc.finish(mut dst)?
+    dst
+}
+
+priv fn e215_decode(src: [u8], cap: u64) -> Vec<u8> fails { std.compress.zstd.Error } {
+    let info = std.compress.zstd.inspect_frame_header(src)?
+    if info.content_size is .None { fail std.compress.zstd.Error.Corrupt }
+    let size = info.content_size ?? 0u64
+    if size > cap { fail std.compress.zstd.Error.OutputTooLarge }
+    let frame = std.compress.zstd.scan_frame(src)?
+    if frame.1 != src.len { fail std.compress.zstd.Error.Corrupt }
+    let dst = std.compress.zstd.decompress(src, size)?
+    if dst.len() != size { fail std.compress.zstd.Error.Corrupt }
+    dst
+}
+
+priv fn e215_tiles(src: [u8], width: u64, height: u64, cap: u64) -> Vec<u8> fails { std.compress.zstd.Error } {
+    if height != 0u64 && width > cap / 4u64 / height { fail std.compress.zstd.Error.OutputTooLarge }
+    let size = width * height * 4u64
+    let dst = e215_decode(src, size)?
+    if dst.len() != size { fail std.compress.zstd.Error.Corrupt }
+    dst
+}
+
+// One persistent context per direction. Flush does not terminate the frame.
+priv fn e215_sender() -> std.compress.zstd.Encoder {
+    std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 23, checksum: false })
+}
+priv fn e215_flush(mut enc: std.compress.zstd.Encoder, src: [u8], mut dst: Vec<u8>) {
+    enc.push(src, mut dst)
+    enc.flush(mut dst)
+}
+priv fn e215_receiver(total: u64) -> std.compress.zstd.Decoder {
+    std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(total, 33554432u64))
+}
+// Resume at consumed, draining with empty input until produced == 0. Discard state on failure.
+priv fn e215_read(mut dec: std.compress.zstd.Decoder, src: [u8], room: u64, mut dst: Vec<u8>) -> (u64, u64) fails { std.compress.zstd.Error } {
+    if room == 0u64 { return (0u64, 0u64) }
+    dec.push_bounded(src, room, mut dst)?
+}
+
+priv fn e215_sample() -> Vec<u8> {
+    let src: Vec<u8> = []
+    let x = 1u64
+    for i in 0u64..512u64 {
+        x = (x * 16807u64) % 2147483647u64
+        src.push((97u64 + x % 4u64).to_u8())
+    }
+    src
+}
+
+test "bloodbound.E215 compressed round trip and determinism" {
+    let src = e215_sample()
+    let fixture = enc_hex_decode_str("28b52ffd600001d50500a24c0e05e00f69b00e09cd0958e5934ad49e22adb272a5d456a46304e3d047e2a0d2fa487e2aacdf1986575e6c41ba2050459c63e3510dfd122d681d46a8912974921255eb1d2002621cc31e10b8ed505024ecc3e2f2482e58919618ac979d723f8d7757303b2ae832380a4d0d458ed462079450915aef41cf6f1dc0241227d0458b1692115893685f625b0a5a96300024468c34be24e8b20594417ab872acb02604b3daf946286d34e7e03569ca25c8c3a6237dffe0a4266e15")
+    assert ws_bytes_eq(e215_tiles(fixture.view_of(), 16, 8, 512)?, src.clone())
+    let a = e215_encode(src.view_of())?
+    assert ws_bytes_eq(a.clone(), e215_encode(src.view_of())?)
+    let info = std.compress.zstd.inspect_frame_header(a.view_of())?
+    assert !info.has_checksum && info.content_size == .Some(512u64)
+    let block = std.compress.zstd.parse_block_header(a[info.header_len..a.len()], 131072u64)?
+    assert block.kind == std.compress.zstd.BlockKind.Compressed && block.last
+    // Compressed literals with FSE-coded Huffman weights on this sample.
+    let lit = info.header_len + 3u64
+    assert (a[lit] & 15u8) == 2u8 && a[lit + 3u64] < 128u8
+    assert ws_bytes_eq(e215_decode(a.view_of(), 512)?, src.clone())
+    let large: Vec<u8> = []
+    for j in 0u64..257u64 { large.push_bytes(src.view_of()) }
+    let multi = e215_encode(large.view_of())?
+    assert ws_bytes_eq(e215_decode(multi.view_of(), large.len())?, large.clone())
+    assert e215_encode(src[0u64..0u64])?.len() == 0u64
+    assert e215_decode(enc_hex_decode_str("28b52ffd2000010000").view_of(), 0)?.len() == 0u64
+    assert ws_bytes_eq(e215_decode(enc_hex_decode_str("28b52ffd2003190000616263").view_of(), 3)?, bytes_of_str("abc"))
+    assert ws_bytes_eq(e215_decode(enc_hex_decode_str("28b52ffd200423000061").view_of(), 4)?, bytes_of_str("aaaa"))
+}
+
+priv fn e215_refused(src: Vec<u8>, cap: u64) -> bool {
+    try {
+        let _ = e215_decode(src.view_of(), cap)?
+        false
+    } catch { _ => true }
+}
+
+test "bloodbound.E215 malformed and bounds" {
+    let src = e215_sample()
+    let a = e215_encode(src.view_of())?
+    assert e215_refused(a.clone(), 511)
+    assert e215_refused(enc_hex_decode_str("28b52ffd20031f0000"), 3)
+    assert e215_refused(enc_hex_decode_str("28b52ffd0008010000"), 512)
+    assert e215_refused(enc_hex_decode_str("28b52ffd20031900006162"), 3)
+    assert e215_refused(enc_hex_decode_str("28b52ffd200001000000"), 3)
+    assert e215_refused(enc_hex_decode_str("28b52ffd20030d000000"), 3)
+    let bad = std.compress.zstd.compress(src.view_of())
+    assert ws_bytes_eq(e215_decode(bad.view_of(), 512)?, src.clone())
+    bad[bad.len() - 1u64] ^= 1u8
+    assert e215_refused(bad.clone(), 512)
+    let overflow: bool = try {
+        let _ = e215_tiles(a.view_of(), std.u64.MAX, 2, 512)?
+        false
+    } catch { _ => true }
+    assert overflow
+    let dec = e215_receiver(512)
+    let dst: Vec<u8> = []
+    let huge = enc_hex_decode_str("28b52ffd0080010000")
+    let rejected: bool = try {
+        let _ = e215_read(mut dec, huge.view_of(), 32, mut dst)?
+        false
+    } catch { e => e == std.compress.zstd.Error.WindowTooLarge }
+    assert rejected
+}
+
+priv fn e215_fragment(mut dec: std.compress.zstd.Decoder, src: [u8]) -> Vec<u8> fails { std.compress.zstd.Error } {
+    let dst: Vec<u8> = []
+    let pos = 0u64
+    loop {
+        let end = if pos < src.len { pos + 1u64 } else { pos }
+        let step = e215_read(mut dec, src[pos..end], 17, mut dst)?
+        assert step.1 <= 17u64 && step.0 <= end - pos
+        if step.0 == 0u64 && step.1 == 0u64 {
+            assert pos == src.len
+            break
+        }
+        pos += step.0
+    }
+    dst
+}
+
+test "bloodbound.E215 streaming partial read" {
+    let src = e215_sample()
+    let first = enc_hex_decode_str("28b52ffd0070240500861a1e05e00f69b00e1b001b001b00fa1d966148575e6c9d4145ba20503945dc9d63e3510dfd122d681d73c5da550f0eaf3d70f4d4afb82aa8b9d1bef8486e7363aa31061cf99592b5b8cb235271c9b59e521bd95f6d448242a173e03642ec130935cf398355ee8f951a13cdc2aeedf89ec9281bccd2816edcf71f0e00b63b74dcc638dd5198181a6bc3ec918d8d5bc3b843f0f78783623489c971d05522b0100bb21005")
+    let next = enc_hex_decode_str("440000000100fd03540104")
+    let dec = e215_receiver(1024)
+    let empty: Vec<u8> = []
+    assert e215_read(mut dec, first.view_of(), 0, mut empty)?.0 == 0u64
+    assert ws_bytes_eq(e215_fragment(mut dec, first.view_of())?, src.clone())
+    assert ws_bytes_eq(e215_fragment(mut dec, next.view_of())?, src.clone())
+    assert dec.frames() == 0u64 && dec.bytes_out() == 1024u64
+    let over: bool = try {
+        let _ = e215_read(mut dec, next.view_of(), 17, mut empty)?
+        false
+    } catch { e => e == std.compress.zstd.Error.OutputTooLarge }
+    assert over
+    let tx = e215_sender()
+    let rx = e215_receiver(std.u64.MAX)
+    for i in 0u64..2u64 {
+        let wire: Vec<u8> = []
+        e215_flush(mut tx, src.view_of(), mut wire)
+        assert ws_bytes_eq(e215_fragment(mut rx, wire.view_of())?, src.clone())
+    }
+    assert rx.frames() == 0u64 && rx.bytes_out() == 1024u64
+}
+// ----- E215 / M25e: end -----
