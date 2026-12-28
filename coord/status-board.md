@@ -1,7 +1,7 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-28T12:52:11.786Z
-Ветка: main @ HEAD: cc25ebb (E219c collision candidates интегрирован, ORC-гейты зелёные; ожидает независимой проверки codex-ver-14). Код: E219a collisionSeparate 71027-71302 (закрыт ACCEPT), E219b collisionMove 71304-71563 (закрыт ACCEPT), E219c collision candidates 71565-71878 (код 71565-71651, helper'ы 71653-71692, тесты 71694-71878). E219d: gap готов (codex-gap-25), sandbox-реализация — следующий шаг.
+Обновлено (UTC): 2026-12-28T12:53:56.679Z
+Ветка: main @ HEAD: cc25ebb (E219c collision candidates интегрирован, ORC-гейты зелёные; независимая проверка codex-ver-14 заблокирована сбоями Codex CLI). Код: E219a collisionSeparate 71027-71302 (закрыт ACCEPT), E219b collisionMove 71304-71563 (закрыт ACCEPT), E219c collision candidates 71565-71878 (код 71565-71651, helper'ы 71653-71692, тесты 71694-71878). E219d: gap готов (codex-gap-25), sandbox-реализация — следующий шаг.
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
@@ -18,7 +18,7 @@
 |---|---|---|---|
 | E216-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E216-T2 REJECT, 10 блокеров deferred. Wiki: wiki/m19a-lua-runtime.md |
 | E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E218-T2 REJECT (pak/PNG/Workshop/Adam7 и др. deferred). Wiki: wiki/m05r-runtime-io.md |
-| E219-T1 (E219a, E219b закрыты ACCEPT; E219c интегрирован, ожидает codex-ver-14) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b ACCEPT codex-ver-13 (closure 2a49680); E219c collision candidates cc25ebb: check ok, targeted 16/16, full 335/335, lint 0 errors, release/preview ok, wiki готова; независимая проверка codex-ver-14 запущена; E219d gap готов (codex-gap-25) |
+| E219-T1 (E219a, E219b закрыты ACCEPT; E219c интегрирован cc25ebb, верификация codex-ver-14 blocked по CLI) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b ACCEPT codex-ver-13 (closure 2a49680); E219c collision candidates cc25ebb: check ok, targeted 16/16, full 335/335, lint 0 errors, release/preview ok, wiki готова; независимая проверка codex-ver-14 — blocked сбоями Codex CLI (5 попыток, отчёт не написан); E219d gap готов (codex-gap-25) |
 
 ## Независимая проверка / sandbox-агенты
 
@@ -34,7 +34,7 @@
 | codex-ver-13 | codex / gpt-6.3-astra (medium) | E219b collisionMove c29bc13 | **ACCEPT**: check ok, targeted 9/9, full 328/328, 18/18 независимых C++ проб (оригинальные геометрия/солвер); только некритичные wiki-ниты (исправлены); report E219-T2--codex-ver-13--r1.md |
 | codex-gap-23 | codex / gpt-6.3-astra (medium) | E219c collision candidate construction gap | завершён: два чистых seam (`mv_query_plan` + `mv_query_collisions`), X-only wrap без клиппинга и без сдвига sort-позиций тайлов, moving-снапшоты с f32-центром/ID/фильтрами, 15 векторов, 7 тест-блоков; отчёт E219-T1--codex-gap-23--r1.md |
 | codex-impl-24 | codex / gpt-6.3-astra (medium) | E219c collision candidates sandbox | завершён: 7 блоков / 15 векторов; full check ok, targeted 16/16, full 335/335, isolated 16/16, 0 новых lint; snippet `%TEMP%\\opencode\\E219c\\e219c_snippet.blood` влит cc25ebb; отчёт E219-T1--codex-impl-24--r1.md |
-| codex-ver-14 | codex / gpt-6.3-astra (medium) | E219c collision candidates cc25ebb | в работе: гейты и C++ probe уже зелёные (check ok, targeted 16/16, full 335/335, lint 0 ошибок, probe 16/16), но CLI 4 раза падал до записи отчёта; идёт 5-я (последняя) попытка r4, отчёт E219-T2--codex-ver-14--r1.md |
+| codex-ver-14 | codex / gpt-6.3-astra (medium) | E219c collision candidates cc25ebb | **blocked (CLI)**: 5 попыток (initial + r1..r4) упали с ошибкой Codex CLI; до сбоя успел прогнать гейты (check ok, targeted 16/16, full 335/335, lint 0 ошибок) и свой oracle/probe (16/16) в `%TEMP%\\opencode\\E219c-ver`, но отчёт E219-T2--codex-ver-14--r1.md не написан; main.blood не тронут; сессия resumable |
 | codex-gap-26 | codex / gpt-6.3-astra (medium) | E220a Entity registry gap | **blocked (CLI)**: 5 попыток (initial + r1..r4) — ошибка Codex CLI, отчёт не написан; повторить позже, сессия resumable |
 | codex-gap-25 | codex / gpt-6.3-astra (medium) | E219d tick loop wiring gap | завершён: общий чистый tick-core (injected + snapshot), plan→collect→solve→commit на подшаг, 21 вектор, 6 групп тестов; найдены расхождения M14b (wake сеттеров, залипший sticking, удержание surface-позиции, sv раз в тик); отчёт E219-T1--codex-gap-25--r1.md |
 | codex-gap-21 | codex / gpt-6.3-astra (medium) | E219b collisionMove gap analysis | полный one-substep solver, f32 boundary, ground slope, 13 vectors; report E219-T1--codex-gap-21--r1.md |
@@ -61,7 +61,7 @@
 
 ## Следующие шаги
 
-1. E219c: дождаться вердикта codex-ver-14 по cc25ebb (идёт последняя попытка r4; гейты и probe у него уже зелёные). При ACCEPT — закрыть E219c (coord/wiki/dashboard, closure-коммит) и запустить sandbox-реализацию E219d; если CLI снова упадёт — зафиксировать E219c-верификацию как blocked и повторить позже (либо свежий верификатор).
+1. E219c: интегрирован (cc25ebb), ORC-гейты зелёные; независимая проверка codex-ver-14 заблокирована сбоями Codex CLI (5 попыток; гейты 16/16, 335/335 и свой probe 16/16 у него уже прошли, отчёта нет). Когда CLI восстановится — возобновить codex-ver-14 (resumable) или запустить свежего верификатора; при ACCEPT закрыть E219c и запустить sandbox-реализацию E219d.
 2. E219d: gap-отчёт codex-gap-25 готов (21 вектор, 6 групп тестов; M14b-расхождения: wake сеттеров, залипший sticking, удержание surface-позиции, sv раз в тик); sandbox-реализация по нему (вне репо), затем интеграция.
 3. E220a: gap-26 заблокирован сбоями Codex CLI (5 попыток) — повторить gap-анализ позже; затем E220–E227 и возврат к блокерам E216/E218.
 4. E226/E231 поднять окно/рендер/UI с оригинальными Steam-ресурсами, затем сетевой клиент; скриншоты, E232-T2 финальный release.
