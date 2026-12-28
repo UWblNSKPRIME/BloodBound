@@ -69484,3 +69484,644 @@ test "bloodbound.E211 biome item creation and plants" {
     let bu = bps_item_to_json(bu_item.clone())
     assert bu.1.clone() == "Unrecognized biome item type"
 }
+// ===== E212/M13k: DisplacementSelector (game/terrain/StarDisplacementSelector.hpp:1-34, .cpp:1-69) =====
+// Injected TerrainSelector seam: TerrainSelectorParameters + createSelectorType factory.
+//  - child type "displacement" (exact match) builds a nested selector from its own JSON;
+//  - a type listed in leafs is a terminal spy selector returning (x + y) as float for the
+//    integer coordinates it receives;
+//  - any other type -> "Unknown terrain selector type '<type>'".
+// Documented divergences: float->unsigned octaves and float->int coordinates outside the
+// representable range are UB in C++; here NaN/out-of-range octaves map to 0 and NaN/out-of-range
+// float->int maps to INT_MIN (x86 cvttss2si result).
+priv struct TrnSelParams { world_width: u32, base_height: f32, seed: u64, commonality: f32 }
+priv struct DspSel {
+    typ: str, cfg: std.json.Value, params: TrnSelParams,
+    xf: PerlinF, yf: PerlinF,
+    xxi: f32, xyi: f32, yxi: f32, yyi: f32,
+    yclamp: bool, ylo: f32, yhi: f32, ysm: f32,
+    leaf: bool, child: Vec<DspSel>
+}
+/// TerrainSelectorParameters(Json) (StarTerrainDatabase.cpp:28-33): worldWidth, baseHeight, seed, commonality.
+priv fn dsp_params_from_json(v: std.json.Value) -> (TrnSelParams, str) {
+    let bad = TrnSelParams { world_width: 0u32, base_height: 0.0f32, seed: 0u64, commonality: 0.0f32 }
+    let g = spt_key_get(v.clone(), "worldWidth".clone())
+    if g.1 != "" { return (bad.clone(), g.1.clone()) }
+    let ww = spt_to_uint(g.0 ?? std.json.Value.Null)
+    if ww.1 != "" { return (bad.clone(), ww.1.clone()) }
+    let g2 = spt_key_get(v.clone(), "baseHeight".clone())
+    if g2.1 != "" { return (bad.clone(), g2.1.clone()) }
+    let bh = spt_to_double(g2.0 ?? std.json.Value.Null)
+    if bh.1 != "" { return (bad.clone(), bh.1.clone()) }
+    let g3 = spt_key_get(v.clone(), "seed".clone())
+    if g3.1 != "" { return (bad.clone(), g3.1.clone()) }
+    let sd = spt_to_uint(g3.0 ?? std.json.Value.Null)
+    if sd.1 != "" { return (bad.clone(), sd.1.clone()) }
+    let g4 = spt_key_get(v.clone(), "commonality".clone())
+    if g4.1 != "" { return (bad.clone(), g4.1.clone()) }
+    let cm = spt_to_double(g4.0 ?? std.json.Value.Null)
+    if cm.1 != "" { return (bad.clone(), cm.1.clone()) }
+    (TrnSelParams { world_width: (ww.0.clone() & 4294967295u64).to_u32(), base_height: bh.0.to_f32(), seed: sd.0.clone(), commonality: cm.0.to_f32() }, "".clone())
+}
+/// TerrainSelectorParameters::toJson (StarTerrainDatabase.cpp:35-38).
+priv fn dsp_params_to_json(p: TrnSelParams) -> std.json.Value {
+    let o = aps_empty_obj()
+    o = jp_obj_set(o.clone(), "worldWidth".clone(), std.json.Value.from_u64(p.world_width.to_u64()))
+    o = jp_obj_set(o.clone(), "baseHeight".clone(), plx_jf(p.base_height.clone()))
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "commonality".clone(), plx_jf(p.commonality.clone()))
+    o.clone()
+}
+/// getFloat(key) (StarJson.cpp:436-438): required key, numeric only (null/other types throw).
+priv fn dsp_f32_req(cfg: std.json.Value, key: str) -> (f32, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0.0f32, g.1.clone()) }
+    let d = spt_to_double(g.0 ?? std.json.Value.Null)
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+/// getFloat(key, def) (StarJson.cpp:477-482): default on missing or null; present non-null wrong type throws.
+priv fn dsp_f32_def(cfg: std.json.Value, key: str, def: f32) -> (f32, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        e.push(", must be Object type".clone())
+        return (def.clone(), e.clone())
+    }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (def.clone(), "".clone()) }
+    let v = g ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    let d = spt_to_double(v.clone())
+    if d.1 != "" { return (def.clone(), d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+/// getString(key) (StarJson.cpp:452-454).
+priv fn dsp_str_req(cfg: std.json.Value, key: str) -> (str, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    spt_to_string(g.0 ?? std.json.Value.Null)
+}
+/// jsonToVec2F (StarJsonExtra.cpp:30-35).
+priv fn dsp_vec2f(v: std.json.Value) -> ((f32, f32), str) {
+    if v is .List { items } {
+        if items.len() == 2u64 {
+            let a = spt_to_double(items[0u64].clone())
+            if a.1 != "" { return ((0.0f32, 0.0f32), a.1.clone()) }
+            let b = spt_to_double(items[1u64].clone())
+            if b.1 != "" { return ((0.0f32, 0.0f32), b.1.clone()) }
+            return ((a.0.to_f32(), b.0.to_f32()), "".clone())
+        }
+    }
+    ((0.0f32, 0.0f32), "Json not an array of size 2 in jsonToVec2F".clone())
+}
+/// float -> unsigned octaves at the PerlinF ctor boundary (StarDisplacementSelector.cpp:15,22,25,32).
+/// Truncation toward zero for valid non-negative values; NaN, negative and >= 2^32 map to 0 (divergence).
+priv fn dsp_octaves(v: f32) -> i64 {
+    if v != v { return 0i64 }
+    if v < 0.0f32 { return 0i64 }
+    if v >= 4294967296.0f32 { return 0i64 }
+    if v < 0.5f32 { return 0i64 }
+    v.to_i64()
+}
+/// float -> int at the child call (StarDisplacementSelector.cpp:53): truncation toward zero;
+/// NaN and out-of-int32-range map to INT_MIN (divergence: C++ UB).
+priv fn dsp_f2i(v: f32) -> i64 {
+    if v != v { return 0i64 - 2147483648i64 }
+    if v >= 2147483648.0f32 { return 0i64 - 2147483648i64 }
+    if v < 0.0f32 - 2147483648.0f32 { return 0i64 - 2147483648i64 }
+    v.to_i64()
+}
+/// clampY (StarDisplacementSelector.cpp:56-67).
+priv fn dsp_clamp_y(sel: DspSel, v: f32) -> f32 {
+    if sel.yclamp == false { return v.clone() }
+    let s = sel.ysm.clone()
+    if s == 0.0f32 { return clamp_f32(v.clone(), sel.ylo.clone(), sel.yhi.clone()) }
+    let t1 = clamp_f32(v.clone() - s.clone(), sel.ylo.clone(), sel.yhi.clone())
+    let t2 = clamp_f32(v.clone() - 0.5f32 * s.clone(), sel.ylo.clone(), sel.yhi.clone())
+    let t3 = clamp_f32(v.clone(), sel.ylo.clone(), sel.yhi.clone())
+    let t4 = clamp_f32(v.clone() + 0.5f32 * s.clone(), sel.ylo.clone(), sel.yhi.clone())
+    let t5 = clamp_f32(v.clone() + s.clone(), sel.ylo.clone(), sel.yhi.clone())
+    0.2f32 * (t1 + t2 + t3 + t4 + t5)
+}
+priv fn dsp_in_list(list: Vec<str>, name: str) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i].clone() == name.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+/// createSelectorType seam. typ is compared with exact equality (StarTerrainDatabase.cpp:124-152).
+priv fn dsp_create(typ: str, cfg: std.json.Value, params: TrnSelParams, leafs: Vec<str>) -> (DspSel, str) {
+    if typ.clone() == "displacement".clone() { return dsp_build(cfg.clone(), params.clone(), leafs.clone()) }
+    if dsp_in_list(leafs.clone(), typ.clone()) {
+        let leaf = DspSel { typ: typ.clone(), cfg: cfg.clone(), params: params.clone(), xf: perlinf_default(), yf: perlinf_default(), xxi: 0.0f32, xyi: 0.0f32, yxi: 0.0f32, yyi: 0.0f32, yclamp: false, ylo: 0.0f32, yhi: 0.0f32, ysm: 0.0f32, leaf: true, child: Vec.new<DspSel>() }
+        return (leaf.clone(), "".clone())
+    }
+    let e = "Unknown terrain selector type '".clone()
+    e.push(typ.clone())
+    e.push("'".clone())
+    (DspSel { typ: "".clone(), cfg: std.json.Value.Null, params: params.clone(), xf: perlinf_default(), yf: perlinf_default(), xxi: 0.0f32, xyi: 0.0f32, yxi: 0.0f32, yyi: 0.0f32, yclamp: false, ylo: 0.0f32, yhi: 0.0f32, ysm: 0.0f32, leaf: false, child: Vec.new<DspSel>() }, e.clone())
+}
+/// DisplacementSelector(config, parameters, database) (StarDisplacementSelector.cpp:9-48).
+priv fn dsp_build(cfg: std.json.Value, params: TrnSelParams, leafs: Vec<str>) -> (DspSel, str) {
+    let bad = DspSel { typ: "displacement".clone(), cfg: cfg.clone(), params: params.clone(), xf: perlinf_default(), yf: perlinf_default(), xxi: 1.0f32, xyi: 1.0f32, yxi: 1.0f32, yyi: 1.0f32, yclamp: false, ylo: 0.0f32, yhi: 0.0f32, ysm: 0.0f32, leaf: false, child: Vec.new<DspSel>() }
+    let rnd = rs_new(params.seed.clone())
+    // x block (cpp:14-22)
+    let xt = dsp_str_req(cfg.clone(), "xType".clone())
+    if xt.1 != "" { return (bad.clone(), xt.1.clone()) }
+    let xtn = perlin_type_from_name_lower(xt.0.clone())
+    if xtn.1 != "" { return (bad.clone(), xtn.1.clone()) }
+    let xo = dsp_f32_req(cfg.clone(), "xOctaves".clone())
+    if xo.1 != "" { return (bad.clone(), xo.1.clone()) }
+    let xfr = dsp_f32_req(cfg.clone(), "xFreq".clone())
+    if xfr.1 != "" { return (bad.clone(), xfr.1.clone()) }
+    let xa = dsp_f32_req(cfg.clone(), "xAmp".clone())
+    if xa.1 != "" { return (bad.clone(), xa.1.clone()) }
+    let xb = dsp_f32_def(cfg.clone(), "xBias".clone(), 0.0f32)
+    if xb.1 != "" { return (bad.clone(), xb.1.clone()) }
+    let xal = dsp_f32_def(cfg.clone(), "xAlpha".clone(), 2.0f32)
+    if xal.1 != "" { return (bad.clone(), xal.1.clone()) }
+    let xbe = dsp_f32_def(cfg.clone(), "xBeta".clone(), 2.0f32)
+    if xbe.1 != "" { return (bad.clone(), xbe.1.clone()) }
+    let sx = rs_randu64(rnd.clone())
+    rnd = sx.1.clone()
+    let xf = perlin_new_full_f32(xtn.0.clone(), dsp_octaves(xo.0.clone()), xfr.0.clone(), xa.0.clone(), xb.0.clone(), xal.0.clone(), xbe.0.clone(), 1.0f32, 2.0f32, sx.0.clone())
+    // y block (cpp:24-32)
+    let yt = dsp_str_req(cfg.clone(), "yType".clone())
+    if yt.1 != "" { return (bad.clone(), yt.1.clone()) }
+    let ytn = perlin_type_from_name_lower(yt.0.clone())
+    if ytn.1 != "" { return (bad.clone(), ytn.1.clone()) }
+    let yo = dsp_f32_req(cfg.clone(), "yOctaves".clone())
+    if yo.1 != "" { return (bad.clone(), yo.1.clone()) }
+    let yfr = dsp_f32_req(cfg.clone(), "yFreq".clone())
+    if yfr.1 != "" { return (bad.clone(), yfr.1.clone()) }
+    let ya = dsp_f32_req(cfg.clone(), "yAmp".clone())
+    if ya.1 != "" { return (bad.clone(), ya.1.clone()) }
+    let yb = dsp_f32_def(cfg.clone(), "yBias".clone(), 0.0f32)
+    if yb.1 != "" { return (bad.clone(), yb.1.clone()) }
+    let yal = dsp_f32_def(cfg.clone(), "yAlpha".clone(), 2.0f32)
+    if yal.1 != "" { return (bad.clone(), yal.1.clone()) }
+    let ybe = dsp_f32_def(cfg.clone(), "yBeta".clone(), 2.0f32)
+    if ybe.1 != "" { return (bad.clone(), ybe.1.clone()) }
+    let sy = rs_randu64(rnd.clone())
+    rnd = sy.1.clone()
+    let yf = perlin_new_full_f32(ytn.0.clone(), dsp_octaves(yo.0.clone()), yfr.0.clone(), ya.0.clone(), yb.0.clone(), yal.0.clone(), ybe.0.clone(), 1.0f32, 2.0f32, sy.0.clone())
+    // influences (cpp:34-37)
+    let i1 = dsp_f32_def(cfg.clone(), "xXInfluence".clone(), 1.0f32)
+    if i1.1 != "" { return (bad.clone(), i1.1.clone()) }
+    let i2 = dsp_f32_def(cfg.clone(), "xYInfluence".clone(), 1.0f32)
+    if i2.1 != "" { return (bad.clone(), i2.1.clone()) }
+    let i3 = dsp_f32_def(cfg.clone(), "yXInfluence".clone(), 1.0f32)
+    if i3.1 != "" { return (bad.clone(), i3.1.clone()) }
+    let i4 = dsp_f32_def(cfg.clone(), "yYInfluence".clone(), 1.0f32)
+    if i4.1 != "" { return (bad.clone(), i4.1.clone()) }
+    // yClamp presence-only (cpp:39-43)
+    let sel = DspSel { typ: "displacement".clone(), cfg: cfg.clone(), params: params.clone(), xf: xf.clone(), yf: yf.clone(), xxi: i1.0.clone(), xyi: i2.0.clone(), yxi: i3.0.clone(), yyi: i4.0.clone(), yclamp: false, ylo: 0.0f32, yhi: 0.0f32, ysm: 0.0f32, leaf: false, child: Vec.new<DspSel>() }
+    let yk = star_json_get_key(cfg.clone(), "yClamp".clone())
+    if yk is .Some(yv) {
+        sel.yclamp = true
+        let vf = dsp_vec2f(yv.clone())
+        if vf.1 != "" { return (bad.clone(), vf.1.clone()) }
+        sel.ylo = vf.0.0.clone()
+        sel.yhi = vf.0.1.clone()
+        let sm = dsp_f32_def(cfg.clone(), "yClampSmoothing".clone(), 0.0f32)
+        if sm.1 != "" { return (bad.clone(), sm.1.clone()) }
+        sel.ysm = sm.0.clone()
+    }
+    // source (cpp:45-47): config.get("source"), getString("type"), factory call with same parameters
+    let sg = spt_key_get(cfg.clone(), "source".clone())
+    if sg.1 != "" { return (bad.clone(), sg.1.clone()) }
+    let scfg = sg.0 ?? std.json.Value.Null
+    let st = dsp_str_req(scfg.clone(), "type".clone())
+    if st.1 != "" { return (bad.clone(), st.1.clone()) }
+    let ch = dsp_create(st.0.clone(), scfg.clone(), params.clone(), leafs.clone())
+    if ch.1 != "" { return (bad.clone(), ch.1.clone()) }
+    let cv = Vec.new<DspSel>()
+    cv.push(ch.0.clone())
+    sel.child = cv.clone()
+    (sel.clone(), "".clone())
+}
+/// TerrainSelector::get (cpp:50-54). Returns (child value, leaf x, leaf y, error). The terminal
+/// leaf spy receives the truncated coordinates and returns (x + y) as float; for a nested
+/// displacement child the leaf coordinates are the ones its own leaf received.
+priv fn dsp_get(sel: DspSel, x: i64, y: i64) -> (f32, i64, i64, str) {
+    if sel.leaf {
+        let v = x.to_f32() + y.to_f32()
+        return (v.clone(), x.clone(), y.clone(), "".clone())
+    }
+    let xf = x.to_f32()
+    let yf0 = y.to_f32()
+    let gx = perlinf_get2_err(sel.xf.clone(), xf.clone() * sel.xxi.clone(), yf0.clone() * sel.xyi.clone())
+    if gx.1 != "" { return (0.0f32, 0i64, 0i64, gx.1.clone()) }
+    let x_ = xf.clone() + gx.0.clone()
+    let gy = perlinf_get2_err(sel.yf.clone(), xf.clone() * sel.yxi.clone(), yf0.clone() * sel.yyi.clone())
+    if gy.1 != "" { return (0.0f32, 0i64, 0i64, gy.1.clone()) }
+    let y_ = yf0.clone() + dsp_clamp_y(sel.clone(), gy.0.clone())
+    let xi = dsp_f2i(x_.clone())
+    let yi = dsp_f2i(y_.clone())
+    if sel.child.len() == 0u64 { return (0.0f32, xi.clone(), yi.clone(), "".clone()) }
+    dsp_get(sel.child[0u64].clone(), xi.clone(), yi.clone())
+}
+/// storeSelector (StarTerrainDatabase.cpp:107-108): null selector -> Json null.
+priv fn dsp_store_opt(sel: Option<DspSel>) -> std.json.Value {
+    if sel is .Some(s) { return dsp_store(s.clone()) }
+    std.json.Value.Null
+}
+/// storeSelector (StarTerrainDatabase.cpp:110-114).
+priv fn dsp_store(sel: DspSel) -> std.json.Value {
+    let o = aps_empty_obj()
+    o = jp_obj_set(o.clone(), "type".clone(), plx_js(sel.typ.clone()))
+    o = jp_obj_set(o.clone(), "config".clone(), sel.cfg.clone())
+    o = jp_obj_set(o.clone(), "parameters".clone(), dsp_params_to_json(sel.params.clone()))
+    o.clone()
+}
+/// loadSelector (StarTerrainDatabase.cpp:117-122): null -> None.
+priv fn dsp_load(store: std.json.Value, leafs: Vec<str>) -> (Option<DspSel>, str) {
+    if star_json_is_null(store.clone()) { return (Option<DspSel>.None, "".clone()) }
+    let st = dsp_str_req(store.clone(), "type".clone())
+    if st.1 != "" { return (Option<DspSel>.None, st.1.clone()) }
+    let cg = spt_key_get(store.clone(), "config".clone())
+    if cg.1 != "" { return (Option<DspSel>.None, cg.1.clone()) }
+    let pg = spt_key_get(store.clone(), "parameters".clone())
+    if pg.1 != "" { return (Option<DspSel>.None, pg.1.clone()) }
+    let pp = dsp_params_from_json(pg.0 ?? std.json.Value.Null)
+    if pp.1 != "" { return (Option<DspSel>.None, pp.1.clone()) }
+    let r = dsp_create(st.0.clone(), cg.0 ?? std.json.Value.Null, pp.0.clone(), leafs.clone())
+    if r.1 != "" { return (Option<DspSel>.None, r.1.clone()) }
+    (.Some(r.0.clone()), "".clone())
+}
+
+test "bloodbound.E212 displacement mapping and clamp" {
+    let leafs = Vec.new<str>()
+    leafs.push("leaf".clone())
+    let prm = TrnSelParams { world_width: 1000u32, base_height: 0.0f32, seed: 42u64, commonality: 1.0f32 }
+    let nanf = std.f32.from_bits(2143289344u32)
+    // Helpers at the C++ conversion boundaries (divergences documented in E212 block).
+    assert dsp_octaves(2.9f32) == 2i64 && dsp_octaves(1.5f32) == 1i64 && dsp_octaves(0.9f32) == 0i64 && dsp_octaves(0.5f32) == 0i64
+    assert dsp_octaves(nanf.clone()) == 0i64 && dsp_octaves(-1.0f32) == 0i64 && dsp_octaves(4294967296.0f32) == 0i64
+    assert dsp_f2i(3.9f32) == 3i64 && dsp_f2i(-3.9f32) == -3i64 && dsp_f2i(0.0f32) == 0i64 && dsp_f2i(2147483520.0f32) == 2147483520i64
+    assert dsp_f2i(nanf.clone()) == -2147483648i64 && dsp_f2i(2147483648.0f32) == -2147483648i64 && dsp_f2i(-2147483904.0f32) == -2147483648i64
+    // A. amp=0: displacement == bias; float->int truncation toward zero; RNG draw order x then y.
+    let cfgA = std.json.Value.parse("{\"xType\":\"perlin\",\"xOctaves\":1,\"xFreq\":1,\"xAmp\":0,\"xBias\":1.9,\"yType\":\"billow\",\"yOctaves\":1,\"yFreq\":1,\"yAmp\":0,\"yBias\":-0.9,\"source\":{\"type\":\"leaf\"}}")?
+    let rA = dsp_create("displacement".clone(), cfgA.clone(), prm.clone(), leafs.clone())
+    assert rA.1.clone() == ""
+    let sA = rA.0.clone()
+    assert sA.typ.clone() == "displacement" && sA.leaf == false && sA.child.len() == 1u64 && sA.child[0u64].clone().leaf
+    assert sA.xf.typ == 1i64 && sA.yf.typ == 3i64
+    assert sA.xf.seed == 16745781535191484885u64 && sA.yf.seed == 12090255336774328538u64
+    assert sA.xf.octaves == 1i64 && sA.yf.octaves == 1i64
+    assert sA.xf.freq == 1.0f32 && sA.xf.amp == 0.0f32 && sA.xf.bias == 1.9f32 && sA.xf.alpha == 2.0f32 && sA.xf.beta == 2.0f32 && sA.xf.offset == 1.0f32 && sA.xf.gain == 2.0f32
+    assert sA.yf.freq == 1.0f32 && sA.yf.amp == 0.0f32 && sA.yf.bias == -0.9f32 && sA.yf.alpha == 2.0f32 && sA.yf.beta == 2.0f32 && sA.yf.offset == 1.0f32 && sA.yf.gain == 2.0f32
+    assert sA.xxi == 1.0f32 && sA.xyi == 1.0f32 && sA.yxi == 1.0f32 && sA.yyi == 1.0f32 && sA.yclamp == false && sA.ysm == 0.0f32
+    let gA1 = dsp_get(sA.clone(), -10i64, -2i64)
+    assert gA1.3.clone() == "" && gA1.0 == -10.0f32 && gA1.1 == -8i64 && gA1.2 == -2i64
+    let gA2 = dsp_get(sA.clone(), 10i64, 20i64)
+    assert gA2.3.clone() == "" && gA2.0 == 30.0f32 && gA2.1 == 11i64 && gA2.2 == 19i64
+    // Leaf spy selector returns x + y.
+    let rL = dsp_create("leaf".clone(), cfgA.clone(), prm.clone(), leafs.clone())
+    assert rL.1.clone() == "" && rL.0.leaf && rL.0.typ.clone() == "leaf"
+    let gL = dsp_get(rL.0.clone(), 3i64, 4i64)
+    assert gL.3.clone() == "" && gL.0 == 7.0f32 && gL.1 == 3i64 && gL.2 == 4i64
+    // Unknown selector types at the factory boundary (exact, case-sensitive match).
+    let rX = dsp_create("foo".clone(), cfgA.clone(), prm.clone(), leafs.clone())
+    assert rX.1.clone() == "Unknown terrain selector type 'foo'" && rX.0.leaf == false
+    let rXD = dsp_create("Displacement".clone(), cfgA.clone(), prm.clone(), leafs.clone())
+    assert rXD.1.clone() == "Unknown terrain selector type 'Displacement'"
+    // C. Minimal config: omitted biases 0, alphas/betas 2, influences 1, no clamp.
+    let cfgMin = std.json.Value.parse("{\"xType\":\"perlin\",\"xOctaves\":1,\"xFreq\":1,\"xAmp\":0,\"yType\":\"billow\",\"yOctaves\":1,\"yFreq\":1,\"yAmp\":0,\"source\":{\"type\":\"leaf\"}}")?
+    let rMin = dsp_create("displacement".clone(), cfgMin.clone(), prm.clone(), leafs.clone())
+    assert rMin.1.clone() == ""
+    let sMin = rMin.0.clone()
+    assert sMin.xf.bias == 0.0f32 && sMin.xf.alpha == 2.0f32 && sMin.xf.beta == 2.0f32 && sMin.xf.offset == 1.0f32 && sMin.xf.gain == 2.0f32
+    assert sMin.yf.bias == 0.0f32 && sMin.yf.alpha == 2.0f32 && sMin.yf.beta == 2.0f32 && sMin.yf.offset == 1.0f32 && sMin.yf.gain == 2.0f32
+    assert sMin.xxi == 1.0f32 && sMin.xyi == 1.0f32 && sMin.yxi == 1.0f32 && sMin.yyi == 1.0f32 && sMin.yclamp == false && sMin.ysm == 0.0f32
+    // Type lookup is case-insensitive; octaves are float truncated to unsigned.
+    let cfgT = std.json.Value.parse("{\"xType\":\"RIDGEDMULTI\",\"xOctaves\":2.9,\"xFreq\":1,\"xAmp\":0,\"yType\":\"PeRlIn\",\"yOctaves\":0.9,\"yFreq\":1,\"yAmp\":0,\"source\":{\"type\":\"leaf\"}}")?
+    let rT = dsp_create("displacement".clone(), cfgT.clone(), prm.clone(), leafs.clone())
+    assert rT.1.clone() == "" && rT.0.xf.typ == 2i64 && rT.0.yf.typ == 1i64 && rT.0.xf.octaves == 2i64 && rT.0.yf.octaves == 0i64
+    // yClamp never clamps x; yClamp applies to displacement only (final y may exceed the range).
+    let cfgA5 = jp_obj_set(cfgA.clone(), "xBias".clone(), std.json.Value.from_f64(5.0))
+    let cfgA5c = jp_obj_set(cfgA5.clone(), "yClamp".clone(), std.json.Value.parse("[-1,1]")?)
+    let rA5 = dsp_create("displacement".clone(), cfgA5c.clone(), prm.clone(), leafs.clone())
+    assert rA5.1.clone() == "" && rA5.0.yclamp && rA5.0.ylo == -1.0f32 && rA5.0.yhi == 1.0f32 && rA5.0.ysm == 0.0f32
+    let gA5 = dsp_get(rA5.0.clone(), 0i64, 0i64)
+    assert gA5.3.clone() == "" && gA5.0 == 5.0f32 && gA5.1 == 5i64 && gA5.2 == 0i64
+    let cfgY2 = jp_obj_set(cfgA.clone(), "xBias".clone(), std.json.Value.from_f64(0.0))
+    let cfgY2b = jp_obj_set(cfgY2.clone(), "yBias".clone(), std.json.Value.from_f64(2.0))
+    let cfgY2c = jp_obj_set(cfgY2b.clone(), "yClamp".clone(), std.json.Value.parse("[-1,1]")?)
+    let rY2 = dsp_create("displacement".clone(), cfgY2c.clone(), prm.clone(), leafs.clone())
+    assert rY2.1.clone() == ""
+    let gY2 = dsp_get(rY2.0.clone(), 0i64, 5i64)
+    assert gY2.3.clone() == "" && gY2.0 == 6.0f32 && gY2.1 == 0i64 && gY2.2 == 6i64
+    // B. Seed-42 Perlin fixture: raw noise, clamping and smoothing.
+    let cfgB = std.json.Value.parse("{\"xType\":\"perlin\",\"xOctaves\":2,\"xFreq\":0.5,\"xAmp\":2,\"xBias\":0.1,\"xAlpha\":2,\"xBeta\":2,\"yType\":\"billow\",\"yOctaves\":1,\"yFreq\":0.5,\"yAmp\":2,\"yBias\":2,\"yAlpha\":2,\"yBeta\":2,\"xXInfluence\":0.5,\"xYInfluence\":2,\"yXInfluence\":-1,\"yYInfluence\":0.5,\"yClamp\":[-1,1],\"yClampSmoothing\":0,\"source\":{\"type\":\"leaf\"}}")?
+    let rB = dsp_create("displacement".clone(), cfgB.clone(), prm.clone(), leafs.clone())
+    assert rB.1.clone() == ""
+    let sB = rB.0.clone()
+    assert sB.xf.typ == 1i64 && sB.yf.typ == 3i64 && sB.xf.seed == 16745781535191484885u64 && sB.yf.seed == 12090255336774328538u64
+    assert sB.xf.octaves == 2i64 && sB.yf.octaves == 1i64
+    assert sB.xf.freq == 0.5f32 && sB.xf.amp == 2.0f32 && sB.xf.bias == 0.1f32 && sB.yf.freq == 0.5f32 && sB.yf.amp == 2.0f32 && sB.yf.bias == 2.0f32
+    assert sB.xxi == 0.5f32 && sB.xyi == 2.0f32 && sB.yxi == -1.0f32 && sB.yyi == 0.5f32
+    assert sB.yclamp && sB.ylo == -1.0f32 && sB.yhi == 1.0f32 && sB.ysm == 0.0f32
+    let nx = perlinf_get2_err(sB.xf.clone(), 2.0f32, 10.0f32)
+    assert nx.1.clone() == "" && nx.0 == 0.1f32
+    let ny = perlinf_get2_err(sB.yf.clone(), -4.0f32, 2.5f32)
+    assert ny.1.clone() == "" && ny.0 == 1.7689781f32
+    assert dsp_clamp_y(sB.clone(), ny.0.clone()) == 1.0f32
+    let gB1 = dsp_get(sB.clone(), 4i64, 5i64)
+    assert gB1.3.clone() == "" && gB1.0 == 10.0f32 && gB1.1 == 4i64 && gB1.2 == 6i64
+    let cfgBs = jp_obj_set(cfgB.clone(), "yClampSmoothing".clone(), std.json.Value.from_i64(1i64))
+    let rBs = dsp_create("displacement".clone(), cfgBs.clone(), prm.clone(), leafs.clone())
+    assert rBs.1.clone() == "" && rBs.0.ysm == 1.0f32
+    let ys = dsp_clamp_y(rBs.0.clone(), ny.0.clone())
+    assert ys == 0.9537956f32
+    let gB2 = dsp_get(rBs.0.clone(), 4i64, 5i64)
+    assert gB2.3.clone() == "" && gB2.0 == 9.0f32 && gB2.1 == 4i64 && gB2.2 == 5i64
+    // D. clampY table (range [-1, 1]) and extra vectors.
+    let mk0 = jp_obj_set(jp_obj_set(cfgA.clone(), "yClamp".clone(), std.json.Value.parse("[-1,1]")?), "yClampSmoothing".clone(), std.json.Value.from_i64(0i64))
+    let mk1 = jp_obj_set(mk0.clone(), "yClampSmoothing".clone(), std.json.Value.from_i64(1i64))
+    let rC0 = dsp_create("displacement".clone(), mk0.clone(), prm.clone(), leafs.clone())
+    let rC1 = dsp_create("displacement".clone(), mk1.clone(), prm.clone(), leafs.clone())
+    assert rC0.1.clone() == "" && rC1.1.clone() == "" && rC1.0.ysm == 1.0f32
+    let c0 = rC0.0.clone()
+    let c1 = rC1.0.clone()
+    assert dsp_clamp_y(c0.clone(), -3.0f32) == -1.0f32 && dsp_clamp_y(c0.clone(), -1.5f32) == -1.0f32 && dsp_clamp_y(c0.clone(), -0.8f32) == -0.8f32
+    assert dsp_clamp_y(c0.clone(), 0.0f32) == 0.0f32 && dsp_clamp_y(c0.clone(), 0.8f32) == 0.8f32 && dsp_clamp_y(c0.clone(), 1.2f32) == 1.0f32
+    assert dsp_clamp_y(c0.clone(), 1.5f32) == 1.0f32 && dsp_clamp_y(c0.clone(), 3.0f32) == 1.0f32
+    assert dsp_clamp_y(c1.clone(), -3.0f32) == -1.0f32 && dsp_clamp_y(c1.clone(), -1.5f32) == -0.90000004f32 && dsp_clamp_y(c1.clone(), -0.8f32) == -0.58f32
+    assert dsp_clamp_y(c1.clone(), 0.0f32) == 0.0f32 && dsp_clamp_y(c1.clone(), 0.8f32) == 0.58000004f32 && dsp_clamp_y(c1.clone(), 1.2f32) == 0.78000003f32
+    assert dsp_clamp_y(c1.clone(), 1.5f32) == 0.90000004f32 && dsp_clamp_y(c1.clone(), 3.0f32) == 1.0f32 && dsp_clamp_y(c1.clone(), 1.0f32) == 0.7f32
+    // clampY is disabled when yClamp is absent.
+    assert dsp_clamp_y(sA.clone(), -0.9f32) == -0.9f32 && dsp_clamp_y(sA.clone(), 9.5f32) == 9.5f32
+    // Range [0,1], v=0.75, smoothing 0.5 -> 0.7; inverted range collapses to -1.
+    let mk2 = jp_obj_set(mk0.clone(), "yClamp".clone(), std.json.Value.parse("[0,1]")?)
+    let mk2b = jp_obj_set(mk2.clone(), "yClampSmoothing".clone(), std.json.Value.from_f64(0.5))
+    let rC2 = dsp_create("displacement".clone(), mk2b.clone(), prm.clone(), leafs.clone())
+    assert rC2.1.clone() == "" && rC2.0.ylo == 0.0f32 && rC2.0.yhi == 1.0f32 && rC2.0.ysm == 0.5f32
+    assert dsp_clamp_y(rC2.0.clone(), 0.75f32) == 0.7f32 && dsp_clamp_y(rC2.0.clone(), -0.9f32) == 0.0f32
+    let mkInv = jp_obj_set(mk0.clone(), "yClamp".clone(), std.json.Value.parse("[1,-1]")?)
+    let rInv = dsp_create("displacement".clone(), mkInv.clone(), prm.clone(), leafs.clone())
+    assert rInv.1.clone() == "" && rInv.0.ylo == 1.0f32 && rInv.0.yhi == -1.0f32
+    assert dsp_clamp_y(rInv.0.clone(), 0.0f32) == -1.0f32 && dsp_clamp_y(rInv.0.clone(), 5.0f32) == -1.0f32
+    // Negative smoothing is symmetric; smoothing -0.0 takes the exact clamp branch.
+    let mkNeg = jp_obj_set(mk0.clone(), "yClampSmoothing".clone(), std.json.Value.from_f64(-1.0))
+    let rNeg = dsp_create("displacement".clone(), mkNeg.clone(), prm.clone(), leafs.clone())
+    assert rNeg.1.clone() == "" && rNeg.0.ysm == -1.0f32 && dsp_clamp_y(rNeg.0.clone(), 1.2f32) == 0.78000003f32
+    let mkNz = jp_obj_set(mk0.clone(), "yClampSmoothing".clone(), std.json.Value.from_f64(-0.0))
+    let rNz = dsp_create("displacement".clone(), mkNz.clone(), prm.clone(), leafs.clone())
+    assert rNz.1.clone() == "" && dsp_clamp_y(rNz.0.clone(), 1.2f32) == 1.0f32
+    // Uninitialized Perlin builds fine and fails on the first get.
+    let cfgU = jp_obj_set(cfgA.clone(), "xType".clone(), plx_js("uninitialized".clone()))
+    let rU = dsp_create("displacement".clone(), cfgU.clone(), prm.clone(), leafs.clone())
+    assert rU.1.clone() == "" && rU.0.xf.typ == 0i64
+    let gU = dsp_get(rU.0.clone(), 1i64, 2i64)
+    assert gU.3.clone() == "::get called on uninitialized Perlin" && gU.0 == 0.0f32 && gU.1 == 0i64 && gU.2 == 0i64
+    let cfgUY = jp_obj_set(cfgA.clone(), "yType".clone(), plx_js("uninitialized".clone()))
+    let rUY = dsp_create("displacement".clone(), cfgUY.clone(), prm.clone(), leafs.clone())
+    assert rUY.1.clone() == "" && rUY.0.xf.typ == 1i64 && rUY.0.yf.typ == 0i64
+    let gUY = dsp_get(rUY.0.clone(), 1i64, 2i64)
+    assert gUY.3.clone() == "::get called on uninitialized Perlin" && gUY.0 == 0.0f32 && gUY.1 == 0i64 && gUY.2 == 0i64
+    // Nesting: a displacement child restarts the RNG from the same seed; leaf coords propagate.
+    let innerCfg = std.json.Value.parse("{\"type\":\"displacement\",\"xType\":\"perlin\",\"xOctaves\":1,\"xFreq\":1,\"xAmp\":0,\"xBias\":1.9,\"yType\":\"billow\",\"yOctaves\":1,\"yFreq\":1,\"yAmp\":0,\"yBias\":-0.9,\"source\":{\"type\":\"leaf\"}}")?
+    let cfgN = jp_obj_set(cfgA.clone(), "source".clone(), innerCfg.clone())
+    let rN = dsp_create("displacement".clone(), cfgN.clone(), prm.clone(), leafs.clone())
+    assert rN.1.clone() == ""
+    let sN = rN.0.clone()
+    assert sN.child.len() == 1u64
+    let sC = sN.child[0u64].clone()
+    assert sC.typ.clone() == "displacement" && sC.leaf == false && sC.child.len() == 1u64 && sC.child[0u64].clone().leaf
+    assert sC.xf.typ == 1i64 && sC.xf.seed == sN.xf.seed && sC.yf.seed == sN.yf.seed && sC.xf.seed == 16745781535191484885u64
+    assert sC.params.world_width == 1000u32 && sC.params.seed == 42u64 && star_json_equal(sC.cfg.clone(), innerCfg.clone())
+    let gN = dsp_get(sN.clone(), 10i64, 20i64)
+    assert gN.3.clone() == "" && gN.0 == 30.0f32 && gN.1 == 12i64 && gN.2 == 18i64
+    // A child construction error propagates through the parent factory call.
+    let innerU = jp_obj_set(jp_obj_set(cfgA.clone(), "xType".clone(), plx_js("uninitialized".clone())), "type".clone(), plx_js("displacement".clone()))
+    let cfgNU = jp_obj_set(cfgA.clone(), "source".clone(), innerU.clone())
+    let rNU = dsp_create("displacement".clone(), cfgNU.clone(), prm.clone(), leafs.clone())
+    assert rNU.1.clone() == ""
+    let gNU = dsp_get(rNU.0.clone(), 10i64, 20i64)
+    assert gNU.3.clone() == "::get called on uninitialized Perlin"
+    let innerX = std.json.Value.parse("{\"type\":\"nope\"}")?
+    let cfgNX = jp_obj_set(cfgA.clone(), "source".clone(), innerX.clone())
+    let rNX = dsp_create("displacement".clone(), cfgNX.clone(), prm.clone(), leafs.clone())
+    assert rNX.1.clone() == "Unknown terrain selector type 'nope'"
+}
+
+test "bloodbound.E212 displacement parser errors" {
+    let leafs = Vec.new<str>()
+    leafs.push("leaf".clone())
+    let prm = TrnSelParams { world_width: 1000u32, base_height: 0.0f32, seed: 42u64, commonality: 1.0f32 }
+    let cfgA = std.json.Value.parse("{\"xType\":\"perlin\",\"xOctaves\":1,\"xFreq\":1,\"xAmp\":0,\"xBias\":1.9,\"yType\":\"billow\",\"yOctaves\":1,\"yFreq\":1,\"yAmp\":0,\"yBias\":-0.9,\"source\":{\"type\":\"leaf\"}}")?
+    let dfn = "displacement".clone()
+    // Root type errors: Json::ptr(key) requires an Object.
+    let r_root_arr = dsp_create(dfn.clone(), std.json.Value.parse("[]")?, prm.clone(), leafs.clone())
+    assert r_root_arr.1.clone() == "Cannot call get with key on Json type array, must be Object type"
+    let r_root_nul = dsp_create(dfn.clone(), std.json.Value.Null, prm.clone(), leafs.clone())
+    assert r_root_nul.1.clone() == "Cannot call get with key on Json type null, must be Object type"
+    let r_root_int = dsp_create(dfn.clone(), std.json.Value.parse("5")?, prm.clone(), leafs.clone())
+    assert r_root_int.1.clone() == "Cannot call get with key on Json type int, must be Object type"
+    let r_root_str = dsp_create(dfn.clone(), plx_js("x".clone()), prm.clone(), leafs.clone())
+    assert r_root_str.1.clone() == "Cannot call get with key on Json type string, must be Object type"
+    let r_empty = dsp_create(dfn.clone(), std.json.Value.parse("{}")?, prm.clone(), leafs.clone())
+    assert r_empty.1.clone() == "No such key in Json::get(\"xType\")"
+    // x block: required getString/getFloat and defaulted getFloat.
+    let r_xt_miss = dsp_create(dfn.clone(), jp_obj_remove(cfgA.clone(), "xType".clone()), prm.clone(), leafs.clone())
+    assert r_xt_miss.1.clone() == "No such key in Json::get(\"xType\")"
+    let r_xt_foo = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xType".clone(), plx_js("foo".clone())), prm.clone(), leafs.clone())
+    assert r_xt_foo.1.clone() == "Key 'foo' not found in Map::get()"
+    let r_xt_nul = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xType".clone(), std.json.Value.Null), prm.clone(), leafs.clone())
+    assert r_xt_nul.1.clone() == "Cannot convert from null to string"
+    let r_xt_int = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xType".clone(), std.json.Value.from_i64(1i64)), prm.clone(), leafs.clone())
+    assert r_xt_int.1.clone() == "Cannot convert from int to string"
+    let r_xo_miss = dsp_create(dfn.clone(), jp_obj_remove(cfgA.clone(), "xOctaves".clone()), prm.clone(), leafs.clone())
+    assert r_xo_miss.1.clone() == "No such key in Json::get(\"xOctaves\")"
+    let r_xo_nul = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xOctaves".clone(), std.json.Value.Null), prm.clone(), leafs.clone())
+    assert r_xo_nul.1.clone() == "Improper conversion to double from null"
+    let r_xf_str = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xFreq".clone(), plx_js("1".clone())), prm.clone(), leafs.clone())
+    assert r_xf_str.1.clone() == "Improper conversion to double from string"
+    let r_xa_nul = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xAmp".clone(), std.json.Value.Null), prm.clone(), leafs.clone())
+    assert r_xa_nul.1.clone() == "Improper conversion to double from null"
+    let r_xb_str = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xBias".clone(), plx_js("0".clone())), prm.clone(), leafs.clone())
+    assert r_xb_str.1.clone() == "Improper conversion to double from string"
+    let r_xb_nul = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xBias".clone(), std.json.Value.Null), prm.clone(), leafs.clone())
+    assert r_xb_nul.1.clone() == "" && r_xb_nul.0.xf.bias == 0.0f32
+    let r_xal_bad = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xAlpha".clone(), plx_js("x".clone())), prm.clone(), leafs.clone())
+    assert r_xal_bad.1.clone() == "Improper conversion to double from string"
+    let r_xbe_bad = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xBeta".clone(), plx_jb(true)), prm.clone(), leafs.clone())
+    assert r_xbe_bad.1.clone() == "Improper conversion to double from bool"
+    let r_xal_def = dsp_create(dfn.clone(), jp_obj_remove(cfgA.clone(), "xAlpha".clone()), prm.clone(), leafs.clone())
+    assert r_xal_def.1.clone() == "" && r_xal_def.0.xf.alpha == 2.0f32
+    // y block.
+    let r_yt_miss = dsp_create(dfn.clone(), jp_obj_remove(cfgA.clone(), "yType".clone()), prm.clone(), leafs.clone())
+    assert r_yt_miss.1.clone() == "No such key in Json::get(\"yType\")"
+    let r_yt_foo = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "yType".clone(), plx_js("foo".clone())), prm.clone(), leafs.clone())
+    assert r_yt_foo.1.clone() == "Key 'foo' not found in Map::get()"
+    let r_yo_miss = dsp_create(dfn.clone(), jp_obj_remove(cfgA.clone(), "yOctaves".clone()), prm.clone(), leafs.clone())
+    assert r_yo_miss.1.clone() == "No such key in Json::get(\"yOctaves\")"
+    let r_ya_miss = dsp_create(dfn.clone(), jp_obj_remove(cfgA.clone(), "yAmp".clone()), prm.clone(), leafs.clone())
+    assert r_ya_miss.1.clone() == "No such key in Json::get(\"yAmp\")"
+    let r_yb_str = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "yBias".clone(), plx_js("0".clone())), prm.clone(), leafs.clone())
+    assert r_yb_str.1.clone() == "Improper conversion to double from string"
+    let r_yb_nul = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "yBias".clone(), std.json.Value.Null), prm.clone(), leafs.clone())
+    assert r_yb_nul.1.clone() == "" && r_yb_nul.0.yf.bias == 0.0f32
+    let r_ybe_str = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "yBeta".clone(), plx_js("2".clone())), prm.clone(), leafs.clone())
+    assert r_ybe_str.1.clone() == "Improper conversion to double from string"
+    // Influences: default on missing or null, wrong non-null type throws.
+    let r_xi_str = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xXInfluence".clone(), plx_js("bad".clone())), prm.clone(), leafs.clone())
+    assert r_xi_str.1.clone() == "Improper conversion to double from string"
+    let r_xi_nul = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "xXInfluence".clone(), std.json.Value.Null), prm.clone(), leafs.clone())
+    assert r_xi_nul.1.clone() == "" && r_xi_nul.0.xxi == 1.0f32
+    let r_yi_bad = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "yYInfluence".clone(), plx_jb(false)), prm.clone(), leafs.clone())
+    assert r_yi_bad.1.clone() == "Improper conversion to double from bool"
+    // yClamp is presence-only: any non-array-of-2 value fails in jsonToVec2F.
+    let yc = Vec.new<str>()
+    yc.push("null".clone()); yc.push("false".clone()); yc.push("true".clone()); yc.push("0".clone()); yc.push("{}".clone()); yc.push("[1]".clone()); yc.push("[1,2,3]".clone())
+    let yi = 0u64
+    while yi < yc.len() {
+        let my = jp_obj_set(cfgA.clone(), "yClamp".clone(), std.json.Value.parse(yc[yi].clone())?)
+        let ry = dsp_create(dfn.clone(), my.clone(), prm.clone(), leafs.clone())
+        assert ry.1.clone() == "Json not an array of size 2 in jsonToVec2F"
+        yi = yi + 1u64
+    }
+    let my_s = jp_obj_set(cfgA.clone(), "yClamp".clone(), std.json.Value.parse("[\"1\",2]")?)
+    let ry_s = dsp_create(dfn.clone(), my_s.clone(), prm.clone(), leafs.clone())
+    assert ry_s.1.clone() == "Improper conversion to double from string"
+    let my_n = jp_obj_set(cfgA.clone(), "yClamp".clone(), std.json.Value.parse("[1,null]")?)
+    let ry_n = dsp_create(dfn.clone(), my_n.clone(), prm.clone(), leafs.clone())
+    assert ry_n.1.clone() == "Improper conversion to double from null"
+    // yClampSmoothing is read only when yClamp is present.
+    let m_sm_bad = jp_obj_set(cfgA.clone(), "yClampSmoothing".clone(), plx_js("bad".clone()))
+    let r_sm_bad = dsp_create(dfn.clone(), m_sm_bad.clone(), prm.clone(), leafs.clone())
+    assert r_sm_bad.1.clone() == "" && r_sm_bad.0.yclamp == false && r_sm_bad.0.ysm == 0.0f32
+    let m_sm_y = jp_obj_set(m_sm_bad.clone(), "yClamp".clone(), std.json.Value.parse("[0,1]")?)
+    let r_sm_y = dsp_create(dfn.clone(), m_sm_y.clone(), prm.clone(), leafs.clone())
+    assert r_sm_y.1.clone() == "Improper conversion to double from string"
+    let m_sm_nul = jp_obj_set(jp_obj_set(cfgA.clone(), "yClampSmoothing".clone(), std.json.Value.Null), "yClamp".clone(), std.json.Value.parse("[0,1]")?)
+    let r_sm_nul = dsp_create(dfn.clone(), m_sm_nul.clone(), prm.clone(), leafs.clone())
+    assert r_sm_nul.1.clone() == "" && r_sm_nul.0.ysm == 0.0f32 && r_sm_nul.0.yclamp
+    // source: required object with a string "type"; factory dispatch is exact.
+    let r_s_miss = dsp_create(dfn.clone(), jp_obj_remove(cfgA.clone(), "source".clone()), prm.clone(), leafs.clone())
+    assert r_s_miss.1.clone() == "No such key in Json::get(\"source\")"
+    let r_s_nul = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "source".clone(), std.json.Value.Null), prm.clone(), leafs.clone())
+    assert r_s_nul.1.clone() == "Cannot call get with key on Json type null, must be Object type"
+    let r_s_arr = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "source".clone(), std.json.Value.parse("[]")?), prm.clone(), leafs.clone())
+    assert r_s_arr.1.clone() == "Cannot call get with key on Json type array, must be Object type"
+    let r_s_empty = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "source".clone(), std.json.Value.parse("{}")?), prm.clone(), leafs.clone())
+    assert r_s_empty.1.clone() == "No such key in Json::get(\"type\")"
+    let r_s_int = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "source".clone(), std.json.Value.parse("{\"type\":1}")?), prm.clone(), leafs.clone())
+    assert r_s_int.1.clone() == "Cannot convert from int to string"
+    let r_s_nope = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "source".clone(), std.json.Value.parse("{\"type\":\"nope\"}")?), prm.clone(), leafs.clone())
+    assert r_s_nope.1.clone() == "Unknown terrain selector type 'nope'"
+    let r_s_case = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "source".clone(), std.json.Value.parse("{\"type\":\"Displacement\"}")?), prm.clone(), leafs.clone())
+    assert r_s_case.1.clone() == "Unknown terrain selector type 'Displacement'"
+    let r_s_sub = dsp_create(dfn.clone(), jp_obj_set(cfgA.clone(), "source".clone(), std.json.Value.parse("{\"type\":\"displacement\"}")?), prm.clone(), leafs.clone())
+    assert r_s_sub.1.clone() == "No such key in Json::get(\"xType\")"
+}
+
+test "bloodbound.E212 displacement store and load" {
+    let leafs = Vec.new<str>()
+    leafs.push("leaf".clone())
+    let prm = TrnSelParams { world_width: 1000u32, base_height: 0.0f32, seed: 42u64, commonality: 1.0f32 }
+    let cfgA = std.json.Value.parse("{\"xType\":\"perlin\",\"xOctaves\":1,\"xFreq\":1,\"xAmp\":0,\"xBias\":1.9,\"yType\":\"billow\",\"yOctaves\":1,\"yFreq\":1,\"yAmp\":0,\"yBias\":-0.9,\"source\":{\"type\":\"leaf\"}}")?
+    let rA = dsp_create("displacement".clone(), cfgA.clone(), prm.clone(), leafs.clone())
+    assert rA.1.clone() == ""
+    let sA = rA.0.clone()
+    // TerrainSelectorParameters(Json): required worldWidth/baseHeight/seed/commonality.
+    let pj = std.json.Value.parse("{\"worldWidth\":1000,\"baseHeight\":12.5,\"seed\":42,\"commonality\":0.25}")?
+    let pp = dsp_params_from_json(pj.clone())
+    assert pp.1.clone() == "" && pp.0.world_width == 1000u32 && pp.0.base_height == 12.5f32 && pp.0.seed == 42u64 && pp.0.commonality == 0.25f32
+    let pj_neg = std.json.Value.parse("{\"worldWidth\":-1,\"baseHeight\":5.9,\"seed\":7,\"commonality\":1}")?
+    let pn = dsp_params_from_json(pj_neg.clone())
+    assert pn.1.clone() == "" && pn.0.world_width == 4294967295u32 && pn.0.base_height == 5.9f32 && pn.0.seed == 7u64 && pn.0.commonality == 1.0f32
+    let pj_big = std.json.Value.parse("{\"worldWidth\":4294967296,\"baseHeight\":0,\"seed\":7,\"commonality\":1}")?
+    let pb = dsp_params_from_json(pj_big.clone())
+    assert pb.1.clone() == "" && pb.0.world_width == 0u32
+    let pe1 = dsp_params_from_json(std.json.Value.parse("{}")?)
+    assert pe1.1.clone() == "No such key in Json::get(\"worldWidth\")"
+    let pe2 = dsp_params_from_json(std.json.Value.parse("{\"worldWidth\":\"x\"}")?)
+    assert pe2.1.clone() == "Improper conversion to unsigned int from string"
+    let pe3 = dsp_params_from_json(std.json.Value.parse("{\"worldWidth\":1,\"baseHeight\":\"x\"}")?)
+    assert pe3.1.clone() == "Improper conversion to double from string"
+    let pe4 = dsp_params_from_json(std.json.Value.parse("{\"worldWidth\":1,\"baseHeight\":0,\"seed\":null}")?)
+    assert pe4.1.clone() == "Improper conversion to unsigned int from null"
+    let pe5 = dsp_params_from_json(std.json.Value.parse("{\"worldWidth\":1,\"baseHeight\":0,\"seed\":1,\"commonality\":[]}")?)
+    assert pe5.1.clone() == "Improper conversion to double from array"
+    let pe6 = dsp_params_from_json(std.json.Value.parse("[]")?)
+    assert pe6.1.clone() == "Cannot call get with key on Json type array, must be Object type"
+    // toJson: key order worldWidth, baseHeight, seed, commonality; u64 seed round-trips as signed bits.
+    let pto = dsp_params_to_json(prm.clone())
+    let pte = aps_obj_entries(pto.clone())
+    assert pte.len() == 4u64
+    let pk0 = pte[0u64].clone(); let pk1 = pte[1u64].clone(); let pk2 = pte[2u64].clone(); let pk3 = pte[3u64].clone()
+    assert pk0.0.clone() == "worldWidth" && pk1.0.clone() == "baseHeight" && pk2.0.clone() == "seed" && pk3.0.clone() == "commonality"
+    assert star_json_equal(pto.clone(), std.json.Value.parse("{\"worldWidth\":1000,\"baseHeight\":0,\"seed\":42,\"commonality\":1}")?)
+    let pBig = TrnSelParams { world_width: 5u32, base_height: 1.5f32, seed: 16745781535191484885u64, commonality: 1.0f32 }
+    let jBig = dsp_params_to_json(pBig.clone())
+    let pBack = dsp_params_from_json(jBig.clone())
+    assert pBack.1.clone() == "" && pBack.0.world_width == 5u32 && pBack.0.base_height == 1.5f32 && pBack.0.seed == 16745781535191484885u64 && pBack.0.commonality == 1.0f32
+    // storeSelector: type, config, parameters; null selector -> Json null.
+    let st = dsp_store(sA.clone())
+    let se = aps_obj_entries(st.clone())
+    assert se.len() == 3u64
+    let sk0 = se[0u64].clone(); let sk1 = se[1u64].clone(); let sk2 = se[2u64].clone()
+    assert sk0.0.clone() == "type" && sk1.0.clone() == "config" && sk2.0.clone() == "parameters"
+    assert (sk0.1.clone().as_str() ?? "") == "displacement"
+    assert star_json_equal(sk1.1.clone(), cfgA.clone()) && star_json_equal(sk2.1.clone(), pto.clone())
+    let stExp = std.json.Value.parse("{\"type\":\"displacement\",\"config\":{\"xType\":\"perlin\",\"xOctaves\":1,\"xFreq\":1,\"xAmp\":0,\"xBias\":1.9,\"yType\":\"billow\",\"yOctaves\":1,\"yFreq\":1,\"yAmp\":0,\"yBias\":-0.9,\"source\":{\"type\":\"leaf\"}},\"parameters\":{\"worldWidth\":1000,\"baseHeight\":0,\"seed\":42,\"commonality\":1}}")?
+    assert star_json_equal(st.clone(), stExp.clone())
+    let stNone = dsp_store_opt(Option<DspSel>.None)
+    assert star_json_is_null(stNone.clone())
+    let stSome = dsp_store_opt(.Some(sA.clone()))
+    assert star_json_equal(stSome.clone(), st.clone())
+    // loadSelector: round-trip restores config, parameters and an equivalent selector.
+    let ld = dsp_load(st.clone(), leafs.clone())
+    assert ld.1.clone() == ""
+    let lds = ld.0 ?? sA.clone()
+    assert lds.typ.clone() == "displacement" && lds.xf.typ == 1i64 && lds.yf.typ == 3i64
+    assert star_json_equal(lds.cfg.clone(), cfgA.clone()) && lds.params.world_width == 1000u32 && lds.params.seed == 42u64
+    let lg1 = dsp_get(lds.clone(), -10i64, -2i64)
+    assert lg1.3.clone() == "" && lg1.0 == -10.0f32 && lg1.1 == -8i64 && lg1.2 == -2i64
+    let lg2 = dsp_get(lds.clone(), 10i64, 20i64)
+    assert lg2.3.clone() == "" && lg2.0 == 30.0f32 && lg2.1 == 11i64 && lg2.2 == 19i64
+    let ldNone = dsp_load(std.json.Value.Null, leafs.clone())
+    let ld_none = if ldNone.0 is .None { true } else { false }
+    assert ldNone.1.clone() == "" && ld_none
+    // Leaf selector through store/load.
+    let stLeaf = std.json.Value.parse("{\"type\":\"leaf\",\"config\":{},\"parameters\":{\"worldWidth\":1000,\"baseHeight\":0,\"seed\":42,\"commonality\":1}}")?
+    let ldLeaf = dsp_load(stLeaf.clone(), leafs.clone())
+    assert ldLeaf.1.clone() == ""
+    let lf = ldLeaf.0 ?? sA.clone()
+    assert lf.leaf && lf.typ.clone() == "leaf"
+    let glf = dsp_get(lf.clone(), 3i64, 4i64)
+    assert glf.3.clone() == "" && glf.0 == 7.0f32 && glf.1 == 3i64 && glf.2 == 4i64
+    // loadSelector error order: type, config, parameters, parameters fields, factory.
+    let lb = "Cannot call get with key on Json type array, must be Object type"
+    let le_arr = dsp_load(std.json.Value.parse("[]")?, leafs.clone())
+    assert le_arr.1.clone() == lb
+    let le_str = dsp_load(plx_js("x".clone()), leafs.clone())
+    assert le_str.1.clone() == "Cannot call get with key on Json type string, must be Object type"
+    let le_tmiss = dsp_load(std.json.Value.parse("{\"config\":{},\"parameters\":{}}")?, leafs.clone())
+    assert le_tmiss.1.clone() == "No such key in Json::get(\"type\")"
+    let le_tint = dsp_load(std.json.Value.parse("{\"type\":1,\"config\":{},\"parameters\":{}}")?, leafs.clone())
+    assert le_tint.1.clone() == "Cannot convert from int to string"
+    let le_cmiss = dsp_load(std.json.Value.parse("{\"type\":\"displacement\",\"parameters\":{}}")?, leafs.clone())
+    assert le_cmiss.1.clone() == "No such key in Json::get(\"config\")"
+    let le_pmiss = dsp_load(std.json.Value.parse("{\"type\":\"displacement\",\"config\":{}}")?, leafs.clone())
+    assert le_pmiss.1.clone() == "No such key in Json::get(\"parameters\")"
+    let le_pempty = dsp_load(std.json.Value.parse("{\"type\":\"displacement\",\"config\":{},\"parameters\":{}}")?, leafs.clone())
+    assert le_pempty.1.clone() == "No such key in Json::get(\"worldWidth\")"
+    let le_pseed = dsp_load(std.json.Value.parse("{\"type\":\"displacement\",\"config\":{},\"parameters\":{\"worldWidth\":1,\"baseHeight\":0,\"commonality\":1}}")?, leafs.clone())
+    assert le_pseed.1.clone() == "No such key in Json::get(\"seed\")"
+    let le_pnul = dsp_load(std.json.Value.parse("{\"type\":\"displacement\",\"config\":{},\"parameters\":null}")?, leafs.clone())
+    assert le_pnul.1.clone() == "Cannot call get with key on Json type null, must be Object type"
+    let le_unk = dsp_load(std.json.Value.parse("{\"type\":\"nope\",\"config\":{},\"parameters\":{\"worldWidth\":1,\"baseHeight\":0,\"seed\":1,\"commonality\":1}}")?, leafs.clone())
+    assert le_unk.1.clone() == "Unknown terrain selector type 'nope'"
+    // Parameters are parsed before the factory runs (documented left-to-right order).
+    let le_unk_p = dsp_load(std.json.Value.parse("{\"type\":\"nope\",\"config\":{},\"parameters\":{}}")?, leafs.clone())
+    assert le_unk_p.1.clone() == "No such key in Json::get(\"worldWidth\")"
+    let le_cfg = dsp_load(std.json.Value.parse("{\"type\":\"displacement\",\"config\":{\"yType\":\"perlin\"},\"parameters\":{\"worldWidth\":1,\"baseHeight\":0,\"seed\":1,\"commonality\":1}}")?, leafs.clone())
+    assert le_cfg.1.clone() == "No such key in Json::get(\"xType\")"
+    let le_leaf_off = dsp_load(stLeaf.clone(), Vec.new<str>())
+    assert le_leaf_off.1.clone() == "Unknown terrain selector type 'leaf'"
+}
