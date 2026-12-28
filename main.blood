@@ -72666,3 +72666,435 @@ test "bloodbound.E219d substep response" {
     e219d_id_is(o21, 17i64, 3u64); e219d_rel_is(o21, 0.0, 1.0)
     e219d_vnear(o21.state.surf_pos, 5.0, 3.0, 0.0001)
 }
+
+// ----- E220a / M22a: EntityMap value registry (ids, unique ids, add/remove/lookup) -----
+// StarEntityMap.cpp:8-16, 18-48, 51-90, 145-157; StarEntityMap.hpp:22-59.
+// Value model: entries are kept in insertion order (C++ spatial hash order is
+// unspecified; tests sort ids). Spatial index, geometry split, updateAllEntities
+// and queries are deferred to E220b. Entity position and metaBoundBox are f32
+// like Vec2F/RectF; em_entity_new narrows f64 inputs once at the boundary.
+priv const EM_MAX_BOUND_BOX: f32 = 10000.0f32
+priv const EM_NO_SPACE_ERR: str = "No more entity id space in EntityMap::reserveEntityId"
+priv struct EmEntity {
+    id: i64,
+    ent_type: i64,
+    pos: LV2,
+    box_mn: LV2,
+    box_mx: LV2,
+    unique_id: Option<str>,
+}
+priv struct EmMap { entries: Vec<EmEntity>, next_id: i64, begin_id: i64, end_id: i64 }
+
+priv fn em_new(begin_id: i64, end_id: i64) -> EmMap {
+    EmMap { entries: Vec.new<EmEntity>(), next_id: begin_id, begin_id: begin_id, end_id: end_id }
+}
+priv fn em_entity_new(id: i64, ent_type: i64, pos: V2, box_mn: V2, box_mx: V2, unique: Option<str>) -> EmEntity {
+    EmEntity {
+        id: id, ent_type: ent_type,
+        pos: LV2 { x: pos.x.to_f32(), y: pos.y.to_f32() },
+        box_mn: LV2 { x: box_mn.x.to_f32(), y: box_mn.y.to_f32() },
+        box_mx: LV2 { x: box_mx.x.to_f32(), y: box_mx.y.to_f32() },
+        unique_id: unique.clone(),
+    }
+}
+priv fn em_size(m: EmMap) -> i64 { m.entries.len().to_i64() }
+priv fn em_index(m: EmMap, id: i64) -> i64 {
+    let n = m.entries.len()
+    let i = 0u64
+    while i < n {
+        if m.entries[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn em_contains(m: EmMap, id: i64) -> bool { em_index(m.clone(), id) >= 0i64 }
+priv fn em_entity(m: EmMap, id: i64) -> Option<EmEntity> {
+    let i = em_index(m.clone(), id)
+    if i < 0i64 { return Option<EmEntity>.None }
+    .Some(m.entries[i.to_u64()].clone())
+}
+priv fn em_ids(m: EmMap) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < m.entries.len() { out.push(m.entries[i].id); i = i + 1u64 }
+    out
+}
+priv fn em_unique_id(m: EmMap, unique: str) -> i64 {
+    let i = 0u64
+    while i < m.entries.len() {
+        let e = m.entries[i]
+        if e.unique_id is .Some(u) {
+            if u == unique { return e.id }
+        }
+        i = i + 1u64
+    }
+    0i64
+}
+priv fn em_unique_entity(m: EmMap, unique: str) -> Option<EmEntity> {
+    let id = em_unique_id(m.clone(), unique.clone())
+    if id == 0i64 { return Option<EmEntity>.None }
+    em_entity(m, id)
+}
+// C++ capacity is (size_t)(end - begin): negative difference becomes a huge
+// size_t (never full), zero capacity is always full, and the inclusive end id is
+// not counted. Full is size >= capacity (StarEntityMap.cpp:19,31).
+priv fn em_full(m: EmMap) -> bool {
+    let cap = m.end_id - m.begin_id
+    if cap < 0i64 { return false }
+    m.entries.len().to_i64() >= cap
+}
+// StarEntityMap.cpp:18-28. Reserved ids are not stored; next is set to the
+// cycle increment of the returned id.
+priv fn em_reserve_id(m: EmMap) -> (EmMap, i64, str) {
+    if em_full(m.clone()) { return (m.clone(), 0i64, EM_NO_SPACE_ERR.clone()) }
+    let id = m.next_id
+    while em_contains(m.clone(), id) { id = cycle_increment_i64(id, m.begin_id, m.end_id) }
+    let out = m.clone()
+    out.next_id = cycle_increment_i64(id, m.begin_id, m.end_id)
+    (out, id, "".clone())
+}
+// StarEntityMap.cpp:30-38. Full check first (also for 0/occupied); next is not touched.
+priv fn em_maybe_reserve_id(m: EmMap, id: i64) -> (Option<i64>, str) {
+    if em_full(m.clone()) { return (Option<i64>.None, EM_NO_SPACE_ERR.clone()) }
+    if id == 0i64 || em_contains(m.clone(), id) { return (Option<i64>.None, "".clone()) }
+    (Option<i64>.Some(id), "".clone())
+}
+// StarEntityMap.cpp:40-48. 0 falls through to plain reserve; an occupied id
+// resets next to itself and then reserves the next free id.
+priv fn em_reserve_specific(m: EmMap, id: i64) -> (EmMap, i64, str) {
+    if id == 0i64 { return em_reserve_id(m.clone()) }
+    let mr = em_maybe_reserve_id(m.clone(), id)
+    if mr.1 != "" { return (m.clone(), 0i64, mr.1.clone()) }
+    let mo = mr.0
+    if mo is .Some(v) { return (m.clone(), v, "".clone()) }
+    let out = m.clone()
+    out.next_id = id
+    em_reserve_id(out)
+}
+// StarEntityMap.cpp:51-74. Failure order: duplicate id, bound box (negative on
+// either axis or width/height > 10000 in f32), null id, duplicate unique id.
+priv fn em_add(m: EmMap, e: EmEntity) -> (EmMap, str) {
+    let id = e.id
+    let id_s = num_i64_str(id)
+    if em_contains(m.clone(), id) {
+        return (m.clone(), "Duplicate entity id '${id_s}' in EntityMap::addEntity")
+    }
+    let w = e.box_mx.x - e.box_mn.x
+    let h = e.box_mx.y - e.box_mn.y
+    if e.box_mx.x < e.box_mn.x || e.box_mx.y < e.box_mn.y || w > EM_MAX_BOUND_BOX || h > EM_MAX_BOUND_BOX {
+        let type_s = num_i64_str(e.ent_type)
+        return (m.clone(), "Entity id: ${id_s} type: ${type_s} bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity")
+    }
+    if id == 0i64 {
+        return (m.clone(), "Null entity id in EntityMap::addEntity")
+    }
+    if e.unique_id is .Some(u) {
+        if em_unique_id(m.clone(), u.clone()) != 0i64 {
+            return (m.clone(), "Duplicate entity unique id (${u}) on entity id (${id_s}) in EntityMap::addEntity")
+        }
+    }
+    let out = m.clone()
+    out.entries.push(e.clone())
+    (out, "".clone())
+}
+// StarEntityMap.cpp:76-82. Removes the entity and unbinds every key of it.
+priv fn em_remove(m: EmMap, id: i64) -> (EmMap, Option<EmEntity>) {
+    let idx = em_index(m.clone(), id)
+    if idx < 0i64 { return (m.clone(), Option<EmEntity>.None) }
+    let out = m.clone()
+    let iu = idx.to_u64()
+    let ent = out.entries[iu].clone()
+    let ne = Vec.new<EmEntity>()
+    let i = 0u64
+    while i < out.entries.len() {
+        if i != iu { ne.push(out.entries[i].clone()) }
+        i = i + 1u64
+    }
+    out.entries = ne
+    (out, .Some(ent))
+}
+// ----- E220a tests: EntityMap value registry -----
+priv fn e220a_ent(id: i64, ent_type: i64, w: f64, h: f64, unique: Option<str>) -> EmEntity {
+    em_entity_new(id, ent_type, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: w, y: h }, unique)
+}
+priv fn e220a_box(id: i64, ent_type: i64, mn_x: f64, mn_y: f64, mx_x: f64, mx_y: f64, unique: Option<str>) -> EmEntity {
+    em_entity_new(id, ent_type, V2 { x: 0.0, y: 0.0 }, V2 { x: mn_x, y: mn_y }, V2 { x: mx_x, y: mx_y }, unique)
+}
+priv fn e220a_none() -> Option<str> { Option<str>.None }
+priv fn e220a_some(s: str) -> Option<str> { Option<str>.Some(s.clone()) }
+priv fn e220a_ids_are(m: EmMap, a: i64, b: i64, c: i64) {
+    let v = em_ids(m.clone())
+    assert v.len() == 3u64
+    // insertion order (model contract; C++ order is unspecified)
+    assert v[0] == a && v[1] == b && v[2] == c
+}
+priv fn e220a_sorted3(m: EmMap, a: i64, b: i64, c: i64) {
+    let v = em_ids(m.clone())
+    assert v.len() == 3u64
+    let i = 1u64
+    while i < v.len() {
+        let key = v[i]
+        let j = i
+        while j > 0u64 && v[j - 1u64] > key { v[j] = v[j - 1u64]; j = j - 1u64 }
+        v[j] = key
+        i = i + 1u64
+    }
+    assert v[0] == a && v[1] == b && v[2] == c
+}
+
+test "bloodbound.E220a reserve ids" {
+    // #1 fresh map [1,4]: reserve advances next, reserved id stays out of the map.
+    let m0 = em_new(1i64, 4i64)
+    assert em_size(m0.clone()) == 0i64 && m0.next_id == 1i64
+    let r1 = em_reserve_id(m0.clone())
+    assert r1.2 == "" && r1.1 == 1i64 && r1.0.next_id == 2i64
+    assert em_size(r1.0.clone()) == 0i64 && em_entity(r1.0.clone(), 1i64) is .None
+    let r2 = em_reserve_id(r1.0.clone())
+    assert r2.2 == "" && r2.1 == 2i64 && r2.0.next_id == 3i64
+
+    // #2 add does not move next; reserve at an occupied next skips it.
+    let a1 = em_add(m0.clone(), e220a_ent(1i64, 2i64, 1.0, 1.0, e220a_none()))
+    assert a1.1 == "" && a1.0.next_id == 1i64 && em_size(a1.0.clone()) == 1i64
+    let ra = em_reserve_id(a1.0.clone())
+    assert ra.2 == "" && ra.1 == 2i64 && ra.0.next_id == 3i64
+    let m2 = em_add(ra.0.clone(), e220a_ent(3i64, 2i64, 1.0, 1.0, e220a_none())).0
+    // end of range is inclusive; cycle_increment(4,1,4) wraps to 1.
+    let rb = em_reserve_id(m2.clone())
+    assert rb.2 == "" && rb.1 == 4i64 && rb.0.next_id == 1i64
+    // capacity quirk: cap = end - begin = 3, so ids 1,3,4 fill the map even though id 2 is free.
+    let m3 = em_add(rb.0.clone(), e220a_ent(4i64, 2i64, 1.0, 1.0, e220a_none())).0
+    assert em_size(m3.clone()) == 3i64
+    let full = em_reserve_id(m3.clone())
+    assert full.2 == "No more entity id space in EntityMap::reserveEntityId" && full.1 == 0i64
+    assert full.0.next_id == 1i64 && em_size(full.0.clone()) == 3i64
+    // Full check comes first in maybeReserve: 0 and the free in-range id 2 both report exhaustion.
+    let mf0 = em_maybe_reserve_id(m3.clone(), 0i64)
+    assert mf0.1 == "No more entity id space in EntityMap::reserveEntityId" && mf0.0 is .None
+    let mf2 = em_maybe_reserve_id(m3.clone(), 2i64)
+    assert mf2.1 == "No more entity id space in EntityMap::reserveEntityId" && mf2.0 is .None
+    let rs2 = em_reserve_specific(m3.clone(), 2i64)
+    assert rs2.2 == "No more entity id space in EntityMap::reserveEntityId" && rs2.1 == 0i64
+    let rs0 = em_reserve_specific(m3.clone(), 0i64)
+    assert rs0.2 == "No more entity id space in EntityMap::reserveEntityId"
+
+    // #3 maybeReserve never moves next; 0 and occupied -> None; free id, even out of range, accepted.
+    let b = em_add(em_new(1i64, 6i64), e220a_ent(1i64, 0i64, 1.0, 1.0, e220a_none())).0
+    let mr0 = em_maybe_reserve_id(b.clone(), 0i64)
+    assert mr0.1 == "" && mr0.0 is .None
+    let mro = em_maybe_reserve_id(b.clone(), 1i64)
+    assert mro.1 == "" && mro.0 is .None
+    let mrf = em_maybe_reserve_id(b.clone(), 4i64)
+    assert mrf.1 == "" && mrf.0 is .Some(v1) && v1 == 4i64
+    let mrx = em_maybe_reserve_id(b.clone(), 99i64)
+    assert mrx.1 == "" && mrx.0 is .Some(v2) && v2 == 99i64
+    assert b.next_id == 1i64 && em_size(b.clone()) == 1i64
+
+    // #4 reserve(id=0) is plain reserve; a free requested id is returned without moving next.
+    let c0 = em_new(2i64, 6i64)
+    let c1 = em_reserve_specific(c0.clone(), 0i64)
+    assert c1.2 == "" && c1.1 == 2i64 && c1.0.next_id == 3i64
+    let c2 = em_reserve_specific(c1.0.clone(), 5i64)
+    assert c2.2 == "" && c2.1 == 5i64 && c2.0.next_id == 3i64
+
+    // #5 occupied request: next = requested id, then reserve skips occupied ids and advances next.
+    let d0 = em_new(1i64, 5i64)
+    let d1 = em_add(d0.clone(), e220a_ent(1i64, 0i64, 1.0, 1.0, e220a_none())).0
+    let d2 = em_add(d1.clone(), e220a_ent(2i64, 0i64, 1.0, 1.0, e220a_none())).0
+    let d3 = em_add(d2.clone(), e220a_ent(3i64, 0i64, 1.0, 1.0, e220a_none())).0
+    let d4 = em_reserve_specific(d3.clone(), 3i64)
+    assert d4.2 == "" && d4.1 == 4i64 && d4.0.next_id == 5i64
+    let d5 = em_reserve_specific(d4.0.clone(), 5i64)
+    assert d5.2 == "" && d5.1 == 5i64 && d5.0.next_id == 5i64
+    // fifth entry fills capacity 4; id 6 exists in range but capacity blocks first.
+    let d6 = em_add(d5.0.clone(), e220a_ent(5i64, 0i64, 1.0, 1.0, e220a_none())).0
+    assert em_size(d6.clone()) == 4i64
+    let d7 = em_reserve_specific(d6.clone(), 4i64)
+    assert d7.2 == "No more entity id space in EntityMap::reserveEntityId"
+
+    // #6 begin == end: capacity 0, always full even on an empty map.
+    let z = em_new(5i64, 5i64)
+    let zr = em_reserve_id(z.clone())
+    assert zr.2 == "No more entity id space in EntityMap::reserveEntityId" && zr.1 == 0i64
+    let zm = em_maybe_reserve_id(z.clone(), 5i64)
+    assert zm.1 == "No more entity id space in EntityMap::reserveEntityId" && zm.0 is .None
+    let zs = em_reserve_specific(z.clone(), 0i64)
+    assert zs.2 == "No more entity id space in EntityMap::reserveEntityId"
+    let zs5 = em_reserve_specific(z.clone(), 5i64)
+    assert zs5.2 == "No more entity id space in EntityMap::reserveEntityId"
+
+    // #7 negative capacity (end < begin): casts to a huge size_t -> never full.
+    let n = em_new(5i64, 3i64)
+    let nr = em_reserve_id(n.clone())
+    assert nr.2 == "" && nr.1 == 5i64 && nr.0.next_id == 5i64
+    let nm = em_maybe_reserve_id(n.clone(), 7i64)
+    assert nm.1 == "" && nm.0 is .Some(v3) && v3 == 7i64
+    assert em_full(n.clone()) == false
+}
+
+test "bloodbound.E220a add errors" {
+    // #1 failure order: duplicate id is checked before box, null id and unique id.
+    let m0 = em_add(em_new(1i64, 10i64), e220a_ent(5i64, 2i64, 1.0, 1.0, e220a_some("hero")))
+    assert m0.1 == "" && em_size(m0.0.clone()) == 1i64
+    let m = m0.0
+    let dup = em_add(m.clone(), e220a_box(5i64, 3i64, 2.0, 2.0, 1.0, 1.0, e220a_some("hero")))
+    assert dup.1 == "Duplicate entity id '5' in EntityMap::addEntity"
+    assert em_size(dup.0.clone()) == 1i64
+
+    // #2 id 0: bad box precedes null id and unique conflict; type is printed as an integer.
+    let b0neg = em_add(m.clone(), e220a_box(0i64, 3i64, 2.0, 0.0, 1.0, 1.0, e220a_some("hero")))
+    assert b0neg.1 == "Entity id: 0 type: 3 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    let b0null = em_add(m.clone(), e220a_ent(0i64, 3i64, 1.0, 1.0, e220a_some("hero")))
+    assert b0null.1 == "Null entity id in EntityMap::addEntity"
+    let b0ok = em_add(m.clone(), e220a_ent(0i64, 0i64, 1.0, 1.0, e220a_none()))
+    assert b0ok.1 == "Null entity id in EntityMap::addEntity"
+    assert em_size(b0ok.0.clone()) == 1i64
+
+    // #3 negative box on either axis; height-only and width-only overflow > 10000.
+    let bx = em_add(m.clone(), e220a_box(9i64, 7i64, 2.0, 0.0, 1.0, 1.0, e220a_none()))
+    assert bx.1 == "Entity id: 9 type: 7 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    let by = em_add(m.clone(), e220a_box(9i64, 7i64, 0.0, 2.0, 1.0, 1.0, e220a_none()))
+    assert by.1 == "Entity id: 9 type: 7 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    let bw = em_add(m.clone(), e220a_box(12i64, 1i64, 0.0, 0.0, 10000.01, 1.0, e220a_none()))
+    assert bw.1 == "Entity id: 12 type: 1 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    let bh = em_add(m.clone(), e220a_box(12i64, 1i64, 0.0, 0.0, 1.0, 10000.01, e220a_none()))
+    assert bh.1 == "Entity id: 12 type: 1 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+
+    // #4 zero box and exactly 10000 x 10000 are accepted; 10000 measured after f32 narrowing.
+    let okz = em_add(m.clone(), e220a_box(9i64, 4i64, 0.0, 0.0, 0.0, 0.0, e220a_none()))
+    assert okz.1 == "" && em_entity(okz.0.clone(), 9i64) is .Some(ez) && ez.box_mn.x == 0.0f32 && ez.box_mx.x == 0.0f32
+    let okm = em_add(m.clone(), e220a_box(10i64, 4i64, 0.0, 0.0, 10000.0, 10000.0, e220a_none()))
+    assert okm.1 == "" && em_size(okm.0.clone()) == 2i64
+    // 10000.0004 narrows to 10000.0f32 -> accepted; 10000.001 narrows above 10000 -> rejected.
+    let bf_ok = em_add(m.clone(), e220a_box(11i64, 4i64, 0.0, 0.0, 10000.0004, 10000.0004, e220a_none()))
+    assert bf_ok.1 == ""
+    let bf_bad = em_add(m.clone(), e220a_box(11i64, 4i64, 0.0, 0.0, 10000.001, 1.0, e220a_none()))
+    assert bf_bad.1 == "Entity id: 11 type: 4 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    let bf_badh = em_add(m.clone(), e220a_box(11i64, 4i64, 0.0, 0.0, 1.0, 10000.001, e220a_none()))
+    assert bf_badh.1 == "Entity id: 11 type: 4 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    // width is computed in f32: -5000..5000 is exactly 10000, ..5000.001 overflows.
+    let bspan_ok = em_add(m.clone(), e220a_box(14i64, 4i64, -5000.0, 0.0, 5000.0, 1.0, e220a_none()))
+    assert bspan_ok.1 == ""
+    let bspan_bad = em_add(m.clone(), e220a_box(14i64, 4i64, -5000.0, 0.0, 5000.001, 1.0, e220a_none()))
+    assert bspan_bad.1 == "Entity id: 14 type: 4 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+
+    // #5 unique conflict: reported after null id and only for a new id; empty string is engaged.
+    let bu = em_add(m.clone(), e220a_ent(9i64, 2i64, 1.0, 1.0, e220a_some("hero")))
+    assert bu.1 == "Duplicate entity unique id (hero) on entity id (9) in EntityMap::addEntity"
+    assert em_size(bu.0.clone()) == 1i64 && em_unique_id(bu.0.clone(), "hero") == 5i64
+    let m2 = em_add(m.clone(), e220a_ent(9i64, 2i64, 1.0, 1.0, e220a_none()))
+    assert m2.1 == ""
+    let n1 = em_add(m2.0.clone(), e220a_ent(1i64, 2i64, 1.0, 1.0, e220a_none()))
+    assert n1.1 == ""
+    let n2 = em_add(n1.0.clone(), e220a_ent(2i64, 2i64, 1.0, 1.0, e220a_none()))
+    assert n2.1 == "" && em_size(n2.0.clone()) == 4i64 && em_unique_id(n2.0.clone(), "hero") == 5i64
+    let me = em_add(em_new(1i64, 5i64), e220a_ent(1i64, 2i64, 1.0, 1.0, e220a_some("")))
+    assert me.1 == "" && em_unique_id(me.0.clone(), "") == 1i64
+    let me2 = em_add(me.0.clone(), e220a_ent(2i64, 2i64, 1.0, 1.0, e220a_some("")))
+    assert me2.1 == "Duplicate entity unique id () on entity id (2) in EntityMap::addEntity"
+
+    // #6 a failed add does not insert and does not bind the unique id.
+    let failed = em_add(m.clone(), e220a_box(6i64, 5i64, 2.0, 0.0, 1.0, 1.0, e220a_some("villain")))
+    assert failed.1 != "" && em_size(failed.0.clone()) == 1i64
+    assert em_entity(failed.0.clone(), 6i64) is .None && em_unique_id(failed.0.clone(), "villain") == 0i64
+    let retry = em_add(failed.0.clone(), e220a_ent(6i64, 5i64, 1.0, 1.0, e220a_some("villain")))
+    assert retry.1 == "" && em_unique_id(retry.0.clone(), "villain") == 6i64 && em_size(retry.0.clone()) == 2i64
+}
+
+test "bloodbound.E220a remove lookups rebind" {
+    // #1 insert three entities; lookups by id and by unique id.
+    let m0 = em_add(em_new(1i64, 20i64), em_entity_new(5i64, 8i64, V2 { x: 10.5, y: -3.25 }, V2 { x: -1.0, y: -2.0 }, V2 { x: 3.0, y: 4.0 }, e220a_some("npc-a")))
+    let m1 = em_add(m0.0.clone(), e220a_ent(7i64, 9i64, 1.0, 1.0, e220a_none()))
+    let m2 = em_add(m1.0.clone(), e220a_ent(10i64, 3i64, 1.0, 1.0, e220a_some("")))
+    assert m0.1 == "" && m1.1 == "" && m2.1 == ""
+    let m = m2.0
+    assert em_size(m.clone()) == 3i64
+    assert m.next_id == 1i64
+    e220a_ids_are(m.clone(), 5i64, 7i64, 10i64)
+    let e5 = em_entity(m.clone(), 5i64)
+    if e5 is .Some(e) {
+        assert e.id == 5i64 && e.ent_type == 8i64
+        assert e.pos.x == 10.5f32 && e.pos.y == -3.25f32
+        assert e.box_mn.x == -1.0f32 && e.box_mn.y == -2.0f32 && e.box_mx.x == 3.0f32 && e.box_mx.y == 4.0f32
+        assert e.unique_id is .Some(u) && u == "npc-a"
+    } else { assert false }
+    assert em_entity(m.clone(), 6i64) is .None
+    assert em_entity(m.clone(), 0i64) is .None
+    assert em_entity(m.clone(), -1i64) is .None
+    assert em_unique_id(m.clone(), "npc-a") == 5i64
+    assert em_unique_id(m.clone(), "") == 10i64
+    assert em_unique_id(m.clone(), "npc-b") == 0i64
+    assert em_unique_id(m.clone(), "NPC-A") == 0i64
+    assert em_unique_entity(m.clone(), "npc-a") is .Some(ue) && ue.id == 5i64
+    assert em_unique_entity(m.clone(), "") is .Some(ue2) && ue2.id == 10i64
+    assert em_unique_entity(m.clone(), "npc-b") is .None
+
+    // #2 remove frees both keys (id and unique id); double remove and unknown ids return None.
+    let r5 = em_remove(m.clone(), 5i64)
+    let after5 = r5.0
+    if r5.1 is .Some(rem5) {
+        assert rem5.id == 5i64 && rem5.ent_type == 8i64
+        assert rem5.unique_id is .Some(u5) && u5 == "npc-a"
+    } else { assert false }
+    assert em_size(after5.clone()) == 2i64
+    assert em_entity(after5.clone(), 5i64) is .None
+    assert em_unique_id(after5.clone(), "npc-a") == 0i64
+    assert em_unique_entity(after5.clone(), "npc-a") is .None
+    assert after5.next_id == 1i64
+    assert em_ids(after5.clone()).len() == 2u64 && em_ids(after5.clone())[0] == 7i64 && em_ids(after5.clone())[1] == 10i64
+    let r5b = em_remove(after5.clone(), 5i64)
+    assert r5b.1 is .None && em_size(r5b.0.clone()) == 2i64
+    let r0 = em_remove(after5.clone(), 0i64)
+    assert r0.1 is .None && em_size(r0.0.clone()) == 2i64
+    let r999 = em_remove(after5.clone(), 999i64)
+    assert r999.1 is .None && em_size(r999.0.clone()) == 2i64
+    // removing an entity with a None unique id does not disturb the empty-string binding
+    let r7 = em_remove(after5.clone(), 7i64)
+    assert r7.1 is .Some(rem7) && rem7.id == 7i64 && rem7.unique_id is .None
+    assert em_unique_id(r7.0.clone(), "") == 10i64 && em_size(r7.0.clone()) == 1i64
+    let r10 = em_remove(r7.0.clone(), 10i64)
+    assert r10.1 is .Some(rem10) && rem10.id == 10i64
+    assert em_size(r10.0.clone()) == 0i64 && em_unique_id(r10.0.clone(), "") == 0i64
+    assert em_ids(r10.0.clone()).len() == 0u64
+
+    // #3 re-add freed id and freed unique id; stale keys are gone.
+    let re = em_add(r5.0.clone(), e220a_ent(5i64, 1i64, 2.0, 3.0, e220a_some("npc-a")))
+    assert re.1 == "" && em_unique_id(re.0.clone(), "npc-a") == 5i64 && em_size(re.0.clone()) == 3i64
+    let re_ent = em_entity(re.0.clone(), 5i64)
+    assert re_ent is .Some(re5) && re5.ent_type == 1i64
+    let re_dup = em_add(re.0.clone(), e220a_ent(5i64, 1i64, 2.0, 3.0, e220a_none()))
+    assert re_dup.1 == "Duplicate entity id '5' in EntityMap::addEntity"
+
+    // #4 replace = remove + add; old unique is free, a different id can take it.
+    let rep = em_add(after5.clone(), e220a_ent(6i64, 6i64, 1.0, 1.0, e220a_some("npc-a")))
+    assert rep.1 == "" && em_unique_id(rep.0.clone(), "npc-a") == 6i64
+    let rep_old = em_add(rep.0.clone(), e220a_ent(5i64, 6i64, 1.0, 1.0, e220a_some("npc-a")))
+    assert rep_old.1 == "Duplicate entity unique id (npc-a) on entity id (5) in EntityMap::addEntity"
+
+    // #5 failed conflict add, then free the owner and retry succeeds.
+    let owner = em_add(em_new(1i64, 9i64), e220a_ent(5i64, 2i64, 1.0, 1.0, e220a_some("hero"))).0
+    let conflict = em_add(owner.clone(), e220a_ent(9i64, 2i64, 1.0, 1.0, e220a_some("hero")))
+    assert conflict.1 == "Duplicate entity unique id (hero) on entity id (9) in EntityMap::addEntity"
+    assert em_unique_id(conflict.0.clone(), "hero") == 5i64
+    let freed = em_remove(conflict.0.clone(), 5i64).0
+    let retried = em_add(freed.clone(), e220a_ent(9i64, 2i64, 1.0, 1.0, e220a_some("hero")))
+    assert retried.1 == "" && em_unique_id(retried.0.clone(), "hero") == 9i64 && em_size(retried.0.clone()) == 1i64
+
+    // #6 freed id reuse via reserve: next=1 skips the still-occupied 1 and returns freed 2.
+    let q0 = em_add(em_new(1i64, 5i64), e220a_ent(1i64, 0i64, 1.0, 1.0, e220a_none())).0
+    let q1 = em_add(q0.clone(), e220a_ent(2i64, 0i64, 1.0, 1.0, e220a_none())).0
+    let q2 = em_add(q1.clone(), e220a_ent(3i64, 0i64, 1.0, 1.0, e220a_none())).0
+    let q3 = em_remove(q2.clone(), 2i64).0
+    assert em_size(q3.clone()) == 2i64 && q3.next_id == 1i64
+    let qr = em_reserve_id(q3.clone())
+    assert qr.2 == "" && qr.1 == 2i64 && qr.0.next_id == 3i64
+    // after re-adding 2, map is full at capacity 4 (ids 1,2,3) and reserve reports exhaustion
+    let q4 = em_add(qr.0.clone(), e220a_ent(2i64, 0i64, 1.0, 1.0, e220a_none())).0
+    e220a_sorted3(q4.clone(), 1i64, 2i64, 3i64)
+    // capacity 4: the fourth id 4 fills the map, id 5 stays free but reserve reports exhaustion.
+    let qr4 = em_reserve_id(q4.clone())
+    assert qr4.2 == "" && qr4.1 == 4i64 && qr4.0.next_id == 5i64
+    let q5 = em_add(qr4.0.clone(), e220a_ent(4i64, 0i64, 1.0, 1.0, e220a_none())).0
+    assert em_size(q5.clone()) == 4i64
+    let qfull = em_reserve_id(q5.clone())
+    assert qfull.2 == "No more entity id space in EntityMap::reserveEntityId" && qfull.1 == 0i64
+}
