@@ -71300,3 +71300,264 @@ test "bloodbound.E219a collisionSeparate ordering, null and solutionFound" {
     assert rounded.polys[0].sort_distance == 281474976710656.0f32
     assert rounded.correction.x == 0.0 && rounded.correction.y == 0.0 && rounded.solution_found
 }
+
+// ----- E219b / M14r2: one collisionMove substep on ready world-space polygons -----
+priv struct MvColMove { res: MoveCollRes, moving: Option<MvColId>, polys: Vec<MvColPoly> }
+
+priv fn mv_widen(v: LV2) -> V2 { V2 { x: v.x.to_f64(), y: v.y.to_f64() } }
+priv fn mv_narrow(v: V2) -> LV2 { LV2 { x: v.x.to_f32(), y: v.y.to_f32() } }
+priv fn mv_poly_widen(p: Vec<LV2>) -> PolyD {
+    let verts = Vec.new<V2>()
+    let i = 0u64
+    while i < p.len() { verts.push(mv_widen(p[i])); i = i + 1u64 }
+    PolyD { verts: verts }
+}
+
+// StarMovementController.cpp:954-987. Even ignored platforms can supply a slope.
+priv fn mv_ground_slope(body: Vec<LV2>, polys: Vec<MvColPoly>, eps: f32) -> LV2 {
+    let bounds = mv_poly_bounds(body)
+    let lo = mv_narrow(bounds.mn)
+    let hi = mv_narrow(bounds.mx)
+    let touch = RectD {
+        mn: mv_widen(LV2 { x: lo.x - eps, y: lo.y - eps }),
+        mx: mv_widen(LV2 { x: hi.x + eps, y: hi.y + eps })
+    }
+    let slope = LV2 { x: 1.0f32, y: 0.0f32 }
+    let best = 0.0f32
+    let k = 0u64
+    while k < polys.len() {
+        let cp = polys[k].clone()
+        k = k + 1u64
+        if !rect_intersects(cp.bounds, touch, true) { continue }
+        let i = 0u64
+        while i < cp.poly.len() {
+            let a = cp.poly[i]
+            i = i + 1u64
+            let b = cp.poly[i % cp.poly.len()]
+            let width = lfmin(lfmax(a.x, b.x), touch.mx.x.to_f32()) - lfmax(lfmin(a.x, b.x), touch.mn.x.to_f32())
+            if width > best {
+                let d = LV2 { x: b.x - a.x, y: b.y - a.y }
+                let len_sq = d.x * d.x + d.y * d.y
+                let j = 0u64
+                while j < body.len() {
+                    let v = body[j]
+                    let t = lfclamp(((v.x - a.x) * d.x + (v.y - a.y) * d.y) / len_sq, 0.0f32, 1.0f32)
+                    let q = LV2 { x: a.x + d.x * t, y: a.y + d.y * t }
+                    let dx = v.x - q.x
+                    let dy = v.y - q.y
+                    if q.y > cp.sort_pos.y.to_f32() && dx * dx + dy * dy <= eps * eps {
+                        best = width
+                        let mag = d.magnitude()
+                        slope = if mag == 0.0f32 { d } else { LV2 { x: d.x / mag, y: d.y / mag } }
+                        if slope.x < 0.0f32 { slope = LV2 { x: -slope.x, y: -slope.y } }
+                        break
+                    }
+                    j = j + 1u64
+                }
+            }
+        }
+    }
+    slope
+}
+
+priv fn mv_slide_allowed(u: LV2) -> bool {
+    let mag = u.magnitude()
+    if mag < 0.2f32 { return true }
+    let x = u.x / mag
+    lfmin(x.acos(), (-x).acos()) < 1.0471975511965976f32 // float(pi / 3)
+}
+
+// StarMovementController.cpp:856-993. Caller supplies the original center and unscaled P.
+priv fn mv_collision_move(polys: Vec<MvColPoly>, body: PolyD, movement: V2,
+    ignore_platforms: bool, enable_surface_slope_correction: bool, maximum_correction: f64,
+    maximum_platform_correction: f64, sort_center: V2, dt_step: f64) -> MvColMove {
+    let scale = dt_step.to_f32() * 60.0f32
+    let eps = 0.001f32 * scale
+    let platform_limit = maximum_platform_correction.to_f32() * scale
+    let cap = maximum_correction.to_f32()
+    let m = mv_narrow(movement)
+    let zero = LV2 { x: 0.0f32, y: 0.0f32 }
+    let flat = V2 { x: 1.0, y: 0.0 }
+    let sorted = polys.clone()
+    let moving: Option<MvColId> = .None
+    let kind = 1i64
+    if body.verts.len() == 0u64 {
+        let empty = MoveCollRes { movement: mv_widen(m), correction: mv_widen(zero), kind: kind,
+            on_ground: false, is_stuck: false, ground_slope: flat }
+        return MvColMove { res: empty, moving: moving, polys: sorted }
+    }
+    let original = mv_poly_from_v2(body)
+    let translated = mv_poly_translate(original, m)
+    let current = translated.clone()
+    let total = zero
+    let solved = false
+    // 0: upward, 1: ordinary, 2: original body. Only geometry and total restart.
+    let phase = if enable_surface_slope_correction { 0u64 } else { 1u64 }
+    while phase < 3u64 && !solved {
+        let upward = phase == 0u64
+        let fallback = phase == 2u64
+        if fallback {
+            if m.x == 0.0f32 && m.y == 0.0f32 { break }
+            current = original.clone()
+            total = LV2 { x: -m.x, y: -m.y }
+        } else if !upward {
+            current = translated.clone()
+            total = zero
+        }
+        let attempts = if upward { 1u64 } else { 3u64 }
+        let i = 0u64
+        while i < attempts {
+            let sep = mv_collision_separate(sorted, mv_poly_widen(current), ignore_platforms || fallback,
+                platform_limit.to_f64(), sort_center, upward, eps.to_f64())
+            sorted = sep.polys.clone()
+            kind = mv_max_or_null(kind, sep.kind)
+            let delta = mv_narrow(sep.correction)
+            total = LV2 { x: total.x + delta.x, y: total.y + delta.y }
+            current = mv_poly_translate(current, delta)
+            solved = sep.solution_found
+            if upward && solved { solved = mv_slide_allowed(LV2 { x: m.x + delta.x, y: m.y + delta.y }) }
+            if total.magnitude() > cap { solved = false; break }
+            if solved {
+                // Only a solved, angle- and cap-approved upward pass exports its ID.
+                if upward { moving = sep.moving.clone() }
+                break
+            }
+            i = i + 1u64
+        }
+        phase = phase + 1u64
+    }
+    if !solved {
+        let failed = MoveCollRes { movement: mv_widen(zero), correction: mv_widen(LV2 { x: -m.x, y: -m.y }),
+            kind: kind, on_ground: true, is_stuck: true, ground_slope: flat }
+        return MvColMove { res: failed, moving: moving, polys: sorted }
+    }
+    let ground = total.y > eps
+    let slope = if ground { mv_widen(mv_ground_slope(current, sorted, eps)) } else { flat }
+    let result = MoveCollRes { movement: mv_widen(LV2 { x: m.x + total.x, y: m.y + total.y }),
+        correction: mv_widen(total), kind: kind, on_ground: ground, is_stuck: false, ground_slope: slope }
+    MvColMove { res: result, moving: moving, polys: sorted }
+}
+
+priv fn e219b_floor(top: f64, kind: i64) -> Vec<MvColPoly> {
+    e219_cols1(mv_col_poly(e219_box(-2.0, top - 1.0, 3.0, top), V2 { x: 0.5, y: top - 0.5 }, e219_id(8i64, 0u64), kind))
+}
+priv fn e219b_expect(out: MvColMove, mx: f64, my: f64, cy: f64, kind: i64, ground: bool, stuck: bool, tagged: bool) {
+    assert out.res.movement.x == mx && out.res.movement.y == my
+    assert out.res.correction.x == 0.0 && out.res.correction.y == cy
+    assert out.res.kind == kind && out.res.on_ground == ground && out.res.is_stuck == stuck
+    assert out.res.ground_slope.x == 1.0 && out.res.ground_slope.y == 0.0
+    if tagged {
+        assert out.moving is .Some(id) && id.ent == 8i64 && id.index == 0u64
+    } else { assert out.moving is .None }
+}
+
+test "bloodbound.E219b collisionMove empty, upward and ordinary" {
+    let dt = 1.0 / 60.0
+    let z = V2 { x: 0.0, y: 0.0 }
+    let empty = mv_collision_move(e219b_floor(0.0, 5i64), PolyD { verts: Vec.new<V2>() }, V2 { x: 0.5, y: -0.25 }, false, false, 1.0, 0.25, z, dt)
+    e219b_expect(empty, 0.5, -0.25, 0.0, 1i64, false, false, false)
+    assert empty.polys.len() == 1u64 && empty.polys[0].sort_distance == 0.0f32
+    let body = e219_box(0.0, 0.0, 1.0, 1.0)
+    let center = V2 { x: 0.5, y: 0.5 }
+    let down = V2 { x: 0.0, y: -0.25 }
+    let up = mv_collision_move(e219b_floor(0.0, 5i64), body, down, false, true, 0.25, 0.25, center, dt)
+    e219b_expect(up, 0.0, 0.0, 0.25, 5i64, true, false, true)
+    let ordinary = mv_collision_move(e219b_floor(0.0, 5i64), body, down, false, false, 0.25, 0.25, center, dt)
+    assert ordinary.moving is .None
+    e219b_expect(ordinary, 0.0, 0.0, 0.25, 5i64, true, false, false)
+    let capped = mv_collision_move(e219b_floor(0.0, 5i64), body, down, false, false, 0.125, 0.25, center, dt)
+    assert capped.moving is .None
+    e219b_expect(capped, 0.0, 0.0, 0.25, 5i64, true, true, false)
+}
+
+test "bloodbound.E219b collisionMove platform and tolerance scaling" {
+    let body = e219_box(0.0, 0.0, 1.0, 1.0)
+    let center = V2 { x: 0.5, y: 0.5 }
+    let down = V2 { x: 0.0, y: -0.25 }
+    let scaled = mv_collision_move(e219b_floor(0.0, 2i64), body, down, false, true, 0.25, 0.125, center, 1.0 / 30.0)
+    e219b_expect(scaled, 0.0, 0.0, 0.25, 2i64, true, false, true)
+    let small = mv_collision_move(e219b_floor(0.0, 2i64), body, down, false, true, 0.25, 0.125, center, 1.0 / 60.0)
+    e219b_expect(small, 0.0, -0.25, 0.0, 1i64, false, false, false)
+    let ignored = mv_collision_move(e219b_floor(0.0, 2i64), body, down, true, true, 0.25, 0.125, center, 1.0 / 30.0)
+    e219b_expect(ignored, 0.0, -0.25, 0.0, 1i64, false, false, false)
+    let tiny = V2 { x: 0.0, y: -0.0009765625 }
+    let below = mv_collision_move(e219b_floor(0.0, 5i64), body, tiny, false, false, 1.0, 0.25, center, 1.0 / 60.0)
+    e219b_expect(below, 0.0, 0.0, 0.0009765625, 5i64, false, false, false)
+    let above = mv_collision_move(e219b_floor(0.0, 5i64), body, tiny, false, false, 1.0, 0.25, center, 1.0 / 120.0)
+    e219b_expect(above, 0.0, 0.0, 0.0009765625, 5i64, true, false, false)
+}
+
+test "bloodbound.E219b collisionMove slide angle" {
+    let body = e219_box(0.0, 0.0, 1.0, 1.0)
+    let center = V2 { x: 0.5, y: 0.5 }
+    let vertical = mv_collision_move(e219b_floor(0.25, 5i64), body, V2 { x: 0.0, y: 0.0 }, false, true, 1.0, 0.25, center, 1.0 / 60.0)
+    assert vertical.moving is .None
+    e219b_expect(vertical, 0.0, 0.25, 0.25, 5i64, true, false, false)
+    let left = mv_collision_move(e219b_floor(0.25, 5i64), body, V2 { x: -0.5, y: 0.0 }, false, true, 1.0, 0.25, center, 1.0 / 60.0)
+    e219b_expect(left, -0.5, 0.25, 0.25, 5i64, true, false, true)
+}
+
+test "bloodbound.E219b collisionMove squeeze and original-body fallback" {
+    let side = mv_col_poly(e219_box(0.75, 0.0, 2.75, 1.0), V2 { x: 1.75, y: 0.5 }, e219_id(9i64, 1u64), 5i64)
+    let nullp = mv_col_poly(e219_box(-1.0, 0.0, 0.0, 1.0), V2 { x: -0.5, y: 0.5 }, e219_no_id(), 0i64)
+    let cols = e219_cols2(side, nullp)
+    let stuck = mv_collision_move(cols, e219_box(0.0, 0.0, 1.0, 1.0), V2 { x: 0.0, y: 0.0 }, false, false, 1.0, 0.25, V2 { x: 0.5, y: 0.5 }, 1.0 / 60.0)
+    assert stuck.polys[0].kind == 0i64 && stuck.polys[1].kind == 5i64
+    assert stuck.moving is .None
+    e219b_expect(stuck, 0.0, 0.0, 0.0, 0i64, true, true, false)
+    // Upward acquires the side ID but leaves a vertical displacement of -.5.
+    let retry = mv_collision_move(cols, e219_box(0.0, 1.5, 1.0, 2.5), V2 { x: 0.0, y: -1.5 }, false, true, 1.5, 0.25, V2 { x: 0.5, y: 2.0 }, 1.0 / 60.0)
+    assert retry.moving is .None
+    e219b_expect(retry, 0.0, 0.0, 1.5, 0i64, true, false, false)
+    cols.push(mv_col_poly(e219_box(-2.0, 1.0, 3.0, 1.125), V2 { x: 0.5, y: 1.0625 }, e219_no_id(), 2i64))
+    let back = mv_collision_move(cols, e219_box(0.0, 1.0, 1.0, 2.0), V2 { x: 0.0, y: -1.0 }, false, false, 1.0, 0.25, V2 { x: 0.5, y: 1.5 }, 1.0 / 60.0)
+    assert back.polys[0].kind == 2i64 && back.polys[1].kind == 0i64 && back.polys[2].kind == 5i64
+    assert back.polys[1].sort_distance == 2.0f32
+    assert back.moving is .None
+    e219b_expect(back, 0.0, 0.0, 1.0, 0i64, true, false, false)
+}
+
+test "bloodbound.E219b collisionMove ramp closing edge and strict height" {
+    let v = Vec.new<V2>()
+    v.push(V2 { x: -2.0, y: -2.0 }); v.push(V2 { x: 2.0, y: -2.0 }); v.push(V2 { x: 2.0, y: 2.0 })
+    let ramp = PolyD { verts: v }
+    let i = 0u64
+    while i < 2u64 {
+        let sy = if i == 0u64 { -2.0 / 3.0 } else { 0.0 }
+        let cp = mv_col_poly(ramp, V2 { x: 2.0 / 3.0, y: sy }, e219_id(8i64, 0u64), 5i64)
+        let out = mv_collision_move(e219_cols1(cp), e219_box(-1.0, 0.0, 0.0, 1.0), V2 { x: 0.0, y: -0.125 }, false, true, 1.0, 0.25, V2 { x: -0.5, y: 0.5 }, 1.0 / 60.0)
+        assert out.res.movement.x == 0.0 && out.res.movement.y.abs() < 0.000001
+        assert out.res.correction.x == 0.0 && (out.res.correction.y - 0.125).abs() < 0.000001
+        assert out.res.kind == 5i64 && out.res.on_ground && !out.res.is_stuck
+        assert out.moving is .Some(id) && id.ent == 8i64 && id.index == 0u64
+        if i == 0u64 {
+            assert (out.res.ground_slope.x - 0.70710677).abs() < 0.000001
+            assert (out.res.ground_slope.y - 0.70710677).abs() < 0.000001
+        } else { assert out.res.ground_slope.x == 1.0 && out.res.ground_slope.y == 0.0 }
+        i = i + 1u64
+    }
+}
+
+test "bloodbound.E219b caller platform limit before dt scaling" {
+    let vel = LV2 { x: 3.0f32, y: -4.0f32 }
+    let p = 0.125f32 + 0.025f32 * vel.magnitude()
+    assert p == 0.25f32
+    let explicit_ignore = false
+    assert !(explicit_ignore || vel.y > 0.0f32)
+    vel.y = 4.0f32
+    assert explicit_ignore || vel.y > 0.0f32
+}
+
+test "bloodbound.E219b rejected upward IDs never escape" {
+    let body = e219_box(0.0, 0.0, 1.0, 1.0)
+    let center = V2 { x: 0.5, y: 0.5 }
+    // Upward (0,.5) passes the angle gate but exceeds C. Ordinary (-.125,0) fits.
+    let wall = mv_col_poly(e219_box(1.375, -0.5, 2.375, 0.5), V2 { x: 1.875, y: 0.0 }, e219_id(8i64, 0u64), 5i64)
+    let side = mv_collision_move(e219_cols1(wall), body, V2 { x: 0.5, y: 0.0 }, false, true, 0.125, 0.25, center, 1.0 / 60.0)
+    assert side.moving is .None && !side.res.is_stuck && !side.res.on_ground
+    assert side.res.correction.x == -0.125 && side.res.correction.y == 0.0
+    assert side.res.movement.x == 0.375 && side.res.movement.y == 0.0 && side.res.kind == 5i64
+    let failed = mv_collision_move(e219b_floor(0.0, 5i64), body, V2 { x: 0.0, y: -0.25 }, false, true, 0.125, 0.25, center, 1.0 / 60.0)
+    assert failed.moving is .None
+    e219b_expect(failed, 0.0, 0.0, 0.25, 5i64, true, true, false)
+}
