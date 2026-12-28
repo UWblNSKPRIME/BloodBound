@@ -20,6 +20,7 @@
 | Отчёты агентов | `BloodBound\coord\reports\` |
 | Дашборд | `BloodBound\coord\dashboard\`, `http://localhost:7317` |
 | Временные файлы | `C:\Users\freska\AppData\Local\Temp\opencode\...` |
+| Кэш компилятора Blood (проект) | `D:\Projects\BloodStarBound\.blood-cache` (вне git, не коммитить) |
 
 ---
 
@@ -72,6 +73,12 @@
 'BLOOD_CC','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir','LIB','INCLUDE' |
   ForEach-Object { [Environment]::SetEnvironmentVariable($_, [Environment]::GetEnvironmentVariable($_,'User'), 'Process') }
 ```
+
+Кэш компилятора Blood для этого проекта вынесен на `D:` — `D:\Projects\BloodStarBound\.blood-cache` (вне `C:` и вне git-дерева). Его включает функция `blood` из профиля PowerShell `D:\SystemInf\WindowsPowerShell\profile.ps1`: только когда текущая папка внутри `D:\Projects\BloodStarBound`, она на время вызова выставляет `BLOOD_CACHE_DIR=<корень>\.blood-cache` и запускает `blood.exe`; общий кэш остальных проектов не меняется. Замер на E220d: первый запуск 21,56 с, повторный 5,82 с (использованы все 39 кэшированных объектов).
+
+- Уже открытые терминалы нужно перезапустить, чтобы загрузился профиль.
+- Прямой запуск `blood.exe` по полному пути и `powershell -NoProfile` обходят функцию и берут общий кэш; агентские запуски через `tools.shell` (прямой `blood.exe`) должны сами задавать `$env:BLOOD_CACHE_DIR = 'D:\Projects\BloodStarBound\.blood-cache'`, либо вызывать `blood <args>`.
+- Каталог `.blood-cache` — машинный кэш: не коммитить и не чистить без причины; на `C:` ничего не устанавливать.
 
 - Не запускать два тяжёлых процесса `blood check`/`blood test` параллельно.
 - `blood lint` может завершиться кодом 1 только из-за warnings. Считать ошибки так:
