@@ -66979,35 +66979,38 @@ priv fn bps_asset_format(base: str, has_sub: bool, sub: str, norm_dirs: str) -> 
     p.push(norm_dirs.clone())
     p.clone()
 }
-/// maybeLexicalCast<size_t> (StarLexicalCast.hpp:16-20,35-47; fast_float.h:1466-1569):
-/// result starts at 0; a non-empty all-digit buffer is accepted, and a digit run that
-/// overflows uint64 returns result_out_of_range before writing, leaving 0. Empty or
-/// non-digit buffers fail (for '-' on an unsigned type fast_float returns invalid_argument;
-/// for any other non-digit res.ptr != last; empty input is invalid_argument).
+/// maybeLexicalCast<size_t> (StarLexicalCast.hpp:8,16-20,35-47; fast_float.h:893-900,
+/// 927-935,1220-1226,1466-1569). Base 10: max_digits_u64(10) = 20, min_safe_u64(10) = 10^19
+/// (fast_float.h:893-900,927-935). Leading zeros are skipped before significant digits are
+/// counted; significant digits accumulate into uint64 with wrapping arithmetic
+/// (fast_float.h:1220-1226,1501-1507). No significant digit: success with 0 when there were
+/// leading zeros (the result is already 0), otherwise invalid_argument (empty input). After a
+/// full all-digit syntax check (the buffer must be all digits, so non-digits and '-' fail):
+/// more than 20 significant digits -> result_out_of_range leaving 0 (fast_float.h:1527-1531);
+/// exactly 20 -> the same iff the wrapped value is below 10^19 (fast_float.h:1534-1537);
+/// otherwise success with the wrapped value (fast_float.h:1563-1565). result_out_of_range
+/// returns before the write, so the initial result stays 0.
+@overflow(wrap)
 priv fn bps_parse_index(s: str) -> (bool, u64) {
     let b = bytes_of_str(s.clone())
     if b.len() == 0u64 { return (false, 0u64) }
-    let acc = 0u64
-    let over = false
     let i = 0u64
     while i < b.len() {
         if b[i] < 48u8 || b[i] > 57u8 { return (false, 0u64) }
-        let d = (b[i] - 48u8).to_u64()
-        if over == false {
-            if acc > 1844674407370955161u64 {
-                over = true
-            } else {
-                let m = acc * 10u64
-                if m > 18446744073709551615u64 - d.clone() {
-                    over = true
-                } else {
-                    acc = m + d.clone()
-                }
-            }
-        }
         i = i + 1u64
     }
-    if over { return (true, 0u64) }
+    i = 0u64
+    while i < b.len() && b[i] == 48u8 { i = i + 1u64 }
+    let sig = b.len() - i.clone()
+    if sig == 0u64 { return (true, 0u64) }
+    let acc = 0u64
+    while i < b.len() {
+        let d = (b[i] - 48u8).to_u64()
+        acc = acc * 10u64 + d.clone()
+        i = i + 1u64
+    }
+    if sig > 20u64 { return (true, 0u64) }
+    if sig == 20u64 && acc < 10000000000000000000u64 { return (true, 0u64) }
     (true, acc.clone())
 }
 /// Json::query = JsonPath::pathGet with parseQueryPath (StarJsonPath.cpp:37-73;
@@ -68665,6 +68668,15 @@ test "bloodbound.E211 biome placement parser and store" {
     let pnegs = star_json_get_key(pnegj.clone(), "seed".clone()) ?? std.json.Value.Null
     let snegs = pnegs.as_i64() ?? 0i64
     assert snegs == -1700962538518066731i64
+    // Strict store path: PerlinF(Json) inside densityFunction reads the negative seed the same
+    // way, and toJson writes the same signed literal back (StarJson.cpp:141-151,210-217).
+    let s_neg = bps_dist_from_store(jp_obj_set(tj.0.clone(), "densityFunction".clone(), std.json.Value.parse("{\"seed\":-1700962538518066731,\"type\":\"perlin\"}")?), env.clone())
+    assert s_neg.1.clone() == "" && s_neg.0.density.seed == 16745781535191484885u64 && s_neg.0.density.typ == 1i64
+    let s_negj = bps_dist_to_json(s_neg.0.clone())
+    assert s_negj.1.clone() == ""
+    let s_negj_d = star_json_get_key(s_negj.0.clone(), "densityFunction".clone()) ?? std.json.Value.Null
+    let s_negj_seed = star_json_get_key(s_negj_d.clone(), "seed".clone()) ?? std.json.Value.Null
+    assert (s_negj_seed.as_i64() ?? 0i64) == -1700962538518066731i64
     // Store with singleton micro-dungeons A/B/C in order (used by the random table test).
     let sidx = jp_obj_set(tj.0.clone(), "randomItems".clone(), std.json.Value.parse("[[\"microDungeon\",[\"A\"]],[\"microDungeon\",[\"B\"]],[\"microDungeon\",[\"C\"]]]")?)
     let ds = bps_dist_from_store(sidx.clone(), env.clone())
@@ -69087,6 +69099,15 @@ test "bloodbound.E211 biome item creation and plants" {
     // Query failures and a missing base both surface as "Error loading asset <formatted path>".
     let td_subn = bps_tdp_strict(plx_js("/d.config:zz".clone()), env.clone())
     assert td_subn.1.clone() == "Error loading asset /d.config:zz"
+    // bps_asset_get_diag keeps the JsonPath reason in its third element for diagnostics only;
+    // validation errors and a missing base have an empty diagnostic.
+    let dg_zz = bps_asset_get_diag(env.clone(), "/d.config:zz".clone())
+    assert dg_zz.0 is .None && dg_zz.1.clone() == "Error loading asset /d.config:zz"
+    assert dg_zz.2.clone() == "Could not read JSON value /d.config:zz: No such key 'zz' in pathGet(\"zz\")"
+    let dg_val = bps_asset_get_diag(env.clone(), "/d.config?x".clone())
+    assert dg_val.0 is .None && dg_val.1.clone() == "Path '/d.config?x' cannot contain directives" && dg_val.2.clone() == ""
+    let dg_miss = bps_asset_get_diag(env.clone(), "/x.config".clone())
+    assert dg_miss.0 is .None && dg_miss.1.clone() == "Error loading asset /x.config" && dg_miss.2.clone() == ""
     let td_subarr = bps_tdp_strict(plx_js("/d.config:arr[1]".clone()), env.clone())
     assert td_subarr.1.clone() == "Cannot call get with key on Json type int, must be Object type"
     let td_subarr2 = bps_tdp_strict(plx_js("/d.config:arr[2]".clone()), env.clone())
@@ -69098,6 +69119,26 @@ test "bloodbound.E211 biome item creation and plants" {
     assert td_ovf.1.clone() == "" && td_ovf.0.recovery == 0.125f32 && td_ovf.0.factors_t.len() == 0u64
     let td_ovf2 = bps_tdp_strict(plx_js("/d.config:arrt[99999999999999999999999999]".clone()), env.clone())
     assert td_ovf2.1.clone() == "" && td_ovf2.0.recovery == 0.125f32
+    // fast_float base-10 overflow uses the significant-digit count after leading zeros and the
+    // wrapped uint64: >20 digits -> out_of_range (0); exactly 20 -> out_of_range iff the wrapped
+    // value < 10^19, else success with the wrapped value (fast_float.h:893-900,927-935,1524-1537,
+    // 1563-1565). 2^64 and 3*10^19 wrap to 0 and 11553255926290448384; the latter is nonzero,
+    // so arrt[11553255926290448384] is an out-of-range index: Error loading asset.
+    let td_ovf3 = bps_tdp_strict(plx_js("/d.config:arrt[28446744073709551616]".clone()), env.clone())
+    assert td_ovf3.1.clone() == "Error loading asset /d.config:arrt[28446744073709551616]"
+    let td_ovf4 = bps_tdp_strict(plx_js("/d.config:arrt[30000000000000000000]".clone()), env.clone())
+    assert td_ovf4.1.clone() == "Error loading asset /d.config:arrt[30000000000000000000]"
+    // Leading zeros are skipped before counting: all zeros -> index 0; zeros before a single
+    // digit keep that digit (arrt[1] = 0.25); zeros before 2^64 still wrap to out_of_range (0);
+    // zeros before UINT64_MAX keep the in-range value, which is out of range for arrt.
+    let td_lz = bps_tdp_strict(plx_js("/d.config:arrt[0000000000000000000000000001]".clone()), env.clone())
+    assert td_lz.1.clone() == "" && td_lz.0.recovery == 0.25f32
+    let td_lz0 = bps_tdp_strict(plx_js("/d.config:arrt[0000000000000000000000000000]".clone()), env.clone())
+    assert td_lz0.1.clone() == "" && td_lz0.0.recovery == 0.125f32
+    let td_lzovf = bps_tdp_strict(plx_js("/d.config:arrt[00018446744073709551616]".clone()), env.clone())
+    assert td_lzovf.1.clone() == "" && td_lzovf.0.recovery == 0.125f32
+    let td_lzmax = bps_tdp_strict(plx_js("/d.config:arrt[000018446744073709551615]".clone()), env.clone())
+    assert td_lzmax.1.clone() == "Error loading asset /d.config:arrt[000018446744073709551615]"
     // In-range u64 max is out of range for the 2-element array; syntactic index errors stay errors.
     let td_oor = bps_tdp_strict(plx_js("/d.config:arrt[18446744073709551615]".clone()), env.clone())
     assert td_oor.1.clone() == "Error loading asset /d.config:arrt[18446744073709551615]"
