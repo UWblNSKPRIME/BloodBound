@@ -72682,11 +72682,17 @@ priv struct EmEntity {
     box_mn: LV2,
     box_mx: LV2,
     unique_id: Option<str>,
+    rects: Vec<RectD>,
+    destroy: bool,
+    mode: Option<i64>,
 }
-priv struct EmMap { entries: Vec<EmEntity>, next_id: i64, begin_id: i64, end_id: i64 }
+priv struct EmMap { entries: Vec<EmEntity>, next_id: i64, begin_id: i64, end_id: i64, geom: WorldGeom }
 
 priv fn em_new(begin_id: i64, end_id: i64) -> EmMap {
-    EmMap { entries: Vec.new<EmEntity>(), next_id: begin_id, begin_id: begin_id, end_id: end_id }
+    EmMap { entries: Vec.new<EmEntity>(), next_id: begin_id, begin_id: begin_id, end_id: end_id, geom: WorldGeom { w: 0.0, h: 0.0 } }
+}
+priv fn em_new_world(world_w: f64, world_h: f64, begin_id: i64, end_id: i64) -> EmMap {
+    EmMap { entries: Vec.new<EmEntity>(), next_id: begin_id, begin_id: begin_id, end_id: end_id, geom: WorldGeom { w: world_w, h: world_h } }
 }
 priv fn em_entity_new(id: i64, ent_type: i64, pos: V2, box_mn: V2, box_mx: V2, unique: Option<str>) -> EmEntity {
     EmEntity {
@@ -72695,6 +72701,9 @@ priv fn em_entity_new(id: i64, ent_type: i64, pos: V2, box_mn: V2, box_mx: V2, u
         box_mn: LV2 { x: box_mn.x.to_f32(), y: box_mn.y.to_f32() },
         box_mx: LV2 { x: box_mx.x.to_f32(), y: box_mx.y.to_f32() },
         unique_id: unique.clone(),
+        rects: Vec.new<RectD>(),
+        destroy: false,
+        mode: Option<i64>.None,
     }
 }
 priv fn em_size(m: EmMap) -> i64 { m.entries.len().to_i64() }
@@ -72794,7 +72803,9 @@ priv fn em_add(m: EmMap, e: EmEntity) -> (EmMap, str) {
         }
     }
     let out = m.clone()
-    out.entries.push(e.clone())
+    let ne = e.clone()
+    ne.rects = wgeo_split_rect_pos(out.geom.clone(), RectD { mn: V2 { x: ne.box_mn.x.to_f64(), y: ne.box_mn.y.to_f64() }, mx: V2 { x: ne.box_mx.x.to_f64(), y: ne.box_mx.y.to_f64() } }, V2 { x: ne.pos.x.to_f64(), y: ne.pos.y.to_f64() })
+    out.entries.push(ne.clone())
     (out, "".clone())
 }
 // StarEntityMap.cpp:76-82. Removes the entity and unbinds every key of it.
@@ -73097,4 +73108,909 @@ test "bloodbound.E220a remove lookups rebind" {
     assert em_size(q5.clone()) == 4i64
     let qfull = em_reserve_id(q5.clone())
     assert qfull.2 == "No more entity id space in EntityMap::reserveEntityId" && qfull.1 == 0i64
+}
+
+
+// ----- E220b / M22b: EntityMap spatial index, updateAllEntities, queries, world step -----
+// StarEntityMap.cpp:92-143 (updateAllEntities + updateEntityInfo), 159-175 (entityQuery,
+// entitiesAt), 186-188 (forEachEntity), 190-195 (forEachEntityLine), 209-236
+// (forAllEntities), 238-247 (findEntity), 249-257 (findEntityLine), 274-281
+// (entityLineQuery), 283-300 (closestEntity); StarWorldServer.cpp:985-1002, 1069-1070.
+// Value model: the per-entry split rects of SpatialHash2D live in EmEntity.rects; query
+// order is entry (insertion) order where C++ returns pointer-sorted order. The 16-unit
+// sector hash is modelled as its observable sector-range test (StarSpatialHash2D.hpp:186-224,
+// 278-293): an entry is found via a query rect only when one of its rects is registered in
+// a 16x16 sector touched by the query rect (floor(min/16)..ceil(max/16), half-open) AND
+// some rect of the entry intersects the query rect (edges inclusive). This keeps the
+// original's boundary quirks: edge contact with an entry whose sector range starts at the
+// query's ceil boundary is missed, and a zero-size query or entry rect on a multiple of 16
+// covers no sector. Callbacks are plain fn(EmEntity) -> EmEntity without captures; entities
+// added from a callback are listed in `adds` with the id of the entity whose callback
+// performs addEntity (StarWorldServer.cpp passes no adds; plain callbacks pass an empty list).
+priv const EM_RECT_NULL_HI: f64 = 3.4028234663852886e38
+priv const EM_MODE_MASTER: i64 = 0i64
+priv const EM_SECTOR_SIZE: f64 = 16.0
+priv struct EmAdd { from_id: i64, entity: EmEntity }
+
+// RectF::null() sentinel (+FLT_MAX min, -FLT_MAX max), widened to f64.
+priv fn em_rect_null() -> RectD { RectD { mn: V2 { x: EM_RECT_NULL_HI, y: EM_RECT_NULL_HI }, mx: V2 { x: 0.0 - EM_RECT_NULL_HI, y: 0.0 - EM_RECT_NULL_HI } } }
+priv fn em_rect_is_null(r: RectD) -> bool { r.mn.x == EM_RECT_NULL_HI && r.mn.y == EM_RECT_NULL_HI && r.mx.x == 0.0 - EM_RECT_NULL_HI && r.mx.y == 0.0 - EM_RECT_NULL_HI }
+priv fn em_widen(v: LV2) -> V2 { V2 { x: v.x.to_f64(), y: v.y.to_f64() } }
+priv fn em_pos(e: EmEntity) -> V2 { em_widen(e.pos.clone()) }
+priv fn em_meta_box(e: EmEntity) -> RectD { RectD { mn: em_widen(e.box_mn.clone()), mx: em_widen(e.box_mx.clone()) } }
+// WorldGeometry::splitRect(RectF) (StarWorldGeometry.cpp:53-76) over WorldGeom; a null
+// RectF and a null geometry return the single input rect (StarEntityMap.cpp:108,187,191).
+priv fn em_split_rect(g: WorldGeom, r: RectD) -> Vec<RectD> {
+    if em_rect_is_null(r.clone()) {
+        let o = Vec.new<RectD>()
+        o.push(r.clone())
+        return o
+    }
+    wgeo_split_rect_f(g.clone(), r.clone())
+}
+// SpatialHash2D::getSectors (StarSpatialHash2D.hpp:278-285): floor(min/s)..ceil(max/s)
+// on both axes, kept as (x0, y0, x1, y1); the loops run x0 <= x < x1, y0 <= y < y1, so an
+// empty range covers no sector.
+priv fn em_sector_range(r: RectD) -> (i64, i64, i64, i64) {
+    let x0 = std.f64.floor(r.mn.x / EM_SECTOR_SIZE).to_i64()
+    let y0 = std.f64.floor(r.mn.y / EM_SECTOR_SIZE).to_i64()
+    let x1 = std.f64.ceil(r.mx.x / EM_SECTOR_SIZE).to_i64()
+    let y1 = std.f64.ceil(r.mx.y / EM_SECTOR_SIZE).to_i64()
+    (x0, y0, x1, y1)
+}
+// SpatialHash2D::forEach (StarSpatialHash2D.hpp:186-209) + addSpatial (287-301): for each
+// non-null split query rect, an entry is collected from every sector of the query range
+// it is registered in (entry rects with a non-empty sector range overlapping the query
+// range), then every rect of that entry is tested with Rect::intersects (edges inclusive).
+priv fn em_entry_hits(rects: Vec<RectD>, queries: Vec<RectD>) -> bool {
+    let qi = 0u64
+    while qi < queries.len() {
+        let q = queries[qi].clone()
+        if !em_rect_is_null(q.clone()) {
+            let qr = em_sector_range(q.clone())
+            if qr.0 < qr.2 && qr.1 < qr.3 {
+                let registered = false
+                let i = 0u64
+                while i < rects.len() {
+                    let r = rects[i].clone()
+                    if !em_rect_is_null(r.clone()) {
+                        let rr = em_sector_range(r.clone())
+                        if rr.0 < rr.2 && rr.1 < rr.3 && qr.0 < rr.2 && rr.0 < qr.2 && qr.1 < rr.3 && rr.1 < qr.3 { registered = true }
+                    }
+                    i = i + 1u64
+                }
+                if registered {
+                    let j = 0u64
+                    while j < rects.len() {
+                        let r2 = rects[j].clone()
+                        if !em_rect_is_null(r2.clone()) {
+                            if rect_intersects(r2.clone(), q.clone(), true) { return true }
+                        }
+                        j = j + 1u64
+                    }
+                }
+            }
+        }
+        qi = qi + 1u64
+    }
+    false
+}
+// containersEqual over the split rect list (StarEntityMap.cpp:109).
+priv fn em_rects_equal(a: Vec<RectD>, b: Vec<RectD>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let ra = a[i].clone()
+        let rb = b[i].clone()
+        if ra.mn.x != rb.mn.x || ra.mn.y != rb.mn.y || ra.mx.x != rb.mx.x || ra.mx.y != rb.mx.y { return false }
+        i = i + 1u64
+    }
+    true
+}
+// WorldGeometry::diffToNearestCoordInBox is not needed here; closestEntity uses
+// WorldGeometry::diff(center, pos) with a plain squared magnitude.
+
+// StarEntityMap.cpp:186-188 (forEachEntity): ids of entries whose stored rects intersect
+// the query boundBox split by the world geometry.
+priv fn em_query_rect(m: EmMap, rect: RectD) -> Vec<i64> {
+    let qs = em_split_rect(m.geom.clone(), rect.clone())
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < m.entries.len() {
+        let e = m.entries[i].clone()
+        if em_entry_hits(e.rects.clone(), qs.clone()) { out.push(e.id) }
+        i = i + 1u64
+    }
+    out
+}
+// StarEntityMap.cpp:238-247 (findEntity without filter): first entity in forEach order.
+priv fn em_find_entity(m: EmMap, rect: RectD) -> Option<i64> {
+    let ids = em_query_rect(m, rect)
+    if ids.len() == 0u64 { return Option<i64>.None }
+    .Some(ids[0])
+}
+// StarEntityMap.cpp:168-175 (entitiesAt): zero-size query box at pos (RectF::withCenter(
+// pos, {0,0})), then sortByComputedValue by vmagSquared(entity->position() - pos).
+// Subtraction is plain (no wrap); ties keep discovery order (C++ std::sort is unstable;
+// tie order is unspecified). Distance uses the entity position, not the stored rect.
+priv fn em_entities_at(m: EmMap, pos: V2) -> Vec<i64> {
+    let zero = RectD { mn: pos.clone(), mx: pos.clone() }
+    let ids = em_query_rect(m.clone(), zero)
+    let keys = Vec.new<f64>()
+    let i = 0u64
+    while i < ids.len() {
+        let oe = em_entity(m.clone(), ids[i])
+        if oe is .Some(ent) {
+            let p = em_pos(ent.clone())
+            let dx = p.x - pos.x
+            let dy = p.y - pos.y
+            keys.push(dx * dx + dy * dy)
+        } else { keys.push(0.0) }
+        i = i + 1u64
+    }
+    let k = 1u64
+    while k < ids.len() {
+        let kv = keys[k]
+        let iv = ids[k]
+        let j = k
+        while j > 0u64 && keys[j - 1u64] > kv {
+            keys[j] = keys[j - 1u64]
+            ids[j] = ids[j - 1u64]
+            j = j - 1u64
+        }
+        keys[j] = kv
+        ids[j] = iv
+        k = k + 1u64
+    }
+    ids
+}
+// RectF::boundBoxOf(begin, end) (StarRect.hpp:295-299): min/max of the two points.
+priv fn em_bound_box_of(a: V2, b: V2) -> RectD {
+    RectD { mn: V2 { x: fmin(a.x, b.x), y: fmin(a.y, b.y) }, mx: V2 { x: fmax(a.x, b.x), y: fmax(a.y, b.y) } }
+}
+// StarEntityMap.cpp:190-195 (forEachEntityLine): spatial candidates from
+// splitRect(boundBoxOf(begin, end)), kept when WorldGeometry::lineIntersectsRect passes
+// for metaBoundBox translated by the current entity position.
+priv fn em_query_line(m: EmMap, begin: V2, end: V2) -> Vec<i64> {
+    let ids = em_query_rect(m.clone(), em_bound_box_of(begin.clone(), end.clone()))
+    let line = Line2 { mn: begin.clone(), mx: end.clone() }
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < ids.len() {
+        let oe = em_entity(m.clone(), ids[i])
+        if oe is .Some(ent) {
+            let box = rect_translate(em_meta_box(ent.clone()), em_pos(ent.clone()))
+            if wgeo_line_intersects_rect(m.geom.clone(), line.clone(), box) { out.push(ids[i]) }
+        }
+        i = i + 1u64
+    }
+    out
+}
+// StarEntityMap.cpp:249-257 (findEntityLine without filter).
+priv fn em_find_entity_line(m: EmMap, begin: V2, end: V2) -> Option<i64> {
+    let ids = em_query_line(m, begin, end)
+    if ids.len() == 0u64 { return Option<i64>.None }
+    .Some(ids[0])
+}
+// StarEntityMap.cpp:283-300 (closestEntity without filter): box center +- radius,
+// candidates from forEach, squared distance by WorldGeometry::diff(center, pos);
+// strictly closer wins (ties keep the first), initial best is radius^2.
+priv fn em_closest_entity(m: EmMap, center: V2, radius: f64) -> Option<i64> {
+    let box = RectD { mn: V2 { x: center.x - radius, y: center.y - radius }, mx: V2 { x: center.x + radius, y: center.y + radius } }
+    let ids = em_query_rect(m.clone(), box)
+    let best = radius * radius
+    let found = Option<i64>.None
+    let i = 0u64
+    while i < ids.len() {
+        let oe = em_entity(m.clone(), ids[i])
+        if oe is .Some(ent) {
+            let d = wg_point_diff(m.geom.clone(), center.clone(), em_pos(ent.clone()))
+            let d2 = v2_mag2(d)
+            if best > d2 {
+                best = d2
+                found = .Some(ids[i])
+            }
+        }
+        i = i + 1u64
+    }
+    found
+}
+// BiHashMap::removeRight(entityId) (StarEntityMap.cpp:118,122): drops the unique-id
+// binding owned by this entity id; bindings of other ids stay.
+priv fn em_unique_unbind(m: EmMap, id: i64) -> EmMap {
+    let out = m.clone()
+    let i = 0u64
+    while i < out.entries.len() {
+        let c = out.entries[i].clone()
+        if c.id == id { out.entries[i].unique_id = Option<str>.None }
+        i = i + 1u64
+    }
+    out
+}
+// StarEntityMap.cpp:93-124 (updateEntityInfo) for the entry at index idx.
+// Order: bound box check (text keeps the original "in EntityMap::addEntity" suffix) ->
+// null id -> splitRect(boundBox, position), stored only when the rect list changed ->
+// unique id: engaged and bound elsewhere -> "Duplicate entity unique id on entity ids
+// ({existing}) and ({current})" (rects were already replaced at this point); engaged and
+// unbound -> drop this entity's old right binding, bind (unique, id); not engaged ->
+// drop this entity's right binding. Callback-restored entity id = entry id.
+priv fn em_set_entity_info(m: EmMap, idx: i64) -> (EmMap, str) {
+    let iu = idx.to_u64()
+    let e = m.entries[iu].clone()
+    let w = e.box_mx.x - e.box_mn.x
+    let h = e.box_mx.y - e.box_mn.y
+    let id_s = num_i64_str(e.id)
+    if e.box_mx.x < e.box_mn.x || e.box_mx.y < e.box_mn.y || w > EM_MAX_BOUND_BOX || h > EM_MAX_BOUND_BOX {
+        let type_s = num_i64_str(e.ent_type)
+        return (m.clone(), "Entity id: ${id_s} type: ${type_s} bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity")
+    }
+    if e.id == 0i64 { return (m.clone(), "Null entity id in EntityMap::setEntityInfo") }
+    let rects = wgeo_split_rect_pos(m.geom.clone(), em_meta_box(e.clone()), em_pos(e.clone()))
+    let out = m.clone()
+    if !em_rects_equal(rects.clone(), e.rects.clone()) { out.entries[iu].rects = rects.clone() }
+    if e.unique_id is .Some(u) {
+        let existing = em_unique_id(out.clone(), u.clone())
+        if existing != 0i64 {
+            if existing != e.id {
+                return (out.clone(), "Duplicate entity unique id on entity ids (${num_i64_str(existing)}) and (${id_s})")
+            }
+        } else {
+            let unbound = em_unique_unbind(out.clone(), e.id)
+            unbound.entries[iu].unique_id = .Some(u.clone())
+            out = unbound
+        }
+    } else {
+        out = em_unique_unbind(out.clone(), e.id)
+    }
+    (out, "")
+}
+// Stable insertion sort of parallel id/type vectors by type ascending (stable: C++ sorts
+// with an unstable comparator, tie order is unspecified; snapshot order is kept here).
+priv fn em_sort_ids_by_type(ids0: Vec<i64>, types0: Vec<i64>) -> Vec<i64> {
+    let ids = ids0.clone()
+    let types = types0.clone()
+    let k = 1u64
+    while k < ids.len() {
+        let kv = types[k]
+        let iv = ids[k]
+        let j = k
+        while j > 0u64 && types[j - 1u64] > kv {
+            types[j] = types[j - 1u64]
+            ids[j] = ids[j - 1u64]
+            j = j - 1u64
+        }
+        types[j] = kv
+        ids[j] = iv
+        k = k + 1u64
+    }
+    ids
+}
+// StarEntityMap.cpp:92-143 (updateAllEntities). Returns (map, visited ids in callback
+// order, error). The entry list is snapshotted first, so entities added from a callback
+// never take part in the current pass (StarEntityMap.cpp:126-130). sort_mode 0 = no
+// sortOrder, 1 = sortOrder by entityType ascending (StarWorldServer.cpp:1000-1002).
+// Per visited entry: callback -> em_add for every `adds` item whose from_id is this
+// entity (addEntity inside the callback; errors propagate) -> updateEntityInfo. On error
+// the map holds all effects up to the failure, matching the throwing C++ loop.
+// The callback receives the current entry value; its id is restored (Entity::entityId is
+// fixed after init; SpatialHash2D::set looks the entry up by that id).
+priv fn em_update_all(m: EmMap, cb: fn(EmEntity) -> EmEntity, adds: Vec<EmAdd>, sort_mode: i64) -> (EmMap, Vec<i64>, str) {
+    let snap = Vec.new<i64>()
+    let snap_types = Vec.new<i64>()
+    let i0 = 0u64
+    while i0 < m.entries.len() {
+        snap.push(m.entries[i0].id)
+        snap_types.push(m.entries[i0].ent_type)
+        i0 = i0 + 1u64
+    }
+    if sort_mode == 1i64 { snap = em_sort_ids_by_type(snap.clone(), snap_types.clone()) }
+    let out = m.clone()
+    let visited = Vec.new<i64>()
+    let i = 0u64
+    while i < snap.len() {
+        let eid = snap[i]
+        let cur = em_index(out.clone(), eid)
+        let ci = cur.to_u64()
+        let before = out.entries[ci].clone()
+        let changed = cb(before.clone())
+        changed.id = before.id
+        out.entries[ci] = changed.clone()
+        visited.push(eid)
+        let a = 0u64
+        while a < adds.len() {
+            if adds[a].from_id == before.id {
+                let ar = em_add(out.clone(), adds[a].entity.clone())
+                if ar.1 != "" { return (ar.0.clone(), visited.clone(), ar.1.clone()) }
+                out = ar.0.clone()
+            }
+            a = a + 1u64
+        }
+        let r = em_set_entity_info(out.clone(), cur)
+        if r.1 != "" { return (r.0.clone(), visited.clone(), r.1.clone()) }
+        out = r.0.clone()
+        i = i + 1u64
+    }
+    (out, visited, "".clone())
+}
+// StarWorldServer.cpp:986-1002 + 1069-1070 (entity part of WorldServer::update):
+// updateAllEntities sorted by entityType, then the queued Master destroy ids are removed
+// after the whole pass. Returns (map, visited, removed ids in queue order, error).
+// A destroy flag on a Slave, or on an entity added during the pass, is never queued.
+// On error the pass stopped: the map is as left by em_update_all and nothing is removed.
+priv fn em_world_step(m: EmMap, cb: fn(EmEntity) -> EmEntity, adds: Vec<EmAdd>) -> (EmMap, Vec<i64>, Vec<i64>, str) {
+    let r = em_update_all(m, cb, adds, 1i64)
+    let visited = r.1.clone()
+    let removed = Vec.new<i64>()
+    if r.2 != "" { return (r.0.clone(), visited.clone(), removed.clone(), r.2.clone()) }
+    let out = r.0.clone()
+    let queue = Vec.new<i64>()
+    let q = 0u64
+    while q < visited.len() {
+        let oe = em_entity(out.clone(), visited[q])
+        if oe is .Some(ent) {
+            if ent.destroy {
+                if ent.mode is .Some(md) {
+                    if md == EM_MODE_MASTER { queue.push(visited[q]) }
+                }
+            }
+        }
+        q = q + 1u64
+    }
+    let k = 0u64
+    while k < queue.len() {
+        let rr = em_remove(out.clone(), queue[k])
+        out = rr.0.clone()
+        removed.push(queue[k])
+        k = k + 1u64
+    }
+    (out, visited, removed, "".clone())
+}
+
+// ----- E220b tests: spatial index, updateAllEntities, queries, world step -----
+priv fn e220b_ent(id: i64, ent_type: i64, px: f64, py: f64, w: f64, h: f64, unique: Option<str>) -> EmEntity {
+    em_entity_new(id, ent_type, V2 { x: px, y: py }, V2 { x: 0.0, y: 0.0 }, V2 { x: w, y: h }, unique)
+}
+priv fn e220b_world() -> EmMap { em_new_world(1024.0, 256.0, 1i64, 64i64) }
+priv fn e220b_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> RectD {
+    RectD { mn: V2 { x: x0, y: y0 }, mx: V2 { x: x1, y: y1 } }
+}
+priv fn e220b_ids5(v: Vec<i64>, a: i64, b: i64, c: i64, d: i64, e: i64) {
+    assert v.len() == 5u64
+    assert v[0] == a && v[1] == b && v[2] == c && v[3] == d && v[4] == e
+}
+priv fn e220b_rect_is(r: RectD, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    r.mn.x == x0 && r.mn.y == y0 && r.mx.x == x1 && r.mx.y == y1
+}
+priv fn e220b_adds_none() -> Vec<EmAdd> { Vec.new<EmAdd>() }
+priv fn e220b_set_mode(m: EmMap, id: i64, mode: Option<i64>) -> EmMap {
+    let out = m.clone()
+    let idx = em_index(out.clone(), id)
+    if idx >= 0i64 { out.entries[idx.to_u64()].mode = mode.clone() }
+    out
+}
+priv fn e220b_cb_same(e: EmEntity) -> EmEntity { e.clone() }
+priv fn e220b_cb_move3_seam(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 3i64 { o.pos = LV2 { x: 1022.0f32, y: 0.0f32 } }
+    o
+}
+priv fn e220b_cb_rekey3(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 3i64 { o.unique_id = Option<str>.Some("c".clone()) }
+    o
+}
+priv fn e220b_cb_rebind1_a(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 1i64 { o.unique_id = Option<str>.Some("a".clone()) }
+    o
+}
+priv fn e220b_cb_clear3(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 3i64 { o.unique_id = Option<str>.None }
+    o
+}
+priv fn e220b_cb_give1_a_move(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 1i64 {
+        o.pos = LV2 { x: 300.0f32, y: 50.0f32 }
+        o.unique_id = Option<str>.Some("a".clone())
+    }
+    o
+}
+priv fn e220b_cb_bad_box1(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 1i64 {
+        o.pos = LV2 { x: 400.0f32, y: 60.0f32 }
+        o.box_mn = LV2 { x: 1.0f32, y: 0.0f32 }
+        o.box_mx = LV2 { x: 0.0f32, y: 2.0f32 }
+    }
+    o
+}
+priv fn e220b_cb_wide_box1(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 1i64 {
+        o.box_mn = LV2 { x: 0.0f32, y: 0.0f32 }
+        o.box_mx = LV2 { x: 10000.5f32, y: 2.0f32 }
+    }
+    o
+}
+priv fn e220b_cb_die_master1(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 1i64 { o.destroy = true }
+    o
+}
+priv fn e220b_cb_die_all(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    o.destroy = true
+    o
+}
+priv fn e220b_cb_die_two(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    if o.id == 2i64 || o.id == 4i64 { o.destroy = true }
+    o
+}
+priv fn e220b_cb_set_id99(e: EmEntity) -> EmEntity {
+    let o = e.clone()
+    o.id = 99i64
+    o
+}
+
+test "bloodbound.E220b spatial index on add and wrap seam" {
+    // #1 Euclidean (null geometry): the bound box is translated once and stored unsplit.
+    let eu = em_add(em_new(1i64, 64i64), e220b_ent(1i64, 5i64, -10.0, 0.0, 2.0, 2.0, e220a_none()))
+    assert eu.1 == ""
+    let ee = em_entity(eu.0.clone(), 1i64)
+    if ee is .Some(e) {
+        assert e.rects.len() == 1u64
+        assert e220b_rect_is(e.rects[0].clone(), -10.0, 0.0, -8.0, 2.0)
+    } else { assert false }
+    assert em_query_rect(eu.0.clone(), e220b_rect(-9.0, 0.5, -8.5, 1.5)).len() == 1u64
+    assert em_query_rect(eu.0.clone(), e220b_rect(-9.0, 0.5, -8.5, 1.5))[0] == 1i64
+    assert em_query_rect(eu.0.clone(), e220b_rect(0.0, 0.0, 1.0, 1.0)).len() == 0u64
+
+    // #2 world 1024x256: rects split at the wrap seam.
+    let m0 = e220b_world()
+    let a1 = em_add(m0.clone(), e220b_ent(10i64, 1i64, 1022.0, 0.0, 4.0, 2.0, e220a_none()))
+    let a2 = em_add(a1.0.clone(), e220b_ent(11i64, 1i64, -2.0, 1.0, 4.0, 2.0, e220a_none()))
+    let a3 = em_add(a2.0.clone(), e220b_ent(12i64, 1i64, 1020.0, 5.0, 4.0, 2.0, e220a_none()))
+    let a4 = em_add(a3.0.clone(), e220b_ent(13i64, 1i64, 500.0, 10.0, 3.0, 2.0, e220a_none()))
+    assert a1.1 == "" && a2.1 == "" && a3.1 == "" && a4.1 == ""
+    let m = a4.0.clone()
+    let e10 = em_entity(m.clone(), 10i64)
+    if e10 is .Some(e) {
+        assert e.rects.len() == 2u64
+        assert e220b_rect_is(e.rects[0].clone(), 1022.0, 0.0, 1024.0, 2.0)
+        assert e220b_rect_is(e.rects[1].clone(), 0.0, 0.0, 2.0, 2.0)
+    } else { assert false }
+    // negative x wraps: min -2 -> 1022, width 4 -> 1026 > 1024 -> split.
+    let e11 = em_entity(m.clone(), 11i64)
+    if e11 is .Some(e) {
+        assert e.rects.len() == 2u64
+        assert e220b_rect_is(e.rects[0].clone(), 1022.0, 1.0, 1024.0, 3.0)
+        assert e220b_rect_is(e.rects[1].clone(), 0.0, 1.0, 2.0, 3.0)
+    } else { assert false }
+    // xMax exactly at the world width is not > width: single rect, no split.
+    let e12 = em_entity(m.clone(), 12i64)
+    if e12 is .Some(e) {
+        assert e.rects.len() == 1u64
+        assert e220b_rect_is(e.rects[0].clone(), 1020.0, 5.0, 1024.0, 7.0)
+    } else { assert false }
+    // far from the seam: single rect.
+    let e13 = em_entity(m.clone(), 13i64)
+    if e13 is .Some(e) {
+        assert e.rects.len() == 1u64
+        assert e220b_rect_is(e.rects[0].clone(), 500.0, 10.0, 503.0, 12.0)
+    } else { assert false }
+
+    // #3 queries: both seam halves are found; edges are inclusive; entry order = insertion order.
+    let q1 = em_query_rect(m.clone(), e220b_rect(0.0, 0.0, 1.0, 1.0))
+    assert q1.len() == 2u64 && q1[0] == 10i64 && q1[1] == 11i64
+    let q1b = em_query_rect(m.clone(), e220b_rect(1022.0, 0.0, 1023.0, 1.0))
+    assert q1b.len() == 2u64 && q1b[0] == 10i64 && q1b[1] == 11i64
+    // zero-width box at x=1023: ent 11 is included by edge touch at y=1.
+    let q2 = em_query_rect(m.clone(), e220b_rect(1023.0, 0.0, 1023.0, 1.0))
+    assert q2.len() == 2u64 && q2[0] == 10i64 && q2[1] == 11i64
+    // query box crossing the seam splits into 1020..1024 and 0..4.
+    let q3 = em_query_rect(m.clone(), e220b_rect(1020.0, 0.0, 1028.0, 3.0))
+    assert q3.len() == 2u64 && q3[0] == 10i64 && q3[1] == 11i64
+    // query starting past the world width wraps its min to 0 before splitting.
+    let q5 = em_query_rect(m.clone(), e220b_rect(1024.0, 0.0, 1027.0, 3.0))
+    assert q5.len() == 2u64 && q5[0] == 10i64 && q5[1] == 11i64
+    // ent 14 sits beyond the seam: wrapped into 3..5.
+    let a5 = em_add(m.clone(), e220b_ent(14i64, 1i64, 1027.0, 1.0, 2.0, 2.0, e220a_none()))
+    assert a5.1 == ""
+    let m2 = a5.0.clone()
+    let e14 = em_entity(m2.clone(), 14i64)
+    if e14 is .Some(e) {
+        assert e.rects.len() == 1u64
+        assert e220b_rect_is(e.rects[0].clone(), 3.0, 1.0, 5.0, 3.0)
+    } else { assert false }
+    let q4 = em_query_rect(m2.clone(), e220b_rect(3.5, 0.5, 4.5, 2.5))
+    assert q4.len() == 1u64 && q4[0] == 14i64
+    let q6 = em_query_rect(m2.clone(), e220b_rect(4.5, 0.5, 4.5, 1.0))
+    assert q6.len() == 1u64 && q6[0] == 14i64
+    let q7 = em_query_rect(m2.clone(), e220b_rect(4.5, 3.0, 10.0, 4.0))
+    assert q7.len() == 1u64 && q7[0] == 14i64
+    // null rect: both as a query (no hits) and as a stored rect (never hits).
+    assert em_query_rect(m2.clone(), em_rect_null()).len() == 0u64
+    assert em_rect_is_null(em_rect_null())
+    // findEntity returns the first match of forEach order.
+    let f1 = em_find_entity(m2.clone(), e220b_rect(0.0, 0.0, 1.0, 1.0))
+    if f1 is .Some(v) { assert v == 10i64 } else { assert false }
+    assert em_find_entity(m2.clone(), e220b_rect(60.0, 0.0, 61.0, 1.0)) is .None
+}
+
+test "bloodbound.E220b updateAllEntities sort moves key change" {
+    let m0 = e220b_world()
+    let a1 = em_add(m0.clone(), e220b_ent(3i64, 20i64, 5.0, 0.0, 4.0, 2.0, e220a_some("a")))
+    let a2 = em_add(a1.0.clone(), e220b_ent(1i64, 30i64, 100.0, 0.0, 2.0, 2.0, e220a_none()))
+    let a3 = em_add(a2.0.clone(), e220b_ent(2i64, 10i64, 200.0, 0.0, 2.0, 2.0, e220a_some("b")))
+    assert a1.1 == "" && a2.1 == "" && a3.1 == ""
+    let m = a3.0.clone()
+    // #1 sort by entityType ascending: types 10 (id2), 20 (id3), 30 (id1).
+    let r0 = em_update_all(m.clone(), e220b_cb_same, e220b_adds_none(), 1i64)
+    assert r0.2 == ""
+    assert r0.1.len() == 3u64 && r0.1[0] == 2i64 && r0.1[1] == 3i64 && r0.1[2] == 1i64
+    // map order stays insertion order; unchanged rects skip the set; bindings survive.
+    e220a_ids_are(r0.0.clone(), 3i64, 1i64, 2i64)
+    assert em_unique_id(r0.0.clone(), "a") == 3i64 && em_unique_id(r0.0.clone(), "b") == 2i64
+    assert em_query_rect(r0.0.clone(), e220b_rect(5.5, 0.5, 6.0, 1.0))[0] == 3i64
+    // #2 no sortOrder: snapshot order = insertion order.
+    let r0b = em_update_all(m.clone(), e220b_cb_same, e220b_adds_none(), 0i64)
+    assert r0b.2 == ""
+    assert r0b.1.len() == 3u64 && r0b.1[0] == 3i64 && r0b.1[1] == 1i64 && r0b.1[2] == 2i64
+    // #3 callback moves id 3 across the wrap seam: old rect gone, two new rects stored.
+    let r1 = em_update_all(m.clone(), e220b_cb_move3_seam, e220b_adds_none(), 1i64)
+    assert r1.2 == "" && r1.1.len() == 3u64
+    let m1 = r1.0.clone()
+    let e3 = em_entity(m1.clone(), 3i64)
+    if e3 is .Some(e) {
+        assert e.pos.x == 1022.0f32 && e.pos.y == 0.0f32
+        assert e.rects.len() == 2u64
+        assert e220b_rect_is(e.rects[0].clone(), 1022.0, 0.0, 1024.0, 2.0)
+        assert e220b_rect_is(e.rects[1].clone(), 0.0, 0.0, 2.0, 2.0)
+    } else { assert false }
+    assert em_query_rect(m1.clone(), e220b_rect(5.5, 0.5, 6.0, 1.0)).len() == 0u64
+    assert em_query_rect(m1.clone(), e220b_rect(0.5, 0.5, 1.0, 1.0))[0] == 3i64
+    let q_old_half = em_query_rect(m1.clone(), e220b_rect(1022.5, 0.5, 1023.0, 1.0))
+    assert q_old_half.len() == 1u64 && q_old_half[0] == 3i64
+    // #4 key change: uniqueId "a" -> "c" rebinds; "a" is free afterwards.
+    let r2 = em_update_all(m1.clone(), e220b_cb_rekey3, e220b_adds_none(), 1i64)
+    assert r2.2 == ""
+    let m2 = r2.0.clone()
+    assert em_unique_id(m2.clone(), "a") == 0i64 && em_unique_id(m2.clone(), "c") == 3i64
+    assert em_unique_id(m2.clone(), "b") == 2i64
+    // the freed key "a" can be bound to another entity on a later pass (self entry: id 1).
+    let m_a_free = em_update_all(m2.clone(), e220b_cb_rebind1_a, e220b_adds_none(), 1i64)
+    assert m_a_free.2 == "" && em_unique_id(m_a_free.0.clone(), "a") == 1i64 && em_unique_id(m_a_free.0.clone(), "c") == 3i64
+    // #5 callback clears uniqueId: "c" unbound.
+    let r3 = em_update_all(m2.clone(), e220b_cb_clear3, e220b_adds_none(), 1i64)
+    assert r3.2 == "" && em_unique_id(r3.0.clone(), "c") == 0i64
+    let e3c = em_entity(r3.0.clone(), 3i64)
+    if e3c is .Some(e) { assert e.unique_id is .None } else { assert false }
+    // #6 duplicate unique on ids: base m1 ("a" -> 3, id 1 has None). id 1 (type 30, visited
+    // last) moves and grabs "a" held by id 3: message names existing id first, then current.
+    let r4 = em_update_all(m1.clone(), e220b_cb_give1_a_move, e220b_adds_none(), 1i64)
+    assert r4.1.len() == 3u64 && r4.1[0] == 2i64 && r4.1[1] == 3i64 && r4.1[2] == 1i64
+    assert r4.2 == "Duplicate entity unique id on entity ids (3) and (1)"
+    let m4 = r4.0.clone()
+    // partial effects: id 1 rects and position were already replaced before the conflict...
+    assert em_query_rect(m4.clone(), e220b_rect(300.5, 50.5, 301.0, 51.0))[0] == 1i64
+    assert em_query_rect(m4.clone(), e220b_rect(100.5, 0.5, 101.0, 1.0)).len() == 0u64
+    // ...the entity keeps the callback-set unique id (as in C++ where setUniqueId already
+    // ran), and the binding lookup still resolves "a" to the earlier entry id 3.
+    assert em_unique_id(m4.clone(), "a") == 3i64 && em_unique_id(m4.clone(), "b") == 2i64
+    let e1x = em_entity(m4.clone(), 1i64)
+    if e1x is .Some(e) { assert e.unique_id is .Some(u) && u == "a" && e.pos.x == 300.0f32 } else { assert false }
+    // #7 box error inside updateEntityInfo: same text as addEntity (suffix keeps addEntity).
+    // base m2: id 1 (type 30) still at (100, 0) box 2x2.
+    let r5 = em_update_all(m2.clone(), e220b_cb_bad_box1, e220b_adds_none(), 1i64)
+    assert r5.2 == "Entity id: 1 type: 30 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    assert r5.1.len() == 3u64 && r5.1[0] == 2i64 && r5.1[1] == 3i64 && r5.1[2] == 1i64
+    // failing entry keeps its old rects and position (error raised before the rect set).
+    assert em_query_rect(r5.0.clone(), e220b_rect(100.5, 0.5, 101.0, 1.0))[0] == 1i64
+    assert em_query_rect(r5.0.clone(), e220b_rect(400.5, 60.5, 401.0, 61.0)).len() == 0u64
+    // the callback's field writes stay on the entity (pos/box are the bad new values);
+    // only the spatial rects are still the old ones, as in C++ where set() is never reached.
+    let e1y = em_entity(r5.0.clone(), 1i64)
+    if e1y is .Some(e) { assert e.pos.x == 400.0f32 && e.box_mn.x == 1.0f32 && e.box_mx.x == 0.0f32 } else { assert false }
+    // f32 bound: width 10000.5 > 10000 rejected.
+    let r6 = em_update_all(m2.clone(), e220b_cb_wide_box1, e220b_adds_none(), 1i64)
+    assert r6.2 == "Entity id: 1 type: 30 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    assert em_size(r6.0.clone()) == 3i64
+    // #8 callback cannot change entity id: restored to the entry id.
+    let r7 = em_update_all(m2.clone(), e220b_cb_set_id99, e220b_adds_none(), 1i64)
+    assert r7.2 == ""
+    e220a_ids_are(r7.0.clone(), 3i64, 1i64, 2i64)
+    assert em_query_rect(r7.0.clone(), e220b_rect(0.5, 0.5, 1.0, 1.0))[0] == 3i64
+    // #9 null id branch of setEntityInfo via a direct call (unreachable through em_update_all:
+    // entity ids cannot change after add, as in C++ Entity::entityId()).
+    let bad = e220b_world()
+    bad.entries.push(em_entity_new(0i64, 7i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 1.0, y: 1.0 }, e220a_none()))
+    let sn = em_set_entity_info(bad.clone(), 0i64)
+    assert sn.1 == "Null entity id in EntityMap::setEntityInfo"
+    // box check runs first: id 0 with a negative box reports the box error.
+    bad.entries.push(em_entity_new(0i64, 7i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 2.0, y: 0.0 }, V2 { x: 1.0, y: 1.0 }, e220a_none()))
+    let sb = em_set_entity_info(bad.clone(), 1i64)
+    assert sb.1 == "Entity id: 0 type: 7 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+}
+
+test "bloodbound.E220b updateAllEntities add during traversal" {
+    let m0 = e220b_world()
+    let a1 = em_add(m0.clone(), e220b_ent(1i64, 10i64, 10.0, 0.0, 2.0, 2.0, e220a_none()))
+    let a2 = em_add(a1.0.clone(), e220b_ent(2i64, 20i64, 20.0, 0.0, 2.0, 2.0, e220a_none()))
+    assert a1.1 == "" && a2.1 == ""
+    let m = a2.0.clone()
+    // #1 callback of id 1 adds id 3 (type 5, lowest type): not visited in this pass.
+    let adds1 = Vec.new<EmAdd>()
+    adds1.push(EmAdd { from_id: 1i64, entity: e220b_ent(3i64, 5i64, 30.0, 0.0, 2.0, 2.0, e220a_some("n")) })
+    let r1 = em_update_all(m.clone(), e220b_cb_same, adds1.clone(), 1i64)
+    assert r1.2 == ""
+    assert r1.1.len() == 2u64 && r1.1[0] == 1i64 && r1.1[1] == 2i64
+    let m1 = r1.0.clone()
+    assert em_size(m1.clone()) == 3i64
+    e220a_ids_are(m1.clone(), 1i64, 2i64, 3i64)
+    // the added entity is indexed and bound right away.
+    assert em_query_rect(m1.clone(), e220b_rect(30.5, 0.5, 31.0, 1.0))[0] == 3i64
+    assert em_unique_id(m1.clone(), "n") == 3i64
+    // next pass visits it: types 5 (id3), 10 (id1), 20 (id2).
+    let r1b = em_update_all(m1.clone(), e220b_cb_same, e220b_adds_none(), 1i64)
+    assert r1b.2 == "" && r1b.1.len() == 3u64 && r1b.1[0] == 3i64 && r1b.1[1] == 1i64 && r1b.1[2] == 2i64
+    // #2 add keyed to id 2 (visited second): still happens after id 1 was visited.
+    let adds2 = Vec.new<EmAdd>()
+    adds2.push(EmAdd { from_id: 2i64, entity: e220b_ent(4i64, 1i64, 40.0, 0.0, 2.0, 2.0, e220a_none()) })
+    let r2 = em_update_all(m.clone(), e220b_cb_same, adds2.clone(), 1i64)
+    assert r2.2 == "" && r2.1.len() == 2u64 && r2.1[0] == 1i64 && r2.1[1] == 2i64
+    assert em_size(r2.0.clone()) == 3i64 && em_query_rect(r2.0.clone(), e220b_rect(40.5, 0.5, 41.0, 1.0))[0] == 4i64
+    // #3 add keyed to an entity that is not in the snapshot (id 9): callback never runs, no add.
+    let adds3 = Vec.new<EmAdd>()
+    adds3.push(EmAdd { from_id: 9i64, entity: e220b_ent(5i64, 1i64, 50.0, 0.0, 2.0, 2.0, e220a_none()) })
+    let r3 = em_update_all(m.clone(), e220b_cb_same, adds3.clone(), 1i64)
+    assert r3.2 == "" && em_size(r3.0.clone()) == 2i64
+    // #4 add keyed to an entity that is itself added in the same pass: not visited -> not added.
+    let adds4 = Vec.new<EmAdd>()
+    adds4.push(EmAdd { from_id: 1i64, entity: e220b_ent(3i64, 5i64, 30.0, 0.0, 2.0, 2.0, e220a_none()) })
+    adds4.push(EmAdd { from_id: 3i64, entity: e220b_ent(6i64, 1i64, 60.0, 0.0, 2.0, 2.0, e220a_none()) })
+    let r4 = em_update_all(m.clone(), e220b_cb_same, adds4.clone(), 1i64)
+    assert r4.2 == "" && r4.1.len() == 2u64
+    assert em_size(r4.0.clone()) == 3i64 && em_entity(r4.0.clone(), 6i64) is .None
+    // #5 addEntity failure inside the callback propagates: duplicate id.
+    let adds5 = Vec.new<EmAdd>()
+    adds5.push(EmAdd { from_id: 1i64, entity: e220b_ent(1i64, 9i64, 70.0, 0.0, 2.0, 2.0, e220a_none()) })
+    let r5 = em_update_all(m.clone(), e220b_cb_same, adds5.clone(), 1i64)
+    assert r5.2 == "Duplicate entity id '1' in EntityMap::addEntity"
+    assert r5.1.len() == 1u64 && r5.1[0] == 1i64
+    assert em_size(r5.0.clone()) == 2i64
+    // #6 addEntity unique conflict: message names the added id; updateEntityInfo of id 1
+    // does not run for that entry (error precedes it) and nothing is added.
+    let md0 = em_add(m.clone(), e220b_ent(7i64, 1i64, 80.0, 0.0, 2.0, 2.0, e220a_some("taken"))).0
+    let adds6 = Vec.new<EmAdd>()
+    adds6.push(EmAdd { from_id: 1i64, entity: e220b_ent(8i64, 1i64, 90.0, 0.0, 2.0, 2.0, e220a_some("taken")) })
+    let r6 = em_update_all(md0.clone(), e220b_cb_same, adds6.clone(), 0i64)
+    assert r6.2 == "Duplicate entity unique id (taken) on entity id (8) in EntityMap::addEntity"
+    assert r6.1.len() == 1u64 && r6.1[0] == 1i64
+    assert em_size(r6.0.clone()) == 3i64 && em_entity(r6.0.clone(), 8i64) is .None
+    // #7 successful add, then a later updateEntityInfo error: the added entity stays.
+    let adds7 = Vec.new<EmAdd>()
+    adds7.push(EmAdd { from_id: 1i64, entity: e220b_ent(8i64, 1i64, 90.0, 0.0, 2.0, 2.0, e220a_some("late")) })
+    let r7 = em_update_all(m.clone(), e220b_cb_bad_box1, adds7.clone(), 1i64)
+    assert r7.2 == "Entity id: 1 type: 10 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    assert r7.1.len() == 1u64 && r7.1[0] == 1i64
+    assert em_size(r7.0.clone()) == 3i64 && em_unique_id(r7.0.clone(), "late") == 8i64
+    assert em_query_rect(r7.0.clone(), e220b_rect(90.5, 0.5, 91.0, 1.0))[0] == 8i64
+}
+
+test "bloodbound.E220b queries at line closest find" {
+    // fixture A: entitiesAt around pos (1.0, 0.5).
+    let m0 = e220b_world()
+    // e2: meta box (-2,-2)-(2,2) at pos (2,0.5) -> rect (0..4, -1.5..2.5).
+    let a1 = em_add(m0.clone(), em_entity_new(2i64, 10i64, V2 { x: 2.0, y: 0.5 }, V2 { x: -2.0, y: -2.0 }, V2 { x: 2.0, y: 2.0 }, e220a_none()))
+    // e1: rect (0.5..2.5, 0..2); e3: rect (1..3, 0.5..2.5); e5: rect (1..3, 0.25..2.25).
+    let a2 = em_add(a1.0.clone(), e220b_ent(1i64, 10i64, 0.5, 0.0, 2.0, 2.0, e220a_none()))
+    let a3 = em_add(a2.0.clone(), e220b_ent(3i64, 10i64, 1.0, 0.5, 2.0, 2.0, e220a_none()))
+    // e4: box 6x2 at pos (1021,0.5) -> (1021..1024, 0.5..2.5) + (0..3, 0.5..2.5).
+    let a4 = em_add(a3.0.clone(), e220b_ent(4i64, 10i64, 1021.0, 0.5, 6.0, 2.0, e220a_none()))
+    let a5 = em_add(a4.0.clone(), e220b_ent(5i64, 10i64, 1.0, 0.25, 2.0, 2.0, e220a_none()))
+    assert a1.1 == "" && a2.1 == "" && a3.1 == "" && a4.1 == "" && a5.1 == ""
+    let ma = a5.0.clone()
+    // zero-size box at (1.0, 0.5): all five match (e4 via its wrapped second rect, edge y=0.5).
+    // distances by plain position subtraction: e3 0, e5 0.0625, e1 0.5, e2 1.0, e4 1040400.
+    let at = em_entities_at(ma.clone(), V2 { x: 1.0, y: 0.5 })
+    e220b_ids5(at.clone(), 3i64, 5i64, 1i64, 2i64, 4i64)
+    // at (0.25, 0.5): matches e2 (0..4) and e4's second rect (0..3); others start at x=0.5 or 1.
+    let at2 = em_entities_at(ma.clone(), V2 { x: 0.25, y: 0.5 })
+    assert at2.len() == 2u64 && at2[0] == 2i64 && at2[1] == 4i64
+    // tie keeps discovery (insertion) order: e6 at the same position as e3, added last.
+    let a6 = em_add(ma.clone(), e220b_ent(6i64, 10i64, 1.0, 0.5, 2.0, 2.0, e220a_none()))
+    let at3 = em_entities_at(a6.0.clone(), V2 { x: 1.0, y: 0.5 })
+    assert at3.len() == 6u64 && at3[0] == 3i64 && at3[1] == 6i64 && at3[2] == 5i64 && at3[3] == 1i64 && at3[4] == 2i64 && at3[5] == 4i64
+
+    // fixture B: line queries. Rectangles: e1 (10..12, 0..2), e2 (10..12, 5..7),
+    // e3 (10..12, 2..6), e4 (50..52, 10..12).
+    let l0 = e220b_world()
+    let b1 = em_add(l0.clone(), e220b_ent(1i64, 10i64, 10.0, 0.0, 2.0, 2.0, e220a_none()))
+    let b2 = em_add(b1.0.clone(), e220b_ent(2i64, 10i64, 10.0, 5.0, 2.0, 2.0, e220a_none()))
+    let b3 = em_add(b2.0.clone(), e220b_ent(3i64, 10i64, 10.0, 2.0, 2.0, 4.0, e220a_none()))
+    let b4 = em_add(b3.0.clone(), e220b_ent(4i64, 10i64, 50.0, 10.0, 2.0, 2.0, e220a_none()))
+    assert b1.1 == "" && b2.1 == "" && b3.1 == "" && b4.1 == ""
+    let ml = b4.0.clone()
+    // line (0,0)-(20,0): bound box (0..20, 0..0) has sector y range floor(0)..ceil(0) = empty,
+    // so the hash yields no candidates at all (y=0 is a sector boundary), matching C++.
+    assert em_query_line(ml.clone(), V2 { x: 0.0, y: 0.0 }, V2 { x: 20.0, y: 0.0 }).len() == 0u64
+    assert em_find_entity_line(ml.clone(), V2 { x: 0.0, y: 0.0 }, V2 { x: 20.0, y: 0.0 }) is .None
+    // line (0,1)-(20,1): sector y {0}; e1 (rect y 0..2) is the only rect candidate -> e1.
+    let ln = em_query_line(ml.clone(), V2 { x: 0.0, y: 1.0 }, V2 { x: 20.0, y: 1.0 })
+    assert ln.len() == 1u64 && ln[0] == 1i64
+    let fl = em_find_entity_line(ml.clone(), V2 { x: 0.0, y: 1.0 }, V2 { x: 20.0, y: 1.0 })
+    if fl is .Some(v) { assert v == 1i64 } else { assert false }
+    assert em_find_entity_line(ml.clone(), V2 { x: 0.0, y: 9.0 }, V2 { x: 20.0, y: 9.0 }) is .None
+    // line (0,2)-(20,2): touches e1's bottom edge y=2 and crosses e3 (2..6) -> both.
+    let ln1 = em_query_line(ml.clone(), V2 { x: 0.0, y: 2.0 }, V2 { x: 20.0, y: 2.0 })
+    assert ln1.len() == 2u64 && ln1[0] == 1i64 && ln1[1] == 3i64
+    // line (10, 3)-(10, 4): inside e3 only (on its left edge x=10); e2 starts at y=5, e1 ends at y=2.
+    let ln2 = em_query_line(ml.clone(), V2 { x: 10.0, y: 3.0 }, V2 { x: 10.0, y: 4.0 })
+    assert ln2.len() == 1u64 && ln2[0] == 3i64
+    // line (0, 6)-(20, 6): e2 (5..7) contains y=6; e3's top edge is y=6 (inclusive) -> both.
+    let ln3 = em_query_line(ml.clone(), V2 { x: 0.0, y: 6.0 }, V2 { x: 20.0, y: 6.0 })
+    assert ln3.len() == 2u64 && ln3[0] == 2i64 && ln3[1] == 3i64
+    // line (45,11)-(55,11) crosses e4 rect (50..52, 10..12).
+    let ln4 = em_query_line(ml.clone(), V2 { x: 45.0, y: 11.0 }, V2 { x: 55.0, y: 11.0 })
+    assert ln4.len() == 1u64 && ln4[0] == 4i64
+    // same line ending before e4's rect: bound box clears e4, no candidates.
+    assert em_query_line(ml.clone(), V2 { x: 0.0, y: 11.0 }, V2 { x: 40.0, y: 11.0 }).len() == 0u64
+    // candidate via inclusive edge and endpoint on the rect boundary: e5 rect (200..202, 0..2).
+    let b5 = em_add(ml.clone(), e220b_ent(5i64, 10i64, 200.0, 0.0, 2.0, 2.0, e220a_none()))
+    let ml2 = b5.0.clone()
+    assert em_query_line(ml2.clone(), V2 { x: 197.0, y: 1.0 }, V2 { x: 199.0, y: 1.0 }).len() == 0u64
+    let ln6 = em_query_line(ml2.clone(), V2 { x: 198.0, y: 1.0 }, V2 { x: 200.0, y: 1.0 })
+    assert ln6.len() == 1u64 && ln6[0] == 5i64
+
+    // fixture C: closestEntity. All boxes (0,0)-(2,2) unless noted; world 1024x256.
+    // e1 rect (5..7, 5..7); e2 rect (10..12, 5..7); e3 rect (1021..1023, 5..7);
+    // e4 pos (100,0) box (-10,-10)-(10,10) -> rect (90..110, -10..10) (wide box, far position).
+    let c0 = e220b_world()
+    let c1 = em_add(c0.clone(), e220b_ent(1i64, 10i64, 5.0, 5.0, 2.0, 2.0, e220a_none()))
+    let c2 = em_add(c1.0.clone(), e220b_ent(2i64, 10i64, 10.0, 5.0, 2.0, 2.0, e220a_none()))
+    let c3 = em_add(c2.0.clone(), e220b_ent(3i64, 10i64, 1021.0, 5.0, 2.0, 2.0, e220a_none()))
+    let c4 = em_add(c3.0.clone(), em_entity_new(4i64, 10i64, V2 { x: 100.0, y: 0.0 }, V2 { x: -10.0, y: -10.0 }, V2 { x: 10.0, y: 10.0 }, e220a_none()))
+    assert c1.1 == "" && c2.1 == "" && c3.1 == "" && c4.1 == ""
+    let mc = c4.0.clone()
+    // center (0,5) r 20: box (-20..20) splits to (1004..1024) + (0..20); candidates e3 via the
+    // wrapped rect, e1, e2. WorldGeometry::diff wraps: e1 5 -> 25, e2 10 -> 100, e3 |diff| 3 -> 9.
+    let cl = em_closest_entity(mc.clone(), V2 { x: 0.0, y: 5.0 }, 20.0)
+    if cl is .Some(v) { assert v == 3i64 } else { assert false }
+    // center (4,5) r 10: e1 diff -1 -> 1; e2 -6 -> 36; e3 wrapped 7 -> 49 -> e1 wins.
+    let clb = em_closest_entity(mc.clone(), V2 { x: 4.0, y: 5.0 }, 10.0)
+    if clb is .Some(v) { assert v == 1i64 } else { assert false }
+    // ties keep the first candidate: center (7.5,5) r 5: e1 and e2 both 6.25 -> e1.
+    let cl5 = em_closest_entity(mc.clone(), V2 { x: 7.5, y: 5.0 }, 5.0)
+    if cl5 is .Some(v) { assert v == 1i64 } else { assert false }
+    // strictness: center (15,5) r 5: only candidate e2, distance exactly 25 == r^2 -> None.
+    assert em_closest_entity(mc.clone(), V2 { x: 15.0, y: 5.0 }, 5.0) is .None
+    let clc = em_closest_entity(mc.clone(), V2 { x: 15.0, y: 5.0 }, 5.01)
+    if clc is .Some(v) { assert v == 2i64 } else { assert false }
+    // distance uses position, not the bound box: center (95,0) r 3 box (92..98) overlaps e4's
+    // rect (90..110), but e4's position (100,0) is 5 away -> 25 not < 9 -> None; r 6 -> e4.
+    assert em_closest_entity(mc.clone(), V2 { x: 95.0, y: 0.0 }, 3.0) is .None
+    let cld = em_closest_entity(mc.clone(), V2 { x: 95.0, y: 0.0 }, 6.0)
+    if cld is .Some(v) { assert v == 4i64 } else { assert false }
+    // nothing within the box -> None.
+    assert em_closest_entity(mc.clone(), V2 { x: 60.0, y: 60.0 }, 3.0) is .None
+}
+
+test "bloodbound.E220b world step master death queue" {
+    let m0 = e220b_world()
+    let a1 = em_add(m0.clone(), e220b_ent(1i64, 20i64, 10.0, 0.0, 2.0, 2.0, e220a_some("m1")))
+    let a2 = em_add(a1.0.clone(), e220b_ent(2i64, 10i64, 20.0, 0.0, 2.0, 2.0, e220a_some("s1")))
+    let a3 = em_add(a2.0.clone(), e220b_ent(4i64, 5i64, 40.0, 0.0, 2.0, 2.0, e220a_some("m2")))
+    let a4 = em_add(a3.0.clone(), e220b_ent(3i64, 30i64, 30.0, 0.0, 2.0, 2.0, e220a_none()))
+    assert a1.1 == "" && a2.1 == "" && a3.1 == "" && a4.1 == ""
+    let m = a4.0.clone()
+    // id 1 = Master (Some(0)), id 2 = Slave (Some(1)), id 4 = Master with type 5,
+    // id 3 = uninitialized (mode None). Insertion order: 1, 2, 4, 3.
+    let m1 = e220b_set_mode(m.clone(), 1i64, Option<i64>.Some(0i64))
+    let m2 = e220b_set_mode(m1.clone(), 2i64, Option<i64>.Some(1i64))
+    let m3 = e220b_set_mode(m2.clone(), 4i64, Option<i64>.Some(0i64))
+    // sort by type: 4 (type 5), 2 (type 10), 1 (type 20), 3 (type 30).
+    // #1 only id 1 is flagged destroy: removed after the pass; its unique id is freed.
+    let r1 = em_world_step(m3.clone(), e220b_cb_die_master1, e220b_adds_none())
+    assert r1.3 == ""
+    assert r1.1.len() == 4u64 && r1.1[0] == 4i64 && r1.1[1] == 2i64 && r1.1[2] == 1i64 && r1.1[3] == 3i64
+    assert r1.2.len() == 1u64 && r1.2[0] == 1i64
+    assert em_size(r1.0.clone()) == 3i64 && em_entity(r1.0.clone(), 1i64) is .None
+    assert em_unique_id(r1.0.clone(), "m1") == 0i64 && em_unique_id(r1.0.clone(), "m2") == 4i64
+    assert em_query_rect(r1.0.clone(), e220b_rect(10.5, 0.5, 11.0, 1.0)).len() == 0u64
+    e220a_ids_are(r1.0.clone(), 2i64, 4i64, 3i64)
+    // #2 everyone flagged destroy: only Masters (4 and 1) are queued, in traversal order
+    // (4 before 1); Slave 2 and uninitialized 3 stay.
+    let r2 = em_world_step(m3.clone(), e220b_cb_die_all, e220b_adds_none())
+    assert r2.3 == ""
+    assert r2.2.len() == 2u64 && r2.2[0] == 4i64 && r2.2[1] == 1i64
+    assert em_size(r2.0.clone()) == 2i64 && em_contains(r2.0.clone(), 4i64) == false && em_contains(r2.0.clone(), 1i64) == false
+    assert em_contains(r2.0.clone(), 2i64) && em_contains(r2.0.clone(), 3i64)
+    // the Slave keeps its destroy flag and unique binding; next pass (without destroy) keeps it.
+    let e2 = em_entity(r2.0.clone(), 2i64)
+    if e2 is .Some(e) { assert e.destroy && e.unique_id is .Some(u) && u == "s1" } else { assert false }
+    let r2b = em_world_step(r2.0.clone(), e220b_cb_same, e220b_adds_none())
+    assert r2b.3 == "" && r2b.2.len() == 0u64 && em_size(r2b.0.clone()) == 2i64
+    // #3 cb_die_two flags ids 2 and 4: 4 is Master -> queued, 2 is Slave -> stays with flag.
+    let r3 = em_world_step(m3.clone(), e220b_cb_die_two, e220b_adds_none())
+    assert r3.3 == "" && r3.2.len() == 1u64 && r3.2[0] == 4i64
+    assert em_size(r3.0.clone()) == 3i64 && em_contains(r3.0.clone(), 4i64) == false && em_contains(r3.0.clone(), 2i64)
+    let e2b = em_entity(r3.0.clone(), 2i64)
+    if e2b is .Some(e) { assert e.destroy } else { assert false }
+    // #4 entity added during the pass is not visited, so a destroy flag on it is not queued.
+    let adds = Vec.new<EmAdd>()
+    let newbie = e220b_ent(8i64, 1i64, 80.0, 0.0, 2.0, 2.0, e220a_some("new"))
+    newbie.destroy = true
+    newbie.mode = Option<i64>.Some(0i64)
+    adds.push(EmAdd { from_id: 4i64, entity: newbie.clone() })
+    let r4 = em_world_step(m3.clone(), e220b_cb_same, adds.clone())
+    assert r4.3 == "" && r4.1.len() == 4u64 && r4.2.len() == 0u64
+    assert em_size(r4.0.clone()) == 5i64 && em_contains(r4.0.clone(), 8i64)
+    assert em_unique_id(r4.0.clone(), "new") == 8i64
+    // next pass it is visited (type 1 first) and, still flagged Master, queued and removed.
+    let r4b = em_world_step(r4.0.clone(), e220b_cb_same, e220b_adds_none())
+    assert r4b.3 == "" && r4b.1.len() == 5u64 && r4b.2.len() == 1u64 && r4b.2[0] == 8i64
+    assert em_size(r4b.0.clone()) == 4i64 && em_unique_id(r4b.0.clone(), "new") == 0i64
+    // #5 error inside the pass: nothing is removed and the error is returned.
+    let r5 = em_world_step(m3.clone(), e220b_cb_bad_box1, e220b_adds_none())
+    assert r5.3 == "Entity id: 1 type: 20 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    assert r5.2.len() == 0u64 && em_size(r5.0.clone()) == 4i64
+    assert r5.1.len() == 3u64 && r5.1[0] == 4i64 && r5.1[1] == 2i64 && r5.1[2] == 1i64
+    // #6 addEntity error inside the pass (first visited id 4 adds duplicate id 2): nothing removed.
+    let addsbad = Vec.new<EmAdd>()
+    addsbad.push(EmAdd { from_id: 4i64, entity: e220b_ent(2i64, 1i64, 90.0, 0.0, 2.0, 2.0, e220a_none()) })
+    let r6 = em_world_step(m3.clone(), e220b_cb_die_all, addsbad.clone())
+    assert r6.3 == "Duplicate entity id '2' in EntityMap::addEntity"
+    assert r6.2.len() == 0u64 && em_size(r6.0.clone()) == 4i64
+}
+
+test "bloodbound.E220b sector hash boundaries" {
+    // world 1024x256, sector size 16. Entry 1 rect (16..17, 0..2) -> sector x {1}, y {0};
+    // entry 2 rect (0..1, 0..1) -> sector x {0}, y {0}.
+    let m0 = e220b_world()
+    let a1 = em_add(m0.clone(), e220b_ent(1i64, 10i64, 16.0, 0.0, 1.0, 2.0, e220a_none()))
+    let a2 = em_add(a1.0.clone(), e220b_ent(2i64, 10i64, 0.0, 0.0, 1.0, 1.0, e220a_none()))
+    assert a1.1 == "" && a2.1 == ""
+    let m = a2.0.clone()
+    // #1 edge touch at a sector boundary is missed by the hash: query (15..16, 0..2) only
+    // touches sector x=0 (floor(15/16)=0, ceil(16/16)=1), the entry lives in sector x=1.
+    assert em_query_rect(m.clone(), e220b_rect(15.0, 0.0, 16.0, 2.0)).len() == 0u64
+    // the same touch via a query crossing into sector 1 is found (rect test is inclusive).
+    let q2 = em_query_rect(m.clone(), e220b_rect(15.5, 0.0, 16.5, 2.0))
+    assert q2.len() == 1u64 && q2[0] == 1i64
+    // query (0..16, 0..2): sector x {0}; entry 2 hit, entry 1 (sector 1) missed.
+    let q3 = em_query_rect(m.clone(), e220b_rect(0.0, 0.0, 16.0, 2.0))
+    assert q3.len() == 1u64 && q3[0] == 2i64
+    // #2 entitiesAt at an exact multiple of 16: the zero-size query gives an empty sector
+    // range (floor == ceil), so nothing is found although entry 3's rect covers the point.
+    let a3 = em_add(m.clone(), e220b_ent(3i64, 10i64, 16.0, 5.0, 1.0, 1.0, e220a_none()))
+    assert a3.1 == ""
+    let m2 = a3.0.clone()
+    assert em_entities_at(m2.clone(), V2 { x: 16.0, y: 5.0 }).len() == 0u64
+    // a hair to the right the query reaches sector x=1 and finds entry 3.
+    let at2 = em_entities_at(m2.clone(), V2 { x: 16.5, y: 5.0 })
+    assert at2.len() == 1u64 && at2[0] == 3i64
+    // a non-degenerate query rect around the same point finds it too.
+    assert em_query_rect(m2.clone(), e220b_rect(15.9, 4.9, 16.1, 5.1)).len() == 1u64
+    // #3 a zero-size entry rect on a multiple of 16 is registered in no sector: never found.
+    let a4 = em_add(m2.clone(), e220b_ent(4i64, 10i64, 32.0, 5.0, 0.0, 0.0, e220a_none()))
+    assert a4.1 == ""
+    let m3 = a4.0.clone()
+    assert em_query_rect(m3.clone(), e220b_rect(31.0, 4.0, 33.0, 6.0)).len() == 0u64
+    assert em_entities_at(m3.clone(), V2 { x: 32.0, y: 5.0 }).len() == 0u64
+    // the same zero-size box away from the grid is in a sector and is found.
+    let a5 = em_add(m3.clone(), e220b_ent(5i64, 10i64, 32.5, 5.0, 0.0, 0.0, e220a_none()))
+    assert a5.1 == ""
+    let m4 = a5.0.clone()
+    let q4 = em_query_rect(m4.clone(), e220b_rect(31.0, 4.0, 33.0, 6.0))
+    assert q4.len() == 1u64 && q4[0] == 5i64
+    let at5 = em_entities_at(m4.clone(), V2 { x: 32.5, y: 5.0 })
+    assert at5.len() == 1u64 && at5[0] == 5i64
+    // #4 closestEntity with center on a multiple of 16: radius 0 gives a zero-size box with
+    // empty sectors -> None; radius 0.1 crosses the sector and finds entry 3 (distance 0).
+    assert em_closest_entity(m4.clone(), V2 { x: 16.0, y: 5.0 }, 0.0) is .None
+    let cl = em_closest_entity(m4.clone(), V2 { x: 16.0, y: 5.0 }, 0.1)
+    if cl is .Some(v) { assert v == 3i64 } else { assert false }
 }
