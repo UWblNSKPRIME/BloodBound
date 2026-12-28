@@ -70125,3 +70125,334 @@ test "bloodbound.E212 displacement store and load" {
     let le_leaf_off = dsp_load(stLeaf.clone(), Vec.new<str>())
     assert le_leaf_off.1.clone() == "Unknown terrain selector type 'leaf'"
 }
+// ===== E213/M13n: WormCaveSector / WormCaveSelector (StarWormCave.hpp:9-37, .cpp:8-155) =====
+// x64 seed. Coordinates are represented as i64 in the defined C++ int domain.
+priv struct WcsSector { size: i64, x: i64, y: i64, values: Vec<f32>, max_value: f32 }
+priv struct WcselSelector {
+    typ: str, cfg: std.json.Value, params: TrnSelParams,
+    size: i64, capacity: u64, cache: Vec<WcsSector>
+}
+priv struct WcsWorm { x: f32, y: f32, angle: f32, goal_angle: f32, size: f32, length: f32, goal_length: f32 }
+priv struct WcsConfig {
+    count: (f32, f32), size: (f32, f32), length: (f32, f32), taper: f32,
+    angle: (f32, f32), chance: f32, rate: f32, speed: f32, radius: i64
+}
+priv fn wcs_range(cfg: std.json.Value, key: str) -> ((f32, f32), str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return ((0.0f32, 0.0f32), g.1.clone()) }
+    dsp_vec2f(g.0 ?? std.json.Value.Null)
+}
+// StarWormCave.cpp:22-37. Parsing is deferred until production of a sector.
+priv fn wcs_parse(cfg: std.json.Value) -> (WcsConfig, str) {
+    let z = (0.0f32, 0.0f32)
+    let c = WcsConfig { count: z.clone(), size: z.clone(), length: z.clone(), taper: 0.0f32,
+        angle: z.clone(), chance: 0.0f32, rate: 0.0f32, speed: 1.0f32, radius: 0i64 }
+    let v0 = wcs_range(cfg.clone(), "numberOfWormsPerSectorRange".clone())
+    if v0.1 != "" { return (c.clone(), v0.1.clone()) }
+    c.count = v0.0.clone()
+    let v1 = wcs_range(cfg.clone(), "wormSizeRange".clone())
+    if v1.1 != "" { return (c.clone(), v1.1.clone()) }
+    c.size = v1.0.clone()
+    let v2 = wcs_range(cfg.clone(), "wormLengthRange".clone())
+    if v2.1 != "" { return (c.clone(), v2.1.clone()) }
+    c.length = v2.0.clone()
+    let v3 = dsp_f32_req(cfg.clone(), "wormTaperDistance".clone())
+    if v3.1 != "" { return (c.clone(), v3.1.clone()) }
+    c.taper = v3.0.clone()
+    let v4 = wcs_range(cfg.clone(), "wormAngleRange".clone())
+    if v4.1 != "" { return (c.clone(), v4.1.clone()) }
+    c.angle = v4.0.clone()
+    let v5 = dsp_f32_req(cfg.clone(), "wormTurnChance".clone())
+    if v5.1 != "" { return (c.clone(), v5.1.clone()) }
+    c.chance = v5.0.clone()
+    let v6 = dsp_f32_req(cfg.clone(), "wormTurnRate".clone())
+    if v6.1 != "" { return (c.clone(), v6.1.clone()) }
+    c.rate = v6.0.clone()
+    let v7 = dsp_f32_def(cfg.clone(), "wormSpeed".clone(), 1.0f32)
+    if v7.1 != "" { return (c.clone(), v7.1.clone()) }
+    c.speed = v7.0.clone()
+    let v8 = bps_kint_req(cfg.clone(), "sectorRadius".clone())
+    if v8.1 != "" { return (c.clone(), v8.1.clone()) }
+    c.radius = plx_wrap_i32(v8.0)
+    (c, "".clone())
+}
+// StarWormCave.cpp:40-55. Equal bounds still draw. Choose x first at line 47.
+priv fn wcs_spawn(c: WcsConfig, s: i64, x: i64, y: i64, seed: u64, common: f32) -> (Vec<WcsWorm>, str) {
+    let worms = Vec.new<WcsWorm>()
+    let first = bps_randf_range(rs_new(bps_sr_hash64(x, y, seed)), c.count.0, c.count.1)
+    if first.2 != "" { return (worms, first.2.clone()) }
+    let count = first.0 * common
+    let n = count.to_i64()
+    let rounding = bps_rand_f32(first.1)
+    if rounding.0 < count - n.to_f32() { n = n + 1i64 }
+    let r = rounding.1
+    while n > 0i64 {
+        let dx = bps_rand_f32(r)
+        let dy = bps_rand_f32(dx.1)
+        let a = bps_randf_range(dy.1, c.angle.0, c.angle.1)
+        if a.2 != "" { return (worms, a.2.clone()) }
+        let goal = bps_randf_range(a.1, c.angle.0, c.angle.1)
+        let width = bps_randf_range(goal.1, c.size.0, c.size.1)
+        if width.2 != "" { return (worms, width.2.clone()) }
+        let len = bps_randf_range(width.1, c.length.0, c.length.1)
+        if len.2 != "" { return (worms, len.2.clone()) }
+        worms.push(WcsWorm { x: x.to_f32() + dx.0 * s.to_f32(), y: y.to_f32() + dy.0 * s.to_f32(),
+            angle: a.0, goal_angle: goal.0, size: width.0 * common, length: 0.0f32, goal_length: len.0 * common })
+        r = len.1
+        n = n - 1i64
+    }
+    (worms, "".clone())
+}
+// StarWormCave.cpp:67-73. Start taper wins in the overlap.
+priv fn wcs_taper(w: WcsWorm, distance: f32) -> f32 {
+    let d = w.length
+    if d >= distance { d = w.goal_length - w.length }
+    if d >= distance { return 1.0f32 }
+    (0.5 * PI * d.to_f64() / distance.to_f64()).sin().to_f32()
+}
+// StarStaticRandom.hpp:19-24,73-82. Pack the raw position bits, u64 seed and i32 salt.
+priv fn wcs_turn_hash(x: f32, y: f32, seed: u64, salt: u32) -> u32 {
+    let key = bps_sr_key(x.to_bits().to_i64(), y.to_bits().to_i64(), seed)
+    bps_xxh32_seeded(ds_w_u32le(key, salt), 2938728349u32)
+}
+// StarWormCave.cpp:90-115. Test after movement, including the final step.
+priv fn wcs_move(w0: WcsWorm, c: WcsConfig, factor: f32, seed: u64) -> WcsWorm {
+    let w = w0.clone()
+    let speed = c.speed * factor
+    if speed < 0.75f32 { speed = 0.75f32 }
+    w.x = w.x + w.angle.cos() * speed
+    w.y = w.y + w.angle.sin() * speed
+    w.length = w.length + speed
+    let tau = 6.283185307179586f32
+    if bps_sr_float(wcs_turn_hash(w.x, w.y, seed, 1u32)) < c.chance * speed {
+        let t = bps_sr_float(wcs_turn_hash(w.x, w.y, seed, 2u32))
+        w.goal_angle = pfmod_f32(t * (c.angle.1 - c.angle.0) + c.angle.0, tau)
+    }
+    if w.angle != w.goal_angle {
+        let diff = w.goal_angle - w.angle
+        let step = c.rate * speed
+        if diff.abs() < step { w.angle = w.goal_angle }
+        else {
+            if diff.abs() > tau { diff = -diff }
+            let delta = if diff < 0.0f32 { -step.abs() } else { step.abs() }
+            w.angle = pfmod_f32(w.angle + delta, tau)
+        }
+    }
+    w
+}
+// StarWormCave.cpp:122-142. Direct sector get requires an interior tile.
+priv fn wcs_inside(sec: WcsSector, x: i64, y: i64) -> bool {
+    x >= sec.x && x - sec.x < sec.size && y >= sec.y && y - sec.y < sec.size
+}
+priv fn wcs_index(sec: WcsSector, x: i64, y: i64) -> u64 {
+    (x - sec.x + sec.size * (y - sec.y)).to_u64()
+}
+priv fn wcs_get(sec: WcsSector, x: i64, y: i64) -> f32 {
+    let idx = wcs_index(sec, x, y)
+    let v = sec.values[idx]
+    if v > 0.0f32 { v } else { -sec.max_value }
+}
+// StarWormCave.cpp:75-88. Inline set to keep writes in the local grid.
+priv fn wcs_stamp(sec0: WcsSector, w: WcsWorm, radius: f32) -> WcsSector {
+    let sec = sec0.clone()
+    let extent = radius.ceil()
+    let dx = -extent
+    while dx <= extent {
+        let dy = -extent
+        while dy <= extent {
+            let m = (dx * dx + dy * dy).sqrt()
+            if m <= radius {
+                let x = (dx + w.x).floor().to_i64()
+                let y = (dy + w.y).floor().to_i64()
+                if wcs_inside(sec, x, y) {
+                    let old = wcs_get(sec, x, y)
+                    let idx = wcs_index(sec, x, y)
+                    sec.values[idx] = if old > radius - m { old } else { radius - m }
+                }
+            }
+            dy = dy + 1.0f32
+        }
+        dx = dx + 1.0f32
+    }
+    sec
+}
+// StarWormCave.cpp:10-11,34-64,117-120.
+priv fn wcs_build(s: i64, ox: i64, oy: i64, cfg: std.json.Value, seed: u64, common: f32) -> (WcsSector, str) {
+    let grid = Vec.new<f32>()
+    while grid.len() < (s * s).to_u64() { grid.push(0.0f32) }
+    let sec = WcsSector { size: s, x: ox, y: oy, values: grid, max_value: 0.0f32 }
+    let parsed = wcs_parse(cfg)
+    if parsed.1 != "" { return (sec, parsed.1.clone()) }
+    let c = parsed.0
+    sec.max_value = c.size.1 / 2.0f32
+    let worms = Vec.new<WcsWorm>()
+    let reach = s * c.radius
+    let x = ox - reach
+    while x <= ox + reach {
+        let y = oy - reach
+        while y <= oy + reach {
+            let batch = wcs_spawn(c.clone(), s, x, y, seed, common)
+            if batch.1 != "" { return (sec, batch.1.clone()) }
+            let j = 0u64
+            while j < batch.0.len() { worms.push(batch.0[j].clone()); j = j + 1u64 }
+            y = y + s
+        }
+        x = x + s
+    }
+    let idle = false
+    while idle == false {
+        idle = true
+        let i = 0u64
+        while i < worms.len() {
+            let w = worms[i].clone()
+            if w.length < w.goal_length {
+                idle = false
+                let factor = wcs_taper(w.clone(), c.taper)
+                sec = wcs_stamp(sec, w.clone(), w.size / 2.0f32 * factor)
+                worms[i] = wcs_move(w, c.clone(), factor, seed)
+            }
+            i = i + 1u64
+        }
+    }
+    (sec, "".clone())
+}
+// StarWormCave.cpp:8,144-148, StarLruCache.hpp:72-76.
+priv fn wcsel_new(cfg: std.json.Value, p: TrnSelParams) -> (WcselSelector, str) {
+    let sel = WcselSelector { typ: "wormcave".clone(), cfg: cfg.clone(), params: p.clone(),
+        size: 64i64, capacity: 16u64, cache: Vec.new<WcsSector>() }
+    let size = spt_key_uint(cfg.clone(), "sectorSize".clone(), 64u64)
+    if size.1 != "" { return (sel, size.1.clone()) }
+    sel.size = plx_wrap_i32((size.0 & 4294967295u64).to_i64())
+    let cap = spt_key_uint(cfg, "lruCacheSize".clone(), 16u64)
+    if cap.1 != "" { return (sel, cap.1.clone()) }
+    sel.capacity = if cap.0 == 0u64 { 1u64 } else { cap.0 }
+    (sel, "".clone())
+}
+priv fn wcsel_world_to_sector(x: i64, y: i64, s: i64) -> (i64, i64) {
+    (x - pmod_i64(x, s), y - pmod_i64(y, s))
+}
+// StarWormCave.cpp:150-155, StarLruCache.hpp:128-138. Return updated state even on error.
+priv fn wcsel_get(sel0: WcselSelector, x: i64, y: i64) -> (f32, WcselSelector, str) {
+    let sel = sel0.clone()
+    if sel.size <= 0i64 { return (0.0f32, sel, "wcsel_get requires positive sectorSize".clone()) }
+    let key = wcsel_world_to_sector(x, y, sel.size)
+    let cache = Vec.new<WcsSector>()
+    let n = sel.cache.len()
+    let i = if n >= sel.capacity { n - sel.capacity + 1u64 } else { 0u64 }
+    let found = n
+    while i < n {
+        let sec = sel.cache[i].clone()
+        if sec.x == key.0 && sec.y == key.1 { found = i } else { cache.push(sec) }
+        i = i + 1u64
+    }
+    if found < n { cache.push(sel.cache[found].clone()) }
+    else {
+        let made = wcs_build(sel.size, key.0, key.1, sel.cfg.clone(), sel.params.seed, sel.params.commonality)
+        if made.1 != "" { sel.cache = cache; return (0.0f32, sel, made.1.clone()) }
+        cache.push(made.0)
+    }
+    let value = wcs_get(cache[cache.len() - 1u64].clone(), x, y)
+    sel.cache = cache
+    (value, sel, "".clone())
+}
+
+priv fn wcs_test_cfg() -> str {
+    "{\"sectorSize\":4,\"lruCacheSize\":2,\"numberOfWormsPerSectorRange\":[1,1],\"wormSizeRange\":[2,2],\"wormLengthRange\":[0.5,0.5],\"wormTaperDistance\":0,\"wormAngleRange\":[0,0],\"wormTurnChance\":0,\"wormTurnRate\":0,\"sectorRadius\":0}".clone()
+}
+test "bloodbound.E213 wormcave seed and sector boundary" {
+    let cfg = std.json.Value.parse(wcs_test_cfg())?
+    assert bps_sr_hash64(0i64, 0i64, 42u64) == 2845509599750403714u64
+    assert bps_sr_hash64(-4i64, 8i64, 42u64) == 16573926280929975923u64
+    assert wcs_turn_hash(1.25f32, -0.5f32, 42u64, 1u32) == 895216878u32
+    assert wcs_turn_hash(1.25f32, -0.5f32, 42u64, 2u32) == 386751064u32
+    let a = wcs_build(4i64, 0i64, 0i64, cfg.clone(), 42u64, 1.0f32)
+    let b = wcs_build(4i64, 0i64, 0i64, cfg.clone(), 42u64, 1.0f32)
+    assert a.1 == "" && b.1 == ""
+    assert wcs_inside(a.0, 0i64, 0i64) && wcs_inside(a.0, 3i64, 3i64)
+    assert !wcs_inside(a.0, -1i64, 0i64) && !wcs_inside(a.0, 0i64, 4i64)
+    let half = jp_obj_set(cfg.clone(), "numberOfWormsPerSectorRange".clone(), std.json.Value.parse("[0.5,0.5]")?)
+    let no = wcs_build(4i64, 0i64, 0i64, half.clone(), 42u64, 1.0f32)
+    let yes = wcs_build(4i64, 0i64, 0i64, half.clone(), 0u64, 1.0f32)
+    let i = 0i64
+    while i < 16i64 {
+        let x = i % 4i64
+        let y = i / 4i64
+        let expected = if i == 4i64 { 1.0f32 } else { -1.0f32 }
+        assert wcs_get(a.0, x, y) == expected && wcs_get(b.0, x, y) == expected
+        assert wcs_get(no.0, x, y) == -1.0f32
+        let other = if i == 11i64 { 1.0f32 } else { -1.0f32 }
+        assert wcs_get(yes.0, x, y) == other
+        i = i + 1i64
+    }
+    let long_cfg = jp_obj_set(cfg.clone(), "wormLengthRange".clone(), std.json.Value.parse("[2,2]")?)
+    let neighbors = jp_obj_set(long_cfg.clone(), "sectorRadius".clone(), std.json.Value.parse("1")?)
+    let edge = wcs_build(4i64, 0i64, 0i64, neighbors, 42u64, 1.0f32)
+    assert wcs_get(edge.0, 0i64, 0i64) == 1.0f32
+    let tapered = jp_obj_set(long_cfg, "wormTaperDistance".clone(), std.json.Value.parse("2")?)
+    let slow = jp_obj_set(tapered, "wormSpeed".clone(), std.json.Value.parse("0")?)
+    let t = wcs_build(4i64, 0i64, 0i64, slow, 42u64, 1.0f32)
+    assert (wcs_get(t.0, 1i64, 1i64) - 0.55557024f32).abs() < 0.000001f32
+    assert (wcs_get(t.0, 2i64, 1i64) - 0.9238795f32).abs() < 0.000001f32
+    let turn = wcs_parse(cfg).0.clone()
+    turn.angle = (0.0f32, 1.0f32)
+    turn.chance = 0.5f32
+    turn.rate = 0.125f32
+    let worm = WcsWorm { x: 0.25f32, y: -0.5f32, angle: 0.0f32, goal_angle: 0.0f32, size: 1.0f32, length: 0.0f32, goal_length: 1.0f32 }
+    let moved = wcs_move(worm, turn, 1.0f32, 42u64)
+    assert moved.goal_angle == 0.18009500205516815f32 && moved.angle == 0.125f32
+}
+test "bloodbound.E213 wormcave mapping get and cache" {
+    let p = TrnSelParams { world_width: 64u32, base_height: 100.0f32, seed: 42u64, commonality: 1.0f32 }
+    let cfg = std.json.Value.parse(wcs_test_cfg())?
+    let sel = wcsel_new(cfg.clone(), p.clone())
+    assert sel.1 == "" && sel.0.typ == "wormcave" && sel.0.cache.len() == 0u64
+    let neg = wcsel_get(sel.0, -1i64, 9i64)
+    assert neg.0 == -1.0f32 && neg.1.cache[0u64].x == -4i64 && neg.1.cache[0u64].y == 8i64
+    assert wcsel_get(neg.1, -2i64, 10i64).0 == 1.0f32
+    let a = wcsel_get(sel.0, 0i64, 0i64)
+    let ab = wcsel_get(a.1, 4i64, 0i64)
+    assert ab.1.cache.len() == 2u64 && ab.1.cache[1u64].x == 4i64
+    let hit = wcsel_get(ab.1, 5i64, 0i64)
+    assert hit.1.cache.len() == 1u64 && hit.1.cache[0u64].x == 4i64
+    let again = wcsel_get(hit.1, 4i64, 0i64)
+    let ba = wcsel_get(again.1, 0i64, 0i64)
+    assert ba.1.cache[0u64].x == 4i64 && ba.1.cache[1u64].x == 0i64
+    let last = wcsel_get(ba.1, 4i64, 0i64)
+    assert last.1.cache[0u64].x == 0i64 && last.1.cache[1u64].x == 4i64
+    let broken = ab.1.clone()
+    broken.cfg = aps_empty_obj()
+    let cached = wcsel_get(broken, 4i64, 3i64)
+    assert cached.2 == "" && cached.0 == 1.0f32
+    let miss = wcsel_get(broken, 8i64, 0i64)
+    assert miss.2 == "No such key in Json::get(\"numberOfWormsPerSectorRange\")"
+    assert miss.1.cache.len() == 1u64 && miss.1.cache[0u64].x == 4i64
+    let tiny = wcsel_new(jp_obj_set(cfg, "lruCacheSize".clone(), std.json.Value.parse("0")?), p)
+    assert tiny.0.capacity == 1u64
+    let one = wcsel_get(tiny.0, 0i64, 0i64).1.clone()
+    one.cfg = aps_empty_obj()
+    assert wcsel_get(one, 0i64, 0i64).2 != ""
+}
+test "bloodbound.E213 wormcave parser errors and parameters" {
+    let params = dsp_params_from_json(std.json.Value.parse("{\"worldWidth\":64,\"baseHeight\":100,\"seed\":42,\"commonality\":2}")?)
+    assert params.1 == ""
+    let p = params.0.clone()
+    let empty = wcsel_new(aps_empty_obj(), p.clone())
+    assert empty.1 == "" && empty.0.size == 64i64 && empty.0.capacity == 16u64
+    assert wcsel_new(std.json.Value.parse("{\"sectorSize\":\"4\"}")?, p.clone()).1 == "Improper conversion to unsigned int from string"
+    let cfg = std.json.Value.parse(wcs_test_cfg())?
+    assert wcs_parse(cfg.clone()).0.speed == 1.0f32
+    let bad = wcsel_new(jp_obj_set(cfg.clone(), "wormAngleRange".clone(), std.json.Value.parse("[0,\"bad\"]")?), p.clone())
+    assert bad.1 == "" && wcsel_get(bad.0, 0i64, 0i64).2 == "Improper conversion to double from string"
+    let short = jp_obj_set(cfg.clone(), "wormLengthRange".clone(), std.json.Value.parse("[1]")?)
+    assert wcs_parse(short).1 == "Json not an array of size 2 in jsonToVec2F"
+    let rev = jp_obj_set(cfg.clone(), "wormSizeRange".clone(), std.json.Value.parse("[2,1]")?)
+    let invalid = wcsel_new(rev.clone(), p.clone())
+    assert invalid.1 == "" && wcsel_get(invalid.0, 0i64, 0i64).2 == "Maximum bound in randf must be >= minimum bound!"
+    let zero = wcs_build(4i64, 0i64, 0i64, rev, 42u64, 0.0f32)
+    assert zero.1 == "" && wcs_get(zero.0, 0i64, 1i64) == -0.5f32
+    let half = jp_obj_set(cfg, "numberOfWormsPerSectorRange".clone(), std.json.Value.parse("[0.5,0.5]")?)
+    let scaled = wcsel_new(half, p)
+    assert wcsel_get(scaled.0, 0i64, 1i64).0 == 2.0f32
+    assert wcsel_get(scaled.0, 1i64, 1i64).0 == 1.0f32
+    assert wcsel_get(scaled.0, 3i64, 3i64).0 == -1.0f32
+}
