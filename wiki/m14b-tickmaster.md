@@ -16,3 +16,6 @@ M14b movement tickMaster core: free pass kind=None; no-poly free move; hit with 
 - World queries (gravity(position), liquidLevel, geometry, queryCollisions, collisionMove) are injected via MoveTickIn; no real world/block collisions - pure tick arithmetic.
 - Jump state not ported (in original it lives outside tickMaster, in entity controllers).
 - Divergence: zero relative velocity with nonzero correction yields NaN velocityDirection in original; here guarded to zero vector.
+
+## E219d (snapshot mode)
+- E219d adds a parallel pure snapshot seam `move_tick_master_snapshot` + `mv_tick_step` (main.blood:71879-72669), which runs real collision substeps over an explicit immutable scene (fresh plan/collection/solve per executed step). Legacy `move_tick_master` and its injected fixtures are unchanged. See wiki/m14r-tick-snapshot.md.
