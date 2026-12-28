@@ -2,7 +2,7 @@
 task: E219-T1
 module: M14r
 slice: E219b collisionMove
-status: implemented; ORC gates green 2026-12-28; independent verification pending
+status: closed; ACCEPT by codex-ver-13 r1 (2026-12-28)
 source: OpenStarbound/source/game/StarMovementController.cpp:856-993; StarMovementController.hpp:217-247; source/core/StarPoly.hpp:474-476,546-697; source/core/StarLine.hpp:213-219; source/core/StarRect.hpp:164,452-455,681-688,879-880
 blood: main.blood:71304-71563 (code 71304-71452, tests 71454-71563), 7 test blocks / 13 derived vectors + 2 extra checks
 ---
@@ -17,7 +17,7 @@ blood: main.blood:71304-71563 (code 71304-71452, tests 71454-71563), 7 test bloc
 |---|---|
 | `StarMovementController.hpp:217-247` `CollisionResult`/`CollisionSeparation` | `MvColMove` 71305 поверх `MoveCollRes` 15971; `moving: Option<MvColId>` |
 | `cpp:858-862` scale/eps/P | `mv_collision_move` 71371-71386: `scale = dtStep.to_f32() * 60.0f32`, `eps = 0.001f32 * scale`, `platform_limit = P.to_f32() * scale`, `cap = C.to_f32()` |
-| `cpp:864-865` Null body | 71387-71392: возврат до сортировки: `movement`, нулевая коррекция, kind None (1), не на земле, не застрял, slope (1,0), ID нет; список не тронут |
+| `cpp:864-865` Null body | 71384-71388: возврат до сортировки: `movement`, нулевая коррекция, kind None (1), не на земле, не застрял, slope (1,0), ID нет; список не тронут |
 | `cpp:876-899` upward-проход | 71397-71426: при `enable_surface_slope_correction` один вызов `mv_collision_separate(..., upward=true)` с лимитом P*scale; принять, только если `solutionFound`, `mv_slide_allowed(m+correction)` (71363-71368) и `|total| <= C`; ID захватывается только у принятого upward-прохода |
 | `cpp:901-920` ordinary | 71397-71427: при отклонённом/выключенном upward — сброс текущего тела к `translated` и `total=0`, kind НЕ сбрасывается; до 3 проходов с caller `ignorePlatforms`; сначала проверка `|total|>C`, затем `solutionFound`; ID не экспортируется |
 | `cpp:922-941` fallback | 71397-71427: если не решено и `m != 0`, старт с оригинального тела, `total=-m`, платформы игнорируются безусловно, до 3 проходов, тот же порядок проверок; ID не появляется |
@@ -36,23 +36,23 @@ blood: main.blood:71304-71563 (code 71304-71452, tests 71454-71563), 7 test bloc
 
 ## Детерминированные векторы
 
-Общие параметры: `B=(0,0,1,1)`, центр `(.5,.5)`, `dtStep=1/60` (scale=1), `C=1`, `P=.25`, `ignore=false`, upward выключен, если не указано. `F=(-2,-1,3,0)` с sortPosition `(.5,-.5)`, ID `(8,0)`, kind Block=5, если не указано. G/S — onGround/isStuck.
+Общие параметры: `B=(0,0,1,1)`, центр `(.5,.5)`, `dtStep=1/60` (scale=1), `C=1`, `P=.25`, `ignore=false`, upward выключен, если не указано. Исключения: вектор 1 передаёт центр явно `(0,0)` (71457), векторы 4-5 используют `C=.25` (71477-71481), векторы 12-13 — изменённые центры тела `(.5,1.5)` и `(-.5,.5)` (71513, 71528). `F=(-2,-1,3,0)` с sortPosition `(.5,-.5)`, ID `(8,0)`, kind Block=5, если не указано. G/S — onGround/isStuck.
 
 | № | Случай | movement | correction | kind | G/S | ID |
 |---|---|---|---|---|---|---|
 | 1 | Пустое тело, m=(.5,-.25) | (.5,-.25) | 0 | 1 | F/F | – |
 | 2 | F, m=(0,-.25), upward on, C=.25 | 0 | (0,.25) | 5 | T/F | (8,0) |
 | 3 | То же, upward off | 0 | (0,.25) | 5 | T/F | – |
-| 4 | F как Platform=2, m=(0,-.25), upward on, P=.125, dtStep=1/30 (P*scale=.25) | 0 | (0,.25) | 2 | T/F | (8,0) |
-| 5 | То же при 1/60 (P*scale=.125) и отдельно при 1/30 с ignore=true | (0,-.25) | 0 | 1 | F/F | – |
+| 4 | F как Platform=2, m=(0,-.25), upward on, P=.125, C=.25, dtStep=1/30 (P*scale=.25) | 0 | (0,.25) | 2 | T/F | (8,0) |
+| 5 | То же при 1/60 (P*scale=.125) и отдельно при 1/30 с ignore=true (C=.25) | (0,-.25) | 0 | 1 | F/F | – |
 | 6 | F, m=(0,-1/1024) | 0 | (0,1/1024) | 5 | F/F (1/1024<eps) | – |
 | 7 | То же, dtStep=1/120 (eps=.0005) | 0 | (0,1/1024) | 5 | T/F | – |
 | 8 | F, m=(0,-.25), C=.125 (обе фазы превышают лимит) | 0 | (0,.25) | 5 | T/T | – |
 | 9 | F сдвинут вверх на .25 (sort Y=-.25), m=0, upward on: вертикаль отклонена углом, ordinary решает | (0,.25) | (0,.25) | 5 | T/F | – |
 | 10 | Тот же сдвинутый F, m=(-.5,0), upward on | (-.5,.25) | (0,.25) | 5 | T/F | (8,0) |
 | 11 | Сжатие S: Null (-1,0,0,1) + Block (.75,0,2.75,1), Block подан первым, m=0; 3 прохода ordinary, fallback не запускается | 0 | 0 | 0 | T/T | – |
-| 12 | S, тело (0,1,1,2), m=(0,-1), платформа H (-2,1,3,1.125); ordinary провален, fallback от оригинала игнорирует H и укладывается ровно в C=1 | 0 | (0,1) | 0 | T/F | – |
-| 13 | Ramp R (-2,-2),(2,-2),(2,2), тело (-1,0,0,1), m=(0,-.125), upward on; при sort Y=-2/3 slope ≈(.70710677,.70710677), при sort Y=0 — строго (1,0) | ≈0 (|y|<1e-6) | ≈(0,.125) | 5 | T/F | (8,0) |
+| 12 | S, тело (0,1,1,2) с центром сортировки (.5,1.5), m=(0,-1), платформа H (-2,1,3,1.125); ordinary провален, fallback от оригинала игнорирует H и укладывается ровно в C=1 | 0 | (0,1) | 0 | T/F | – |
+| 13 | Ramp R (-2,-2),(2,-2),(2,2), тело (-1,0,0,1) с центром сортировки (-.5,.5), m=(0,-.125), upward on; при sort Y=-2/3 slope ≈(.70710677,.70710677), при sort Y=0 — строго (1,0) | ≈0 (|y|<1e-6) | ≈(0,.125) | 5 | T/F | (8,0) |
 
 Примечание: в gap-отчёте (E219-T1--codex-gap-21--r1.md) для вектора 9 указано movement 0 — это ошибка отчёта; C++ StarMovementController.cpp:945 возвращает movement = m + total = (0,.25), что и проверяет тест.
 
@@ -73,7 +73,7 @@ blood: main.blood:71304-71563 (code 71304-71452, tests 71454-71563), 7 test bloc
 
 ## Отложено (E219c и далее)
 
-- Построение кандидатов: union bounds+translated, регионы, wrapped-сдвиг и пересечение тайлов (cpp:1058-1071, 556-558, 1073-1106); движущиеся платформы из сущностей (cpp:718-739, 1108-1117).
+- Построение кандидатов: union bounds+translated, регионы, wrapped-сдвиг и пересечение тайлов (cpp:556-558, 1073-1106); движущиеся платформы из сущностей (cpp:718-739, 1108-1117).
 - Живой мир/сущности, lookup ID к позиции, surface persistence, tickMaster wiring, интеграция в `main.blood:16028-16087`: решение о вызове solver на каждом подшаге и сохранение инъекции результата.
 - Проверка на реальном клиенте (окно/рендер) — вне этого среза.
 
@@ -90,4 +90,6 @@ blood: main.blood:71304-71563 (code 71304-71452, tests 71454-71563), 7 test bloc
   - `blood build --release --opt 2 -o bloodbound.exe` → `ok: built bloodbound.main -> bloodbound.exe`;
   - `.\bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` → `OK 102 sources`, `resolved /interface/windowconfig/title.config`, `Loaded /interface/title/starbound.png`, exit 0.
 - Замечание по окружению: пока в дереве лежали временные sandbox-файлы `coord/sandbox/**/*.blood`, запуск `blood check` из корня репозитория зависал (член workspace `"."` подхватывает их как модули: `rejected unbound_name`). Временники вынесены из репозитория, корневой ws-кэш пересобран с нуля — check снова проходит за ~1–2 минуты.
-- Независимая проверка E219b (`codex-ver-13`) — ожидается; до ACCEPT срез не закрыт.
+- Независимая проверка E219b: `codex-ver-13` r1, отчёт `coord/reports/E219-T2--codex-ver-13--r1.md` — **ACCEPT** (2026-12-28): `blood check` ok, targeted 9/9, full 328/328, 18/18 независимых C++-проб (оригинальные StarPoly/geometry-заголовки, без подмены геометрии/солвера).
+- Некритичные замечания верификатора учтены: номера строк пустого возврата (71384-71388), явный центр `(0,0)` в векторе 1, `C=.25` в векторах 4-5, изменённые центры тел в векторах 12-13, убрана не относящаяся к построению кандидатов ссылка `cpp:1058-1071`. E219b закрыт; интеграция в живой мир остаётся за E219c и последующими срезами (решение по интеграции этим отчётом не выносится).
+
