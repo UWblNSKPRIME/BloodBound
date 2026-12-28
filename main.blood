@@ -76730,16 +76730,16 @@ priv fn oj_asset_relative(source: str, given: str) -> str {
     while k < gb.len() { out.push_byte(gb[k]); k = k + 1u64 }
     out.finish()
 }
-// TeamTypeNames (StarDamageTypes.cpp:19-27): lowercase names; unknown -> Null(0).
+// TeamTypeNames (StarDamageTypes.cpp:19-27): EnumMap case-insensitive names; unknown -> Null(0).
 priv fn oj_team_from_name(s: str) -> i64 {
-    if s == "friendly" { return 1i64 }
-    if s == "enemy" { return 2i64 }
-    if s == "pvp" { return 3i64 }
-    if s == "passive" { return 4i64 }
-    if s == "ghostly" { return 5i64 }
-    if s == "environment" { return 6i64 }
-    if s == "indiscriminate" { return 7i64 }
-    if s == "assistant" { return 8i64 }
+    if ef_ci_eq(s.clone(), "friendly") { return 1i64 }
+    if ef_ci_eq(s.clone(), "enemy") { return 2i64 }
+    if ef_ci_eq(s.clone(), "pvp") { return 3i64 }
+    if ef_ci_eq(s.clone(), "passive") { return 4i64 }
+    if ef_ci_eq(s.clone(), "ghostly") { return 5i64 }
+    if ef_ci_eq(s.clone(), "environment") { return 6i64 }
+    if ef_ci_eq(s.clone(), "indiscriminate") { return 7i64 }
+    if ef_ci_eq(s.clone(), "assistant") { return 8i64 }
     0i64
 }
 priv fn oj_dir_name(d: i64) -> str { if d == 1i64 { "right".clone() } else { "left".clone() } }
@@ -77016,8 +77016,13 @@ priv fn oj_orient_anchors(o: std.json.Value) -> OjAnchorsRes {
 }
 priv fn oj_o_frames(o: std.json.Value) -> i64 { oj_get_i64(o.clone(), "frames", 1i64) }
 priv fn oj_o_cycle(o: std.json.Value) -> f64 { oj_get_f64(o.clone(), "animationCycle", 1.0) }
+// ObjectOrientation directionAffinity (StarObjectDatabase.cpp:264-265): only when the
+// key is present; getString("direction", "left") maps present Null to "left"
+// (StarJson.cpp:327-332,505-510); unknown names are lenient left here (C++ throws).
 priv fn oj_o_dir_affinity(o: std.json.Value) -> Option<i64> {
-    if oj_get(o.clone(), "direction") is .Null { return .None }
+    if oj_contains(o.clone(), "direction".clone()) == false { return .None }
+    let dv = oj_get(o.clone(), "direction")
+    if dv is .Null { return .Some(OJ_LEFT) }
     let d = oj_get_str(o.clone(), "direction", "left")
     if ef_ci_eq(d.clone(), "right") { .Some(OJ_RIGHT) } else { .Some(OJ_LEFT) }
 }
@@ -77305,6 +77310,7 @@ priv fn oj_new(path: str, config: std.json.Value, parameters: std.json.Value) ->
     }
     if dmg_team_type == OJ_TEAM_NULL {
         dmg_team_type = OJ_TEAM_ENVIRONMENT
+        dmg_team = 0u64
     }
 
     let inter_cv = oj_json_merge_query_impl("interactAction".clone(), ctor_layers.clone())
@@ -79833,4 +79839,38 @@ test "bloodbound.E220e regression float damage kill and script accumulation" {
     assert r.0.health == 1.0 && r.1.len() == 3u64
     let empty = oj_apply_damage(s.clone(), 1i64, 5.0, "fire", .Some(Vec.new<OjNotif>()))
     assert empty.0.health == 1.0 && empty.1.len() == 0u64
+}
+
+test "bloodbound.E220e regression damage team null resets team and case insensitive type" {
+    let t1 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"null\",\"team\":5}}"), oj_t_parse("{}"))
+    assert t1.dmg_team_type == OJ_TEAM_ENVIRONMENT && t1.dmg_team == 0u64
+    let t2 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"Enemy\",\"team\":3}}"), oj_t_parse("{}"))
+    assert t2.dmg_team_type == 2i64 && t2.dmg_team == 3u64
+    let t3 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"ENVIRONMENT\",\"team\":4}}"), oj_t_parse("{}"))
+    assert t3.dmg_team_type == OJ_TEAM_ENVIRONMENT && t3.dmg_team == 4u64
+    let t4 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"pAsSiVe\",\"team\":1}}"), oj_t_parse("{}"))
+    assert t4.dmg_team_type == 4i64 && t4.dmg_team == 1u64
+    let t5 = oj_new("/o/t.json".clone(), oj_t_parse("{\"damageTeam\":{\"type\":\"null\"}}"), oj_t_parse("{}"))
+    assert t5.dmg_team_type == OJ_TEAM_ENVIRONMENT && t5.dmg_team == 0u64
+}
+test "bloodbound.E220e regression orientation direction null affinity" {
+    let mt = Vec.new<OjMatId>()
+    mt.push(oj_mat_id("dirt".clone(), 5i64))
+    let wt = Vec.new<OjTile>()
+    wt.push(oj_otile(10i64, 5i64, OJ_LAYER_FG, 5i64))
+    let w = oj_world(100i64, wt.clone(), mt.clone())
+    let cfg = oj_t_parse("{\"orientations\":[{\"image\":\"a.png\",\"direction\":null,\"anchors\":[\"bottom\"]},{\"image\":\"b.png\",\"direction\":\"left\",\"anchors\":[\"bottom\"]}]}")
+    let st = oj_new("/o/d.json".clone(), cfg.clone(), oj_t_parse("{}"))
+    let aff = oj_o_dir_affinity(st.orients[0u64].clone())
+    if aff is .Some(d) { assert d == OJ_LEFT } else { assert false }
+    let s = oj_init(st.clone(), "/o/d.json".clone(), w.clone(), 1i64, true, 10i64, 6i64)
+    assert s.orient_index == 0i64
+    let o2 = oj_t_parse("{\"image\":\"c.png\"}")
+    assert oj_o_dir_affinity(o2.clone()) is .None
+    let o3 = oj_t_parse("{\"image\":\"c.png\",\"direction\":\"RiGhT\"}")
+    let a3 = oj_o_dir_affinity(o3.clone())
+    if a3 is .Some(d) { assert d == OJ_RIGHT } else { assert false }
+    let o4 = oj_t_parse("{\"image\":\"c.png\",\"direction\":\"up\"}")
+    let a4 = oj_o_dir_affinity(o4.clone())
+    if a4 is .Some(d) { assert d == OJ_LEFT } else { assert false }
 }
