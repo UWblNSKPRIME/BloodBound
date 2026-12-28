@@ -2,7 +2,7 @@
 task: E212-T1
 module: M13k
 title: DisplacementSelector (game/terrain/StarDisplacementSelector.hpp:1-34 + .cpp:1-69)
-status: done (ожидает E212-T2 независимую верификацию)
+status: done (E212-T2 r2 ACCEPT, codex-ver-08)
 source: OpenStarbound/source/game/terrain/StarDisplacementSelector.hpp:1-34; StarDisplacementSelector.cpp:1-69
 blood: main.blood:69488-70128 (код 69488-69753, тесты 69755-70128), 3 теста
 ---
@@ -69,10 +69,13 @@ blood: main.blood:69488-70128 (код 69488-69753, тесты 69755-70128), 3 т
 - `blood check main.blood` → ok.
 - targeted E212 → 3/3 (каждый picked=1, passed=1).
 - `blood test --engine native main.blood` → **310/310** (было 307; +3 E212).
-- lint → 0 errors, 21611 warnings (`e212-lint.log`; exit 1 spurious).
+- lint → 0 errors, 21611 warnings (`e212-lint.log`; exit 1 spurious). После r2 полный gate: check ok, E212 3/3, full 319/319.
 - `blood build --release --opt 2 -o bloodbound.exe` → ok (`e212-build.log`).
 - `.loodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` → `OK 102 sources`, `Loaded /interface/title/starbound.png`, exit 0 (`e212-preview.log`).
 
 ## Верификация
 
-- E212-T2 (codex-ver-08) запускается по коду `23672e0`; ожидается `coord/reports/E212-T2--codex-ver-08--r1.md`.
+- E212-T2 r1 (`23672e0`): **REJECT** — seed bits and int32 octaves. Отчёт: `coord/reports/E212-T2--codex-ver-08--r1.md`.
+- Исправления в `6b0a6f6`: `dsp_params_to_json` хранит seed через signed int64 bits; `dsp_octaves` отображает `[2^31,2^32)` через int32 на обеих осях. NaN/negative/`>=2^32` -> 0 остаётся документированным расхождением с UB.
+- **E212-T2 r2 ACCEPT** для `6b0a6f6`: `16745781535191484885` хранится как `-1700962538518066731` и возвращается в исходный u64; `UINT64_MAX` -> -1; x=2147483648 -> -2147483648, y=4294967040 -> -256. Независимый C++ probe подтвердил seed, координаты, clamp/leaf; хеши E213/E214/E215 не изменились. Отчёт: `coord/reports/E212-T2--codex-ver-08--r2.md`.
+- Проверки merged main: `blood check` ok; E212 3/3; полный native 319/319.

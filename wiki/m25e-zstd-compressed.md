@@ -2,7 +2,7 @@
 task: E215-T1
 module: M25e
 title: std.compress.zstd adapter — compressed frames/blocks and streaming
-status: review (ожидает E215-T2 независимую верификацию)
+status: done (E215-T2 r1 ACCEPT, codex-ver-11)
 source: OpenStarbound/source/core/StarZSTDCompression.cpp; base/StarAssets.cpp:1246-1322; game/StarDungeonTMXPart.cpp:159-195; game/StarNetPacketSocket.cpp:275-491; Blood std/compress/zstd
 blood: main.blood:70866-71025 (код 70866-70925, тесты 70926-71025), 3 теста
 ---
@@ -59,3 +59,10 @@ blood: main.blood:70866-71025 (код 70866-70925, тесты 70926-71025), 3 т
 ## Верификация
 
 - Код `00582f8`. Ожидается независимая E215-T2. Отчёт IMP: `coord/reports/E215-T1--codex-imp-03--r1.md`.
+
+## Независимая верификация
+
+- **E215-T2 r1 ACCEPT** (`codex-ver-11`): блок `00582f8` и текущий `70866–71025` побайтно идентичны (SHA256 `171be06d392e67baedadd79a11c9bf9da5e15807b037ad976b1c23a7166aa002`).
+- Python + libzstd 1.5.7 независимо воспроизвели 196-байтовый level-0 кадр, 131584-байтовый round trip и двусегментный streaming; свежий вывод Blood принят libzstd в обе стороны. Дополнительные native-тесты concat/cap/Tiled overflow/zero-room/resume 1/1.
+- Проверки merged main: `blood check` ok, E215 3/3, полный native 319/319. Отчёт: `coord/reports/E215-T2--codex-ver-11--r1.md`.
+- Подтверждены границы `window_log=23`, отсутствие LDM/настроек уровня и отсутствие живого peer. **После ошибки потокового чтения вызывающий код отбрасывает контекст и непроверенный вывод.**
