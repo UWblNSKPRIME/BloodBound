@@ -71023,3 +71023,280 @@ test "bloodbound.E215 streaming partial read" {
     assert rx.frames() == 0u64 && rx.bytes_out() == 1024u64
 }
 // ----- E215 / M25e: end -----
+
+// ----- E219a / M14r1: collisionSeparate (StarMovementController.cpp:849-854,995-1056) -----
+// Static collision separation over ready collision polygons in shared world
+// coordinates. The original is PolyF/float; geometry and SAT arithmetic here
+// are f32 (LV2), with f64 V2 only at the public result boundary. The input list
+// is sorted in place like the C++ reference, including its new sortDistance
+// values. World queries, collisionMove and moving-platform construction stay
+// outside this slice.
+priv struct MvColId { ent: i64, index: u64 }
+priv struct MvColPoly { poly: Vec<LV2>, bounds: RectD, sort_pos: V2, moving: Option<MvColId>, kind: i64, sort_distance: f32 }
+priv struct MvSep { correction: V2, solution_found: bool, moving: Option<MvColId>, kind: i64, polys: Vec<MvColPoly> }
+priv struct MvSat { intersects: bool, overlap: LV2 }
+
+priv fn mv_poly_from_v2(poly: PolyD) -> Vec<LV2> {
+    let out = Vec.new<LV2>()
+    let i = 0u64
+    while i < poly.verts.len() {
+        out.push(LV2 { x: poly.verts[i].x.to_f32(), y: poly.verts[i].y.to_f32() })
+        i = i + 1u64
+    }
+    out
+}
+priv fn mv_poly_translate(p: Vec<LV2>, d: LV2) -> Vec<LV2> {
+    let out = Vec.new<LV2>()
+    let i = 0u64
+    while i < p.len() { out.push(LV2 { x: p[i].x + d.x, y: p[i].y + d.y }); i = i + 1u64 }
+    out
+}
+priv fn mv_poly_bounds(p: Vec<LV2>) -> RectD {
+    if p.len() == 0u64 { return rect_null() }
+    let mn = p[0]; let mx = p[0]
+    let i = 1u64
+    while i < p.len() {
+        if p[i].x < mn.x { mn.x = p[i].x }
+        if p[i].y < mn.y { mn.y = p[i].y }
+        if p[i].x > mx.x { mx.x = p[i].x }
+        if p[i].y > mx.y { mx.y = p[i].y }
+        i = i + 1u64
+    }
+    RectD { mn: V2 { x: mn.x.to_f64(), y: mn.y.to_f64() }, mx: V2 { x: mx.x.to_f64(), y: mx.y.to_f64() } }
+}
+priv fn mv_max_or_null(a: i64, b: i64) -> i64 {
+    if a == 0i64 || b == 0i64 { return 0i64 }
+    ccol_max(a, b)
+}
+// StarPoly.hpp:546-606 (PolyF) and :608-697 specialized to direction +Y.
+priv fn mv_sat(body: Vec<LV2>, other: Vec<LV2>, directional: bool, choose_sign: bool) -> MvSat {
+    let max_f32 = 3.4028234663852886e38f32
+    let lowest_f32 = -3.4028234663852886e38f32
+    let best = max_f32
+    let sep = LV2 { x: 0.0f32, y: 0.0f32 }
+    let side = 0u64
+    while side < 2u64 {
+        let src = if side == 0u64 { body.clone() } else { other.clone() }
+        if src.len() > 0u64 {
+            let pv = src[src.len() - 1u64]
+            let i = 0u64
+            while i < src.len() {
+                let v = src[i]
+                let sn = LV2 { x: pv.x - v.x, y: pv.y - v.y }
+                if sn.x != 0.0f32 || sn.y != 0.0f32 {
+                    let axis = LV2 { x: -sn.y, y: sn.x }
+                    let mag = (axis.x * axis.x + axis.y * axis.y).sqrt()
+                    if mag != 0.0f32 { axis = LV2 { x: axis.x / mag, y: axis.y / mag } }
+                    if side == 0u64 { axis = LV2 { x: -axis.x, y: -axis.y } }
+                    let my_low = max_f32
+                    let j = 0u64
+                    while j < body.len() {
+                        let d = axis.x * body[j].x + axis.y * body[j].y
+                        if d < my_low { my_low = d }
+                        j = j + 1u64
+                    }
+                    let other_high = lowest_f32
+                    let k = 0u64
+                    while k < other.len() {
+                        let d = axis.x * other[k].x + axis.y * other[k].y
+                        if d > other_high { other_high = d }
+                        k = k + 1u64
+                    }
+                    let overlap = other_high - my_low
+                    if !directional || overlap <= 0.0f32 {
+                        if overlap < best { best = overlap; sep = axis }
+                    } else {
+                        let axis_dot = axis.y
+                        if axis_dot != 0.0f32 {
+                            let proj = overlap / axis_dot
+                            if choose_sign {
+                                let abs_proj = if proj >= 0.0f32 { proj } else { -proj }
+                                if abs_proj < best {
+                                    best = abs_proj
+                                    sep = LV2 { x: 0.0f32, y: if proj >= 0.0f32 { 1.0f32 } else { -1.0f32 } }
+                                }
+                            } else if proj >= 0.0f32 {
+                                if proj < best { best = proj; sep = LV2 { x: 0.0f32, y: 1.0f32 } }
+                            }
+                        }
+                    }
+                }
+                pv = v
+                i = i + 1u64
+            }
+        }
+        side = side + 1u64
+    }
+    MvSat { intersects: best > 0.0f32, overlap: LV2 { x: sep.x * best, y: sep.y * best } }
+}
+priv fn mv_col_poly(poly: PolyD, sort_pos: V2, moving: Option<MvColId>, kind: i64) -> MvColPoly {
+    let fp = mv_poly_from_v2(poly)
+    // CollisionPoly stores PolyF and Vec2F sortPosition; normalize the f64
+    // construction boundary to the values the original can actually hold.
+    let sp = V2 { x: sort_pos.x.to_f32().to_f64(), y: sort_pos.y.to_f32().to_f64() }
+    MvColPoly { poly: fp.clone(), bounds: mv_poly_bounds(fp), sort_pos: sp, moving: moving.clone(), kind: kind, sort_distance: 0.0f32 }
+}
+priv fn mv_sep_sort(polys: Vec<MvColPoly>, center: V2) -> Vec<MvColPoly> {
+    let out = polys.clone()
+    let i = 0u64
+    while i < out.len() {
+        let dx = out[i].sort_pos.x.to_f32() - center.x.to_f32()
+        let dy = out[i].sort_pos.y.to_f32() - center.y.to_f32()
+        out[i].sort_distance = dx * dx + dy * dy
+        i = i + 1u64
+    }
+    let j = 1u64
+    while j < out.len() {
+        let key = out[j].clone()
+        let k = j
+        while k > 0u64 && key.sort_distance < out[k - 1u64].sort_distance {
+            out[k] = out[k - 1u64].clone()
+            k = k - 1u64
+        }
+        out[k] = key
+        j = j + 1u64
+    }
+    out
+}
+priv fn mv_collision_separate(polys: Vec<MvColPoly>, body: PolyD, ignore_platforms: bool, max_platform_correction: f64, sort_center: V2, upward: bool, separation_tolerance: f64) -> MvSep {
+    let sorted = mv_sep_sort(polys, sort_center)
+    let corrected = mv_poly_from_v2(body)
+    let corrected_bounds = mv_poly_bounds(corrected.clone())
+    let correction = LV2 { x: 0.0f32, y: 0.0f32 }
+    let moving: Option<MvColId> = .None
+    let max_kind = 1i64
+    let intersects_any = false
+    let max_platform = max_platform_correction.to_f32()
+    let i = 0u64
+    while i < sorted.len() {
+        let cp = sorted[i].clone()
+        if (ignore_platforms && cp.kind == 2i64) || !rect_intersects(corrected_bounds, cp.bounds, false) {
+            i = i + 1u64
+            continue
+        }
+        let hit = if upward { mv_sat(corrected.clone(), cp.poly.clone(), true, false) }
+            else if cp.kind == 2i64 { mv_sat(corrected.clone(), cp.poly.clone(), true, true) }
+            else { mv_sat(corrected.clone(), cp.poly.clone(), false, false) }
+        let accepted = hit.intersects
+        if cp.kind == 2i64 && accepted {
+            if hit.overlap.y <= 0.0f32 || hit.overlap.y > max_platform { accepted = false }
+        }
+        if accepted {
+            intersects_any = true
+            corrected = mv_poly_translate(corrected.clone(), hit.overlap)
+            corrected_bounds = mv_poly_bounds(corrected.clone())
+            correction = LV2 { x: correction.x + hit.overlap.x, y: correction.y + hit.overlap.y }
+            if cp.moving is .Some(id) { moving = .Some(id) }
+            max_kind = mv_max_or_null(max_kind, cp.kind)
+        }
+        i = i + 1u64
+    }
+    let solution_found = true
+    if intersects_any {
+        let tolerance = separation_tolerance.to_f32()
+        let tolerance_sq = tolerance * tolerance
+        let j = 0u64
+        while j < sorted.len() {
+            let cp = sorted[j].clone()
+            if cp.kind == 2i64 || !rect_intersects(corrected_bounds, cp.bounds, false) {
+                j = j + 1u64
+                continue
+            }
+            let hit = mv_sat(corrected.clone(), cp.poly.clone(), false, false)
+            if hit.intersects && hit.overlap.x * hit.overlap.x + hit.overlap.y * hit.overlap.y > tolerance_sq {
+                max_kind = mv_max_or_null(max_kind, cp.kind)
+                solution_found = false
+                break
+            }
+            j = j + 1u64
+        }
+    }
+    MvSep { correction: V2 { x: correction.x.to_f64(), y: correction.y.to_f64() }, solution_found: solution_found, moving: moving, kind: max_kind, polys: sorted }
+}
+
+priv fn e219_box(x0: f64, y0: f64, x1: f64, y1: f64) -> PolyD {
+    let v = Vec.new<V2>()
+    v.push(V2 { x: x0, y: y0 }); v.push(V2 { x: x1, y: y0 })
+    v.push(V2 { x: x1, y: y1 }); v.push(V2 { x: x0, y: y1 })
+    PolyD { verts: v }
+}
+priv fn e219_id(ent: i64, index: u64) -> Option<MvColId> { .Some(MvColId { ent: ent, index: index }) }
+priv fn e219_no_id() -> Option<MvColId> { Option<MvColId>.None }
+priv fn e219_cols1(move a: MvColPoly) -> Vec<MvColPoly> {
+    let v = Vec.new<MvColPoly>(); v.push(a); v
+}
+priv fn e219_cols2(move a: MvColPoly, move b: MvColPoly) -> Vec<MvColPoly> {
+    let v = Vec.new<MvColPoly>(); v.push(a); v.push(b); v
+}
+
+test "bloodbound.E219a collisionSeparate platform corrections" {
+    let body = e219_box(0.0, 0.0, 1.0, 1.0)
+    let center = V2 { x: 0.5, y: 0.5 }
+    // 1: exact platform correction bound, moving id retained.
+    let p1 = mv_col_poly(e219_box(0.0, -0.75, 1.0, 0.25), V2 { x: 0.5, y: -0.25 }, e219_id(7i64, 2u64), 2i64)
+    let one = mv_collision_separate(e219_cols1(p1.clone()), body.clone(), false, 0.25, center.clone(), false, 0.0009765625)
+    assert one.correction.x == 0.0 && one.correction.y == 0.25
+    assert one.solution_found && one.kind == 2i64
+    assert one.moving is .Some(id) && id.ent == 7i64 && id.index == 2u64
+    assert one.polys.len() == 1u64 && one.polys[0].sort_distance == 0.5625f32
+
+    // The f64 call boundary rounds L to the original float parameter.
+    let one_rounded = mv_collision_separate(e219_cols1(p1.clone()), body.clone(), false, 0.25000001, center.clone(), false, 0.0009765625)
+    assert one_rounded.correction.y == 0.25 && one_rounded.kind == 2i64
+
+    // ignorePlatforms skips the contact before SAT.
+    let skip = mv_collision_separate(e219_cols1(mv_col_poly(e219_box(0.0, -0.75, 1.0, 0.25), V2 { x: 0.5, y: -0.25 }, e219_id(7i64, 2u64), 2i64)), body.clone(), true, 0.25, center.clone(), false, 0.0009765625)
+    assert skip.correction.x == 0.0 && skip.correction.y == 0.0
+    assert skip.solution_found && skip.kind == 1i64 && skip.moving is .None
+
+    // 2: above maxPlatformCorrection is rejected.
+    let p2 = mv_col_poly(e219_box(0.0, -0.625, 1.0, 0.375), V2 { x: 0.5, y: -0.125 }, e219_no_id(), 2i64)
+    let two = mv_collision_separate(e219_cols1(p2), body.clone(), false, 0.25, center.clone(), false, 0.0009765625)
+    assert two.correction.x == 0.0 && two.correction.y == 0.0
+    assert two.solution_found && two.kind == 1i64 && two.moving is .None
+
+    // 3: chooseSign prefers the short downward move, then platform filters it.
+    let p3 = mv_col_poly(e219_box(0.0, 0.75, 1.0, 1.75), V2 { x: 0.5, y: 1.25 }, e219_no_id(), 2i64)
+    let three = mv_collision_separate(e219_cols1(p3.clone()), body.clone(), false, 2.0, center.clone(), false, 0.0009765625)
+    assert three.correction.x == 0.0 && three.correction.y == 0.0
+    assert three.solution_found && three.kind == 1i64
+
+    // 4: upward pass allows +1.75 within the limit.
+    let four = mv_collision_separate(e219_cols1(p3.clone()), body.clone(), false, 2.0, center.clone(), true, 0.0009765625)
+    assert four.correction.x == 0.0 && four.correction.y == 1.75
+    assert four.solution_found && four.kind == 2i64
+}
+
+test "bloodbound.E219a collisionSeparate ordering, null and solutionFound" {
+    let body = e219_box(0.0, 0.0, 1.0, 1.0)
+    let center = V2 { x: 0.5, y: 0.5 }
+    // 5: input Block first; sort key moves Dynamic first, then Block. ID survives.
+    let block = mv_col_poly(e219_box(0.0, 1.125, 1.0, 2.125), V2 { x: 0.5, y: 1.625 }, e219_no_id(), 5i64)
+    let dynamic = mv_col_poly(e219_box(0.0, -0.75, 1.0, 0.25), V2 { x: 0.5, y: -0.25 }, e219_id(8i64, 0u64), 3i64)
+    let five = mv_collision_separate(e219_cols2(block, dynamic), body.clone(), false, 0.25, center.clone(), true, 0.0009765625)
+    assert five.polys[0].kind == 3i64 && five.polys[1].kind == 5i64
+    assert five.polys[0].sort_distance == 0.5625f32 && five.polys[1].sort_distance == 1.265625f32
+    assert five.correction.x == 0.0 && five.correction.y == 2.125
+    assert five.solution_found && five.kind == 5i64
+    assert five.moving is .Some(id) && id.ent == 8i64 && id.index == 0u64
+
+    // 6: residual overlap after Null + Block; epsilon equality restores true.
+    let nullp = mv_col_poly(e219_box(-1.0, 0.0, 0.0, 1.0), V2 { x: -0.5, y: 0.5 }, e219_no_id(), 0i64)
+    let side = mv_col_poly(e219_box(0.75, 0.0, 2.75, 1.0), V2 { x: 1.75, y: 0.5 }, e219_id(9i64, 1u64), 5i64)
+    let six = mv_collision_separate(e219_cols2(nullp.clone(), side.clone()), body.clone(), false, 0.25, center.clone(), false, 0.0009765625)
+    assert six.correction.x == -0.25 && six.correction.y == 0.0
+    assert !six.solution_found && six.kind == 0i64
+    assert six.moving is .Some(id) && id.ent == 9i64 && id.index == 1u64
+    let six_ok = mv_collision_separate(e219_cols2(nullp, side), body.clone(), false, 0.25, center.clone(), false, 0.25)
+    assert six_ok.correction.x == -0.25 && six_ok.correction.y == 0.0
+    assert six_ok.solution_found && six_ok.kind == 5i64
+    assert six_ok.moving is .Some(id) && id.ent == 9i64 && id.index == 1u64
+
+    // sortPosition is a Vec2F in the original: 16777217 rounds to 16777216
+    // before subtraction/squaring, so the f32 key is 2^48 (not an f64 square).
+    let far = mv_col_poly(e219_box(10.0, 10.0, 11.0, 11.0), V2 { x: 16777217.0, y: 0.0 }, e219_no_id(), 5i64)
+    let rounded = mv_collision_separate(e219_cols1(far), body, false, 0.25, V2 { x: 0.0, y: 0.0 }, false, 0.0009765625)
+    assert rounded.polys[0].sort_pos.x == 16777216.0
+    assert rounded.polys[0].sort_distance == 281474976710656.0f32
+    assert rounded.correction.x == 0.0 && rounded.correction.y == 0.0 && rounded.solution_found
+}
