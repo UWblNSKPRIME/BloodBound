@@ -69527,7 +69527,7 @@ priv fn dsp_params_to_json(p: TrnSelParams) -> std.json.Value {
     let o = aps_empty_obj()
     o = jp_obj_set(o.clone(), "worldWidth".clone(), std.json.Value.from_u64(p.world_width.to_u64()))
     o = jp_obj_set(o.clone(), "baseHeight".clone(), plx_jf(p.base_height.clone()))
-    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_u64(p.seed.clone()))
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_i64(star_json_u64_as_i64(p.seed.clone())))
     o = jp_obj_set(o.clone(), "commonality".clone(), plx_jf(p.commonality.clone()))
     o.clone()
 }
@@ -69581,7 +69581,10 @@ priv fn dsp_octaves(v: f32) -> i64 {
     if v < 0.0f32 { return 0i64 }
     if v >= 4294967296.0f32 { return 0i64 }
     if v < 0.5f32 { return 0i64 }
-    v.to_i64()
+    // Perlin stores the unsigned argument in int m_octaves (StarPerlin.hpp:85,169).
+    let n = v.to_i64()
+    if n >= 2147483648i64 { return n - 4294967296i64 }
+    n
 }
 /// float -> int at the child call (StarDisplacementSelector.cpp:53): truncation toward zero;
 /// NaN and out-of-int32-range map to INT_MIN (divergence: C++ UB).
@@ -69760,6 +69763,15 @@ test "bloodbound.E212 displacement mapping and clamp" {
     // Helpers at the C++ conversion boundaries (divergences documented in E212 block).
     assert dsp_octaves(2.9f32) == 2i64 && dsp_octaves(1.5f32) == 1i64 && dsp_octaves(0.9f32) == 0i64 && dsp_octaves(0.5f32) == 0i64
     assert dsp_octaves(nanf.clone()) == 0i64 && dsp_octaves(-1.0f32) == 0i64 && dsp_octaves(4294967296.0f32) == 0i64
+    assert dsp_octaves(2147483520.0f32) == 2147483520i64
+    let cfgWrap = std.json.Value.parse("{\"xType\":\"perlin\",\"xOctaves\":2147483648,\"xFreq\":1,\"xAmp\":1,\"xBias\":1,\"yType\":\"perlin\",\"yOctaves\":4294967040,\"yFreq\":1,\"yAmp\":1,\"yBias\":2,\"source\":{\"type\":\"leaf\"}}")?
+    let wrapSel = dsp_create("displacement".clone(), cfgWrap.clone(), prm.clone(), leafs.clone())
+    assert wrapSel.1.clone() == ""
+    // Check both loop bounds before sampling. Zero iterations leave only the biases.
+    assert wrapSel.0.xf.octaves == -2147483648i64 && wrapSel.0.yf.octaves == -256i64
+    assert 0i64 >= wrapSel.0.xf.octaves && 0i64 >= wrapSel.0.yf.octaves
+    let wrapGet = dsp_get(wrapSel.0.clone(), 0i64, 0i64)
+    assert wrapGet.3.clone() == "" && wrapGet.1 == 1i64 && wrapGet.2 == 2i64 && wrapGet.0 == 3.0f32
     assert dsp_f2i(3.9f32) == 3i64 && dsp_f2i(-3.9f32) == -3i64 && dsp_f2i(0.0f32) == 0i64 && dsp_f2i(2147483520.0f32) == 2147483520i64
     assert dsp_f2i(nanf.clone()) == -2147483648i64 && dsp_f2i(2147483648.0f32) == -2147483648i64 && dsp_f2i(-2147483904.0f32) == -2147483648i64
     // A. amp=0: displacement == bias; float->int truncation toward zero; RNG draw order x then y.
@@ -70060,6 +70072,25 @@ test "bloodbound.E212 displacement store and load" {
     let jBig = dsp_params_to_json(pBig.clone())
     let pBack = dsp_params_from_json(jBig.clone())
     assert pBack.1.clone() == "" && pBack.0.world_width == 5u32 && pBack.0.base_height == 1.5f32 && pBack.0.seed == 16745781535191484885u64 && pBack.0.commonality == 1.0f32
+    let selBig = dsp_create("displacement".clone(), cfgA.clone(), pBig.clone(), leafs.clone())
+    assert selBig.1.clone() == ""
+    let stBig = dsp_store(selBig.0.clone())
+    let paramsBig = star_json_get_key(stBig.clone(), "parameters".clone()) ?? std.json.Value.Null
+    let seedBig = star_json_get_key(paramsBig.clone(), "seed".clone()) ?? std.json.Value.Null
+    assert (seedBig.as_i64() ?? 0i64) == -1700962538518066731i64
+    let ldBig = dsp_load(stBig.clone(), leafs.clone())
+    let backBig = ldBig.0 ?? sA.clone()
+    assert ldBig.1.clone() == "" && backBig.params.seed == 16745781535191484885u64
+    let pMax = TrnSelParams { world_width: 5u32, base_height: 1.5f32, seed: 18446744073709551615u64, commonality: 1.0f32 }
+    let selMax = dsp_create("displacement".clone(), cfgA.clone(), pMax.clone(), leafs.clone())
+    assert selMax.1.clone() == ""
+    let stMax = dsp_store(selMax.0.clone())
+    let paramsMax = star_json_get_key(stMax.clone(), "parameters".clone()) ?? std.json.Value.Null
+    let seedMax = star_json_get_key(paramsMax.clone(), "seed".clone()) ?? std.json.Value.Null
+    assert (seedMax.as_i64() ?? 0i64) == -1i64
+    let ldMax = dsp_load(stMax.clone(), leafs.clone())
+    let backMax = ldMax.0 ?? sA.clone()
+    assert ldMax.1.clone() == "" && backMax.params.seed == 18446744073709551615u64
     // storeSelector: type, config, parameters; null selector -> Json null.
     let st = dsp_store(sA.clone())
     let se = aps_obj_entries(st.clone())
