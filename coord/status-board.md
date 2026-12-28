@@ -1,7 +1,7 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-28T11:53:48.036Z
-Ветка: main @ HEAD: closure-коммит поверх c29bc13 (E219b collisionMove закрыт независимым **ACCEPT** codex-ver-13). Код: E219a collisionSeparate 71027-71230, тесты 71232-71302 (закрыт); E219b collisionMove 71304-71563 (код 71304-71452, тесты 71454-71563; закрыт ACCEPT). E219c gap-анализ (codex-gap-23) идёт.
+Обновлено (UTC): 2026-12-28T11:59:23.036Z
+Ветка: main @ HEAD: 2a49680 (E219b collisionMove закрыт независимым **ACCEPT** codex-ver-13; E219c gap готов, sandbox codex-impl-24 идёт). Код: E219a collisionSeparate 71027-71230, тесты 71232-71302 (закрыт); E219b collisionMove 71304-71563 (код 71304-71452, тесты 71454-71563; закрыт ACCEPT). E219c gap-анализ (codex-gap-23) идёт.
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
@@ -18,7 +18,7 @@
 |---|---|---|---|
 | E216-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E216-T2 REJECT, 10 блокеров deferred. Wiki: wiki/m19a-lua-runtime.md |
 | E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E218-T2 REJECT (pak/PNG/Workshop/Adam7 и др. deferred). Wiki: wiki/m05r-runtime-io.md |
-| E219-T1 (E219a закрыт; E219b закрыт ACCEPT c29bc13; E219c gap идёт) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b collisionMove c29bc13 **ACCEPT codex-ver-13 r1** (check ok, targeted 9/9, full 328/328, 18/18 C++ probe); wiki-ниты исправлены, closure закоммичен; E219c gap codex-gap-23 |
+| E219-T1 (E219a, E219b закрыты ACCEPT; E219c sandbox идёт) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b collisionMove c29bc13 **ACCEPT codex-ver-13 r1** (closure 2a49680); E219c gap готов (codex-gap-23, 15 векторов, 7 блоков), sandbox codex-impl-24 (вне репо) |
 
 ## Независимая проверка / sandbox-агенты
 
@@ -32,7 +32,8 @@
 | codex-imp-01/02/03 | codex / gpt-6.3-astra (medium) | E213/E214/E215 sandbox | Влиты: 6fb7b85 / 00582f8 / 00582f8 |
 | codex-ver-12 | codex / gpt-6.3-astra (medium) | E219a collisionSeparate 9884893 | **ACCEPT**: check ok, targeted 2/2, full 321/321, C++ probe 10/10; report E219-T2--codex-ver-12--r1.md |
 | codex-ver-13 | codex / gpt-6.3-astra (medium) | E219b collisionMove c29bc13 | **ACCEPT**: check ok, targeted 9/9, full 328/328, 18/18 независимых C++ проб (оригинальные геометрия/солвер); только некритичные wiki-ниты (исправлены); report E219-T2--codex-ver-13--r1.md |
-| codex-gap-23 | codex / gpt-6.3-astra (medium) | E219c collision candidate construction gap | в работе (ext_14a39ce4): paper-анализ, без blood-запусков; отчёт E219-T1--codex-gap-23--r1.md |
+| codex-gap-23 | codex / gpt-6.3-astra (medium) | E219c collision candidate construction gap | завершён: два чистых seam (`mv_query_plan` + `mv_query_collisions`), X-only wrap без клиппинга и без сдвига sort-позиций тайлов, moving-снапшоты с f32-центром/ID/фильтрами, 15 векторов, 7 тест-блоков; отчёт E219-T1--codex-gap-23--r1.md |
+| codex-impl-24 | codex / gpt-6.3-astra (medium) | E219c collision candidates sandbox | в работе (ext_6567d335): sandbox `%TEMP%\\opencode\\E219c` вне репо; отчёт E219-T1--codex-impl-24--r1.md |
 | codex-gap-21 | codex / gpt-6.3-astra (medium) | E219b collisionMove gap analysis | полный one-substep solver, f32 boundary, ground slope, 13 vectors; report E219-T1--codex-gap-21--r1.md |
 | codex-impl-22 | codex / gpt-6.3-astra (medium) | E219b collisionMove sandbox | завершён: 7 тестов / 13 векторов + 2 проверки; full check exit 0, E219b 7/7, isolated 9/9 native+release; влит c29bc13 |
 | codex-gap-20 | codex / gpt-6.3-astra (medium) | E219a gap analysis | collisionSeparate scope + f32 boundary + 6 vectors; report E219-T1--codex-gap-20--r1.md |
@@ -55,6 +56,8 @@
 - E211-T2 r4 ACCEPT: E211-T1 закрыт. См. wiki/m13j-biomeplacement.md.
 
 ## Следующие шаги
+
+0. E219c: дождаться отчёта sandbox-реализации codex-impl-24, интегрировать snippet после main.blood:71563, ORC-гейты, wiki, независимый верификатор.
 
 1. E219c: дождаться gap-отчёта codex-gap-23; запустить sandbox-реализацию (вне репозитория) и независимого верификатора по паттерну E219b.
 2. Продолжить E220–E227; затем вернуться к блокерам E216/E218.
