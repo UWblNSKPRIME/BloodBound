@@ -74459,3 +74459,2047 @@ test "bloodbound.E220c versioned entity store load and dispatch quirks" {
     let q3 = ef_store_versioned_entity(ef_entity(EF_TYPE_PLANT, 12i64))
     assert q3.ok == false && q3.text == "Key '12' not found in Map::get()"
 }
+
+// ----- E220d / M15d: TileEntity + Plant value core (load, roots, wind, detach) -----
+// OpenStarbound truth: interfaces/StarTileEntity.hpp:12-20,27,35-36,41-83,
+// interfaces/StarTileEntity.cpp:21-103, game/StarMaterialTypes.hpp:9,13,28,82-84,
+// game/StarTileDamage.hpp:18-33,39-60, game/StarTileDamage.cpp:35-146,166-328,
+// game/StarPlant.hpp:21-54,65-174, game/StarPlant.cpp:15-37,399-412,523-536,566-589,
+// 599-604,610-740,801-940,942-1047,1049-1077, core/StarJson.cpp:181-236,334-338,426-454,
+// 464-503,1016-1033, core/StarJsonExtra.cpp:30-46, core/StarMathCommon.hpp:209-243,
+// core/StarBiMap.hpp:214-221, core/StarMap.hpp:181-192, core/StarArray.hpp:180-189,
+// core/StarRect.hpp:303-308, base/StarWorldGeometry.hpp:157-225, game/StarPlantDrop.hpp:16-17.
+// Scope: pure value model. World tile/liquid queries are supplied through TeWorld; image
+// metadata (imageSize + imageSpaces(piece.image, piece.offset * TilePixels, 0.1f, piece.flip))
+// is injected through PlMeta because image decoding is not ported. Render, Lua, Assets,
+// World, EntityMap, DataStream/net and Random are deferred (see wiki m15d).
+
+// ----- TileEntity interface core (StarTileEntity.*) -----
+priv const TE_MAT_EMPTY: i64 = 65535i64
+priv const TE_MAT_NULL: i64 = 65534i64
+priv const TE_MAT_BOUNDARY: i64 = 65526i64
+
+priv struct TeTileDef { x: i64, y: i64, material: i64 }
+priv struct TeLiquidDef { x: i64, y: i64, level: f64 }
+priv struct TeWorld { w: i64, tiles: Vec<TeTileDef>, liquids: Vec<TeLiquidDef> }
+priv struct TeMatSpace { x: i64, y: i64, material: i64 }
+
+priv fn te_connectable(material: i64) -> bool {
+    !(material == TE_MAT_NULL || material == TE_MAT_EMPTY || material == TE_MAT_BOUNDARY)
+}
+priv fn te_tile(x: i64, y: i64, material: i64) -> TeTileDef { TeTileDef { x: x, y: y, material: material } }
+priv fn te_liquid(x: i64, y: i64, level: f64) -> TeLiquidDef { TeLiquidDef { x: x, y: y, level: level } }
+priv fn te_mat_space(x: i64, y: i64, material: i64) -> TeMatSpace { TeMatSpace { x: x, y: y, material: material } }
+// TeWorld.w <= 0 means non-wrapping (WorldGeometry null size = Euclidean, w == 0).
+priv fn te_world(w: i64, tiles: Vec<TeTileDef>, liquids: Vec<TeLiquidDef>) -> TeWorld {
+    TeWorld { w: w, tiles: tiles.clone(), liquids: liquids.clone() }
+}
+// WorldGeometry::xwrap (StarWorldGeometry.hpp:157-225 via StarMathCommon.hpp:209-214).
+priv fn te_xwrap(w: i64, x: i64) -> i64 { if w == 0i64 { x } else { pmod_i64(x, w) } }
+// WorldGeometry::diff (StarMathCommon.hpp:216-232, integer wrapDiff).
+priv fn te_xdiff(w: i64, x1: i64, x2: i64) -> i64 {
+    let a = te_xwrap(w, x1)
+    let b = te_xwrap(w, x2)
+    let d = a - b
+    let half = w / 2i64
+    if d > half { d - w } else { if d < -half { d + w } else { d } }
+}
+// world()->material(pos, Foreground) sparse model: x wraps, last definition wins,
+// absent tile is NullMaterialId (65534).
+priv fn te_material(w: TeWorld, x: i64, y: i64) -> i64 {
+    let wx = te_xwrap(w.w, x)
+    let i = 0u64
+    let m = TE_MAT_NULL
+    while i < w.tiles.len() {
+        let t = w.tiles[i].clone()
+        if te_xwrap(w.w, t.x) == wx && t.y == y { m = t.material }
+        i = i + 1u64
+    }
+    m
+}
+// world()->liquidLevel(pos).level; absent tile is level 0.0.
+priv fn te_liquid_level(w: TeWorld, x: i64, y: i64) -> f64 {
+    let wx = te_xwrap(w.w, x)
+    let i = 0u64
+    let lv = 0.0
+    while i < w.liquids.len() {
+        let l = w.liquids[i].clone()
+        if te_xwrap(w.w, l.x) == wx && l.y == y { lv = l.level }
+        i = i + 1u64
+    }
+    lv
+}
+// TileEntity::anySpacesOccupied (StarTileEntity.cpp:74-83).
+priv fn te_any_spaces_occupied(w: TeWorld, tx: i64, ty: i64, spaces: Vec<CellI>) -> bool {
+    let i = 0u64
+    while i < spaces.len() {
+        let sp = spaces[i].clone()
+        if te_connectable(te_material(w.clone(), tx + sp.x, ty + sp.y)) { return true }
+        i = i + 1u64
+    }
+    false
+}
+// TileEntity::allSpacesOccupied (StarTileEntity.cpp:85-94): empty list -> true.
+priv fn te_all_spaces_occupied(w: TeWorld, tx: i64, ty: i64, spaces: Vec<CellI>) -> bool {
+    let i = 0u64
+    while i < spaces.len() {
+        let sp = spaces[i].clone()
+        if te_connectable(te_material(w.clone(), tx + sp.x, ty + sp.y)) == false { return false }
+        i = i + 1u64
+    }
+    true
+}
+// TileEntity::spacesLiquidFillLevel (StarTileEntity.cpp:96-103). C++ divides by
+// relativeSpaces.size() with no empty guard (NaN); Blood returns 0.0 for empty.
+priv fn te_liquid_fill_level(w: TeWorld, tx: i64, ty: i64, spaces: Vec<CellI>) -> f64 {
+    if spaces.len() == 0u64 { return 0.0 }
+    let total = 0.0
+    let i = 0u64
+    while i < spaces.len() {
+        let sp = spaces[i].clone()
+        total = total + te_liquid_level(w.clone(), tx + sp.x, ty + sp.y)
+        i = i + 1u64
+    }
+    total / spaces.len().to_f64()
+}
+// TileEntity::position() = Vec2F(tilePosition()) (StarTileEntity.cpp:25-27).
+priv fn te_position(tx: i64, ty: i64) -> V2 { V2 { x: tx.to_f64(), y: ty.to_f64() } }
+// TileEntity defaults kept as documentation constants (no data fields in C++):
+// spaces()/roots()/materialSpaces() = {}, damageTiles() = false, canBeDamaged() = true,
+// isInteractive() = false, interact() = default InteractAction(), interactiveSpaces() = spaces(),
+// offeredQuests() = {}, turnInQuests() = empty, questIndicatorPosition() = position(),
+// constructor sets persistent = true (StarTileEntity.cpp:21-72).
+
+// ----- TileDamageParameters + EntityTileDamageStatus (StarTileDamage.*) -----
+priv const TD_PROTECTED: i64 = 0i64
+priv const TD_PLANTISH: i64 = 1i64
+priv const TD_BLOCKISH: i64 = 2i64
+priv const TD_BEAMISH: i64 = 3i64
+priv const TD_EXPLOSIVE: i64 = 4i64
+priv const TD_FIRE: i64 = 5i64
+priv const TD_TILLING: i64 = 6i64
+
+priv struct TdDamage { dtype: i64, amount: f64, harvest: u64 }
+priv struct TdFactor { dtype: i64, amount: f64 }
+priv struct TdParams { factors: Vec<TdFactor>, recovery: f64, harvest_level: u64, effect_time: f64, total_health: f64 }
+priv struct TdStatus { pct: f64, effect_time: f64, harvested: bool, dtype: i64 }
+priv struct TdParamsRes { ok: bool, text: str, params: TdParams }
+
+priv fn td_type_name(t: i64) -> Option<str> {
+    if t == TD_PROTECTED { return .Some("protected".clone()) }
+    if t == TD_PLANTISH { return .Some("plantish".clone()) }
+    if t == TD_BLOCKISH { return .Some("blockish".clone()) }
+    if t == TD_BEAMISH { return .Some("beamish".clone()) }
+    if t == TD_EXPLOSIVE { return .Some("explosive".clone()) }
+    if t == TD_FIRE { return .Some("fire".clone()) }
+    if t == TD_TILLING { return .Some("tilling".clone()) }
+    .None
+}
+// TileDamageTypeNames.getLeft: ASCII case-insensitive.
+priv fn td_type_id(name: str) -> Option<i64> {
+    if ef_ci_eq(name.clone(), "protected") { return .Some(TD_PROTECTED) }
+    if ef_ci_eq(name.clone(), "plantish") { return .Some(TD_PLANTISH) }
+    if ef_ci_eq(name.clone(), "blockish") { return .Some(TD_BLOCKISH) }
+    if ef_ci_eq(name.clone(), "beamish") { return .Some(TD_BEAMISH) }
+    if ef_ci_eq(name.clone(), "explosive") { return .Some(TD_EXPLOSIVE) }
+    if ef_ci_eq(name.clone(), "fire") { return .Some(TD_FIRE) }
+    if ef_ci_eq(name.clone(), "tilling") { return .Some(TD_TILLING) }
+    .None
+}
+// tileDamageIsPenetrating (StarTileDamage.cpp:45-47): Explosive only.
+priv fn td_penetrating(dtype: i64) -> bool { dtype == TD_EXPLOSIVE }
+priv fn td_damage(dtype: i64, amount: f64) -> TdDamage { TdDamage { dtype: dtype, amount: amount, harvest: 1u64 } }
+priv fn td_damage_h(dtype: i64, amount: f64, harvest: u64) -> TdDamage { TdDamage { dtype: dtype, amount: amount, harvest: harvest } }
+priv fn td_factor(dtype: i64, amount: f64) -> TdFactor { TdFactor { dtype: dtype, amount: amount } }
+// TileDamageParameters() default ctor (StarTileDamage.cpp:68-69): all zero, no factors.
+priv fn td_params_default() -> TdParams {
+    TdParams { factors: Vec.new<TdFactor>(), recovery: 0.0, harvest_level: 0u64, effect_time: 0.0, total_health: 0.0 }
+}
+priv fn td_params_new(factors: Vec<TdFactor>, recovery: f64, harvest_level: u64, effect_time: f64, total_health: f64) -> TdParams {
+    TdParams { factors: factors.clone(), recovery: recovery, harvest_level: harvest_level, effect_time: effect_time, total_health: total_health }
+}
+priv fn td_params_ok(p: TdParams) -> TdParamsRes { TdParamsRes { ok: true, text: "".clone(), params: p.clone() } }
+priv fn td_params_err(msg: str) -> TdParamsRes { TdParamsRes { ok: false, text: msg.clone(), params: td_params_default() } }
+priv fn td_factor_get(p: TdParams, dtype: i64) -> Option<f64> {
+    let i = 0u64
+    while i < p.factors.len() {
+        let f = p.factors[i].clone()
+        if f.dtype == dtype { return .Some(f.amount) }
+        i = i + 1u64
+    }
+    .None
+}
+// Map::operator[] assignment semantics: existing key overwritten in place, else appended.
+priv fn td_factor_set(factors0: Vec<TdFactor>, dtype: i64, amount: f64) -> Vec<TdFactor> {
+    let out = Vec.new<TdFactor>()
+    let found = false
+    let i = 0u64
+    while i < factors0.len() {
+        let f = factors0[i].clone()
+        if f.dtype == dtype {
+            out.push(TdFactor { dtype: dtype, amount: amount })
+            found = true
+        } else { out.push(f.clone()) }
+        i = i + 1u64
+    }
+    if !found { out.push(TdFactor { dtype: dtype, amount: amount }) }
+    out
+}
+
+// Generic Json conversion helpers mirroring StarJson toDouble/toInt/toUInt/toBool/toString.
+priv struct PlFRes { ok: bool, text: str, val: f64 }
+priv struct PlIRes { ok: bool, text: str, val: i64 }
+priv struct PlURes { ok: bool, text: str, val: u64 }
+priv struct PlBRes { ok: bool, text: str, val: bool }
+priv struct PlStrRes { ok: bool, text: str, value: str }
+priv struct PlJRes { ok: bool, text: str, val: std.json.Value }
+priv struct V2Res { ok: bool, text: str, x: f64, y: f64 }
+priv struct V2IRes { ok: bool, text: str, x: i64, y: i64 }
+
+priv fn pl_j_ok(v: std.json.Value) -> PlJRes { PlJRes { ok: true, text: "".clone(), val: v.clone() } }
+priv fn pl_j_err(msg: str) -> PlJRes { PlJRes { ok: false, text: msg.clone(), val: std.json.Value.Null } }
+priv fn pl_f_err(msg: str) -> PlFRes { PlFRes { ok: false, text: msg.clone(), val: 0.0 } }
+priv fn pl_i_err(msg: str) -> PlIRes { PlIRes { ok: false, text: msg.clone(), val: 0i64 } }
+priv fn pl_u_err(msg: str) -> PlURes { PlURes { ok: false, text: msg.clone(), val: 0u64 } }
+priv fn pl_b_err(msg: str) -> PlBRes { PlBRes { ok: false, text: msg.clone(), val: false } }
+priv fn pl_s_err(msg: str) -> PlStrRes { PlStrRes { ok: false, text: msg.clone(), value: "".clone() } }
+
+priv fn pl_to_f64(v: std.json.Value) -> PlFRes {
+    let o = star_json_opt_double(v.clone())
+    if o is .Some(x) { return PlFRes { ok: true, text: "".clone(), val: x } }
+    pl_f_err("Improper conversion to double from ${star_json_type_name(v.clone())}")
+}
+priv fn pl_to_i64(v: std.json.Value) -> PlIRes {
+    let o = star_json_opt_int(v.clone())
+    if o is .Some(x) { return PlIRes { ok: true, text: "".clone(), val: x } }
+    pl_i_err("Improper conversion to int from ${star_json_type_name(v.clone())}")
+}
+priv fn pl_to_u64(v: std.json.Value) -> PlURes {
+    let o = star_json_opt_uint(v.clone())
+    if o is .Some(x) { return PlURes { ok: true, text: "".clone(), val: x } }
+    pl_u_err("Improper conversion to unsigned int from ${star_json_type_name(v.clone())}")
+}
+priv fn pl_to_bool(v: std.json.Value) -> PlBRes {
+    if v is .Bool { .. } {
+        let o = star_json_opt_bool(v.clone())
+        if o is .Some(x) { return PlBRes { ok: true, text: "".clone(), val: x } }
+    }
+    pl_b_err("Improper conversion to bool from ${star_json_type_name(v.clone())}")
+}
+priv fn pl_to_str(v: std.json.Value) -> PlStrRes {
+    if v is .Str { .. } {
+        let o = star_json_opt_string(v.clone())
+        if o is .Some(x) { return PlStrRes { ok: true, text: "".clone(), value: x } }
+    }
+    pl_s_err("Cannot convert from ${star_json_type_name(v.clone())} to string")
+}
+
+// Json::ptr(key) / Json::get(key) (StarJson.cpp:426-430,1026-1033).
+priv fn pl_obj_key(v: std.json.Value, key: str) -> PlJRes {
+    if (v is .Object { .. }) == false {
+        return pl_j_err("Cannot call get with key on Json type ${star_json_type_name(v.clone())}, must be Object type")
+    }
+    let e = v.get_view(key)
+    if e is .Some(x) { return pl_j_ok(x.to_owned()) }
+    pl_j_err("No such key in Json::get(\"${key}\")")
+}
+// ptr(key) truthiness variant (Json::getFloat(key, def) etc): missing or Null -> def.
+priv fn pl_obj_key_def(v: std.json.Value, key: str) -> PlJRes {
+    if (v is .Object { .. }) == false {
+        return pl_j_err("Cannot call get with key on Json type ${star_json_type_name(v.clone())}, must be Object type")
+    }
+    let e = v.get_view(key)
+    if e is .Some(x) {
+        let owned = x.to_owned()
+        if owned is .Null { return pl_j_ok(std.json.Value.Null) }
+        return pl_j_ok(owned)
+    }
+    pl_j_ok(std.json.Value.Null)
+}
+priv fn pl_key_f64(v: std.json.Value, key: str) -> PlFRes {
+    let g = pl_obj_key(v, key)
+    if g.ok == false { return pl_f_err(g.text.clone()) }
+    pl_to_f64(g.val.clone())
+}
+priv fn pl_key_i64(v: std.json.Value, key: str) -> PlIRes {
+    let g = pl_obj_key(v, key)
+    if g.ok == false { return pl_i_err(g.text.clone()) }
+    pl_to_i64(g.val.clone())
+}
+priv fn pl_key_bool(v: std.json.Value, key: str) -> PlBRes {
+    let g = pl_obj_key(v, key)
+    if g.ok == false { return pl_b_err(g.text.clone()) }
+    pl_to_bool(g.val.clone())
+}
+priv fn pl_key_str(v: std.json.Value, key: str) -> PlStrRes {
+    let g = pl_obj_key(v, key)
+    if g.ok == false { return pl_s_err(g.text.clone()) }
+    pl_to_str(g.val.clone())
+}
+priv fn pl_key_f64_def(v: std.json.Value, key: str, def: f64) -> PlFRes {
+    let g = pl_obj_key_def(v, key)
+    if g.ok == false { return pl_f_err(g.text.clone()) }
+    if g.val.clone() is .Null { return PlFRes { ok: true, text: "".clone(), val: def } }
+    pl_to_f64(g.val.clone())
+}
+priv fn pl_key_u64_def(v: std.json.Value, key: str, def: u64) -> PlURes {
+    let g = pl_obj_key_def(v, key)
+    if g.ok == false { return pl_u_err(g.text.clone()) }
+    if g.val.clone() is .Null { return PlURes { ok: true, text: "".clone(), val: def } }
+    pl_to_u64(g.val.clone())
+}
+priv fn pl_key_bool_def(v: std.json.Value, key: str, def: bool) -> PlBRes {
+    let g = pl_obj_key_def(v, key)
+    if g.ok == false { return pl_b_err(g.text.clone()) }
+    if g.val.clone() is .Null { return PlBRes { ok: true, text: "".clone(), val: def } }
+    pl_to_bool(g.val.clone())
+}
+
+// TileDamageParameters(Json config, Maybe<float> healthOverride, Maybe<unsigned>
+// harvestLevelOverride) (StarTileDamage.cpp:71-88), overrides omitted (Plant passes none).
+priv fn td_params_from_json(v: std.json.Value) -> TdParamsRes {
+    if v is .Str { .. } {
+        return td_params_err("TileDamageParameters string config requires Assets (deferred)")
+    }
+    if (v is .Object { .. }) == false {
+        return td_params_err("Cannot call get with key on Json type ${star_json_type_name(v.clone())}, must be Object type")
+    }
+    // damageFactors (required Object; every key must be a damage type name; values toFloat)
+    let gf = pl_obj_key(v.clone(), "damageFactors")
+    if gf.ok == false { return td_params_err(gf.text.clone()) }
+    if (gf.val.clone() is .Object { .. }) == false {
+        return td_params_err("Improper conversion to JsonObject from ${star_json_type_name(gf.val.clone())}")
+    }
+    let factors = Vec.new<TdFactor>()
+    if gf.val.clone() is .Object { keys, values } {
+        let n = keys.len()
+        let i = 0u64
+        while i < n {
+            let key = keys[i].clone()
+            let tid = td_type_id(key.clone())
+            if tid is .Some(dt) {
+                let fv = pl_to_f64(values[i].clone())
+                if fv.ok == false { return td_params_err(fv.text.clone()) }
+                factors = td_factor_set(factors.clone(), dt.clone(), fv.val)
+            } else {
+                return td_params_err("Key '${key}' not found in Map::get()")
+            }
+            i = i + 1u64
+        }
+    }
+    let rec = pl_key_f64(v.clone(), "damageRecovery")
+    if rec.ok == false { return td_params_err(rec.text.clone()) }
+    let hl = pl_key_u64_def(v.clone(), "harvestLevel", 1u64)
+    if hl.ok == false { return td_params_err(hl.text.clone()) }
+    let et = pl_key_f64_def(v.clone(), "maximumEffectTime", 1.5)
+    if et.ok == false { return td_params_err(et.text.clone()) }
+    let th = pl_key_f64_def(v.clone(), "totalHealth", 1.0)
+    if th.ok == false { return td_params_err(th.text.clone()) }
+    td_params_ok(TdParams { factors: factors.clone(), recovery: rec.val, harvest_level: hl.val, effect_time: et.val, total_health: th.val })
+}
+
+// TileDamageParameters::toJson (StarTileDamage.cpp:136-146).
+priv fn td_params_to_json(p: TdParams) -> PlJRes {
+    let fob: std.json.ObjectBuilder = std.json.object()
+    let i = 0u64
+    while i < p.factors.len() {
+        let f = p.factors[i].clone()
+        let nm = td_type_name(f.dtype)
+        if nm is .Some(name) {
+            fob.push(name.clone(), std.json.Value.from_f64(f.amount))
+        } else {
+            return pl_j_err("Key '${f.dtype}' not found in Map::get()")
+        }
+        i = i + 1u64
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("damageFactors", fob.finish())
+    ob.push("damageRecovery", std.json.Value.from_f64(p.recovery))
+    ob.push("requiredHarvestLevel", std.json.Value.from_i64(p.harvest_level.to_i64()))
+    ob.push("maximumEffectTime", std.json.Value.from_f64(p.effect_time))
+    ob.push("totalHealth", std.json.Value.from_f64(p.total_health))
+    pl_j_ok(ob.finish())
+}
+
+// TileDamageParameters::damageDone (StarTileDamage.cpp:90-92): missing factor -> 0.0.
+priv fn td_damage_done(p: TdParams, dmg: TdDamage) -> f64 {
+    let f = td_factor_get(p.clone(), dmg.dtype)
+    if f is .Some(x) { x * dmg.amount } else { 0.0 }
+}
+
+// TileDamageParameters::sum (StarTileDamage.cpp:110-134), bugs preserved verbatim:
+// the second loop iterates m_damages.keys() again and tests m_damages.contains(key)
+// (always true), recomputing every key of A with other.m_damages.value(key, 0).
+// Net result: for each key of A -> resultTH / (aTH/aVal + bTH/bValOr0);
+// keys present only in B are dropped; IEEE division yields 0.0/inf/NaN naturally.
+priv fn td_params_sum(a: TdParams, b: TdParams) -> TdParamsRes {
+    let res_th = a.total_health + b.total_health
+    let rec = a.recovery + b.recovery
+    let hl = if a.harvest_level >= b.harvest_level { a.harvest_level } else { b.harvest_level }
+    let et = fmax(a.effect_time, b.effect_time)
+    let factors = Vec.new<TdFactor>()
+    let i = 0u64
+    while i < a.factors.len() {
+        let f = a.factors[i].clone()
+        let bv = td_factor_get(b.clone(), f.dtype)
+        let bamt = if bv is .Some(x) { x } else { 0.0 }
+        let amt = res_th / ((a.total_health / f.amount) + (b.total_health / bamt))
+        factors.push(TdFactor { dtype: f.dtype, amount: amt })
+        i = i + 1u64
+    }
+    td_params_ok(TdParams { factors: factors.clone(), recovery: rec, harvest_level: hl, effect_time: et, total_health: res_th })
+}
+
+// EntityTileDamageStatus (StarTileDamage.cpp:255-328).
+priv fn td_status_new() -> TdStatus { TdStatus { pct: 0.0, effect_time: 0.0, harvested: false, dtype: TD_PROTECTED } }
+// reset() does not reset m_damageType (StarTileDamage.cpp:279-283).
+priv fn td_status_reset(st: TdStatus) -> TdStatus { TdStatus { pct: 0.0, effect_time: 0.0, harvested: false, dtype: st.dtype } }
+priv fn td_status_damage(st: TdStatus, p: TdParams, dmg: TdDamage) -> TdStatus {
+    let delta = td_damage_done(p.clone(), dmg.clone()) / p.total_health
+    let pct = fmin(1.0, st.pct + delta)
+    let harvested = dmg.harvest >= p.harvest_level
+    let et = if delta > 0.0 { p.effect_time } else { st.effect_time }
+    TdStatus { pct: pct, effect_time: et, harvested: harvested, dtype: dmg.dtype }
+}
+// recover(): early-out when healthy or dead; <= 0 resets pct/effect/dtype to Protected.
+priv fn td_status_recover(st: TdStatus, p: TdParams, dt: f64) -> TdStatus {
+    if td_status_healthy(st.clone()) || td_status_dead(st.clone()) { return st.clone() }
+    let pct = st.pct - p.recovery * dt / p.total_health
+    let et = st.effect_time - dt
+    if pct <= 0.0 { return TdStatus { pct: 0.0, effect_time: 0.0, harvested: st.harvested, dtype: TD_PROTECTED } }
+    TdStatus { pct: pct, effect_time: et, harvested: st.harvested, dtype: st.dtype }
+}
+priv fn td_status_healthy(st: TdStatus) -> bool { st.pct <= 0.0 }
+priv fn td_status_damaged(st: TdStatus) -> bool { st.pct > 0.0 }
+priv fn td_status_protected(st: TdStatus) -> bool { st.dtype == TD_PROTECTED }
+priv fn td_status_dead(st: TdStatus) -> bool { st.pct >= 1.0 && st.dtype != TD_PROTECTED }
+priv fn td_status_harvested(st: TdStatus) -> bool { st.harvested }
+priv fn td_status_effect_pct(st: TdStatus) -> f64 { clamp_f64(st.effect_time, 0.0, 1.0) * st.pct }
+
+// ----- Plant value model (StarPlant.*) -----
+priv const PL_SCAN_THRESHOLD: f64 = 0.1
+priv const PL_ROT_DONT: i64 = 0i64
+priv const PL_ROT_BRANCH: i64 = 1i64
+priv const PL_ROT_LEAVES: i64 = 2i64
+priv const PL_ROT_CROWN_BRANCH: i64 = 3i64
+priv const PL_ROT_CROWN_LEAVES: i64 = 4i64
+priv const PL_KIND_NONE: i64 = 0i64
+priv const PL_KIND_STEM: i64 = 1i64
+priv const PL_KIND_FOLIAGE: i64 = 2i64
+
+priv struct PlPiece { image: str, ox: f64, oy: f64, rot_type: i64, rot_off: f64, structural: bool, kind: i64, seg: i64, flip: bool, z: f64, sx: i64, sy: i64, spaces: Vec<CellI> }
+priv struct PlMeta { image: str, sx: i64, sy: i64, spaces: Vec<CellI> }
+priv struct PlDrop { pieces: Vec<PlPiece>, px: f64, py: f64, fx: f64, fy: f64, description: str, ceiling: bool, stem: std.json.Value, foliage: std.json.Value, sapling: std.json.Value, first: bool }
+priv struct PlSegGroup { seg: i64, pieces: Vec<PlPiece> }
+priv struct PlState {
+    tile_x: i64, tile_y: i64, ceiling: bool, broken: bool, falls_when_dead: bool, ephemeral: bool,
+    descriptions: std.json.Value, stem_drop: std.json.Value, foliage_drop: std.json.Value, sapling_drop: std.json.Value,
+    pieces: Vec<PlPiece>, pieces_scanned: bool, pieces_updated: bool,
+    spaces: Vec<CellI>, roots: Vec<CellI>,
+    wind_time: f64, wind_level: f64, in_world: bool,
+    bx: i64, by: i64, ex: i64, ey: i64,
+    mb_min_x: f64, mb_min_y: f64, mb_max_x: f64, mb_max_y: f64,
+    dmg_params: TdParams, dmg_status: TdStatus, dmg_x: f64, dmg_y: f64,
+    dmg_event_trigger: bool, dmg_event: bool
+}
+priv struct PlRes { ok: bool, text: str, state: PlState }
+priv struct PlPieceRes { ok: bool, text: str, piece: PlPiece }
+priv struct PlPiecesRes { ok: bool, text: str, pieces: Vec<PlPiece> }
+priv struct PlBreakRes { ok: bool, text: str, broken: bool, state: PlState, drops: Vec<PlDrop> }
+priv struct PlDmgRes { ok: bool, text: str, breaking: bool, state: PlState, drops: Vec<PlDrop> }
+
+priv fn pl_rot_name(t: i64) -> Option<str> {
+    if t == PL_ROT_DONT { return .Some("dontRotate".clone()) }
+    if t == PL_ROT_BRANCH { return .Some("rotateBranch".clone()) }
+    if t == PL_ROT_LEAVES { return .Some("rotateLeaves".clone()) }
+    if t == PL_ROT_CROWN_BRANCH { return .Some("rotateCrownBranch".clone()) }
+    if t == PL_ROT_CROWN_LEAVES { return .Some("rotateCrownLeaves".clone()) }
+    .None
+}
+priv fn pl_rot_id(name: str) -> Option<i64> {
+    if ef_ci_eq(name.clone(), "dontrotate") { return .Some(PL_ROT_DONT) }
+    if ef_ci_eq(name.clone(), "rotatebranch") { return .Some(PL_ROT_BRANCH) }
+    if ef_ci_eq(name.clone(), "rotateleaves") { return .Some(PL_ROT_LEAVES) }
+    if ef_ci_eq(name.clone(), "rotatecrownbranch") { return .Some(PL_ROT_CROWN_BRANCH) }
+    if ef_ci_eq(name.clone(), "rotatecrownleaves") { return .Some(PL_ROT_CROWN_LEAVES) }
+    .None
+}
+priv fn pl_piece(image: str, ox: f64, oy: f64, rot_type: i64, rot_off: f64, structural: bool, kind: i64, seg: i64, flip: bool, z: f64) -> PlPiece {
+    PlPiece { image: image.clone(), ox: ox, oy: oy, rot_type: rot_type, rot_off: rot_off, structural: structural, kind: kind, seg: seg, flip: flip, z: z, sx: 0i64, sy: 0i64, spaces: Vec.new<CellI>() }
+}
+// Injected image metadata: sx/sy = imageSize(image); spaces = imageSpaces(image, offset*TilePixels,
+// 0.1f, flip) precomputed by the caller (image decoding deferred).
+priv fn pl_meta(image: str, sx: i64, sy: i64, spaces: Vec<CellI>) -> PlMeta {
+    PlMeta { image: image.clone(), sx: sx, sy: sy, spaces: pl_sort_spaces(spaces) }
+}
+priv fn pl_space_eq(a: CellI, b: CellI) -> bool { a.x == b.x && a.y == b.y }
+priv fn pl_space_less(a: CellI, b: CellI) -> bool {
+    if a.x != b.x { a.x < b.x } else { a.y < b.y }
+}
+priv fn pl_contains_space(set: Vec<CellI>, p: CellI) -> bool {
+    let i = 0u64
+    while i < set.len() {
+        if pl_space_eq(set[i].clone(), p.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+// Set<Vec2I>::values(): unique elements sorted by Array::operator< (x first, then y).
+priv fn pl_sort_spaces(v: Vec<CellI>) -> Vec<CellI> {
+    let out = Vec.new<CellI>()
+    let i = 0u64
+    while i < v.len() {
+        let p = v[i].clone()
+        if pl_contains_space(out.clone(), p.clone()) == false { out.push(p.clone()) }
+        i = i + 1u64
+    }
+    let j = 1u64
+    while j < out.len() {
+        let cur = out[j].clone()
+        let k = j
+        while k > 0u64 && pl_space_less(cur.clone(), out[k - 1u64].clone()) {
+            let prev = out[k - 1u64].clone()
+            out[k] = prev
+            k = k - 1u64
+        }
+        out[k] = cur.clone()
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn pl_state_default() -> PlState {
+    PlState {
+        tile_x: 0i64, tile_y: 0i64, ceiling: false, broken: false, falls_when_dead: false, ephemeral: false,
+        descriptions: std.json.Value.Null, stem_drop: std.json.Value.Null, foliage_drop: std.json.Value.Null, sapling_drop: std.json.Value.Null,
+        pieces: Vec.new<PlPiece>(), pieces_scanned: false, pieces_updated: true,
+        spaces: Vec.new<CellI>(), roots: Vec.new<CellI>(),
+        wind_time: 0.0, wind_level: 0.0, in_world: false,
+        bx: 0i64, by: 0i64, ex: 0i64, ey: 0i64,
+        mb_min_x: 0.0, mb_min_y: 0.0, mb_max_x: 0.0, mb_max_y: 0.0,
+        dmg_params: td_params_default(), dmg_status: td_status_new(), dmg_x: 0.0, dmg_y: 0.0,
+        dmg_event_trigger: false, dmg_event: false
+    }
+}
+priv fn pl_res_ok(st: PlState) -> PlRes { PlRes { ok: true, text: "".clone(), state: st.clone() } }
+priv fn pl_res_err(msg: str, st: PlState) -> PlRes { PlRes { ok: false, text: msg.clone(), state: st.clone() } }
+priv fn pl_piece_ok(p: PlPiece) -> PlPieceRes { PlPieceRes { ok: true, text: "".clone(), piece: p.clone() } }
+priv fn pl_piece_err(msg: str) -> PlPieceRes { PlPieceRes { ok: false, text: msg.clone(), piece: pl_piece("".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, false, PL_KIND_NONE, 0i64, false, 0.0) } }
+priv fn pl_pieces_ok(p: Vec<PlPiece>) -> PlPiecesRes { PlPiecesRes { ok: true, text: "".clone(), pieces: p.clone() } }
+priv fn pl_pieces_err(msg: str) -> PlPiecesRes { PlPiecesRes { ok: false, text: msg.clone(), pieces: Vec.new<PlPiece>() } }
+
+// jsonToVec2F / jsonToVec2I (StarJsonExtra.cpp:30-46); message names are fixed.
+priv fn pl_json_vec2f(v: std.json.Value) -> V2Res {
+    if (v is .List { .. }) == false { return V2Res { ok: false, text: "Json not an array of size 2 in jsonToVec2F".clone(), x: 0.0, y: 0.0 } }
+    if v.len() != 2u64 { return V2Res { ok: false, text: "Json not an array of size 2 in jsonToVec2F".clone(), x: 0.0, y: 0.0 } }
+    let e0 = v.at_view(0u64)
+    let e1 = v.at_view(1u64)
+    if e0 is .Some(a) {
+        if e1 is .Some(b) {
+            let x = pl_to_f64(a.to_owned())
+            if x.ok == false { return V2Res { ok: false, text: x.text.clone(), x: 0.0, y: 0.0 } }
+            let y = pl_to_f64(b.to_owned())
+            if y.ok == false { return V2Res { ok: false, text: y.text.clone(), x: 0.0, y: 0.0 } }
+            return V2Res { ok: true, text: "".clone(), x: x.val, y: y.val }
+        }
+    }
+    V2Res { ok: false, text: "Json not an array of size 2 in jsonToVec2F".clone(), x: 0.0, y: 0.0 }
+}
+priv fn pl_json_vec2i(v: std.json.Value) -> V2IRes {
+    if (v is .List { .. }) == false { return V2IRes { ok: false, text: "Json not an array of size 2 in jsonToVec2I".clone(), x: 0i64, y: 0i64 } }
+    if v.len() != 2u64 { return V2IRes { ok: false, text: "Json not an array of size 2 in jsonToVec2I".clone(), x: 0i64, y: 0i64 } }
+    let e0 = v.at_view(0u64)
+    let e1 = v.at_view(1u64)
+    if e0 is .Some(a) {
+        if e1 is .Some(b) {
+            let x = pl_to_i64(a.to_owned())
+            if x.ok == false { return V2IRes { ok: false, text: x.text.clone(), x: 0i64, y: 0i64 } }
+            let y = pl_to_i64(b.to_owned())
+            if y.ok == false { return V2IRes { ok: false, text: y.text.clone(), x: 0i64, y: 0i64 } }
+            return V2IRes { ok: true, text: "".clone(), x: x.val, y: y.val }
+        }
+    }
+    V2IRes { ok: false, text: "Json not an array of size 2 in jsonToVec2I".clone(), x: 0i64, y: 0i64 }
+}
+priv fn pl_json_arr2f(a: f64, b: f64) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_f64(a))
+    items.push(std.json.Value.from_f64(b))
+    std.json.Value.List { items: items }
+}
+priv fn pl_json_arr2i(a: i64, b: i64) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_i64(a))
+    items.push(std.json.Value.from_i64(b))
+    std.json.Value.List { items: items }
+}
+
+// PlantPiece JSON write (StarPlant.cpp:854-867).
+priv fn pl_write_pieces_json(pieces: Vec<PlPiece>) -> PlJRes {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < pieces.len() {
+        let p = pieces[i].clone()
+        let rn = pl_rot_name(p.rot_type)
+        if rn is .Some(name) {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("image", std.json.Value.Str { value: p.image.clone() })
+            ob.push("offset", pl_json_arr2f(p.ox, p.oy))
+            ob.push("rotationType", std.json.Value.Str { value: name.clone() })
+            ob.push("rotationOffset", std.json.Value.from_f64(p.rot_off))
+            ob.push("structuralSegment", std.json.Value.Bool(p.structural))
+            ob.push("kind", std.json.Value.from_i64(p.kind))
+            ob.push("segmentIdx", std.json.Value.from_i64(p.seg))
+            ob.push("flip", std.json.Value.Bool(p.flip))
+            items.push(ob.finish())
+        } else {
+            return pl_j_err("Key '${p.rot_type}' not found in Map::get()")
+        }
+        i = i + 1u64
+    }
+    pl_j_ok(std.json.Value.List { items: items })
+}
+// One PlantPiece from Json (StarPlant.cpp:837-847): every key required, exact order.
+priv fn pl_read_piece(v: std.json.Value) -> PlPieceRes {
+    let gimg = pl_key_str(v.clone(), "image")
+    if gimg.ok == false { return pl_piece_err(gimg.text.clone()) }
+    let goff = pl_obj_key(v.clone(), "offset")
+    if goff.ok == false { return pl_piece_err(goff.text.clone()) }
+    let off = pl_json_vec2f(goff.val.clone())
+    if off.ok == false { return pl_piece_err(off.text.clone()) }
+    let grt = pl_key_str(v.clone(), "rotationType")
+    if grt.ok == false { return pl_piece_err(grt.text.clone()) }
+    let rid = pl_rot_id(grt.value.clone())
+    if rid is .None { return pl_piece_err("Key '${grt.value}' not found in Map::get()") }
+    let gro = pl_key_f64(v.clone(), "rotationOffset")
+    if gro.ok == false { return pl_piece_err(gro.text.clone()) }
+    let gst = pl_key_bool(v.clone(), "structuralSegment")
+    if gst.ok == false { return pl_piece_err(gst.text.clone()) }
+    let gk = pl_key_i64(v.clone(), "kind")
+    if gk.ok == false { return pl_piece_err(gk.text.clone()) }
+    let gs = pl_key_i64(v.clone(), "segmentIdx")
+    if gs.ok == false { return pl_piece_err(gs.text.clone()) }
+    let gfl = pl_key_bool(v.clone(), "flip")
+    if gfl.ok == false { return pl_piece_err(gfl.text.clone()) }
+    if rid is .Some(dt) {
+        return pl_piece_ok(pl_piece(gimg.value.clone(), off.x, off.y, dt.clone(), gro.val, gst.val, gk.val, gs.val, gfl.val, 0.0))
+    }
+    pl_piece_err("Key '${grt.value}' not found in Map::get()")
+}
+// readPiecesFromJson (StarPlant.cpp:835-852): top-level array; piecesScanned = false;
+// detached plant (not inWorld) performs no validation here.
+priv fn pl_read_pieces_json(v: std.json.Value) -> PlPiecesRes {
+    if (v is .List { .. }) == false {
+        return pl_pieces_err("Json type is not a array in jsonToList")
+    }
+    let out = Vec.new<PlPiece>()
+    let i = 0u64
+    let n = v.len()
+    while i < n {
+        let e = v.at_view(i)
+        if e is .Some(x) {
+            let pr = pl_read_piece(x.to_owned())
+            if pr.ok == false { return pl_pieces_err(pr.text.clone()) }
+            out.push(pr.piece.clone())
+        }
+        i = i + 1u64
+    }
+    pl_pieces_ok(out)
+}
+// Stable ascending z sort (Tree variant ctor sort, StarPlant.cpp:394; std::sort is not
+// guaranteed stable, insertion sort is - documented divergence for equal z levels).
+priv fn pl_sort_pieces(pieces0: Vec<PlPiece>) -> Vec<PlPiece> {
+    let out = Vec.new<PlPiece>()
+    let i = 0u64
+    while i < pieces0.len() { out.push(pieces0[i].clone()); i = i + 1u64 }
+    let j = 1u64
+    while j < out.len() {
+        let cur = out[j].clone()
+        let k = j
+        while k > 0u64 && cur.z < out[k - 1u64].z {
+            let prev = out[k - 1u64].clone()
+            out[k] = prev
+            k = k - 1u64
+        }
+        out[k] = cur.clone()
+        j = j + 1u64
+    }
+    out
+}
+// description() = m_descriptions.getString("description") (StarPlant.cpp:610-612).
+priv fn pl_describe(s: PlState) -> PlStrRes { pl_key_str(s.descriptions.clone(), "description") }
+
+priv fn pl_find_meta(metas: Vec<PlMeta>, image: str) -> Option<PlMeta> {
+    let i = 0u64
+    while i < metas.len() {
+        let m = metas[i].clone()
+        if m.image == image { return .Some(m) }
+        i = i + 1u64
+    }
+    .None
+}
+
+// validatePieces + scanSpacesAndRoots + calcBoundBox (StarPlant.cpp:677-712,869-877).
+// Missing image metadata is reported as an error and leaves the input state unchanged
+// (the real ImageMetadataDatabase is deferred; C++ would query it inside the scan).
+priv fn pl_validate(s0: PlState, metas: Vec<PlMeta>) -> PlRes {
+    let s = s0.clone()
+    if s.pieces_scanned { return pl_res_ok(s) }
+    let set = Vec.new<CellI>()
+    set.push(CellI { x: 0i64, y: 0i64 })
+    let pieces = Vec.new<PlPiece>()
+    let i = 0u64
+    while i < s.pieces.len() {
+        let p = s.pieces[i].clone()
+        let md = pl_find_meta(metas.clone(), p.image.clone())
+        if md is .Some(m) {
+            let np = PlPiece { image: p.image.clone(), ox: p.ox, oy: p.oy, rot_type: p.rot_type, rot_off: p.rot_off, structural: p.structural, kind: p.kind, seg: p.seg, flip: p.flip, z: p.z, sx: m.sx, sy: m.sy, spaces: pl_sort_spaces(m.spaces.clone()) }
+            pieces.push(np.clone())
+            let k = 0u64
+            while k < np.spaces.len() { set.push(np.spaces[k].clone()); k = k + 1u64 }
+        } else {
+            return pl_res_err("Image metadata not found for '${p.image}'", s0.clone())
+        }
+        i = i + 1u64
+    }
+    let spaces = pl_sort_spaces(set)
+    s.pieces = pieces.clone()
+    s.spaces = spaces.clone()
+    // boundBoxOfPoints(m_spaces)
+    let minx = spaces[0].x
+    let miny = spaces[0].y
+    let maxx = spaces[0].x
+    let maxy = spaces[0].y
+    let j = 1u64
+    while j < spaces.len() {
+        let sp = spaces[j].clone()
+        if sp.x < minx { minx = sp.x }
+        if sp.y < miny { miny = sp.y }
+        if sp.x > maxx { maxx = sp.x }
+        if sp.y > maxy { maxy = sp.y }
+        j = j + 1u64
+    }
+    s.bx = minx
+    s.by = miny
+    s.ex = maxx
+    s.ey = maxy
+    // calcBoundBox (StarPlant.cpp:707-712): RectF(boundBox.min - (1,1), boundBox.max + (2,2))
+    s.mb_min_x = minx.to_f64() - 1.0
+    s.mb_min_y = miny.to_f64() - 1.0
+    s.mb_max_x = maxx.to_f64() + 2.0
+    s.mb_max_y = maxy.to_f64() + 2.0
+    // roots are NEVER cleared: rescans append duplicates and keep stale entries.
+    let roots = s.roots.clone()
+    let r = 0u64
+    while r < spaces.len() {
+        let sp = spaces[r].clone()
+        if sp.y == 0i64 {
+            if s.ceiling { roots.push(CellI { x: sp.x, y: 1i64 }) } else { roots.push(CellI { x: sp.x, y: -1i64 }) }
+        }
+        r = r + 1u64
+    }
+    s.roots = roots.clone()
+    s.pieces_scanned = true
+    pl_res_ok(s)
+}
+
+// Plant::init (StarPlant.cpp:585-589): Entity::init (inWorld = true), validatePieces, xwrap.
+priv fn pl_init(s0: PlState, w: i64, metas: Vec<PlMeta>) -> PlRes {
+    let v = pl_validate(s0.clone(), metas.clone())
+    if v.ok == false { return pl_res_err(v.text.clone(), s0.clone()) }
+    let s = v.state.clone()
+    s.in_world = true
+    s.tile_x = te_xwrap(w, s.tile_x)
+    pl_res_ok(s)
+}
+
+// Plant(Json const& diskStore) (StarPlant.cpp:523-536): all ten keys required in order.
+priv fn pl_load_disk(v: std.json.Value) -> PlRes {
+    let st = pl_state_default()
+    let g = pl_obj_key(v.clone(), "tilePosition")
+    if g.ok == false { return pl_res_err(g.text.clone(), st) }
+    let tp = pl_json_vec2i(g.val.clone())
+    if tp.ok == false { return pl_res_err(tp.text.clone(), st) }
+    st.tile_x = tp.x
+    st.tile_y = tp.y
+    let gce = pl_key_bool(v.clone(), "ceiling")
+    if gce.ok == false { return pl_res_err(gce.text.clone(), st) }
+    st.ceiling = gce.val
+    let gst = pl_obj_key(v.clone(), "stemDropConfig")
+    if gst.ok == false { return pl_res_err(gst.text.clone(), st) }
+    st.stem_drop = gst.val.clone()
+    let gfo = pl_obj_key(v.clone(), "foliageDropConfig")
+    if gfo.ok == false { return pl_res_err(gfo.text.clone(), st) }
+    st.foliage_drop = gfo.val.clone()
+    let gsa = pl_obj_key(v.clone(), "saplingDropConfig")
+    if gsa.ok == false { return pl_res_err(gsa.text.clone(), st) }
+    st.sapling_drop = gsa.val.clone()
+    let gde = pl_obj_key(v.clone(), "descriptions")
+    if gde.ok == false { return pl_res_err(gde.text.clone(), st) }
+    st.descriptions = gde.val.clone()
+    let gep = pl_key_bool(v.clone(), "ephemeral")
+    if gep.ok == false { return pl_res_err(gep.text.clone(), st) }
+    st.ephemeral = gep.val
+    let gtd = pl_obj_key(v.clone(), "tileDamageParameters")
+    if gtd.ok == false { return pl_res_err(gtd.text.clone(), st) }
+    let tdp = td_params_from_json(gtd.val.clone())
+    if tdp.ok == false { return pl_res_err(tdp.text.clone(), st) }
+    st.dmg_params = tdp.params.clone()
+    let gfw = pl_key_bool(v.clone(), "fallsWhenDead")
+    if gfw.ok == false { return pl_res_err(gfw.text.clone(), st) }
+    st.falls_when_dead = gfw.val
+    let gpi = pl_obj_key(v.clone(), "pieces")
+    if gpi.ok == false { return pl_res_err(gpi.text.clone(), st) }
+    let pcs = pl_read_pieces_json(gpi.val.clone())
+    if pcs.ok == false { return pl_res_err(pcs.text.clone(), st) }
+    st.pieces = pcs.pieces.clone()
+    st.pieces_scanned = false
+    // detached load: inWorld() is false, so readPiecesFromJson does not validate.
+    pl_res_ok(st)
+}
+
+// Plant::diskStore (StarPlant.cpp:399-412): ten keys, no broken/wind/status/damage fields.
+priv fn pl_disk_store(s: PlState) -> PlJRes {
+    let tdp = td_params_to_json(s.dmg_params.clone())
+    if tdp.ok == false { return pl_j_err(tdp.text.clone()) }
+    let pj = pl_write_pieces_json(s.pieces.clone())
+    if pj.ok == false { return pl_j_err(pj.text.clone()) }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("tilePosition", pl_json_arr2i(s.tile_x, s.tile_y))
+    ob.push("ceiling", std.json.Value.Bool(s.ceiling))
+    ob.push("stemDropConfig", s.stem_drop.clone())
+    ob.push("foliageDropConfig", s.foliage_drop.clone())
+    ob.push("saplingDropConfig", s.sapling_drop.clone())
+    ob.push("descriptions", s.descriptions.clone())
+    ob.push("ephemeral", std.json.Value.Bool(s.ephemeral))
+    ob.push("tileDamageParameters", tdp.val.clone())
+    ob.push("fallsWhenDead", std.json.Value.Bool(s.falls_when_dead))
+    ob.push("pieces", pj.val.clone())
+    pl_j_ok(ob.finish())
+}
+
+// std::fmod on f64 (truncation toward zero; f64 modulus instead of f32 628.32f).
+priv fn pl_fmod(a: f64, m: f64) -> f64 {
+    let q = if a >= 0.0 { std.f64.floor(a / m) } else { std.f64.ceil(a / m) }
+    a - m * q
+}
+// Plant::update (StarPlant.cpp:723-740). windLevel comes from the caller instead of
+// world()->windLevel(Vec2F(tilePosition)); netGroup.tickNetInterpolation is deferred.
+priv fn pl_update(s0: PlState, dt: f64, wind_level: f64, is_master: bool) -> PlState {
+    let s = s0.clone()
+    s.wind_time = pl_fmod(s.wind_time + dt, 628.32)
+    s.wind_level = wind_level
+    if is_master {
+        if td_status_damaged(s.dmg_status.clone()) {
+            s.dmg_status = td_status_recover(s.dmg_status.clone(), s.dmg_params.clone(), dt)
+        }
+    } else {
+        if td_status_damaged(s.dmg_status.clone()) && td_status_protected(s.dmg_status.clone()) == false {
+            let eff = td_status_effect_pct(s.dmg_status.clone())
+            s.wind_time = s.wind_time + eff * 10.0 * dt
+            s.wind_level = s.wind_level + eff * 20.0
+        }
+    }
+    s
+}
+// Plant::branchRotation (StarPlant.cpp:714-721), f64 instead of f32.
+priv fn pl_branch_rotation(s: PlState, x_pos: f64, rot_off: f64) -> f64 {
+    if s.in_world == false || s.wind_level == 0.0 { return 0.0 }
+    let intensity = s.wind_level.abs()
+    let sgn = if s.wind_level < 0.0 { -1.0 } else { 1.0 }
+    let arg = s.wind_time + rot_off + x_pos / 10.0
+    sgn * 0.00117 * (arg.sin() * intensity - intensity / 300.0)
+}
+
+priv fn pl_should_destroy(s: PlState) -> bool { s.broken || s.pieces.len() == 0u64 }
+priv fn pl_primary_root(ceiling: bool) -> CellI { CellI { x: 0i64, y: if ceiling { 1i64 } else { -1i64 } } }
+priv fn pl_ephemeral(s: PlState) -> bool { s.ephemeral }
+priv fn pl_ceiling(s: PlState) -> bool { s.ceiling }
+priv fn pl_interp_enabled(s: PlState) -> bool { s.falls_when_dead }
+priv fn pl_tile_position(s: PlState) -> CellI { CellI { x: s.tile_x, y: s.tile_y } }
+priv fn pl_set_tile_position(s0: PlState, x: i64, y: i64) -> PlState { let s = s0.clone(); s.tile_x = x; s.tile_y = y; s }
+priv fn pl_position(s: PlState) -> V2 { V2 { x: s.tile_x.to_f64(), y: s.tile_y.to_f64() } }
+priv fn pl_spaces(s: PlState) -> Vec<CellI> { s.spaces.clone() }
+priv fn pl_roots(s: PlState) -> Vec<CellI> { s.roots.clone() }
+priv fn pl_pieces(s: PlState) -> Vec<PlPiece> { s.pieces.clone() }
+priv fn pl_bound_box(s: PlState) -> RectI { RectI { x0: s.bx, y0: s.by, x1: s.ex, y1: s.ey } }
+priv fn pl_meta_bound_box(s: PlState) -> RectD { RectD { mn: V2 { x: s.mb_min_x, y: s.mb_min_y }, mx: V2 { x: s.mb_max_x, y: s.mb_max_y } } }
+priv fn pl_interactive_bound_box(s: PlState) -> RectD { RectD { mn: V2 { x: s.bx.to_f64(), y: s.by.to_f64() }, mx: V2 { x: s.ex.to_f64(), y: s.ey.to_f64() } } }
+
+// Plant::damagable (StarPlant.cpp:1071-1077): non-Object stemDropConfig -> true;
+// else getBool("destructable", true).
+priv fn pl_damagable(s: PlState) -> PlBRes {
+    if (s.stem_drop.clone() is .Object { .. }) == false { return PlBRes { ok: true, text: "".clone(), val: true } }
+    pl_key_bool_def(s.stem_drop.clone(), "destructable", true)
+}
+
+// Plant::baseDamagePosition (StarPlant.cpp:1049-1069). Empty positions: the C++
+// starAssert is a fatal error in debug; the model returns an error (breaking=false).
+priv fn pl_base_damage_pos(s: PlState, positions: Vec<CellI>, w: i64) -> Option<CellI> {
+    if positions.len() == 0u64 { return .None }
+    let res = positions[0].clone()
+    let pi = 0u64
+    while pi < s.pieces.len() {
+        let piece = s.pieces[pi].clone()
+        if piece.structural {
+            let si = 0u64
+            while si < piece.spaces.len() {
+                let sp = piece.spaces[si].clone()
+                let q = 0u64
+                while q < positions.len() {
+                    let pos = positions[q].clone()
+                    let eqx = te_xwrap(w, s.tile_x + sp.x) == te_xwrap(w, pos.x)
+                    let eqy = s.tile_y + sp.y == pos.y
+                    if eqx && eqy {
+                        if (res.y < pos.y) == s.ceiling { res.x = pos.x; res.y = pos.y }
+                    }
+                    q = q + 1u64
+                }
+                si = si + 1u64
+            }
+        }
+        pi = pi + 1u64
+    }
+    .Some(res)
+}
+
+priv fn pl_group_add(groups0: Vec<PlSegGroup>, p: PlPiece) -> Vec<PlSegGroup> {
+    let groups = Vec.new<PlSegGroup>()
+    let found = false
+    let i = 0u64
+    while i < groups0.len() {
+        let g = groups0[i].clone()
+        if g.seg == p.seg {
+            let ps = g.pieces.clone()
+            ps.push(p.clone())
+            groups.push(PlSegGroup { seg: g.seg, pieces: ps })
+            found = true
+        } else {
+            groups.push(g.clone())
+        }
+        i = i + 1u64
+    }
+    if found == false {
+        let ps = Vec.new<PlPiece>()
+        ps.push(p.clone())
+        groups.push(PlSegGroup { seg: p.seg, pieces: ps })
+    }
+    groups
+}
+
+// Plant::breakAtPosition (StarPlant.cpp:942-1047). Random::randf(-0.3,0.3) is not
+// modelled (PlDrop has no random field). Pieces are kept/dropped in original order;
+// dropped pieces are grouped by segmentIdx in first-seen order, groups reversed.
+// Any error (missing description, missing image metadata) returns the input state
+// unchanged and no drops (exception-unsafe partial mutation in C++ not modelled).
+priv fn pl_break_at(s0: PlState, pos_x: i64, pos_y: i64, src_x: f64, src_y: f64, w: TeWorld, metas: Vec<PlMeta>) -> PlBreakRes {
+    let internal = CellI { x: te_xdiff(w.w, pos_x, s0.tile_x), y: pos_y - s0.tile_y }
+    let pieces = s0.pieces.clone()
+    // pass 1: structural piece covering internalPos with the smallest segmentIdx
+    let pick = -1i64
+    let pick_seg = 2147483647i64
+    let b = 0u64
+    while b < pieces.len() {
+        let p = pieces[b].clone()
+        if p.structural && pl_contains_space(p.spaces.clone(), internal.clone()) {
+            if p.seg < pick_seg {
+                pick_seg = p.seg
+                pick = b.to_i64()
+            }
+        }
+        b = b + 1u64
+    }
+    if pick < 0i64 {
+        // default to highest structural piece (last structural in list order)
+        let c = pieces.len()
+        while c > 0u64 {
+            let p = pieces[c - 1u64].clone()
+            if p.structural {
+                pick = (c - 1u64).to_i64()
+                pick_seg = p.seg
+                c = 0u64
+            } else {
+                c = c - 1u64
+            }
+        }
+    }
+    // plant has no structural segments: no-op
+    if pick < 0i64 {
+        let drops0 = Vec.new<PlDrop>()
+        return PlBreakRes { ok: true, text: "".clone(), broken: s0.broken, state: s0.clone(), drops: drops0 }
+    }
+    let uidx = pick.to_u64()
+    let breakPiece = pieces[uidx].clone()
+    let bp = V2 { x: (pos_x - s0.tile_x).to_f64(), y: (pos_y - s0.tile_y).to_f64() }
+    if breakPiece.spaces.len() > 0u64 {
+        let s0sp = breakPiece.spaces[0].clone()
+        let minx = s0sp.x
+        let miny = s0sp.y
+        let maxx = s0sp.x + 1i64
+        let maxy = s0sp.y + 1i64
+        let k = 1u64
+        while k < breakPiece.spaces.len() {
+            let sp = breakPiece.spaces[k].clone()
+            if sp.x < minx { minx = sp.x }
+            if sp.y < miny { miny = sp.y }
+            if sp.x + 1i64 > maxx { maxx = sp.x + 1i64 }
+            if sp.y + 1i64 > maxy { maxy = sp.y + 1i64 }
+            k = k + 1u64
+        }
+        bp.x = (maxx + minx).to_f64() / 2.0
+        bp.y = if s0.ceiling == false { miny.to_f64() } else { maxy.to_f64() }
+    }
+    let remaining = Vec.new<PlPiece>()
+    let dropped = Vec.new<PlPiece>()
+    if breakPiece.structural {
+        let d = 0u64
+        while d < pieces.len() {
+            let p = pieces[d].clone()
+            if p.seg >= pick_seg { dropped.push(p.clone()) } else { remaining.push(p.clone()) }
+            d = d + 1u64
+        }
+    } else {
+        // C++ dead branch: the picked piece is always structural when reached.
+        let d = 0u64
+        while d < pieces.len() {
+            let p = pieces[d].clone()
+            if d == uidx { dropped.push(p.clone()) } else { remaining.push(p.clone()) }
+            d = d + 1u64
+        }
+    }
+    let bpix = std.f64.round(bp.x).to_i64()
+    let bpiy = std.f64.round(bp.y).to_i64()
+    let dropped2 = Vec.new<PlPiece>()
+    let e = 0u64
+    while e < dropped.len() {
+        let p = dropped[e].clone()
+        let ns = Vec.new<CellI>()
+        let f = 0u64
+        while f < p.spaces.len() {
+            let sp = p.spaces[f].clone()
+            ns.push(CellI { x: sp.x - bpix, y: sp.y - bpiy })
+            f = f + 1u64
+        }
+        let np = PlPiece { image: p.image.clone(), ox: p.ox - bp.x, oy: p.oy - bp.y, rot_type: p.rot_type, rot_off: p.rot_off, structural: p.structural, kind: p.kind, seg: p.seg, flip: p.flip, z: p.z, sx: p.sx, sy: p.sy, spaces: pl_sort_spaces(ns) }
+        dropped2.push(np.clone())
+        e = e + 1u64
+    }
+    // description() is evaluated per drop in C++; any failure is atomic here.
+    let desc = pl_describe(s0.clone())
+    if desc.ok == false {
+        let drops0 = Vec.new<PlDrop>()
+        return PlBreakRes { ok: false, text: desc.text.clone(), broken: s0.broken, state: s0.clone(), drops: drops0 }
+    }
+    let wb = V2 { x: bp.x + s0.tile_x.to_f64(), y: bp.y + s0.tile_y.to_f64() }
+    let fdx = wb.x - src_x
+    let fdy = wb.y - src_y
+    let mag = (fdx * fdx + fdy * fdy).sqrt()
+    let fvx = if mag != 0.0 { fdx / mag } else { fdx }
+    let fvy = if mag != 0.0 { fdy / mag } else { fdy }
+    let groups = Vec.new<PlSegGroup>()
+    let g = 0u64
+    while g < dropped2.len() {
+        groups = pl_group_add(groups.clone(), dropped2[g].clone())
+        g = g + 1u64
+    }
+    let drops = Vec.new<PlDrop>()
+    let first = true
+    let gi = groups.len()
+    while gi > 0u64 {
+        let grp = groups[gi - 1u64].clone()
+        drops.push(PlDrop { pieces: grp.pieces.clone(), px: wb.x, py: wb.y, fx: fvx, fy: fvy, description: desc.value.clone(), ceiling: s0.ceiling, stem: s0.stem_drop.clone(), foliage: s0.foliage_drop.clone(), sapling: s0.sapling_drop.clone(), first: first })
+        if first { first = false }
+        gi = gi - 1u64
+    }
+    let work = s0.clone()
+    work.pieces = remaining.clone()
+    work.pieces_updated = true
+    work.pieces_scanned = false
+    let vr = pl_validate(work.clone(), metas.clone())
+    if vr.ok == false {
+        let drops0 = Vec.new<PlDrop>()
+        return PlBreakRes { ok: false, text: vr.text.clone(), broken: s0.broken, state: s0.clone(), drops: drops0 }
+    }
+    PlBreakRes { ok: true, text: "".clone(), broken: vr.state.broken, state: vr.state.clone(), drops: drops.clone() }
+}
+
+// Plant::checkBroken (StarPlant.cpp:654-667).
+priv fn pl_check_broken(s0: PlState, w: TeWorld, metas: Vec<PlMeta>) -> PlBreakRes {
+    let drops0 = Vec.new<PlDrop>()
+    if s0.broken {
+        return PlBreakRes { ok: true, text: "".clone(), broken: true, state: s0.clone(), drops: drops0 }
+    }
+    let s = s0.clone()
+    if te_all_spaces_occupied(w.clone(), s.tile_x, s.tile_y, s.roots.clone()) == false {
+        if s.falls_when_dead {
+            // breakAtPosition(tilePosition, Vec2F(tilePosition)); return false even if empty.
+            let br = pl_break_at(s0.clone(), s0.tile_x, s0.tile_y, s0.tile_x.to_f64(), s0.tile_y.to_f64(), w.clone(), metas.clone())
+            if br.ok == false {
+                return PlBreakRes { ok: false, text: br.text.clone(), broken: s0.broken, state: s0.clone(), drops: drops0 }
+            }
+            return PlBreakRes { ok: true, text: "".clone(), broken: false, state: br.state.clone(), drops: br.drops.clone() }
+        }
+        s.broken = true
+    } else {
+        if te_any_spaces_occupied(w.clone(), s.tile_x, s.tile_y, s.spaces.clone()) {
+            s.broken = true
+        }
+    }
+    PlBreakRes { ok: true, text: "".clone(), broken: s.broken, state: s.clone(), drops: drops0 }
+}
+
+// Plant::damageTiles (StarPlant.cpp:917-940). baseDamagePosition is evaluated first;
+// on lethal fall: status.reset() (damageType kept!), then breakAtPosition drops pieces.
+priv fn pl_damage_tiles(s0: PlState, positions: Vec<CellI>, src_x: f64, src_y: f64, dmg: TdDamage, w: TeWorld, metas: Vec<PlMeta>) -> PlDmgRes {
+    let drops0 = Vec.new<PlDrop>()
+    let bpos = pl_base_damage_pos(s0.clone(), positions.clone(), w.w)
+    if bpos is .None {
+        return PlDmgRes { ok: false, text: "baseDamagePosition called with empty positions".clone(), breaking: false, state: s0.clone(), drops: drops0 }
+    }
+    if bpos is .Some(bp) {
+        let s = s0.clone()
+        s.dmg_status = td_status_damage(s.dmg_status.clone(), s.dmg_params.clone(), dmg.clone())
+        s.dmg_x = te_xdiff(w.w, bp.x, s.tile_x).to_f64()
+        s.dmg_y = (bp.y - s.tile_y).to_f64()
+        s.dmg_event = true
+        s.dmg_event_trigger = true
+        let breaking = false
+        let drops = Vec.new<PlDrop>()
+        if td_status_dead(s.dmg_status.clone()) {
+            breaking = true
+            if s.falls_when_dead {
+                s.dmg_status = td_status_reset(s.dmg_status.clone())
+                let br = pl_break_at(s.clone(), bp.x.clone(), bp.y.clone(), src_x, src_y, w.clone(), metas.clone())
+                if br.ok == false {
+                    return PlDmgRes { ok: false, text: br.text.clone(), breaking: false, state: s0.clone(), drops: drops0 }
+                }
+                return PlDmgRes { ok: true, text: "".clone(), breaking: true, state: br.state.clone(), drops: br.drops.clone() }
+            } else {
+                s.broken = true
+            }
+        }
+        return PlDmgRes { ok: true, text: "".clone(), breaking: breaking, state: s.clone(), drops: drops.clone() }
+    }
+    PlDmgRes { ok: false, text: "baseDamagePosition failed".clone(), breaking: false, state: s0.clone(), drops: drops0 }
+}
+
+// ----- E220d tests: TileEntity + Plant -----
+priv fn pl_spaces3(x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64) -> Vec<CellI> {
+    let v = Vec.new<CellI>()
+    v.push(CellI { x: x1, y: y1 })
+    v.push(CellI { x: x2, y: y2 })
+    v.push(CellI { x: x3, y: y3 })
+    v
+}
+test "bloodbound.E220d tile entity material spaces liquids" {
+    assert te_connectable(0i64) == true
+    assert te_connectable(1i64) == true
+    assert te_connectable(TE_MAT_EMPTY) == false
+    assert te_connectable(TE_MAT_NULL) == false
+    assert te_connectable(TE_MAT_BOUNDARY) == false
+    assert TE_MAT_EMPTY == 65535i64 && TE_MAT_NULL == 65534i64 && TE_MAT_BOUNDARY == 65526i64
+    assert te_xwrap(100i64, 105i64) == 5i64
+    assert te_xwrap(100i64, -5i64) == 95i64
+    assert te_xwrap(100i64, 0i64) == 0i64
+    assert te_xwrap(0i64, -7i64) == -7i64
+    assert te_xdiff(100i64, 95i64, 5i64) == -10i64
+    assert te_xdiff(100i64, 5i64, 95i64) == 10i64
+    assert te_xdiff(100i64, 10i64, 20i64) == -10i64
+    assert te_xdiff(100i64, 20i64, 10i64) == 10i64
+    assert te_xdiff(0i64, 7i64, 3i64) == 4i64
+    let tiles = Vec.new<TeTileDef>()
+    tiles.push(te_tile(2i64, 3i64, 5i64))
+    tiles.push(te_tile(12i64, 3i64, 6i64))
+    tiles.push(te_tile(4i64, 3i64, TE_MAT_BOUNDARY))
+    tiles.push(te_tile(6i64, 3i64, TE_MAT_EMPTY))
+    let liquids = Vec.new<TeLiquidDef>()
+    liquids.push(te_liquid(2i64, 3i64, 0.75))
+    liquids.push(te_liquid(12i64, 3i64, 0.5))
+    liquids.push(te_liquid(4i64, 3i64, 0.8))
+    liquids.push(te_liquid(6i64, 3i64, 0.4))
+    let w = te_world(10i64, tiles.clone(), liquids.clone())
+    assert te_material(w.clone(), 2i64, 3i64) == 6i64
+    assert te_material(w.clone(), 12i64, 3i64) == 6i64
+    assert te_material(w.clone(), -8i64, 3i64) == 6i64
+    assert te_material(w.clone(), 4i64, 3i64) == TE_MAT_BOUNDARY
+    assert te_material(w.clone(), 6i64, 3i64) == TE_MAT_EMPTY
+    assert te_material(w.clone(), 7i64, 3i64) == TE_MAT_NULL
+    assert te_liquid_level(w.clone(), 2i64, 3i64) == 0.5
+    assert te_liquid_level(w.clone(), 4i64, 3i64) == 0.8
+    assert te_liquid_level(w.clone(), 7i64, 3i64) == 0.0
+    // any/all spaces occupied around tile (2,3): (2,3)=6, (3,3)=Null, (4,3)=Boundary, (5,3)=Null
+    let sp2 = Vec.new<CellI>()
+    sp2.push(CellI { x: 0i64, y: 0i64 })
+    sp2.push(CellI { x: 1i64, y: 0i64 })
+    assert te_any_spaces_occupied(w.clone(), 2i64, 3i64, sp2.clone()) == true
+    assert te_all_spaces_occupied(w.clone(), 2i64, 3i64, sp2.clone()) == false
+    let sp_b = Vec.new<CellI>()
+    sp_b.push(CellI { x: 0i64, y: 0i64 })
+    sp_b.push(CellI { x: 2i64, y: 0i64 })
+    assert te_any_spaces_occupied(w.clone(), 2i64, 3i64, sp_b.clone()) == true
+    assert te_all_spaces_occupied(w.clone(), 2i64, 3i64, sp_b.clone()) == false
+    let empty = Vec.new<CellI>()
+    assert te_any_spaces_occupied(w.clone(), 2i64, 3i64, empty.clone()) == false
+    assert te_all_spaces_occupied(w.clone(), 2i64, 3i64, empty.clone()) == true
+    // liquid fill: (2,3)=0.5 and (4,3)=0.8 => 0.65
+    let sp_l = Vec.new<CellI>()
+    sp_l.push(CellI { x: 0i64, y: 0i64 })
+    sp_l.push(CellI { x: 2i64, y: 0i64 })
+    assert (te_liquid_fill_level(w.clone(), 2i64, 3i64, sp_l.clone()) - 0.65).abs() < 1e-12
+    // missing tile contributes 0.0
+    let sp_l2 = Vec.new<CellI>()
+    sp_l2.push(CellI { x: 0i64, y: 0i64 })
+    sp_l2.push(CellI { x: 1i64, y: 0i64 })
+    assert (te_liquid_fill_level(w.clone(), 2i64, 3i64, sp_l2.clone()) - 0.25).abs() < 1e-12
+    // empty spaces: 0.0 divergence (C++ NaN)
+    assert te_liquid_fill_level(w.clone(), 2i64, 3i64, empty.clone()) == 0.0
+    let pos = te_position(3i64, -2i64)
+    assert pos.x == 3.0 && pos.y == -2.0
+}
+test "bloodbound.E220d tile damage parameters json round trip" {
+    let names = ["protected", "plantish", "blockish", "beamish", "explosive", "fire", "tilling"]
+    let i = 0i64
+    while i < 7i64 {
+        let nm = names[i.to_u64()].clone()
+        assert td_type_name(i.clone()) is .Some(a) && a == nm
+        assert td_type_id(nm.clone()) is .Some(b) && b == i
+        i = i + 1i64
+    }
+    assert td_type_name(7i64) is .None
+    assert td_type_id("nope") is .None
+    assert td_type_id("PrOtEcTeD") is .Some(c) && c == TD_PROTECTED
+    assert td_type_id("BLOCKISH") is .Some(d) && d == TD_BLOCKISH
+    let t = 0i64
+    while t < 7i64 {
+        assert td_penetrating(t.clone()) == (t == TD_EXPLOSIVE)
+        t = t + 1i64
+    }
+    assert td_penetrating(99i64) == false
+    let d5 = td_damage(TD_FIRE, 2.0)
+    assert d5.dtype == TD_FIRE && d5.amount == 2.0 && d5.harvest == 1u64
+    let d6 = td_damage_h(TD_FIRE, 2.0, 4u64)
+    assert d6.harvest == 4u64
+    // defaults
+    let def = td_params_default()
+    assert def.factors.len() == 0u64 && def.recovery == 0.0 && def.harvest_level == 0u64
+    assert def.effect_time == 0.0 && def.total_health == 0.0
+    // required keys, optional defaults
+    let j1 = std.json.Value.parse("{\"damageFactors\":{\"plantish\":2.5,\"Fire\":1.5,\"blockish\":0.5},\"damageRecovery\":0.25}")?
+    let p1r = td_params_from_json(j1.clone())
+    assert p1r.ok == true && p1r.text == ""
+    let p1 = p1r.params.clone()
+    assert p1.factors.len() == 3u64
+    assert p1.factors[0u64].dtype == TD_PLANTISH && p1.factors[0u64].amount == 2.5
+    assert p1.factors[1u64].dtype == TD_FIRE && p1.factors[1u64].amount == 1.5
+    assert p1.factors[2u64].dtype == TD_BLOCKISH && p1.factors[2u64].amount == 0.5
+    assert p1.recovery == 0.25 && p1.harvest_level == 1u64 && p1.effect_time == 1.5 && p1.total_health == 1.0
+    // explicit overrides; numeric ints coerce to double; floats truncate to uint
+    let j2 = std.json.Value.parse("{\"damageFactors\":{\"explosive\":4},\"damageRecovery\":1,\"harvestLevel\":2.9,\"maximumEffectTime\":2.5,\"totalHealth\":10}")?
+    let p2r = td_params_from_json(j2.clone())
+    assert p2r.ok == true
+    let p2 = p2r.params.clone()
+    assert p2.factors.len() == 1u64 && p2.factors[0u64].dtype == TD_EXPLOSIVE && p2.factors[0u64].amount == 4.0
+    assert p2.recovery == 1.0 && p2.harvest_level == 2u64 && p2.effect_time == 2.5 && p2.total_health == 10.0
+    // optional getters: null or missing -> default
+    let j3 = std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":0.5,\"harvestLevel\":null,\"maximumEffectTime\":null,\"totalHealth\":null}")?
+    let p3r = td_params_from_json(j3.clone())
+    assert p3r.ok == true && p3r.params.harvest_level == 1u64 && p3r.params.effect_time == 1.5 && p3r.params.total_health == 1.0
+    assert p3r.params.factors.len() == 0u64
+    // errors
+    let e1 = td_params_from_json(std.json.Value.parse("{\"damageRecovery\":1}")?)
+    assert e1.ok == false && e1.text == "No such key in Json::get(\"damageFactors\")"
+    let e2 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":5,\"damageRecovery\":1}")?)
+    assert e2.ok == false && e2.text == "Improper conversion to JsonObject from int"
+    let e3 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":{\"Foo\":1},\"damageRecovery\":1}")?)
+    assert e3.ok == false && e3.text == "Key 'Foo' not found in Map::get()"
+    let e4 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":{\"fire\":\"x\"},\"damageRecovery\":1}")?)
+    assert e4.ok == false && e4.text == "Improper conversion to double from string"
+    let e5 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":{}}")?)
+    assert e5.ok == false && e5.text == "No such key in Json::get(\"damageRecovery\")"
+    let e6 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":null}")?)
+    assert e6.ok == false && e6.text == "Improper conversion to double from null"
+    let e7 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":1,\"harvestLevel\":\"x\"}")?)
+    assert e7.ok == false && e7.text == "Improper conversion to unsigned int from string"
+    let e8 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":1,\"maximumEffectTime\":\"x\"}")?)
+    assert e8.ok == false && e8.text == "Improper conversion to double from string"
+    let e9 = td_params_from_json(std.json.Value.parse("{\"damageFactors\":{},\"damageRecovery\":1,\"totalHealth\":true}")?)
+    assert e9.ok == false && e9.text == "Improper conversion to double from bool"
+    let e10 = td_params_from_json(std.json.Value.parse("5")?)
+    assert e10.ok == false && e10.text == "Cannot call get with key on Json type int, must be Object type"
+    let e11 = td_params_from_json(std.json.Value.parse("\"config.json\"")?)
+    assert e11.ok == false && e11.text == "TileDamageParameters string config requires Assets (deferred)"
+    // toJson: five keys, writes requiredHarvestLevel (not harvestLevel)
+    let pj = td_params_to_json(p1.clone())
+    assert pj.ok == true
+    let jv = pj.val.clone()
+    if jv is .Object { keys, values } {
+        assert keys.len() == 5u64
+        assert keys[0u64] == "damageFactors" && keys[1u64] == "damageRecovery" && keys[2u64] == "requiredHarvestLevel"
+        assert keys[3u64] == "maximumEffectTime" && keys[4u64] == "totalHealth"
+        assert values[2u64].as_i64() is .Some(h) && h == 1i64
+        let fv = values[0u64].clone()
+        if fv is .Object { keys: fk, values: fvals } {
+            assert fk.len() == 3u64 && fk[0u64] == "plantish" && fk[1u64] == "fire" && fk[2u64] == "blockish"
+            assert fvals[0u64].as_f64() is .Some(x0) && x0 == 2.5
+        } else { assert false }
+    } else { assert false }
+    // round trip: harvestLevel resets to default 1 because toJson writes requiredHarvestLevel
+    let p5 = td_params_new(p1.factors.clone(), 1.0, 5u64, 3.0, 20.0)
+    let pj5 = td_params_to_json(p5.clone())
+    assert pj5.ok == true
+    let back = td_params_from_json(pj5.val.clone())
+    assert back.ok == true && back.params.harvest_level == 1u64 && back.params.total_health == 20.0 && back.params.effect_time == 3.0
+    assert back.params.recovery == 1.0 && back.params.factors.len() == 3u64
+    // toJson error: unknown damage type
+    let badf = Vec.new<TdFactor>()
+    badf.push(td_factor(9i64, 1.0))
+    let bad = td_params_to_json(td_params_new(badf.clone(), 0.0, 1u64, 1.0, 1.0))
+    assert bad.ok == false && bad.text == "Key '9' not found in Map::get()"
+    // damageDone
+    let dd = td_damage(TD_PLANTISH, 3.0)
+    assert td_damage_done(p1.clone(), dd.clone()) == 7.5
+    assert td_damage_done(p1.clone(), td_damage(TD_TILLING, 3.0)) == 0.0
+}
+test "bloodbound.E220d tile damage parameters sum quirk" {
+    let fa = Vec.new<TdFactor>()
+    fa.push(td_factor(TD_PLANTISH, 5.0))
+    fa.push(td_factor(TD_FIRE, 2.0))
+    let fb = Vec.new<TdFactor>()
+    fb.push(td_factor(TD_PLANTISH, 10.0))
+    fb.push(td_factor(TD_BLOCKISH, 20.0))
+    let a = td_params_new(fa.clone(), 1.0, 2u64, 2.0, 10.0)
+    let b = td_params_new(fb.clone(), 0.5, 3u64, 1.0, 10.0)
+    let r = td_params_sum(a.clone(), b.clone())
+    assert r.ok == true
+    let s = r.params.clone()
+    assert s.total_health == 20.0 && s.recovery == 1.5 && s.harvest_level == 3u64 && s.effect_time == 2.0
+    // keys of A only, in A insertion order; B-only keys dropped
+    assert s.factors.len() == 2u64
+    assert s.factors[0u64].dtype == TD_PLANTISH
+    assert (s.factors[0u64].amount - (20.0 / (10.0 / 5.0 + 10.0 / 10.0))).abs() < 1e-12
+    // A-only key recomputed in the buggy second loop with other.value(key, 0.0): 20/(5 + 10/0) = 0
+    assert s.factors[1u64].dtype == TD_FIRE
+    assert s.factors[1u64].amount == 0.0
+    assert td_factor_get(s.clone(), TD_BLOCKISH) is .None
+    // zero total health in B with shared key: bTH/0 = 0/0 = NaN
+    let b0 = td_params_new(fb.clone(), 0.0, 1u64, 0.0, 0.0)
+    let r0 = td_params_sum(a.clone(), b0.clone())
+    assert r0.ok == true && r0.params.total_health == 10.0
+    // shared key: 10 / (10/5 + 0/10) = 5.0 (no NaN); A-only fire: 10 / (10/2 + 0/0) = NaN
+    assert (r0.params.factors[0u64].amount - 5.0).abs() < 1e-12
+    assert (r0.params.factors[1u64].amount == r0.params.factors[1u64].amount) == false
+    // sum with empty A: no factors, totals still added
+    let ea = td_params_new(Vec.new<TdFactor>(), 0.5, 0u64, 0.5, 1.0)
+    let re = td_params_sum(ea.clone(), b.clone())
+    assert re.ok == true && re.params.factors.len() == 0u64 && re.params.total_health == 11.0
+    assert re.params.recovery == 1.0 && re.params.harvest_level == 3u64 && re.params.effect_time == 1.0
+}
+test "bloodbound.E220d entity tile damage status" {
+    let st0 = td_status_new()
+    assert st0.pct == 0.0 && st0.effect_time == 0.0 && st0.harvested == false && st0.dtype == TD_PROTECTED
+    assert td_status_healthy(st0.clone()) == true && td_status_damaged(st0.clone()) == false
+    assert td_status_dead(st0.clone()) == false && td_status_protected(st0.clone()) == true
+    assert td_status_effect_pct(st0.clone()) == 0.0
+    let fac = Vec.new<TdFactor>()
+    fac.push(td_factor(TD_PLANTISH, 1.0))
+    let p = td_params_new(fac.clone(), 1.0, 2u64, 1.5, 10.0)
+    // non-lethal hit: delta = 1.0*3/10 = 0.3, harvest 1 < 2
+    let st1 = td_status_damage(st0.clone(), p.clone(), td_damage(TD_PLANTISH, 3.0))
+    assert (st1.pct - 0.3).abs() < 1e-12 && st1.effect_time == 1.5 && st1.harvested == false && st1.dtype == TD_PLANTISH
+    assert td_status_damaged(st1.clone()) == true && td_status_dead(st1.clone()) == false && td_status_protected(st1.clone()) == false
+    assert td_status_healthy(st1.clone()) == false
+    assert (td_status_effect_pct(st1.clone()) - 0.3).abs() < 1e-12
+    // recover: pct -= recovery*dt/totalHealth = 0.1, effect -= dt
+    let st2 = td_status_recover(st1.clone(), p.clone(), 1.0)
+    assert (st2.pct - 0.2).abs() < 1e-12 && (st2.effect_time - 0.5).abs() < 1e-12 && st2.dtype == TD_PLANTISH
+    // damageEffectPercentage = clamp(effect, 0, 1) * pct = 0.5 * 0.2
+    assert (td_status_effect_pct(st2.clone()) - 0.1).abs() < 1e-12
+    let st3 = td_status_recover(st2.clone(), p.clone(), 0.5)
+    assert (st3.pct - 0.15).abs() < 1e-12 && st3.effect_time == 0.0
+    assert td_status_effect_pct(st3.clone()) == 0.0
+    // harvested flag from harvest level 5 >= 2 on a fresh hit; recovery to <= 0 clears pct/effect/dtype, keeps harvested
+    let st4 = td_status_damage(st3.clone(), p.clone(), td_damage_h(TD_PLANTISH, 2.0, 5u64))
+    assert (st4.pct - 0.35).abs() < 1e-12 && st4.harvested == true && st4.dtype == TD_PLANTISH && st4.effect_time == 1.5
+    let pfast = td_params_new(fac.clone(), 10.0, 2u64, 1.5, 10.0)
+    let st5 = td_status_recover(st4.clone(), pfast.clone(), 1.0)
+    assert st5.pct == 0.0 && st5.effect_time == 0.0 && st5.dtype == TD_PROTECTED && st5.harvested == true
+    assert td_status_healthy(st5.clone()) == true && td_status_damaged(st5.clone()) == false
+    // healthy recover is a no-op
+    let st6 = td_status_recover(st0.clone(), pfast.clone(), 1.0)
+    assert st6.pct == 0.0 && st6.dtype == TD_PROTECTED
+    // lethal hit: clamp pct to 1.0, effect set because delta > 0, harvested set
+    let st7 = td_status_damage(st0.clone(), p.clone(), td_damage_h(TD_PLANTISH, 50.0, 3u64))
+    assert st7.pct == 1.0 && st7.dtype == TD_PLANTISH && st7.harvested == true && st7.effect_time == 1.5
+    assert td_status_dead(st7.clone()) == true && td_status_damaged(st7.clone()) == true
+    // dead recover is a no-op
+    let st8 = td_status_recover(st7.clone(), pfast.clone(), 100.0)
+    assert st8.pct == 1.0 && st8.effect_time == 1.5 && st8.dtype == TD_PLANTISH && st8.harvested == true
+    // reset keeps damage type
+    let st9 = td_status_reset(st7.clone())
+    assert st9.pct == 0.0 && st9.effect_time == 0.0 && st9.harvested == false && st9.dtype == TD_PLANTISH
+    assert td_status_dead(st9.clone()) == false && td_status_protected(st9.clone()) == false && td_status_healthy(st9.clone()) == true
+    // Protected hit: pct reaches 1.0 but dead() stays false; a later non-Protected hit with delta 0 kills
+    let fp = Vec.new<TdFactor>()
+    fp.push(td_factor(TD_PROTECTED, 5.0))
+    let pp = td_params_new(fp.clone(), 0.0, 1u64, 1.0, 5.0)
+    let sp1 = td_status_damage(st0.clone(), pp.clone(), td_damage(TD_PROTECTED, 1.0))
+    assert sp1.pct == 1.0 && sp1.dtype == TD_PROTECTED && sp1.effect_time == 1.0 && sp1.harvested == true
+    assert td_status_dead(sp1.clone()) == false && td_status_damaged(sp1.clone()) == true
+    let sp2 = td_status_damage(sp1.clone(), pp.clone(), td_damage(TD_FIRE, 1.0))
+    assert sp2.pct == 1.0 && sp2.dtype == TD_FIRE && sp2.effect_time == 1.0
+    assert td_status_dead(sp2.clone()) == true
+    // damageDone missing factor -> delta 0, effect factor unchanged (still non-zero from before)
+    let sp3 = td_status_damage(sp1.clone(), pp.clone(), td_damage(TD_FIRE, 1.0))
+    assert sp3.pct == 1.0 && sp3.dtype == TD_FIRE && sp3.effect_time == 1.0
+    let sn = td_status_damage(st0.clone(), pp.clone(), td_damage(TD_FIRE, 1.0))
+    assert sn.pct == 0.0 && sn.dtype == TD_FIRE && sn.effect_time == 0.0 && td_status_healthy(sn.clone()) == true
+    // effect percentage clamps factor to 0..1
+    let pe = td_params_new(fac.clone(), 0.0, 1u64, 4.0, 10.0)
+    let se = td_status_damage(st0.clone(), pe.clone(), td_damage(TD_PLANTISH, 2.0))
+    assert se.pct == 0.2 && se.effect_time == 4.0
+    assert (td_status_effect_pct(se.clone()) - 0.2).abs() < 1e-12
+}
+test "bloodbound.E220d plant pieces json and disk store" {
+    let pieces_j = std.json.Value.parse("[{\"image\":\"a.png\",\"offset\":[1,2],\"rotationType\":\"rotateBranch\",\"rotationOffset\":0.5,\"structuralSegment\":true,\"kind\":1,\"segmentIdx\":2,\"flip\":false},{\"image\":\"b.png\",\"offset\":[0.5,-1],\"rotationType\":\"rotatecrownleaves\",\"rotationOffset\":0,\"structuralSegment\":false,\"kind\":2,\"segmentIdx\":3,\"flip\":true}]")?
+    let rr = pl_read_pieces_json(pieces_j.clone())
+    assert rr.ok == true && rr.text == ""
+    let pp = rr.pieces.clone()
+    assert pp.len() == 2u64
+    assert pp[0u64].image == "a.png" && pp[0u64].ox == 1.0 && pp[0u64].oy == 2.0 && pp[0u64].rot_type == PL_ROT_BRANCH
+    assert pp[0u64].rot_off == 0.5 && pp[0u64].structural == true && pp[0u64].kind == PL_KIND_STEM
+    assert pp[0u64].seg == 2i64 && pp[0u64].flip == false && pp[0u64].z == 0.0
+    assert pp[0u64].sx == 0i64 && pp[0u64].sy == 0i64 && pp[0u64].spaces.len() == 0u64
+    assert pp[1u64].image == "b.png" && pp[1u64].ox == 0.5 && pp[1u64].oy == -1.0 && pp[1u64].rot_type == PL_ROT_CROWN_LEAVES
+    assert pp[1u64].rot_off == 0.0 && pp[1u64].structural == false && pp[1u64].kind == PL_KIND_FOLIAGE
+    assert pp[1u64].seg == 3i64 && pp[1u64].flip == true
+    // empty list ok
+    let er = pl_read_pieces_json(std.json.Value.parse("[]")?)
+    assert er.ok == true && er.pieces.len() == 0u64
+    // errors: exact messages, first failing field in C++ key order
+    let e1 = pl_read_pieces_json(std.json.Value.parse("{}")?)
+    assert e1.ok == false && e1.text == "Json type is not a array in jsonToList"
+    let e2 = pl_read_pieces_json(std.json.Value.parse("[{}]")?)
+    assert e2.ok == false && e2.text == "No such key in Json::get(\"image\")"
+    let e3 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1]}]")?)
+    assert e3.ok == false && e3.text == "Json not an array of size 2 in jsonToVec2F"
+    let e4 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,\"x\"]}]")?)
+    assert e4.ok == false && e4.text == "Improper conversion to double from string"
+    let e5 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":\"spin\"}]")?)
+    assert e5.ok == false && e5.text == "Key 'spin' not found in Map::get()"
+    let e6 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":5}]")?)
+    assert e6.ok == false && e6.text == "Cannot convert from int to string"
+    let e7 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":\"dontRotate\"}]")?)
+    assert e7.ok == false && e7.text == "No such key in Json::get(\"rotationOffset\")"
+    let e8 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":\"dontRotate\",\"rotationOffset\":0,\"structuralSegment\":\"yes\"}]")?)
+    assert e8.ok == false && e8.text == "Improper conversion to bool from string"
+    let e9 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":\"dontRotate\",\"rotationOffset\":0,\"structuralSegment\":true,\"kind\":\"a\"}]")?)
+    assert e9.ok == false && e9.text == "Improper conversion to int from string"
+    let e10 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":\"dontRotate\",\"rotationOffset\":0,\"structuralSegment\":true,\"kind\":1}]")?)
+    assert e10.ok == false && e10.text == "No such key in Json::get(\"segmentIdx\")"
+    let e11 = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":\"dontRotate\",\"rotationOffset\":0,\"structuralSegment\":true,\"kind\":1,\"segmentIdx\":0,\"flip\":1}]")?)
+    assert e11.ok == false && e11.text == "Improper conversion to bool from int"
+    // float kind truncates like toInt()
+    let kf = pl_read_pieces_json(std.json.Value.parse("[{\"image\":\"a\",\"offset\":[1,2],\"rotationType\":\"dontRotate\",\"rotationOffset\":0,\"structuralSegment\":true,\"kind\":1.9,\"segmentIdx\":0,\"flip\":false}]")?)
+    assert kf.ok == true && kf.pieces[0u64].kind == 1i64
+    // write: canonical names, array offsets, key order
+    let wr = pl_write_pieces_json(pp.clone())
+    assert wr.ok == true
+    let wj = wr.val.clone()
+    if wj is .List { items } {
+        assert items.len() == 2u64
+        let a = items[0u64].clone()
+        if a is .Object { keys, values } {
+            assert keys.len() == 8u64
+            assert keys[0u64] == "image" && keys[1u64] == "offset" && keys[2u64] == "rotationType" && keys[3u64] == "rotationOffset"
+            assert keys[4u64] == "structuralSegment" && keys[5u64] == "kind" && keys[6u64] == "segmentIdx" && keys[7u64] == "flip"
+            assert values[0u64].as_str() is .Some(s0) && s0 == "a.png"
+            assert values[2u64].as_str() is .Some(s2) && s2 == "rotateBranch"
+            assert values[4u64].as_bool() is .Some(b4) && b4 == true
+            assert values[5u64].as_i64() is .Some(k5) && k5 == 1i64
+            assert values[6u64].as_i64() is .Some(g6) && g6 == 2i64
+            assert values[7u64].as_bool() is .Some(f7) && f7 == false
+            let off = values[1u64].clone()
+            if off is .List { items: oi } {
+                assert oi.len() == 2u64
+                assert oi[0u64].as_f64() is .Some(x0) && x0 == 1.0 && oi[1u64].as_f64() is .Some(y0) && y0 == 2.0
+            } else { assert false }
+            let bo = items[1u64].clone()
+            if bo is .Object { keys: k2, values: v2 } {
+                assert v2[2u64].as_str() is .Some(s3) && s3 == "rotateCrownLeaves"
+                assert v2[7u64].as_bool() is .Some(f8) && f8 == true
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // write -> read round trip preserves all serialized fields
+    let rb = pl_read_pieces_json(wj.clone())
+    assert rb.ok == true && rb.pieces.len() == 2u64
+    let q0 = rb.pieces[0u64].clone()
+    let q1 = rb.pieces[1u64].clone()
+    assert q0.image == "a.png" && q0.ox == 1.0 && q0.oy == 2.0 && q0.rot_type == PL_ROT_BRANCH && q0.rot_off == 0.5
+    assert q0.structural == true && q0.kind == 1i64 && q0.seg == 2i64 && q0.flip == false
+    assert q1.image == "b.png" && q1.ox == 0.5 && q1.oy == -1.0 && q1.rot_type == PL_ROT_CROWN_LEAVES && q1.rot_off == 0.0
+    assert q1.structural == false && q1.kind == 2i64 && q1.seg == 3i64 && q1.flip == true
+    // write error on unknown rotation type
+    let badp = Vec.new<PlPiece>()
+    badp.push(pl_piece("x.png".clone(), 0.0, 0.0, 9i64, 0.0, false, PL_KIND_NONE, 0i64, false, 0.0))
+    let bw = pl_write_pieces_json(badp.clone())
+    assert bw.ok == false && bw.text == "Key '9' not found in Map::get()"
+    // load disk: ten required keys
+    let disk = std.json.Value.parse("{\"tilePosition\":[3,5],\"ceiling\":true,\"stemDropConfig\":{\"destroySound\":\"x\"},\"foliageDropConfig\":{},\"saplingDropConfig\":{\"defaultDrops\":[]},\"descriptions\":{\"description\":\"A tree\"},\"ephemeral\":true,\"tileDamageParameters\":{\"damageFactors\":{\"plantish\":2},\"damageRecovery\":0.5},\"fallsWhenDead\":true,\"pieces\":[]}")?
+    let ld = pl_load_disk(disk.clone())
+    assert ld.ok == true && ld.text == ""
+    let ls = ld.state.clone()
+    assert ls.tile_x == 3i64 && ls.tile_y == 5i64 && ls.ceiling == true && ls.ephemeral == true && ls.falls_when_dead == true
+    assert ls.pieces_scanned == false && ls.in_world == false && ls.broken == false
+    assert ls.pieces.len() == 0u64 && ls.spaces.len() == 0u64 && ls.roots.len() == 0u64
+    assert ls.dmg_params.recovery == 0.5 && ls.dmg_params.total_health == 1.0 && td_factor_get(ls.dmg_params.clone(), TD_PLANTISH) is .Some(f1) && f1 == 2.0
+    // description helper
+    let ds = pl_describe(ls.clone())
+    assert ds.ok == true && ds.value == "A tree"
+    let dsb = pl_describe(pl_state_default())
+    assert dsb.ok == false && dsb.text == "Cannot call get with key on Json type null, must be Object type"
+    let dsbad = pl_describe(pl_state_default())
+    assert dsbad.ok == false
+    // missing keys / bad values
+    let d1 = pl_load_disk(std.json.Value.parse("{}")?)
+    assert d1.ok == false && d1.text == "No such key in Json::get(\"tilePosition\")"
+    let d2 = pl_load_disk(std.json.Value.parse("{\"tilePosition\":[1,2,3]}")?)
+    assert d2.ok == false && d2.text == "Json not an array of size 2 in jsonToVec2I"
+    let d3 = pl_load_disk(std.json.Value.parse("{\"tilePosition\":[\"a\",1]}")?)
+    assert d3.ok == false && d3.text == "Improper conversion to int from string"
+    let d4 = pl_load_disk(std.json.Value.parse("{\"tilePosition\":[1,2],\"ceiling\":1}")?)
+    assert d4.ok == false && d4.text == "Improper conversion to bool from int"
+    let d5 = pl_load_disk(std.json.Value.parse("{\"tilePosition\":[1,2],\"ceiling\":false,\"stemDropConfig\":null,\"foliageDropConfig\":null,\"saplingDropConfig\":null,\"descriptions\":null,\"ephemeral\":false,\"tileDamageParameters\":{\"damageFactors\":{}},\"fallsWhenDead\":false,\"pieces\":[]}")?)
+    assert d5.ok == false && d5.text == "No such key in Json::get(\"damageRecovery\")"
+    let d6 = pl_load_disk(std.json.Value.parse("{\"tilePosition\":[1,2],\"ceiling\":false,\"stemDropConfig\":null,\"foliageDropConfig\":null,\"saplingDropConfig\":null,\"descriptions\":null,\"ephemeral\":false,\"tileDamageParameters\":{\"damageFactors\":{},\"damageRecovery\":0},\"fallsWhenDead\":false,\"pieces\":{}}")?)
+    assert d6.ok == false && d6.text == "Json type is not a array in jsonToList"
+    // null drop configs and descriptions are accepted as-is
+    let d7 = pl_load_disk(std.json.Value.parse("{\"tilePosition\":[1,2],\"ceiling\":false,\"stemDropConfig\":null,\"foliageDropConfig\":null,\"saplingDropConfig\":null,\"descriptions\":null,\"ephemeral\":false,\"tileDamageParameters\":{\"damageFactors\":{},\"damageRecovery\":0},\"fallsWhenDead\":false,\"pieces\":[]}")?)
+    assert d7.ok == true && d7.state.descriptions is .Null && d7.state.stem_drop is .Null
+    // diskStore: ten keys in order, no broken/wind/status fields, round-trip, harvest level lost
+    let st = pl_state_default()
+    st.tile_x = -4i64
+    st.tile_y = 7i64
+    st.ceiling = true
+    st.ephemeral = true
+    st.falls_when_dead = true
+    st.descriptions = std.json.Value.parse("{\"description\":\"Fern\"}")?
+    st.stem_drop = std.json.Value.parse("{\"destructable\":false}")?
+    st.dmg_params = td_params_new(Vec.new<TdFactor>(), 0.75, 5u64, 2.0, 12.0)
+    st.pieces = pp.clone()
+    let stj = pl_disk_store(st.clone())
+    assert stj.ok == true
+    let sj = stj.val.clone()
+    if sj is .Object { keys, values } {
+        assert keys.len() == 10u64
+        assert keys[0u64] == "tilePosition" && keys[1u64] == "ceiling" && keys[2u64] == "stemDropConfig" && keys[3u64] == "foliageDropConfig"
+        assert keys[4u64] == "saplingDropConfig" && keys[5u64] == "descriptions" && keys[6u64] == "ephemeral" && keys[7u64] == "tileDamageParameters"
+        assert keys[8u64] == "fallsWhenDead" && keys[9u64] == "pieces"
+        assert values[1u64].as_bool() is .Some(c1) && c1 == true
+        assert values[6u64].as_bool() is .Some(e6) && e6 == true
+        assert values[8u64].as_bool() is .Some(f8) && f8 == true
+    } else { assert false }
+    let rt = pl_load_disk(sj.clone())
+    assert rt.ok == true
+    let rs = rt.state.clone()
+    assert rs.tile_x == -4i64 && rs.tile_y == 7i64 && rs.ceiling == true && rs.ephemeral == true && rs.falls_when_dead == true
+    assert rs.dmg_params.recovery == 0.75 && rs.dmg_params.effect_time == 2.0 && rs.dmg_params.total_health == 12.0
+    assert rs.dmg_params.harvest_level == 1u64
+    assert rs.pieces.len() == 2u64 && rs.pieces[0u64].image == "a.png" && rs.pieces[1u64].seg == 3i64
+}
+test "bloodbound.E220d plant validate scan roots and init" {
+    let ms = Vec.new<PlMeta>()
+    ms.push(pl_meta("a.png".clone(), 1i64, 3i64, pl_spaces3(0i64, 0i64, 0i64, 1i64, 0i64, 2i64)))
+    ms.push(pl_meta("b.png".clone(), 2i64, 2i64, pl_spaces3(1i64, 2i64, 2i64, 2i64, 1i64, 3i64)))
+    let s0 = pl_state_default()
+    s0.tile_x = 5i64
+    s0.tile_y = 5i64
+    s0.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    s0.pieces.push(pl_piece("b.png".clone(), 0.5, 0.5, PL_ROT_BRANCH, 0.25, false, PL_KIND_FOLIAGE, 1i64, true, 1.0))
+    let v = pl_validate(s0.clone(), ms.clone())
+    assert v.ok == true && v.text == ""
+    let s = v.state.clone()
+    assert s.pieces_scanned == true && s.pieces.len() == 2u64
+    assert s.pieces[0u64].sx == 1i64 && s.pieces[0u64].sy == 3i64 && s.pieces[0u64].spaces.len() == 3u64
+    assert s.pieces[1u64].sx == 2i64 && s.pieces[1u64].sy == 2i64 && s.pieces[1u64].spaces.len() == 3u64
+    // union sorted by x then y, deduped, starting with {0,0}
+    assert s.spaces.len() == 6u64
+    assert s.spaces[0u64].x == 0i64 && s.spaces[0u64].y == 0i64
+    assert s.spaces[1u64].x == 0i64 && s.spaces[1u64].y == 1i64
+    assert s.spaces[2u64].x == 0i64 && s.spaces[2u64].y == 2i64
+    assert s.spaces[3u64].x == 1i64 && s.spaces[3u64].y == 2i64
+    assert s.spaces[4u64].x == 1i64 && s.spaces[4u64].y == 3i64
+    assert s.spaces[5u64].x == 2i64 && s.spaces[5u64].y == 2i64
+    let bb = pl_bound_box(s.clone())
+    assert bb.x0 == 0i64 && bb.y0 == 0i64 && bb.x1 == 2i64 && bb.y1 == 3i64
+    let mb = pl_meta_bound_box(s.clone())
+    assert mb.mn.x == -1.0 && mb.mn.y == -1.0 && mb.mx.x == 4.0 && mb.mx.y == 5.0
+    let ib = pl_interactive_bound_box(s.clone())
+    assert ib.mn.x == 0.0 && ib.mn.y == 0.0 && ib.mx.x == 2.0 && ib.mx.y == 3.0
+    // roots: spaces with y == 0 => {0,0}; floor plant root {0,-1}
+    assert s.roots.len() == 1u64 && s.roots[0u64].x == 0i64 && s.roots[0u64].y == -1i64
+    let pr = pl_primary_root(false)
+    assert pr.x == 0i64 && pr.y == -1i64
+    let pc = pl_primary_root(true)
+    assert pc.x == 0i64 && pc.y == 1i64
+    // ceiling plant root {0,1}
+    let sc0 = pl_state_default()
+    sc0.ceiling = true
+    sc0.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    let vc = pl_validate(sc0.clone(), ms.clone())
+    assert vc.ok == true && vc.state.roots.len() == 1u64 && vc.state.roots[0u64].y == 1i64
+    // rescans append duplicate roots and never clear stale ones
+    let s_again = s.clone()
+    s_again.pieces_scanned = false
+    let v2 = pl_validate(s_again.clone(), ms.clone())
+    assert v2.ok == true && v2.state.roots.len() == 2u64
+    assert v2.state.roots[0u64].y == -1i64 && v2.state.roots[1u64].y == -1i64
+    let s_pc = v2.state.clone()
+    s_pc.pieces_scanned = false
+    s_pc.ceiling = true
+    let v3 = pl_validate(s_pc.clone(), ms.clone())
+    assert v3.ok == true && v3.state.roots.len() == 3u64
+    assert v3.state.roots[2u64].y == 1i64
+    // already scanned: early return
+    let v_skip = pl_validate(v2.state.clone(), Vec.new<PlMeta>())
+    assert v_skip.ok == true && v_skip.state.roots.len() == 2u64 && v_skip.state.spaces.len() == 6u64
+    // multiple y == 0 spaces: roots sorted by space order, duplicates in the set collapse
+    let ms2 = Vec.new<PlMeta>()
+    ms2.push(pl_meta("w.png".clone(), 3i64, 2i64, pl_spaces3(1i64, 0i64, -1i64, 0i64, 1i64, 0i64)))
+    ms2.push(pl_meta("w.png".clone(), 3i64, 2i64, pl_spaces3(1i64, 0i64, -1i64, 0i64, 1i64, 0i64)))
+    let sw = pl_state_default()
+    sw.pieces.push(pl_piece("w.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    let vw = pl_validate(sw.clone(), ms2.clone())
+    assert vw.ok == true && vw.state.spaces.len() == 3u64
+    assert vw.state.roots.len() == 3u64
+    assert vw.state.roots[0u64].x == -1i64 && vw.state.roots[1u64].x == 0i64 && vw.state.roots[2u64].x == 1i64
+    // missing metadata: error, input state unchanged
+    let sm = pl_state_default()
+    sm.tile_x = 2i64
+    sm.pieces.push(pl_piece("zzz.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    let vm = pl_validate(sm.clone(), ms.clone())
+    assert vm.ok == false && vm.text == "Image metadata not found for 'zzz.png'"
+    assert vm.state.pieces_scanned == false && vm.state.spaces.len() == 0u64 && vm.state.roots.len() == 0u64
+    // init: validate, inWorld = true, xwrap
+    let si = pl_state_default()
+    si.tile_x = 13i64
+    si.tile_y = 4i64
+    si.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    let ir = pl_init(si.clone(), 10i64, ms.clone())
+    assert ir.ok == true && ir.state.in_world == true && ir.state.tile_x == 3i64 && ir.state.tile_y == 4i64
+    assert ir.state.pieces_scanned == true && ir.state.roots.len() == 1u64 && ir.state.roots[0u64].y == -1i64
+    assert pl_position(ir.state.clone()).x == 3.0 && pl_position(ir.state.clone()).y == 4.0
+    // init failure leaves input untouched
+    let ibad = pl_init(sm.clone(), 10i64, ms.clone())
+    assert ibad.ok == false && ibad.text == "Image metadata not found for 'zzz.png'"
+    assert ibad.state.in_world == false && ibad.state.tile_x == 2i64 && ibad.state.pieces_scanned == false
+    // default state accessors
+    let sd = pl_state_default()
+    assert pl_ephemeral(sd.clone()) == false && pl_ceiling(sd.clone()) == false && pl_interp_enabled(sd.clone()) == false
+    let tp = pl_tile_position(sd.clone())
+    assert tp.x == 0i64 && tp.y == 0i64
+    let moved = pl_set_tile_position(sd.clone(), 8i64, -3i64)
+    assert moved.tile_x == 8i64 && moved.tile_y == -3i64 && sd.tile_x == 0i64
+    assert pl_should_destroy(sd.clone()) == true
+}
+test "bloodbound.E220d plant update wind and branch rotation" {
+    let s0 = pl_state_default()
+    s0.in_world = true
+    // !inWorld or windLevel == 0 -> 0
+    assert pl_branch_rotation(s0.clone(), 10.0, 0.0) == 0.0
+    let up1 = pl_update(s0.clone(), 0.5, 1.0, true)
+    assert up1.wind_time == 0.5 && up1.wind_level == 1.0
+    let r1 = pl_branch_rotation(up1.clone(), 0.0, 0.0)
+    let arg1: f64 = 0.5
+    let e1: f64 = 0.00117 * (arg1.sin() * 1.0 - 1.0 / 300.0)
+    assert (r1 - e1).abs() < 1e-12
+    // negative wind: copysign, abs intensity, xPos/10 phase
+    let up2 = pl_update(up1.clone(), 0.0, -2.0, true)
+    assert up2.wind_time == 0.5 && up2.wind_level == -2.0
+    let r2 = pl_branch_rotation(up2.clone(), 30.0, 0.25)
+    let arg2: f64 = 0.5 + 0.25 + 3.0
+    let e2: f64 = -0.00117 * (arg2.sin() * 2.0 - 2.0 / 300.0)
+    assert (r2 - e2).abs() < 1e-12
+    // windTime fmod 628.32 after adding dt
+    let up3 = pl_update(s0.clone(), 700.0, 0.0, true)
+    assert (up3.wind_time - (700.0 - 628.32)).abs() < 1e-9
+    let up4 = pl_update(s0.clone(), 628.32, 3.0, true)
+    assert up4.wind_time.abs() < 1e-9 && up4.wind_level == 3.0
+    // not in world: update still advances wind, branchRotation stays 0
+    let outw = pl_update(pl_state_default(), 1.0, 5.0, true)
+    assert outw.wind_time == 1.0 && outw.wind_level == 5.0
+    assert pl_branch_rotation(outw.clone(), 1.0, 1.0) == 0.0
+    // master recovers damage; slave adds wobble
+    let fac = Vec.new<TdFactor>()
+    fac.push(td_factor(TD_PLANTISH, 1.0))
+    let par = td_params_new(fac.clone(), 5.0, 1u64, 1.0, 10.0)
+    let sd = s0.clone()
+    sd.dmg_params = par.clone()
+    sd.dmg_status = td_status_damage(td_status_new(), par.clone(), td_damage(TD_PLANTISH, 4.0))
+    assert (sd.dmg_status.pct - 0.4).abs() < 1e-12 && sd.dmg_status.dtype == TD_PLANTISH && sd.dmg_status.effect_time == 1.0
+    let master = pl_update(sd.clone(), 0.2, 1.0, true)
+    assert (master.dmg_status.pct - 0.3).abs() < 1e-12 && (master.dmg_status.effect_time - 0.8).abs() < 1e-12
+    assert master.wind_time == 0.2 && master.wind_level == 1.0
+    let slave = pl_update(sd.clone(), 0.2, 1.0, false)
+    // effect = clamp(1.0,0,1)*0.4 = 0.4; windTime += 0.4*10*0.2 = 0.8; windLevel += 0.4*20 = 8
+    assert (slave.wind_time - 1.0).abs() < 1e-12 && (slave.wind_level - 9.0).abs() < 1e-12
+    assert slave.dmg_status.pct == sd.dmg_status.pct && slave.dmg_status.dtype == sd.dmg_status.dtype
+    // protected status on slave: damaged (pct > 0) but protected -> no wobble
+    let sp = sd.clone()
+    sp.dmg_status = TdStatus { pct: 0.5, effect_time: 1.0, harvested: false, dtype: TD_PROTECTED }
+    let slp = pl_update(sp.clone(), 0.2, 1.0, false)
+    assert slp.wind_time == 0.2 && slp.wind_level == 1.0 && slp.dmg_status.pct == 0.5
+    // healthy slave: no wobble
+    let sh = sd.clone()
+    sh.dmg_status = td_status_new()
+    let slh = pl_update(sh.clone(), 0.2, 1.0, false)
+    assert slh.wind_time == 0.2 && slh.wind_level == 1.0
+}
+test "bloodbound.E220d plant pagination helpers and sort" {
+    let ps = Vec.new<PlPiece>()
+    ps.push(pl_piece("c.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, false, PL_KIND_NONE, 0i64, false, 2.0))
+    ps.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, false, PL_KIND_NONE, 0i64, false, -1.0))
+    ps.push(pl_piece("b.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, false, PL_KIND_NONE, 0i64, false, 2.0))
+    let sp = pl_sort_pieces(ps.clone())
+    assert sp[0u64].image == "a.png" && sp[1u64].image == "c.png" && sp[2u64].image == "b.png"
+    assert ps[0u64].image == "c.png"
+    let eq = pl_sort_spaces(pl_spaces3(1i64, 2i64, -1i64, 5i64, -1i64, 0i64))
+    assert eq.len() == 3u64
+    assert eq[0u64].x == -1i64 && eq[0u64].y == 0i64
+    assert eq[1u64].x == -1i64 && eq[1u64].y == 5i64
+    assert eq[2u64].x == 1i64 && eq[2u64].y == 2i64
+    let dup = pl_sort_spaces(pl_spaces3(0i64, 0i64, 0i64, 0i64, 0i64, 0i64))
+    assert dup.len() == 1u64
+}
+test "bloodbound.E220d plant damagable and breakAtPosition" {
+    let ms = Vec.new<PlMeta>()
+    ms.push(pl_meta("a.png".clone(), 1i64, 2i64, pl_spaces3(0i64, 0i64, 0i64, 1i64, 0i64, 2i64))) // seg 0 stem
+    ms.push(pl_meta("b.png".clone(), 1i64, 2i64, pl_spaces3(0i64, 2i64, 0i64, 3i64, 0i64, 4i64))) // seg 1 stem
+    ms.push(pl_meta("f.png".clone(), 1i64, 1i64, pl_spaces3(0i64, 4i64, 1i64, 4i64, 0i64, 5i64))) // seg 2 foliage
+    ms.push(pl_meta("g.png".clone(), 1i64, 1i64, pl_spaces3(1i64, 2i64, 1i64, 3i64, 0i64, 3i64))) // seg 1 branch
+    // damagable: non-object -> true; object without key -> true; null -> default true; false -> false; bad -> error
+    let sd = pl_state_default()
+    assert pl_damagable(sd.clone()).ok == true && pl_damagable(sd.clone()).val == true
+    sd.stem_drop = std.json.Value.parse("{}")?
+    assert pl_damagable(sd.clone()).ok == true && pl_damagable(sd.clone()).val == true
+    sd.stem_drop = std.json.Value.parse("{\"destructable\":null}")?
+    assert pl_damagable(sd.clone()).val == true
+    sd.stem_drop = std.json.Value.parse("{\"destructable\":false}")?
+    assert pl_damagable(sd.clone()).ok == true && pl_damagable(sd.clone()).val == false
+    sd.stem_drop = std.json.Value.parse("{\"destructable\":\"no\"}")?
+    assert pl_damagable(sd.clone()).ok == false && pl_damagable(sd.clone()).text == "Improper conversion to bool from string"
+    sd.stem_drop = std.json.Value.parse("[1]")?
+    assert pl_damagable(sd.clone()).ok == true && pl_damagable(sd.clone()).val == true
+    // build plant: tile (10,5), floor, pieces seg0 stem, seg1 stem, seg2 foliage, seg1 branch
+    let s0 = pl_state_default()
+    s0.tile_x = 10i64
+    s0.tile_y = 5i64
+    s0.descriptions = std.json.Value.parse("{\"description\":\"Tall tree\"}")?
+    s0.stem_drop = std.json.Value.parse("{\"drops\":[\"s\"]}")?
+    s0.foliage_drop = std.json.Value.parse("{\"drops\":[\"f\"]}")?
+    s0.sapling_drop = std.json.Value.parse("{\"drops\":[\"p\"]}")?
+    s0.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    s0.pieces.push(pl_piece("b.png".clone(), 0.0, 2.0, PL_ROT_BRANCH, 0.0, true, PL_KIND_STEM, 1i64, false, 1.0))
+    s0.pieces.push(pl_piece("f.png".clone(), 0.0, 4.0, PL_ROT_LEAVES, 0.0, false, PL_KIND_FOLIAGE, 2i64, false, 2.0))
+    s0.pieces.push(pl_piece("g.png".clone(), 0.0, 3.0, PL_ROT_LEAVES, 0.0, false, PL_KIND_FOLIAGE, 1i64, true, 3.0))
+    let s = pl_validate(s0.clone(), ms.clone()).state.clone()
+    assert s.pieces_scanned == true && s.spaces.len() == 9u64
+    // world: w = 0, tile at (10,5) material 1 supports roots {0,-1}
+    let wt = Vec.new<TeTileDef>()
+    wt.push(te_tile(10i64, 4i64, 1i64))
+    let w = te_world(0i64, wt.clone(), Vec.new<TeLiquidDef>())
+    // break at (10,6) => internal (0,1) on seg 0 piece a.png; drops seg >= 0 -> everything
+    let br = pl_break_at(s.clone(), 10i64, 6i64, 10.0, 4.0, w.clone(), ms.clone())
+    assert br.ok == true && br.text == ""
+    assert br.state.pieces.len() == 0u64 && br.state.pieces_scanned == true
+    assert br.state.spaces.len() == 1u64 && br.state.spaces[0u64].x == 0i64 && br.state.spaces[0u64].y == 0i64
+    assert br.state.bx == 0i64 && br.state.ex == 0i64 && br.state.ey == 0i64
+    // roots never cleared: original root + rescan root for {0,0}
+    assert br.state.roots.len() == 2u64
+    // drops: segments {0:[a], 1:[b,g], 2:[f]}, reversed: 2, 1, 0
+    assert br.drops.len() == 3u64
+    let d0 = br.drops[0u64].clone()
+    let d1 = br.drops[1u64].clone()
+    let d2 = br.drops[2u64].clone()
+    assert d0.pieces.len() == 1u64 && d0.pieces[0u64].image == "f.png" && d0.first == true
+    assert d1.pieces.len() == 2u64 && d1.pieces[0u64].image == "b.png" && d1.pieces[1u64].image == "g.png" && d1.first == false
+    assert d2.pieces.len() == 1u64 && d2.pieces[0u64].image == "a.png" && d2.first == false
+    // break point: piece a.png spaces {0,0},{0,1},{0,2}: min (0,0), max (1,3); bp = (0.5, 0) floor
+    // world break point = (10.5, 5); source (10,4) => fall vector (0.5,1)/sqrt(1.25)
+    let mag: f64 = (0.5f64 * 0.5f64 + 1.0f64 * 1.0f64).sqrt()
+    let fx = 0.5 / mag
+    let fy = 1.0 / mag
+    assert (d0.px - 10.5).abs() < 1e-12 && (d0.py - 5.0).abs() < 1e-12
+    assert (d0.fx - fx).abs() < 1e-12 && (d0.fy - fy).abs() < 1e-12
+    assert (d1.fx - fx).abs() < 1e-12 && (d2.fy - fy).abs() < 1e-12
+    assert d0.description == "Tall tree" && d0.ceiling == false
+    assert star_json_equal(d0.stem.clone(), s0.stem_drop.clone()) && star_json_equal(d0.foliage.clone(), s0.foliage_drop.clone())
+    assert star_json_equal(d0.sapling.clone(), s0.sapling_drop.clone())
+    // re-origin: offsets minus (0.5, 0.0); spaces minus round(0.5)=1? round half to even? use bpI = round(0.5) -> Blood round
+    let bpx = 0.5
+    let bpi = std.f64.round(bpx).to_i64()
+    assert d2.pieces[0u64].ox == -bpx && d2.pieces[0u64].oy == 0.0
+    assert d2.pieces[0u64].spaces.len() == 3u64
+    assert d2.pieces[0u64].spaces[0u64].x == 0i64 - bpi && d2.pieces[0u64].spaces[0u64].y == 0i64
+    assert d0.pieces[0u64].oy == 4.0
+    assert d1.pieces[1u64].ox == -bpx && d1.pieces[1u64].oy == 3.0 && d1.pieces[1u64].flip == true
+    // after detaching everything shouldDestroy is true (empty pieces)
+    assert pl_should_destroy(br.state.clone()) == true
+    // break at (10,5) internal (0,0): pieces a(seg0) and ... only a covers => same. Break at (10,7) internal (0,2): a (seg 0) covers (0,2) and b (seg 1) covers (0,2); pick smallest seg => seg 0 again
+    let bb = pl_break_at(s.clone(), 10i64, 7i64, 10.0, 7.0, w.clone(), ms.clone())
+    assert bb.ok == true && bb.state.pieces.len() == 0u64
+    // break at (10,9) internal (0,4): b covers (0,4) (seg 1), f covers (0,4) (seg 2, non-structural) => pick b seg 1; keep seg < 1 => a stays
+    let bc = pl_break_at(s.clone(), 10i64, 9i64, 10.0, 9.0, w.clone(), ms.clone())
+    assert bc.ok == true
+    assert bc.state.pieces.len() == 1u64 && bc.state.pieces[0u64].image == "a.png"
+    assert bc.state.pieces_scanned == true
+    // remaining a spaces {0,0},{0,1},{0,2}: spaces union {0,0}; bound box y 0..2
+    assert bc.state.ey == 2i64
+    // b spaces {0,2},{0,3},{0,4}: min (0,2) max (1,5); bp = (0.5, 2) floor; world (10.5,7); source (10,9) => fall (0.5,-2)
+    assert bc.drops.len() == 2u64
+    let c0 = bc.drops[0u64].clone()
+    let c1 = bc.drops[1u64].clone()
+    assert c0.first == true && c0.pieces.len() == 1u64 && c0.pieces[0u64].image == "f.png"
+    assert c1.pieces.len() == 2u64 && c1.pieces[0u64].image == "b.png" && c1.pieces[1u64].image == "g.png"
+    assert (c0.px - 10.5).abs() < 1e-12 && (c0.py - 7.0).abs() < 1e-12
+    let magc: f64 = (0.5f64 * 0.5f64 + 4.0f64).sqrt()
+    assert (c0.fx - 0.5 / magc).abs() < 1e-12 && (c0.fy - (-2.0 / magc)).abs() < 1e-12
+    assert c1.pieces[0u64].ox == -0.5 && c1.pieces[0u64].oy == 0.0
+    // source == break point: zero fall vector stays zero (normalized(0,0) = 0)
+    let bz = pl_break_at(s.clone(), 10i64, 9i64, 10.5, 7.0, w.clone(), ms.clone())
+    assert bz.ok == true && bz.drops[0u64].fx == 0.0 && bz.drops[0u64].fy == 0.0
+    // fallback: position not covered by any structural piece => last structural piece in list order (b, seg 1)
+    let bf = pl_break_at(s.clone(), 999i64, 5i64, 0.0, 0.0, w.clone(), ms.clone())
+    assert bf.ok == true && bf.state.pieces.len() == 1u64 && bf.state.pieces[0u64].image == "a.png"
+    assert bf.drops.len() == 2u64
+    // ceiling plant: b.pieces spaces y 2..4, max.y = 5 => bp.y = 5
+    let sc0 = s.clone()
+    sc0.ceiling = true
+    let bceil = pl_break_at(sc0.clone(), 999i64, 5i64, 0.0, 0.0, w.clone(), ms.clone())
+    assert bceil.ok == true && (bceil.drops[0u64].py - 10.0).abs() < 1e-12 && bceil.drops[0u64].ceiling == true
+    // no structural pieces: no-op (ok, nothing dropped, state unchanged)
+    let sns = pl_state_default()
+    sns.pieces.push(pl_piece("f.png".clone(), 0.0, 4.0, PL_ROT_LEAVES, 0.0, false, PL_KIND_FOLIAGE, 0i64, false, 0.0))
+    sns.tile_x = 10i64
+    sns.tile_y = 5i64
+    let snsv = pl_validate(sns.clone(), ms.clone()).state.clone()
+    let bns = pl_break_at(snsv.clone(), 10i64, 9i64, 0.0, 0.0, w.clone(), ms.clone())
+    assert bns.ok == true && bns.broken == false && bns.drops.len() == 0u64
+    assert bns.state.pieces.len() == 1u64 && bns.state.pieces_scanned == true
+    // missing description: atomic error, state unchanged, no drops
+    let snd = s.clone()
+    snd.descriptions = std.json.Value.parse("{}")?
+    let bnd = pl_break_at(snd.clone(), 10i64, 6i64, 0.0, 0.0, w.clone(), ms.clone())
+    assert bnd.ok == false && bnd.text == "No such key in Json::get(\"description\")"
+    assert bnd.drops.len() == 0u64 && bnd.state.pieces.len() == 4u64 && bnd.state.pieces_scanned == true
+    // wrapped break position: tile_x = 2 on width 10, pos_x = 12 => same tile
+    let sw0 = s.clone()
+    sw0.tile_x = 2i64
+    let w10 = te_world(10i64, wt.clone(), Vec.new<TeLiquidDef>())
+    let bw = pl_break_at(sw0.clone(), 12i64, 6i64, 12.0, 6.0, w10.clone(), ms.clone())
+    assert bw.ok == true && bw.drops.len() == 3u64
+    // world break point uses unwrapped tile_x: bp (0.5,0) + tile (2,5) = (2.5,5)
+    assert (bw.drops[0u64].px - 2.5).abs() < 1e-12 && (bw.drops[0u64].py - 5.0).abs() < 1e-12
+}
+test "bloodbound.E220d plant check broken and should destroy" {
+    let ms = Vec.new<PlMeta>()
+    ms.push(pl_meta("a.png".clone(), 1i64, 2i64, pl_spaces3(0i64, 0i64, 0i64, 1i64, 0i64, 2i64)))
+    ms.push(pl_meta("b.png".clone(), 1i64, 2i64, pl_spaces3(0i64, 2i64, 0i64, 3i64, 0i64, 4i64)))
+    let s0 = pl_state_default()
+    s0.tile_x = 10i64
+    s0.tile_y = 5i64
+    s0.descriptions = std.json.Value.parse("{\"description\":\"G\"}")?
+    s0.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    s0.pieces.push(pl_piece("b.png".clone(), 0.0, 2.0, PL_ROT_BRANCH, 0.0, true, PL_KIND_STEM, 1i64, false, 0.0))
+    let s = pl_validate(s0.clone(), ms.clone()).state.clone()
+    assert s.roots.len() == 1u64 && s.roots[0u64].y == -1i64
+    // supported: root tile (10,4) material 1, plant spaces (10,5..9) empty -> not broken
+    let wt = Vec.new<TeTileDef>()
+    wt.push(te_tile(10i64, 4i64, 1i64))
+    let w = te_world(0i64, wt.clone(), Vec.new<TeLiquidDef>())
+    let cb = pl_check_broken(s.clone(), w.clone(), ms.clone())
+    assert cb.ok == true && cb.broken == false && cb.drops.len() == 0u64 && cb.state.broken == false
+    // overlap with non-connectable materials only (Empty/Null/Boundary) -> still fine
+    let wt_soft = Vec.new<TeTileDef>()
+    wt_soft.push(te_tile(10i64, 4i64, 1i64))
+    wt_soft.push(te_tile(10i64, 6i64, TE_MAT_EMPTY))
+    wt_soft.push(te_tile(10i64, 7i64, TE_MAT_BOUNDARY))
+    wt_soft.push(te_tile(10i64, 8i64, TE_MAT_NULL))
+    let wsoft = te_world(0i64, wt_soft.clone(), Vec.new<TeLiquidDef>())
+    assert pl_check_broken(s.clone(), wsoft.clone(), ms.clone()).broken == false
+    // any space occupied -> broken = true
+    let wt_ov = Vec.new<TeTileDef>()
+    wt_ov.push(te_tile(10i64, 4i64, 1i64))
+    wt_ov.push(te_tile(10i64, 7i64, 3i64))
+    let wov = te_world(0i64, wt_ov.clone(), Vec.new<TeLiquidDef>())
+    let cbo = pl_check_broken(s.clone(), wov.clone(), ms.clone())
+    assert cbo.ok == true && cbo.broken == true && cbo.state.broken == true && cbo.drops.len() == 0u64
+    assert pl_should_destroy(cbo.state.clone()) == true
+    // already broken stays broken even if supported
+    let cbb = pl_check_broken(cbo.state.clone(), w.clone(), ms.clone())
+    assert cbb.ok == true && cbb.broken == true && cbb.state.broken == true
+    // root lost, not falling -> broken = true, no drops
+    let cbr = pl_check_broken(s.clone(), te_world(0i64, Vec.new<TeTileDef>(), Vec.new<TeLiquidDef>()), ms.clone())
+    assert cbr.ok == true && cbr.broken == true && cbr.state.broken == true && cbr.drops.len() == 0u64
+    assert cbr.state.pieces.len() == 2u64
+    // root lost, falling -> breakAtPosition(tilePosition, tilePosition) drops everything, broken stays false
+    let sf = s.clone()
+    sf.falls_when_dead = true
+    let cbf = pl_check_broken(sf.clone(), te_world(0i64, Vec.new<TeTileDef>(), Vec.new<TeLiquidDef>()), ms.clone())
+    assert cbf.ok == true && cbf.broken == false && cbf.state.broken == false
+    assert cbf.state.pieces.len() == 0u64 && cbf.drops.len() == 2u64
+    // break at tile position = internal (0,0) covered by seg 0 => everything dropped, 2 segment groups
+    assert cbf.drops[0u64].pieces[0u64].image == "b.png" && cbf.drops[1u64].pieces[0u64].image == "a.png"
+    // world break point: bp of a = (0.5, 0), world (10.5, 5); source (10,5) => fall (0.5,0)/0.5 = (1,0)
+    assert (cbf.drops[0u64].px - 10.5).abs() < 1e-12 && cbf.drops[0u64].py == 5.0
+    assert (cbf.drops[0u64].fx - 1.0).abs() < 1e-12 && cbf.drops[0u64].fy == 0.0
+    // falling plant with no structural pieces: breakAtPosition no-op, returns false (survives unsupported)
+    let sn = pl_state_default()
+    sn.tile_x = 10i64
+    sn.tile_y = 5i64
+    sn.falls_when_dead = true
+    sn.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, false, PL_KIND_FOLIAGE, 0i64, false, 0.0))
+    sn.descriptions = std.json.Value.parse("{\"description\":\"G\"}")?
+    let snv = pl_validate(sn.clone(), ms.clone()).state.clone()
+    let cbn = pl_check_broken(snv.clone(), te_world(0i64, Vec.new<TeTileDef>(), Vec.new<TeLiquidDef>()), ms.clone())
+    assert cbn.ok == true && cbn.broken == false && cbn.state.broken == false && cbn.drops.len() == 0u64
+    assert cbn.state.pieces.len() == 1u64
+    // shouldDestroy: broken or empty pieces
+    let sdz = pl_state_default()
+    assert pl_should_destroy(sdz.clone()) == true
+    sdz.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    assert pl_should_destroy(sdz.clone()) == false
+    sdz.broken = true
+    assert pl_should_destroy(sdz.clone()) == true
+}
+test "bloodbound.E220d plant damage tiles and base damage position" {
+    let ms = Vec.new<PlMeta>()
+    ms.push(pl_meta("a.png".clone(), 1i64, 3i64, pl_spaces3(0i64, 0i64, 0i64, 1i64, 0i64, 2i64))) // seg 0 stem
+    ms.push(pl_meta("b.png".clone(), 1i64, 3i64, pl_spaces3(0i64, 3i64, 0i64, 4i64, 0i64, 5i64))) // seg 1 stem
+    ms.push(pl_meta("f.png".clone(), 1i64, 1i64, pl_spaces3(0i64, 5i64, 1i64, 5i64, 0i64, 6i64))) // seg 2 foliage (non-structural)
+    let s0 = pl_state_default()
+    s0.tile_x = 10i64
+    s0.tile_y = 5i64
+    s0.descriptions = std.json.Value.parse("{\"description\":\"Tree\"}")?
+    s0.pieces.push(pl_piece("a.png".clone(), 0.0, 0.0, PL_ROT_DONT, 0.0, true, PL_KIND_STEM, 0i64, false, 0.0))
+    s0.pieces.push(pl_piece("b.png".clone(), 0.0, 3.0, PL_ROT_BRANCH, 0.0, true, PL_KIND_STEM, 1i64, false, 0.0))
+    s0.pieces.push(pl_piece("f.png".clone(), 0.0, 5.0, PL_ROT_LEAVES, 0.0, false, PL_KIND_FOLIAGE, 2i64, false, 0.0))
+    let fac = Vec.new<TdFactor>()
+    fac.push(td_factor(TD_PLANTISH, 1.0))
+    fac.push(td_factor(TD_FIRE, 2.0))
+    s0.dmg_params = td_params_new(fac.clone(), 1.0, 2u64, 1.5, 10.0)
+    let s = pl_validate(s0.clone(), ms.clone()).state.clone()
+    // baseDamagePosition: floor plant prefers smaller Y
+    let posA = Vec.new<CellI>()
+    posA.push(CellI { x: 10i64, y: 7i64 })
+    posA.push(CellI { x: 10i64, y: 6i64 })
+    let b1 = pl_base_damage_pos(s.clone(), posA.clone(), 0i64)
+    assert b1 is .Some(p1) && p1.x == 10i64 && p1.y == 6i64
+    // only non-structural cells match -> positions[0]
+    let posB = Vec.new<CellI>()
+    posB.push(CellI { x: 11i64, y: 8i64 })
+    posB.push(CellI { x: 11i64, y: 9i64 })
+    let b2 = pl_base_damage_pos(s.clone(), posB.clone(), 0i64)
+    assert b2 is .Some(p2) && p2.x == 11i64 && p2.y == 8i64
+    // ceiling plant prefers larger Y
+    let sc = s.clone()
+    sc.ceiling = true
+    let bc = pl_base_damage_pos(sc.clone(), posA.clone(), 0i64)
+    assert bc is .Some(p3) && p3.x == 10i64 && p3.y == 7i64
+    // wrapped X match: tile_x 2 on width 10, position x = 12 matches internal 0
+    let sw = s.clone()
+    sw.tile_x = 2i64
+    let posW2 = Vec.new<CellI>()
+    posW2.push(CellI { x: 99i64, y: 99i64 })
+    posW2.push(CellI { x: 12i64, y: 9i64 })
+    let bw = pl_base_damage_pos(sw.clone(), posW2.clone(), 10i64)
+    assert bw is .Some(p4) && p4.x == 12i64 && p4.y == 9i64
+    // empty positions -> None
+    assert pl_base_damage_pos(s.clone(), Vec.new<CellI>(), 0i64) is .None
+    // world: root tile at (10,4)
+    let wt = Vec.new<TeTileDef>()
+    wt.push(te_tile(10i64, 4i64, 1i64))
+    let w = te_world(0i64, wt.clone(), Vec.new<TeLiquidDef>())
+    // non-lethal hit: plantish 3 -> delta 0.3, damage x/y from base position (10,6) -> internal (0,1)
+    let posHit = Vec.new<CellI>()
+    posHit.push(CellI { x: 10i64, y: 6i64 })
+    let r1 = pl_damage_tiles(s.clone(), posHit.clone(), 0.0, 0.0, td_damage(TD_PLANTISH, 3.0), w.clone(), ms.clone())
+    assert r1.ok == true && r1.breaking == false && r1.drops.len() == 0u64
+    let h1 = r1.state.clone()
+    assert (h1.dmg_status.pct - 0.3).abs() < 1e-12 && h1.dmg_status.dtype == TD_PLANTISH && h1.dmg_status.effect_time == 1.5
+    assert h1.dmg_x == 0.0 && h1.dmg_y == 1.0 && h1.dmg_event == true && h1.dmg_event_trigger == true
+    assert h1.broken == false && h1.pieces.len() == 3u64
+    // second non-lethal with fire (factor 2): 2*2/10 = 0.4 -> pct 0.7, dtype fire, event flags reset by caller then set
+    let h1r = h1.clone()
+    h1r.dmg_event = false
+    h1r.dmg_event_trigger = false
+    let r2 = pl_damage_tiles(h1r.clone(), posHit.clone(), 0.0, 0.0, td_damage(TD_FIRE, 2.0), w.clone(), ms.clone())
+    assert r2.ok == true && r2.breaking == false
+    assert (r2.state.dmg_status.pct - 0.7).abs() < 1e-12 && r2.state.dmg_status.dtype == TD_FIRE
+    assert r2.state.dmg_event == true && r2.state.dmg_event_trigger == true
+    // harvest level: damage harvest 2 >= 2 sets harvested true
+    assert r2.state.dmg_status.harvested == false
+    let r2b = pl_damage_tiles(h1r.clone(), posHit.clone(), 0.0, 0.0, td_damage_h(TD_PLANTISH, 1.0, 2u64), w.clone(), ms.clone())
+    assert r2b.state.dmg_status.harvested == true && (r2b.state.dmg_status.pct - 0.4).abs() < 1e-12
+    // lethal, not falling: pct 1.0, broken = true, status kept (not reset)
+    let r3 = pl_damage_tiles(s.clone(), posHit.clone(), 0.0, 0.0, td_damage_h(TD_PLANTISH, 50.0, 5u64), w.clone(), ms.clone())
+    assert r3.ok == true && r3.breaking == true && r3.drops.len() == 0u64
+    assert r3.state.dmg_status.pct == 1.0 && r3.state.dmg_status.dtype == TD_PLANTISH && r3.state.dmg_status.harvested == true
+    assert r3.state.broken == true && r3.state.pieces.len() == 3u64
+    assert pl_should_destroy(r3.state.clone()) == true
+    // lethal, falling: status reset (dtype kept as fire), pieces with seg >= 1 detached (hit at (10,8) internal (0,3) => b seg 1), a remains
+    let sfall = s.clone()
+    sfall.falls_when_dead = true
+    let posTop = Vec.new<CellI>()
+    posTop.push(CellI { x: 10i64, y: 8i64 })
+    let r4 = pl_damage_tiles(sfall.clone(), posTop.clone(), 10.0, 4.0, td_damage_h(TD_FIRE, 50.0, 3u64), w.clone(), ms.clone())
+    assert r4.ok == true && r4.breaking == true
+    assert r4.state.broken == false && r4.state.pieces.len() == 1u64 && r4.state.pieces[0u64].image == "a.png"
+    assert r4.state.dmg_status.pct == 0.0 && r4.state.dmg_status.effect_time == 0.0 && r4.state.dmg_status.harvested == false
+    assert r4.state.dmg_status.dtype == TD_FIRE
+    assert r4.state.dmg_x == 0.0 && r4.state.dmg_y == 3.0 && r4.state.dmg_event == true && r4.state.dmg_event_trigger == true
+    // drops: b(seg 1) then f(seg 2), reversed -> f, then b
+    assert r4.drops.len() == 2u64
+    assert r4.drops[0u64].pieces[0u64].image == "f.png" && r4.drops[0u64].first == true
+    assert r4.drops[1u64].pieces[0u64].image == "b.png" && r4.drops[1u64].first == false
+    // break point from b spaces {0,3},{0,4},{0,5}: min (0,3) max (1,6); bp (0.5,3); world (10.5,8); source (10,4) => (0.5,4)
+    let mag4: f64 = (0.5f64 * 0.5f64 + 16.0f64).sqrt()
+    assert (r4.drops[0u64].px - 10.5).abs() < 1e-12 && (r4.drops[0u64].py - 8.0).abs() < 1e-12
+    assert (r4.drops[0u64].fx - 0.5 / mag4).abs() < 1e-12 && (r4.drops[0u64].fy - 4.0 / mag4).abs() < 1e-12
+    assert r4.drops[1u64].pieces[0u64].ox == -0.5 && r4.drops[1u64].pieces[0u64].oy == 0.0
+    assert r4.drops[0u64].pieces[0u64].ox == -0.5 && r4.drops[0u64].pieces[0u64].oy == 2.0
+    // after lethal fall the remaining plant's roots: {0,-1} (from before) and rescan of remaining a adds {0,-1} again
+    assert r4.state.roots.len() == 2u64
+    // lethal falling with no structural pieces: breakAtPosition no-op, still breaking=true, pct reset
+    let sn = pl_state_default()
+    sn.tile_x = 10i64
+    sn.tile_y = 5i64
+    sn.falls_when_dead = true
+    sn.descriptions = std.json.Value.parse("{\"description\":\"G\"}")?
+    sn.dmg_params = td_params_new(fac.clone(), 1.0, 2u64, 1.5, 10.0)
+    sn.pieces.push(pl_piece("f.png".clone(), 0.0, 5.0, PL_ROT_LEAVES, 0.0, false, PL_KIND_FOLIAGE, 0i64, false, 0.0))
+    let snv = pl_validate(sn.clone(), ms.clone()).state.clone()
+    let rn = pl_damage_tiles(snv.clone(), posHit.clone(), 0.0, 0.0, td_damage(TD_PLANTISH, 50.0), w.clone(), ms.clone())
+    assert rn.ok == true && rn.breaking == true && rn.drops.len() == 0u64
+    assert rn.state.dmg_status.pct == 0.0 && rn.state.dmg_status.dtype == TD_PLANTISH && rn.state.broken == false
+    assert rn.state.pieces.len() == 1u64
+    // missing description on falling lethal: atomic error -> input state unchanged
+    let snd = sfall.clone()
+    snd.descriptions = std.json.Value.parse("{}")?
+    let rnd = pl_damage_tiles(snd.clone(), posTop.clone(), 0.0, 0.0, td_damage(TD_PLANTISH, 50.0), w.clone(), ms.clone())
+    assert rnd.ok == false && rnd.text == "No such key in Json::get(\"description\")"
+    assert rnd.breaking == false && rnd.drops.len() == 0u64
+    assert rnd.state.pieces.len() == 3u64 && rnd.state.dmg_status.pct == 0.0 && rnd.state.broken == false
+    // empty positions: error divergence (C++ assert/at(0) exception)
+    let rempty = pl_damage_tiles(s.clone(), Vec.new<CellI>(), 0.0, 0.0, td_damage(TD_PLANTISH, 1.0), w.clone(), ms.clone())
+    assert rempty.ok == false && rempty.breaking == false && rempty.text == "baseDamagePosition called with empty positions"
+    assert rempty.state.dmg_status.pct == 0.0 && rempty.state.dmg_event == false
+    // wrapped x: tile_x 2, width 10, hit at x = 12 (internal 0), source far away -> dmg_x = diff(12, 2) = 0
+    let sw10 = s.clone()
+    sw10.tile_x = 2i64
+    let w10 = te_world(10i64, wt.clone(), Vec.new<TeLiquidDef>())
+    let posWr = Vec.new<CellI>()
+    posWr.push(CellI { x: 12i64, y: 6i64 })
+    let rw = pl_damage_tiles(sw10.clone(), posWr.clone(), 0.0, 0.0, td_damage(TD_PLANTISH, 1.0), w10.clone(), ms.clone())
+    assert rw.ok == true && rw.state.dmg_x == 0.0 && rw.state.dmg_y == 1.0
+}
