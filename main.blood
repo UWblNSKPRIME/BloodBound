@@ -71561,3 +71561,318 @@ test "bloodbound.E219b rejected upward IDs never escape" {
     assert failed.moving is .None
     e219b_expect(failed, 0.0, 0.0, 0.25, 5i64, true, true, false)
 }
+
+// E219c: plan one nonempty world-space body and collect ordered callback snapshots.
+priv struct MvQueryPlan { r#region: RectD, tiles: RectI, sort_center: V2 }
+// Present slots only. Keep the original index across holes and filters.
+priv struct MvMovingSnapshot { id: MvColId, position: V2, local: PolyD, kind: i64, filter: PfrPcf }
+
+priv fn mv_poly_mean(p: Vec<LV2>) -> V2 {
+    let sum = LV2 { x: 0.0f32, y: 0.0f32 }
+    let i = 0u64
+    while i < p.len() {
+        sum.x = sum.x + p[i].x
+        sum.y = sum.y + p[i].y
+        i = i + 1u64
+    }
+    let n = p.len().to_f32()
+    mv_widen(LV2 { x: sum.x / n, y: sum.y / n })
+}
+priv fn mv_rect_pad(r: RectD, c: f32) -> RectD {
+    let lo = mv_narrow(r.mn); let hi = mv_narrow(r.mx)
+    RectD { mn: mv_widen(LV2 { x: lo.x - c, y: lo.y - c }), mx: mv_widen(LV2 { x: hi.x + c, y: hi.y + c }) }
+}
+priv fn mv_rect_translate(r: RectD, d: LV2) -> RectD {
+    let lo = mv_narrow(r.mn); let hi = mv_narrow(r.mx)
+    RectD { mn: mv_widen(LV2 { x: lo.x + d.x, y: lo.y + d.y }), mx: mv_widen(LV2 { x: hi.x + d.x, y: hi.y + d.y }) }
+}
+// StarMovementController.cpp:545-560,1089. Only the tile request gets the extra unit.
+priv fn mv_query_plan(body: PolyD, movement: V2, cap: f64) -> MvQueryPlan {
+    let p = mv_poly_from_v2(body)
+    let b = mv_rect_pad(mv_poly_bounds(p), cap.to_f32())
+    let q = rect_combine(b, mv_rect_translate(b, mv_narrow(movement)))
+    let tiles = rect_to_i(rect_integral(mv_rect_pad(q, 1.0f32)))
+    MvQueryPlan { r#region: q, tiles: tiles, sort_center: mv_poly_mean(p) }
+}
+
+// StarWorldGeometry.hpp:210-215,245-258. Integer half in the guard only.
+priv fn mv_nearest_x(s: f32, t: f32, width: i64) -> f32 {
+    if width == 0i64 || (t - s).abs() < (width / 2i64).to_f32() { return t }
+    let w = width.to_f32()
+    let d = pfmod_f32(t, w) - pfmod_f32(s, w)
+    if d > w / 2.0f32 { d = d - w } else if d < -w / 2.0f32 { d = d + w }
+    s + d
+}
+
+// StarMovementController.cpp:1073-1117,718-739. Width is nonnegative, in world units.
+priv fn mv_query_collisions(r#region: RectD, width: i64, blocks: Vec<CollisionBlockM>, moving: Vec<MvMovingSnapshot>,
+        ignored: Vec<i64>, categories: StrSet) -> Vec<MvColPoly> {
+    let out = Vec.new<MvColPoly>()
+    if rect_is_empty(r#region) { return out }
+    let q = RectD { mn: mv_widen(mv_narrow(r#region.mn)), mx: mv_widen(mv_narrow(r#region.mx)) }
+    if rect_is_empty(q) { return out }
+    let anchor = q.mn.x.to_f32()
+    let i = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        i = i + 1u64
+        if b.kind == 1i64 || b.poly_x.len() == 0u64 { continue }
+        assert b.poly_x.len() == b.poly_y.len()
+        let a = b.poly_x[0].to_f32()
+        let d = LV2 { x: mv_nearest_x(anchor, a, width) - a, y: 0.0f32 }
+        let bounds = mv_rect_translate(b.bounds, d)
+        if !rect_intersects(q, bounds, true) { continue }
+        let p = Vec.new<LV2>()
+        let j = 0u64
+        while j < b.poly_x.len() {
+            p.push(LV2 { x: b.poly_x[j].to_f32(), y: b.poly_y[j].to_f32() })
+            j = j + 1u64
+        }
+        // Integral block.space stays in the callback's coordinate system.
+        let sp = LV2 { x: b.sx.to_f32() + 0.5f32, y: b.sy.to_f32() + 0.5f32 }
+        out.push(MvColPoly { poly: mv_poly_translate(p, d), bounds: bounds, sort_pos: mv_widen(sp),
+            moving: Option<MvColId>.None, kind: b.kind, sort_distance: 0.0f32 })
+    }
+    i = 0u64
+    while i < moving.len() {
+        let mc = moving[i]
+        i = i + 1u64
+        if lst_contains(ignored, mc.id.ent) || !pfr_pcf_check(mc.filter, categories) { continue }
+        let pos = mv_narrow(mc.position)
+        pos.x = mv_nearest_x(anchor, pos.x, width)
+        let p = mv_poly_translate(mv_poly_from_v2(mc.local), pos)
+        let bounds = mv_poly_bounds(p)
+        if !rect_intersects(q, bounds, true) { continue }
+        let sp = mv_poly_mean(p)
+        out.push(MvColPoly { poly: p, bounds: bounds, sort_pos: sp,
+            moving: .Some(mc.id.clone()), kind: mc.kind, sort_distance: 0.0f32 })
+    }
+    out
+}
+
+priv fn e219c_rect(x: f64, y: f64, u: f64, v: f64) -> RectD {
+    RectD { mn: V2 { x: x, y: y }, mx: V2 { x: u, y: v } }
+}
+priv fn e219c_bounds(r: RectD, x: f64, y: f64, u: f64, v: f64) {
+    assert r.mn.x == x && r.mn.y == y && r.mx.x == u && r.mx.y == v
+}
+priv fn e219c_entry(c: MvColPoly, kind: i64, x: f64, y: f64, tag: Option<MvColId>) {
+    assert c.sort_distance == 0.0f32 && c.kind == kind
+    assert c.sort_pos.x == x && c.sort_pos.y == y
+    if tag is .Some(t) {
+        assert c.moving is .Some(id) && id.ent == t.ent && id.index == t.index
+    } else { assert c.moving is .None }
+}
+priv fn e219c_vertex(c: MvColPoly, i: u64, x: f32, y: f32) {
+    assert c.poly[i].x == x && c.poly[i].y == y
+}
+priv fn e219c_square(x: i64, y: i64) -> CollisionBlockM {
+    let a = x.to_f64() + 0.5; let b = y.to_f64() + 0.5
+    let xs = Vec.new<f64>(); let ys = Vec.new<f64>()
+    xs.push(a); xs.push(a); xs.push(a + 1.0); xs.push(a + 1.0)
+    ys.push(b); ys.push(b + 1.0); ys.push(b + 1.0); ys.push(b)
+    CollisionBlockM { kind: 5i64, sx: x, sy: y, poly_x: xs, poly_y: ys, bounds: e219c_rect(a, b, a + 1.0, b + 1.0) }
+}
+priv fn e219c_check_square(c: MvColPoly, x: f32, y: f32) {
+    assert c.poly.len() == 4u64
+    e219c_vertex(c, 0u64, x, y); e219c_vertex(c, 1u64, x, y + 1.0f32)
+    e219c_vertex(c, 2u64, x + 1.0f32, y + 1.0f32); e219c_vertex(c, 3u64, x + 1.0f32, y)
+    e219c_bounds(c.bounds, x.to_f64(), y.to_f64(), x.to_f64() + 1.0, y.to_f64() + 1.0)
+}
+priv fn e219c_slot(ent: i64, index: u64, x: f64, y: f64, local: PolyD, kind: i64, filter: PfrPcf) -> MvMovingSnapshot {
+    MvMovingSnapshot { id: MvColId { ent: ent, index: index }, position: V2 { x: x, y: y }, local: local.clone(), kind: kind, filter: filter.clone() }
+}
+priv fn e219c_tri() -> PolyD {
+    let v = Vec.new<V2>()
+    v.push(V2 { x: 0.0, y: 0.0 }); v.push(V2 { x: 2.0, y: 0.0 }); v.push(V2 { x: 0.0, y: 3.0 })
+    PolyD { verts: v }
+}
+priv fn e219c_collect(q: RectD, w: i64, blocks: Vec<CollisionBlockM>, slots: Vec<MvMovingSnapshot>) -> Vec<MvColPoly> {
+    mv_query_collisions(q, w, blocks, slots, Vec.new<i64>(), strset_new())
+}
+
+test "bloodbound.E219c sweep and integral" {
+    let z = V2 { x: 0.0, y: 0.0 }
+    let vel = LV2 { x: 3.0f32, y: -4.0f32 }; let dt = 0.5f32
+    let limit = 0.25f32 + 0.125f32 * vel.magnitude()
+    assert vel.y <= 0.0f32 && limit == 0.875f32 && limit * (dt * 60.0f32) == 26.25f32
+    let m = mv_widen(LV2 { x: vel.x * dt, y: vel.y * dt })
+    assert m.x == 1.5 && m.y == -2.0
+    let body = e219_box(2.0, 3.0, 4.0, 4.0)
+    e219c_bounds(mv_query_plan(body, z, 0.25).r#region, 1.75, 2.75, 4.25, 4.25)
+    let p = mv_query_plan(body, m, 0.25)
+    e219c_bounds(p.r#region, 1.75, 0.75, 5.75, 4.25)
+    assert p.sort_center.x == 3.0 && p.sort_center.y == 3.5
+    assert p.tiles.x0 == 0i64 && p.tiles.y0 == -1i64 && p.tiles.x1 == 7i64 && p.tiles.y1 == 6i64
+    let unit = e219_box(0.0, 0.0, 1.0, 1.0)
+    let a = mv_query_plan(unit, z, 0.0)
+    e219c_bounds(a.r#region, 0.0, 0.0, 1.0, 1.0)
+    assert a.tiles.x0 == -1i64 && a.tiles.y0 == -1i64 && a.tiles.x1 == 2i64 && a.tiles.y1 == 2i64
+    let tiny = 1.0 / 16777216.0
+    let b = mv_query_plan(unit, z, tiny)
+    e219c_bounds(b.r#region, -tiny, -tiny, 1.0, 1.0)
+    assert b.tiles.x0 == -1i64 && b.tiles.y0 == -1i64 && b.tiles.x1 == 2i64 && b.tiles.y1 == 2i64
+}
+
+test "bloodbound.E219c blocks and edges" {
+    let none = Vec.new<MvMovingSnapshot>()
+    let blocks = Vec.new<CollisionBlockM>(); blocks.push(e219c_square(2i64, 3i64))
+    let square = e219c_collect(e219c_rect(2.0, 3.0, 4.0, 5.0), 0i64, blocks, none)
+    assert square.len() == 1u64
+    e219c_entry(square[0], 5i64, 2.5, 3.5, e219_no_id()); e219c_check_square(square[0], 2.5f32, 3.5f32)
+    let q = e219c_rect(0.0, 0.0, 1.0, 1.0)
+    let edges = Vec.new<CollisionBlockM>()
+    edges.push(cblock_null_block(-1i64, 0i64)); edges.push(cblock_null_block(1i64, 1i64)); edges.push(cblock_null_block(2i64, 0i64))
+    let hits = e219c_collect(q, 0i64, edges, none)
+    assert hits.len() == 2u64
+    e219c_entry(hits[0], 0i64, -0.5, 0.5, e219_no_id()); e219c_entry(hits[1], 0i64, 1.5, 1.5, e219_no_id())
+    assert !rect_intersects(q, hits[0].bounds, false) && !rect_intersects(q, hits[1].bounds, false)
+    let kinds = Vec.new<CollisionBlockM>()
+    let skip = cblock_null_block(0i64, 0i64); skip.kind = 1i64; kinds.push(skip)
+    let k = 0i64
+    while k <= 5i64 {
+        if k != 1i64 { let b = cblock_null_block(0i64, 0i64); b.kind = k; kinds.push(b) }
+        k = k + 1i64
+    }
+    kinds.push(CollisionBlockM { kind: 5i64, sx: 0i64, sy: 0i64, poly_x: Vec.new<f64>(), poly_y: Vec.new<f64>(), bounds: q })
+    let kept = e219c_collect(e219c_rect(0.0, 0.0, 2.0, 2.0), 0i64, kinds, none)
+    assert kept.len() == 5u64
+    e219c_entry(kept[0], 0i64, 0.5, 0.5, e219_no_id())
+    let i = 1u64
+    while i < kept.len() { e219c_entry(kept[i], i.to_i64() + 1i64, 0.5, 0.5, e219_no_id()); i = i + 1u64 }
+    // Synthetic inconsistent cache: only the supplied bounds overlap after wrapping.
+    let fake = cblock_null_block(7i64, 0i64); fake.bounds = e219c_rect(10.0, 0.0, 11.0, 1.0)
+    let cache = Vec.new<CollisionBlockM>(); cache.push(fake)
+    let cached = e219c_collect(q, 10i64, cache, none)
+    assert cached.len() == 1u64
+    e219c_entry(cached[0], 0i64, 7.5, 0.5, e219_no_id()); e219c_vertex(cached[0], 0u64, -3.0f32, 0.0f32)
+    e219c_bounds(cached[0].bounds, 0.0, 0.0, 1.0, 1.0)
+}
+
+test "bloodbound.E219c nearest image" {
+    let none = Vec.new<MvMovingSnapshot>()
+    let west = Vec.new<CollisionBlockM>(); west.push(e219c_square(9i64, 0i64))
+    let a = e219c_collect(e219c_rect(-1.0, 0.0, 1.0, 2.0), 10i64, west, none)
+    assert a.len() == 1u64
+    e219c_entry(a[0], 5i64, 9.5, 0.5, e219_no_id()); e219c_check_square(a[0], -0.5f32, 0.5f32)
+    let sorted = mv_sep_sort(a, V2 { x: 0.0, y: 0.5 })
+    assert sorted[0].sort_distance == 90.25f32
+    let east = Vec.new<CollisionBlockM>(); east.push(e219c_square(0i64, 0i64)); east.push(e219c_square(0i64, 10i64))
+    let b = e219c_collect(e219c_rect(9.0, 0.0, 10.75, 2.0), 10i64, east, none)
+    assert b.len() == 1u64
+    e219c_entry(b[0], 5i64, 0.5, 0.5, e219_no_id()); e219c_check_square(b[0], 10.5f32, 0.5f32)
+    assert mv_nearest_x(-1.0f32, 4.0f32, 10i64) == -6.0f32
+    assert mv_nearest_x(0.0f32, 5.0f32, 10i64) == 5.0f32
+    assert mv_nearest_x(-2.25f32, 0.00000001f32, 5i64) == 0.0f32
+    assert mv_nearest_x(-2.25f32, 0.00000001f32, 0i64) == 0.00000001f32
+    let half = Vec.new<CollisionBlockM>(); half.push(cblock_null_block(4i64, 0i64))
+    assert e219c_collect(e219c_rect(-1.0, 0.0, 5.0, 1.0), 10i64, half, none).len() == 0u64
+    let raw = Vec.new<CollisionBlockM>(); raw.push(cblock_null_block(-1i64, 0i64))
+    let slots = Vec.new<MvMovingSnapshot>()
+    slots.push(e219c_slot(6i64, 2u64, 9.0, 0.0, e219_box(0.0, 0.0, 1.0, 1.0), 5i64, pfr_pcf_default()))
+    let both = e219c_collect(e219c_rect(0.0, 0.0, 2.0, 2.0), 10i64, raw, slots)
+    assert both.len() == 2u64
+    e219c_entry(both[0], 0i64, -0.5, 0.5, e219_no_id()); e219c_entry(both[1], 5i64, -0.5, 0.5, e219_id(6i64, 2u64))
+    let i = 0u64
+    while i < both.len() {
+        e219c_bounds(both[i].bounds, -1.0, 0.0, 0.0, 1.0)
+        assert both[i].poly.len() == 4u64
+        e219c_vertex(both[i], 0u64, -1.0f32, 0.0f32); e219c_vertex(both[i], 1u64, 0.0f32, 0.0f32)
+        e219c_vertex(both[i], 2u64, 0.0f32, 1.0f32); e219c_vertex(both[i], 3u64, -1.0f32, 1.0f32)
+        i = i + 1u64
+    }
+}
+
+test "bloodbound.E219c moving slots" {
+    let blocks = Vec.new<CollisionBlockM>(); let slots = Vec.new<MvMovingSnapshot>()
+    let f = pfr_pcf_default()
+    slots.push(e219c_slot(42i64, 3u64, 0.0, 1.0, e219c_tri(), 2i64, f))
+    let a = e219c_collect(e219c_rect(9.0, 0.0, 12.0, 4.0), 10i64, blocks, slots)
+    assert a.len() == 1u64 && a[0].poly.len() == 3u64
+    e219c_entry(a[0], 2i64, 10.666666984558105, 2.0, e219_id(42i64, 3u64))
+    e219c_bounds(a[0].bounds, 10.0, 1.0, 12.0, 4.0)
+    e219c_vertex(a[0], 0u64, 10.0f32, 1.0f32); e219c_vertex(a[0], 1u64, 12.0f32, 1.0f32); e219c_vertex(a[0], 2u64, 10.0f32, 4.0f32)
+    let unit = e219_box(0.0, 0.0, 1.0, 1.0)
+    let player = strset_add(strset_new(), "player"); let npc = strset_add(strset_new(), "npc")
+    let ignored = Vec.new<i64>(); ignored.push(8i64)
+    let filters = Vec.new<MvMovingSnapshot>()
+    filters.push(e219c_slot(8i64, 0u64, 0.0, 0.0, unit, 5i64, f))
+    filters.push(e219c_slot(7i64, 1u64, 0.0, 0.0, unit, 5i64, pfr_pcf_whitelist(npc)))
+    filters.push(e219c_slot(7i64, 2u64, 0.0, 0.0, unit, 5i64, pfr_pcf_blacklist(player)))
+    filters.push(e219c_slot(7i64, 3u64, 0.0, 0.0, unit, 5i64, pfr_pcf_whitelist(player)))
+    filters.push(e219c_slot(7i64, 4u64, 0.0, 0.0, unit, 5i64, pfr_pcf_blacklist(npc)))
+    let b = mv_query_collisions(e219c_rect(0.0, 0.0, 2.0, 2.0), 0i64, blocks, filters, ignored, player)
+    assert b.len() == 2u64
+    e219c_entry(b[0], 5i64, 0.5, 0.5, e219_id(7i64, 3u64)); e219c_entry(b[1], 5i64, 0.5, 0.5, e219_id(7i64, 4u64))
+    let edges = Vec.new<MvMovingSnapshot>()
+    edges.push(e219c_slot(2i64, 0u64, 1.0, 1.0, unit, 1i64, f))
+    edges.push(e219c_slot(2i64, 1u64, 1.125, 1.0, unit, 1i64, f))
+    edges.push(e219c_slot(2i64, 2u64, 0.0, 0.0, pfr_poly_empty(), 5i64, f))
+    let c = e219c_collect(e219c_rect(0.0, 0.0, 1.0, 1.0), 0i64, blocks, edges)
+    assert c.len() == 1u64
+    e219c_entry(c[0], 1i64, 1.5, 1.5, e219_id(2i64, 0u64)); e219c_bounds(c[0].bounds, 1.0, 1.0, 2.0, 2.0)
+}
+
+test "bloodbound.E219c float centers" {
+    let slots = Vec.new<MvMovingSnapshot>()
+    slots.push(e219c_slot(42i64, 3u64, 8388609.0, 1.0, e219c_tri(), 2i64, pfr_pcf_default()))
+    let a = e219c_collect(e219c_rect(8388608.0, 0.0, 8388612.0, 4.0), 0i64, Vec.new<CollisionBlockM>(), slots)
+    assert a.len() == 1u64 && a[0].poly.len() == 3u64
+    e219c_vertex(a[0], 0u64, 8388609.0f32, 1.0f32); e219c_vertex(a[0], 1u64, 8388611.0f32, 1.0f32)
+    e219c_vertex(a[0], 2u64, 8388609.0f32, 4.0f32)
+    e219c_entry(a[0], 2i64, 8388609.0, 2.0, e219_id(42i64, 3u64))
+    let p = mv_query_plan(mv_poly_widen(a[0].poly), V2 { x: 3.0, y: 0.0 }, 0.0)
+    assert p.sort_center.x == 8388609.0 && p.sort_center.y == 2.0
+}
+
+test "bloodbound.E219c order and reset" {
+    let q = e219c_rect(0.0, 0.0, 3.0, 3.0)
+    let blocks = Vec.new<CollisionBlockM>()
+    blocks.push(e219c_square(1i64, 1i64)); blocks.push(e219c_square(0i64, 0i64)); blocks.push(e219c_square(0i64, 0i64))
+    let slots = Vec.new<MvMovingSnapshot>(); let unit = e219_box(0.0, 0.0, 1.0, 1.0)
+    slots.push(e219c_slot(9i64, 2u64, 0.0, 0.0, unit, 5i64, pfr_pcf_default()))
+    slots.push(e219c_slot(3i64, 0u64, 0.0, 0.0, unit, 5i64, pfr_pcf_default()))
+    let a = e219c_collect(q, 0i64, blocks, slots)
+    assert a.len() == 5u64
+    e219c_entry(a[0], 5i64, 1.5, 1.5, e219_no_id())
+    e219c_entry(a[1], 5i64, 0.5, 0.5, e219_no_id())
+    e219c_entry(a[2], 5i64, 0.5, 0.5, e219_no_id())
+    e219c_entry(a[3], 5i64, 0.5, 0.5, e219_id(9i64, 2u64))
+    e219c_entry(a[4], 5i64, 0.5, 0.5, e219_id(3i64, 0u64))
+    assert e219c_collect(q, 0i64, Vec.new<CollisionBlockM>(), Vec.new<MvMovingSnapshot>()).len() == 0u64
+    assert e219c_collect(rect_null(), 0i64, blocks, slots).len() == 0u64
+    assert e219c_collect(e219c_rect(0.0, 0.0, 0.0, 1.0), 0i64, blocks, slots).len() == 0u64
+}
+
+test "bloodbound.E219c solver handoff" {
+    let xs = Vec.new<f64>(); xs.push(0.0); xs.push(1.0)
+    let ys = Vec.new<f64>(); ys.push(1.0); ys.push(1.0)
+    let blocks = Vec.new<CollisionBlockM>()
+    blocks.push(CollisionBlockM { kind: 2i64, sx: 0i64, sy: 0i64, poly_x: xs, poly_y: ys, bounds: e219c_rect(0.0, 1.0, 1.0, 1.0) })
+    let v = Vec.new<V2>(); v.push(V2 { x: 0.0, y: 1.0 }); v.push(V2 { x: 1.0, y: 1.0 })
+    let slots = Vec.new<MvMovingSnapshot>()
+    slots.push(e219c_slot(5i64, 1u64, 0.0, 0.0, PolyD { verts: v }, 2i64, pfr_pcf_default()))
+    let a = e219c_collect(e219c_rect(0.0, 0.0, 2.0, 2.0), 0i64, blocks, slots)
+    assert a.len() == 2u64 && a[0].poly.len() == 2u64 && a[1].poly.len() == 2u64
+    e219c_entry(a[0], 2i64, 0.5, 0.5, e219_no_id()); e219c_entry(a[1], 2i64, 0.5, 1.0, e219_id(5i64, 1u64))
+    let body = e219_box(0.0, 0.75, 1.0, 1.75)
+    let center = V2 { x: 0.5, y: 1.25 }
+    let vy = 1.0f32; let flag = false
+    let rising = mv_collision_separate(a, body, flag || vy > 0.0f32, 0.25, center, true, 0.001)
+    assert rising.solution_found && rising.kind == 1i64 && rising.moving is .None
+    assert rising.correction.x == 0.0 && rising.correction.y == 0.0
+    vy = 0.0f32; flag = true
+    let ignored = mv_collision_separate(a, body, flag || vy > 0.0f32, 0.25, center, true, 0.001)
+    assert ignored.solution_found && ignored.kind == 1i64 && ignored.moving is .None
+    assert ignored.correction.x == 0.0 && ignored.correction.y == 0.0
+    flag = false
+    let hit = mv_collision_separate(a, body, flag || vy > 0.0f32, 0.25, center, true, 0.001)
+    assert hit.solution_found && hit.kind == 2i64 && hit.correction.x == 0.0 && hit.correction.y == 0.25
+    assert hit.moving is .Some(id) && id.ent == 5i64 && id.index == 1u64
+    let unit = e219_box(0.0, 0.0, 1.0, 1.0); let z = V2 { x: 0.0, y: 0.0 }
+    let p = mv_query_plan(unit, z, 1.0)
+    let empty = e219c_collect(p.r#region, 0i64, Vec.new<CollisionBlockM>(), Vec.new<MvMovingSnapshot>())
+    let out = mv_collision_move(empty, unit, z, false, true, 1.0, 0.25, p.sort_center, 1.0 / 60.0)
+    e219b_expect(out, 0.0, 0.0, 0.0, 1i64, false, false, false)
+    assert out.polys.len() == 0u64
+}
