@@ -62,3 +62,11 @@
 
 - **Независимого Codex-вердикта нет** (Codex CLI 403, шлюз `api.keyruo.com` — только пользователь может починить). Ревью — oracle opencode DeepSeek V4.1 Flash 1214 Free + самосверка ORC с C++; `codex-gap-26`, `codex-ver-14/15` и верификация E220a–E220d ждут починки шлюза.
 - Следующие волны по recon: E220e (Object/Lua/Wire, `StarObject.cpp:861-874,485-496`), E220f (Monster/common controllers, `StarMonster.cpp:250-270,454-478`), E220g (Npc, `StarNpcDatabase.cpp:45-69`, `StarNpc.cpp:104-135`), E220h (роли/net deltas, `StarWorldServer.cpp:658-659,2633-2646`).
+
+
+## Приложение (2026-12-28, после независимой проверки codex-ver-entity r1)
+
+- Отчёт `coord/reports/E220-T1--codex-ver-entity--r1.md` (независимый Codex-прогон): E220a ACCEPT, E220b REJECT (B1–B4), E220c REJECT (C1); E220d в проверку не входил.
+- Патч верификатора применён к `main.blood` (коммит `2164971`): E220a-блок расширен (`bound_unique_id`, 4-й тест), E220b — f32-округление `em_split_rect`, f32 в `em_entities_at`/`em_closest_entity`, 4 новых теста; E220c — текст `… newer than current version of Just (1), cannot load`, тест error precedence. Код E220d не менялся, только сдвиг номеров строк: impl **74540-75661**, helper `pl_spaces3` **75664-75670**, тесты **75671-76582**; файл **76 582** строки (было 76 505; было 74 461 до E220d).
+- Гейты после патча: `blood check` ok; targeted `bloodbound.E220` **31/31** (E220a 4, E220b 10, E220c 6, E220d 11); full **372/372**; lint 0 ошибок; release ok (`bloodbound.exe` 1 255 424 Б, SHA256 `c007d439…` без изменений — DCE); preview `OK 102 sources`, exit 0; `main.blood` SHA256 `2164971f924ce99d2bca26e8ec70ffc6fbcd5a2c3fcc6c6ad8c2877220d0db20`.
+- Независимого вердикта по E220d по-прежнему нет; повторная проверка E220b/E220c должна быть выполнена верификатором, не являющимся автором патча/отчёта r1.

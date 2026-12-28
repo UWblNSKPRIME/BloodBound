@@ -72682,6 +72682,8 @@ priv struct EmEntity {
     box_mn: LV2,
     box_mx: LV2,
     unique_id: Option<str>,
+    // StarEntityMap.cpp:112-123. The map retains the last committed key during callbacks.
+    bound_unique_id: Option<str>,
     rects: Vec<RectD>,
     destroy: bool,
     mode: Option<i64>,
@@ -72701,6 +72703,7 @@ priv fn em_entity_new(id: i64, ent_type: i64, pos: V2, box_mn: V2, box_mx: V2, u
         box_mn: LV2 { x: box_mn.x.to_f32(), y: box_mn.y.to_f32() },
         box_mx: LV2 { x: box_mx.x.to_f32(), y: box_mx.y.to_f32() },
         unique_id: unique.clone(),
+        bound_unique_id: Option<str>.None,
         rects: Vec.new<RectD>(),
         destroy: false,
         mode: Option<i64>.None,
@@ -72732,7 +72735,7 @@ priv fn em_unique_id(m: EmMap, unique: str) -> i64 {
     let i = 0u64
     while i < m.entries.len() {
         let e = m.entries[i]
-        if e.unique_id is .Some(u) {
+        if e.bound_unique_id is .Some(u) {
             if u == unique { return e.id }
         }
         i = i + 1u64
@@ -72804,7 +72807,8 @@ priv fn em_add(m: EmMap, e: EmEntity) -> (EmMap, str) {
     }
     let out = m.clone()
     let ne = e.clone()
-    ne.rects = wgeo_split_rect_pos(out.geom.clone(), RectD { mn: V2 { x: ne.box_mn.x.to_f64(), y: ne.box_mn.y.to_f64() }, mx: V2 { x: ne.box_mx.x.to_f64(), y: ne.box_mx.y.to_f64() } }, V2 { x: ne.pos.x.to_f64(), y: ne.pos.y.to_f64() })
+    ne.bound_unique_id = ne.unique_id.clone()
+    ne.rects = em_split_rect(out.geom.clone(), mv_rect_translate(em_meta_box(ne.clone()), ne.pos.clone()))
     out.entries.push(ne.clone())
     (out, "".clone())
 }
@@ -73110,6 +73114,26 @@ test "bloodbound.E220a remove lookups rebind" {
     assert qfull.2 == "No more entity id space in EntityMap::reserveEntityId" && qfull.1 == 0i64
 }
 
+test "bloodbound.E220a signed and full" {
+    let m = em_new(-3i64, -1i64)
+    let a = em_add(m.clone(), e220a_ent(-3i64, 0i64, 10000.0004, 1.0, e220a_some("")))
+    assert a.1 == "" && em_unique_id(a.0.clone(), "") == -3i64
+    let r = em_reserve_specific(a.0.clone(), -3i64)
+    assert r.1 == -2i64 && r.0.next_id == -1i64
+    let w = em_reserve_id(r.0.clone())
+    assert w.1 == -1i64 && w.0.next_id == -3i64
+    let b = em_add(w.0.clone(), e220a_ent(-1i64, 1i64, 1.0, 1.0, e220a_none()))
+    assert b.1 == "" && em_maybe_reserve_id(b.0.clone(), 0i64).1 == EM_NO_SPACE_ERR
+    assert em_reserve_specific(b.0.clone(), -2i64).2 == EM_NO_SPACE_ERR
+    let c = em_remove(b.0.clone(), -3i64)
+    assert em_unique_id(c.0.clone(), "") == 0i64 && em_reserve_id(c.0.clone()).1 == -3i64
+    let hi = em_new(2147483646i64, 2147483647i64)
+    let lo = em_reserve_id(hi.clone())
+    let edge = em_reserve_id(lo.0.clone())
+    assert edge.1 == 2147483647i64 && edge.0.next_id == 2147483646i64
+}
+
+
 
 // ----- E220b / M22b: EntityMap spatial index, updateAllEntities, queries, world step -----
 // StarEntityMap.cpp:92-143 (updateAllEntities + updateEntityInfo), 159-175 (entityQuery,
@@ -73136,7 +73160,6 @@ priv struct EmAdd { from_id: i64, entity: EmEntity }
 priv fn em_rect_null() -> RectD { RectD { mn: V2 { x: EM_RECT_NULL_HI, y: EM_RECT_NULL_HI }, mx: V2 { x: 0.0 - EM_RECT_NULL_HI, y: 0.0 - EM_RECT_NULL_HI } } }
 priv fn em_rect_is_null(r: RectD) -> bool { r.mn.x == EM_RECT_NULL_HI && r.mn.y == EM_RECT_NULL_HI && r.mx.x == 0.0 - EM_RECT_NULL_HI && r.mx.y == 0.0 - EM_RECT_NULL_HI }
 priv fn em_widen(v: LV2) -> V2 { V2 { x: v.x.to_f64(), y: v.y.to_f64() } }
-priv fn em_pos(e: EmEntity) -> V2 { em_widen(e.pos.clone()) }
 priv fn em_meta_box(e: EmEntity) -> RectD { RectD { mn: em_widen(e.box_mn.clone()), mx: em_widen(e.box_mx.clone()) } }
 // WorldGeometry::splitRect(RectF) (StarWorldGeometry.cpp:53-76) over WorldGeom; a null
 // RectF and a null geometry return the single input rect (StarEntityMap.cpp:108,187,191).
@@ -73146,7 +73169,26 @@ priv fn em_split_rect(g: WorldGeom, r: RectD) -> Vec<RectD> {
         o.push(r.clone())
         return o
     }
-    wgeo_split_rect_f(g.clone(), r.clone())
+    // Keep RectF rounding before sector selection (StarWorldGeometry.cpp:53-75).
+    let lo = mv_narrow(r.mn)
+    let hi = mv_narrow(r.mx)
+    let rects = Vec.new<RectD>()
+    if g.w == 0.0 {
+        rects.push(RectD { mn: mv_widen(lo), mx: mv_widen(hi) })
+        return rects
+    }
+    let w = g.w.to_f32()
+    let x = pfmod_f32(lo.x, w)
+    let right = x + (hi.x - lo.x)
+    let top = lo.y + (hi.y - lo.y)
+    let mn = mv_widen(LV2 { x: x, y: lo.y })
+    if right > w {
+        rects.push(RectD { mn: mn, mx: mv_widen(LV2 { x: w, y: top }) })
+        rects.push(RectD { mn: V2 { x: 0.0, y: lo.y.to_f64() }, mx: mv_widen(LV2 { x: right - w, y: top }) })
+    } else {
+        rects.push(RectD { mn: mn, mx: mv_widen(LV2 { x: right, y: top }) })
+    }
+    rects
 }
 // SpatialHash2D::getSectors (StarSpatialHash2D.hpp:278-285): floor(min/s)..ceil(max/s)
 // on both axes, kept as (x0, y0, x1, y1); the loops run x0 <= x < x1, y0 <= y < y1, so an
@@ -73236,16 +73278,16 @@ priv fn em_find_entity(m: EmMap, rect: RectD) -> Option<i64> {
 priv fn em_entities_at(m: EmMap, pos: V2) -> Vec<i64> {
     let zero = RectD { mn: pos.clone(), mx: pos.clone() }
     let ids = em_query_rect(m.clone(), zero)
-    let keys = Vec.new<f64>()
+    let p = mv_narrow(pos)
+    let keys = Vec.new<f32>()
     let i = 0u64
     while i < ids.len() {
         let oe = em_entity(m.clone(), ids[i])
         if oe is .Some(ent) {
-            let p = em_pos(ent.clone())
-            let dx = p.x - pos.x
-            let dy = p.y - pos.y
+            let dx = ent.pos.x - p.x
+            let dy = ent.pos.y - p.y
             keys.push(dx * dx + dy * dy)
-        } else { keys.push(0.0) }
+        } else { keys.push(0.0f32) }
         i = i + 1u64
     }
     let k = 1u64
@@ -73279,7 +73321,7 @@ priv fn em_query_line(m: EmMap, begin: V2, end: V2) -> Vec<i64> {
     while i < ids.len() {
         let oe = em_entity(m.clone(), ids[i])
         if oe is .Some(ent) {
-            let box = rect_translate(em_meta_box(ent.clone()), em_pos(ent.clone()))
+            let box = mv_rect_translate(em_meta_box(ent.clone()), ent.pos.clone())
             if wgeo_line_intersects_rect(m.geom.clone(), line.clone(), box) { out.push(ids[i]) }
         }
         i = i + 1u64
@@ -73296,16 +73338,19 @@ priv fn em_find_entity_line(m: EmMap, begin: V2, end: V2) -> Option<i64> {
 // candidates from forEach, squared distance by WorldGeometry::diff(center, pos);
 // strictly closer wins (ties keep the first), initial best is radius^2.
 priv fn em_closest_entity(m: EmMap, center: V2, radius: f64) -> Option<i64> {
-    let box = RectD { mn: V2 { x: center.x - radius, y: center.y - radius }, mx: V2 { x: center.x + radius, y: center.y + radius } }
+    let c = mv_narrow(center)
+    let r = radius.to_f32()
+    let box = RectD { mn: mv_widen(LV2 { x: c.x - r, y: c.y - r }), mx: mv_widen(LV2 { x: c.x + r, y: c.y + r }) }
     let ids = em_query_rect(m.clone(), box)
-    let best = radius * radius
+    let best = r * r
     let found = Option<i64>.None
     let i = 0u64
     while i < ids.len() {
         let oe = em_entity(m.clone(), ids[i])
         if oe is .Some(ent) {
-            let d = wg_point_diff(m.geom.clone(), center.clone(), em_pos(ent.clone()))
-            let d2 = v2_mag2(d)
+            let dx = mv_diff_f32(c.x, ent.pos.x, m.geom.w.to_i64())
+            let dy = c.y - ent.pos.y
+            let d2 = dx * dx + dy * dy
             if best > d2 {
                 best = d2
                 found = .Some(ids[i])
@@ -73314,18 +73359,6 @@ priv fn em_closest_entity(m: EmMap, center: V2, radius: f64) -> Option<i64> {
         i = i + 1u64
     }
     found
-}
-// BiHashMap::removeRight(entityId) (StarEntityMap.cpp:118,122): drops the unique-id
-// binding owned by this entity id; bindings of other ids stay.
-priv fn em_unique_unbind(m: EmMap, id: i64) -> EmMap {
-    let out = m.clone()
-    let i = 0u64
-    while i < out.entries.len() {
-        let c = out.entries[i].clone()
-        if c.id == id { out.entries[i].unique_id = Option<str>.None }
-        i = i + 1u64
-    }
-    out
 }
 // StarEntityMap.cpp:93-124 (updateEntityInfo) for the entry at index idx.
 // Order: bound box check (text keeps the original "in EntityMap::addEntity" suffix) ->
@@ -73345,23 +73378,16 @@ priv fn em_set_entity_info(m: EmMap, idx: i64) -> (EmMap, str) {
         return (m.clone(), "Entity id: ${id_s} type: ${type_s} bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity")
     }
     if e.id == 0i64 { return (m.clone(), "Null entity id in EntityMap::setEntityInfo") }
-    let rects = wgeo_split_rect_pos(m.geom.clone(), em_meta_box(e.clone()), em_pos(e.clone()))
+    let rects = em_split_rect(m.geom.clone(), mv_rect_translate(em_meta_box(e.clone()), e.pos.clone()))
     let out = m.clone()
     if !em_rects_equal(rects.clone(), e.rects.clone()) { out.entries[iu].rects = rects.clone() }
     if e.unique_id is .Some(u) {
         let existing = em_unique_id(out.clone(), u.clone())
-        if existing != 0i64 {
-            if existing != e.id {
-                return (out.clone(), "Duplicate entity unique id on entity ids (${num_i64_str(existing)}) and (${id_s})")
-            }
-        } else {
-            let unbound = em_unique_unbind(out.clone(), e.id)
-            unbound.entries[iu].unique_id = .Some(u.clone())
-            out = unbound
+        if existing != 0i64 && existing != e.id {
+            return (out.clone(), "Duplicate entity unique id on entity ids (${num_i64_str(existing)}) and (${id_s})")
         }
-    } else {
-        out = em_unique_unbind(out.clone(), e.id)
     }
+    out.entries[iu].bound_unique_id = e.unique_id.clone()
     (out, "")
 }
 // Stable insertion sort of parallel id/type vectors by type ascending (stable: C++ sorts
@@ -73414,6 +73440,7 @@ priv fn em_update_all(m: EmMap, cb: fn(EmEntity) -> EmEntity, adds: Vec<EmAdd>, 
         let before = out.entries[ci].clone()
         let changed = cb(before.clone())
         changed.id = before.id
+        changed.bound_unique_id = before.bound_unique_id.clone()
         out.entries[ci] = changed.clone()
         visited.push(eid)
         let a = 0u64
@@ -74015,6 +74042,39 @@ test "bloodbound.E220b sector hash boundaries" {
     if cl is .Some(v) { assert v == 3i64 } else { assert false }
 }
 
+test "bloodbound.E220b first entry claims later key" {
+    let a = em_add(e220b_world(), e220b_ent(1i64, 8i64, 1.0, 1.0, 2.0, 2.0, e220a_some("old")))
+    let b = em_add(a.0.clone(), e220b_ent(3i64, 1i64, 6.0, 1.0, 2.0, 2.0, e220a_some("a")))
+    let r = em_update_all(b.0.clone(), e220b_cb_give1_a_move, e220b_adds_none(), 1i64)
+    assert r.1[0] == 3i64 && r.1[1] == 1i64
+    assert r.2 == "Duplicate entity unique id on entity ids (3) and (1)"
+    assert em_unique_id(r.0.clone(), "a") == 3i64 && em_unique_id(r.0.clone(), "old") == 1i64
+    assert em_query_rect(r.0.clone(), e220b_rect(300.5, 50.5, 301.0, 51.0))[0] == 1i64
+}
+
+test "bloodbound.E220b key remains bound during callback" {
+    let a = em_add(e220b_world(), e220a_ent(3i64, 1i64, 1.0, 1.0, e220a_some("a")))
+    let adds = Vec.new<EmAdd>()
+    adds.push(EmAdd { from_id: 3i64, entity: e220a_ent(2i64, 1i64, 1.0, 1.0, e220a_some("a")) })
+    let r = em_update_all(a.0.clone(), e220b_cb_clear3, adds.clone(), 0i64)
+    assert r.2 == "Duplicate entity unique id (a) on entity id (2) in EntityMap::addEntity"
+    assert em_size(r.0.clone()) == 1i64 && em_unique_id(r.0.clone(), "a") == 3i64
+}
+
+test "bloodbound.E220b strict float radius" {
+    let a = em_add(em_new(1i64, 8i64), e220b_ent(1i64, 1i64, 0.01, 0.99995, 1.0, 1.0, e220a_none()))
+    let d = 0.01f32 * 0.01f32 + 0.99995f32 * 0.99995f32
+    assert d == 1.0f32
+    assert em_closest_entity(a.0.clone(), V2 { x: 0.0, y: 0.0 }, 1.0) is .None
+}
+
+test "bloodbound.E220b rounded sector endpoint" {
+    let a = em_add(e220b_world(), e220b_ent(1i64, 1i64, 15.0, 2.0, 1.0000001192092896, 1.0, e220a_none()))
+    assert 15.0f32 + 1.0000001192092896f32 == 16.0f32
+    assert em_query_rect(a.0.clone(), e220b_rect(16.0, 1.0, 17.0, 4.0)).len() == 0u64
+}
+
+
 // ----- E220c / M15c: EntityFactory dispatcher (net/disk store+load, versioned json) -----
 // StarEntityFactory.cpp:19-30 (EntityStorageIdentifiers), 32-41 (ctor + Root deps), 43-69
 // (netStoreEntity), 71-97 (netLoadEntity), 99-121 (diskStoreEntity), 123-145
@@ -74192,7 +74252,8 @@ priv fn ef_load_versioned_json(vj: EfVJson, expected: str) -> EfVRes {
         return EfVRes { ok: false, text: "VersionedJson identifier mismatch, expected '${expected}' but got '${vj.identifier}'", content: std.json.Value.Null }
     }
     if vj.version > EF_STUB_VERSION {
-        return EfVRes { ok: false, text: "VersionedJson with identifier '${expected}' and version ${num_i64_str(vj.version.clone())} is newer than current version of ${num_i64_str(EF_STUB_VERSION)}, cannot load", content: std.json.Value.Null }
+        // StarVersioningDatabase.cpp:272-275 passes Maybe<VersionNumber> (StarMaybe.hpp:382-386,400).
+        return EfVRes { ok: false, text: "VersionedJson with identifier '${expected}' and version ${num_i64_str(vj.version.clone())} is newer than current version of Just (${num_i64_str(EF_STUB_VERSION)}), cannot load", content: std.json.Value.Null }
     }
     EfVRes { ok: true, text: "".clone(), content: vj.content.clone() }
 }
@@ -74389,7 +74450,7 @@ test "bloodbound.E220c versioned json store and load" {
     // Newer version is rejected.
     let newer = ef_vjson("NpcEntity".clone(), 2i64, content.clone())
     let nv = ef_load_versioned_json(newer.clone(), "NpcEntity")
-    assert nv.ok == false && nv.text == "VersionedJson with identifier 'NpcEntity' and version 2 is newer than current version of 1, cannot load"
+    assert nv.ok == false && nv.text == "VersionedJson with identifier 'NpcEntity' and version 2 is newer than current version of Just (1), cannot load"
     // Older version: upgrade stub returns the content unchanged.
     let older = ef_vjson("NpcEntity".clone(), 0i64, content.clone())
     let ov = ef_load_versioned_json(older.clone(), "NpcEntity")
@@ -74400,6 +74461,22 @@ test "bloodbound.E220c versioned json store and load" {
     let ln = ef_load_versioned_json(sn.vj.clone(), "PlantEntity")
     assert ln.ok == true && star_json_equal(ln.content.clone(), num.clone())
 }
+
+test "bloodbound.E220c error precedence" {
+    let payload = std.json.Value.Null
+    let a = ef_load_versioned_entity(ef_vjson("pLaNtDrOpEnTiTy", 2i64, payload.clone()))
+    assert !a.ok && a.text == "VersionedJson identifier mismatch, expected 'PlantDropEntity' but got 'pLaNtDrOpEnTiTy'"
+    let b = ef_load_versioned_entity(ef_vjson("PlantDropEntity", 2i64, payload.clone()))
+    assert !b.ok && b.text == "VersionedJson with identifier 'PlantDropEntity' and version 2 is newer than current version of Just (1), cannot load"
+    let c = ef_load_versioned_entity(ef_vjson("PlantDropEntity", 1i64, payload.clone()))
+    assert !c.ok && c.text == "Don't know how to create entity type 'plantDrop' from disk store"
+    let d = ef_store_versioned_entity(ef_entity(2i64, 5i64))
+    assert d.ok && d.vj.identifier == "ProjectileEntity"
+    assert star_json_equal(d.vj.content.clone(), std.json.Value.Str { value: "vehicleDatabase.diskStore()".clone() })
+    let e = ef_load_versioned_entity(d.vj.clone())
+    assert !e.ok && e.text == "Don't know how to create entity type 'projectile' from disk store"
+}
+
 test "bloodbound.E220c versioned entity store load and dispatch quirks" {
     // storeVersionedEntity: identifier from entityType(), payload from runtime class.
     let pl = ef_store_versioned_entity(ef_entity(EF_TYPE_PLANT, EF_TYPE_PLANT))
@@ -74440,7 +74517,7 @@ test "bloodbound.E220c versioned entity store load and dispatch quirks" {
     assert lc.ok == false && lc.text == "VersionedJson identifier mismatch, expected 'PlayerEntity' but got 'playerentity'"
     // Version check reaches loadVersionedJson before diskLoadEntity.
     let nvj = ef_load_versioned_entity(ef_vjson("NpcEntity".clone(), 5i64, any.clone()))
-    assert nvj.ok == false && nvj.text == "VersionedJson with identifier 'NpcEntity' and version 5 is newer than current version of 1, cannot load"
+    assert nvj.ok == false && nvj.text == "VersionedJson with identifier 'NpcEntity' and version 5 is newer than current version of Just (1), cannot load"
     // Quirk: declared type and runtime class may disagree. ItemDrop runtime class that
     // reports Plant is stored as PlantEntity with the itemDrop payload; loading feeds that
     // payload to the Plant constructor.
