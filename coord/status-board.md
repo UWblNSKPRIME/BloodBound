@@ -1,6 +1,6 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-28T11:59:23.036Z
+Обновлено (UTC): 2026-12-28T12:12:56.036Z
 Ветка: main @ HEAD: 2a49680 (E219b collisionMove закрыт независимым **ACCEPT** codex-ver-13; E219c gap готов, sandbox codex-impl-24 идёт). Код: E219a collisionSeparate 71027-71230, тесты 71232-71302 (закрыт); E219b collisionMove 71304-71563 (код 71304-71452, тесты 71454-71563; закрыт ACCEPT). E219c gap-анализ (codex-gap-23) идёт.
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
@@ -18,7 +18,7 @@
 |---|---|---|---|
 | E216-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E216-T2 REJECT, 10 блокеров deferred. Wiki: wiki/m19a-lua-runtime.md |
 | E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E218-T2 REJECT (pak/PNG/Workshop/Adam7 и др. deferred). Wiki: wiki/m05r-runtime-io.md |
-| E219-T1 (E219a, E219b закрыты ACCEPT; E219c sandbox идёт) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b collisionMove c29bc13 **ACCEPT codex-ver-13 r1** (closure 2a49680); E219c gap готов (codex-gap-23, 15 векторов, 7 блоков), sandbox codex-impl-24 (вне репо) |
+| E219-T1 (E219a, E219b закрыты ACCEPT; E219c sandbox идёт) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b collisionMove c29bc13 **ACCEPT codex-ver-13 r1** (closure 2a49680); E219c gap готов (codex-gap-23, 15 векторов, 7 блоков), sandbox codex-impl-24 (вне репо); E219d gap готов (codex-gap-25, 21 вектор, 6 групп) |
 
 ## Независимая проверка / sandbox-агенты
 
@@ -34,6 +34,7 @@
 | codex-ver-13 | codex / gpt-6.3-astra (medium) | E219b collisionMove c29bc13 | **ACCEPT**: check ok, targeted 9/9, full 328/328, 18/18 независимых C++ проб (оригинальные геометрия/солвер); только некритичные wiki-ниты (исправлены); report E219-T2--codex-ver-13--r1.md |
 | codex-gap-23 | codex / gpt-6.3-astra (medium) | E219c collision candidate construction gap | завершён: два чистых seam (`mv_query_plan` + `mv_query_collisions`), X-only wrap без клиппинга и без сдвига sort-позиций тайлов, moving-снапшоты с f32-центром/ID/фильтрами, 15 векторов, 7 тест-блоков; отчёт E219-T1--codex-gap-23--r1.md |
 | codex-impl-24 | codex / gpt-6.3-astra (medium) | E219c collision candidates sandbox | в работе (ext_6567d335): sandbox `%TEMP%\\opencode\\E219c` вне репо; отчёт E219-T1--codex-impl-24--r1.md |
+| codex-gap-25 | codex / gpt-6.3-astra (medium) | E219d tick loop wiring gap | завершён: общий чистый tick-core (injected + snapshot), plan→collect→solve→commit на подшаг, 21 вектор, 6 групп тестов; найдены расхождения M14b (wake сеттеров, залипший sticking, удержание surface-позиции, sv раз в тик); отчёт E219-T1--codex-gap-25--r1.md |
 | codex-gap-21 | codex / gpt-6.3-astra (medium) | E219b collisionMove gap analysis | полный one-substep solver, f32 boundary, ground slope, 13 vectors; report E219-T1--codex-gap-21--r1.md |
 | codex-impl-22 | codex / gpt-6.3-astra (medium) | E219b collisionMove sandbox | завершён: 7 тестов / 13 векторов + 2 проверки; full check exit 0, E219b 7/7, isolated 9/9 native+release; влит c29bc13 |
 | codex-gap-20 | codex / gpt-6.3-astra (medium) | E219a gap analysis | collisionSeparate scope + f32 boundary + 6 vectors; report E219-T1--codex-gap-20--r1.md |
@@ -57,8 +58,7 @@
 
 ## Следующие шаги
 
-0. E219c: дождаться отчёта sandbox-реализации codex-impl-24, интегрировать snippet после main.blood:71563, ORC-гейты, wiki, независимый верификатор.
-
-1. E219c: дождаться gap-отчёта codex-gap-23; запустить sandbox-реализацию (вне репозитория) и независимого верификатора по паттерну E219b.
-2. Продолжить E220–E227; затем вернуться к блокерам E216/E218.
-3. E226/E231 поднять окно/рендер/UI с оригинальными Steam-ресурсами, затем сетевой клиент; скриншоты, E232-T2 финальный release.
+1. E219c: дождаться sandbox-отчёта codex-impl-24, интегрировать snippet после main.blood:71563, ORC-гейты (check, targeted E219, full, lint, release, preview), wiki, независимый верификатор codex-ver-14.
+2. E219d: gap-отчёт codex-gap-25 готов (21 вектор, 6 групп тестов; M14b-расхождения: wake сеттеров, залипший sticking, удержание surface-позиции, sv раз в тик); sandbox-реализация — после E219c.
+3. Продолжить E220–E227; затем вернуться к блокерам E216/E218.
+4. E226/E231 поднять окно/рендер/UI с оригинальными Steam-ресурсами, затем сетевой клиент; скриншоты, E232-T2 финальный release.
