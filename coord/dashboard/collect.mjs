@@ -51,7 +51,8 @@ function mdSection(text, headingPrefix) {
 function parseNextSteps(statusRaw) {
   const steps = [];
   let cur = null;
-  for (const line of mdSection(statusRaw, "Следующий шаг")) {
+  const lines = mdSection(statusRaw, "Следующие шаги");
+  for (const line of lines.length ? lines : mdSection(statusRaw, "Следующий шаг")) {
     const m = /^\s*(\d+)\.\s+(.*)$/.exec(line);
     if (m) { cur = { n: Number(m[1]), text: m[2].trim() }; steps.push(cur); }
     else if (cur && line.trim()) cur.text += " " + line.trim();
@@ -129,7 +130,13 @@ export async function collectData(root = BLOODBOUND_ROOT) {
     else if (st.some((x) => x === "claimed" || x === "in_progress" || x === "review")) status = "active";
     const commits = [...new Set(g.tasks.map((t) => t.commit).filter(Boolean))];
     const doneCount = st.filter((x) => x === "done").length;
-    return { stage: s, module: g.module, status, doneCount, total: g.tasks.length, pct: g.tasks.length ? Math.round((doneCount / g.tasks.length) * 100) : 0, commits, tasks: g.tasks.map((t) => ({ id: t.id, title: t.title, status: t.status || "todo", owner: t.owner || null, role: t.role_hint || null, commit: t.commit || null, depsTotal: t.depsTotal, depsDone: t.depsDone, depsPending: t.depsPending, depStates: t.depStates })) };
+    const tasks = g.tasks.map((t) => ({
+      id: t.id, title: t.title, status: t.status || "todo", owner: t.owner || null, role: t.role_hint || null, commit: t.commit || null,
+      deps: t.deps, depsTotal: t.depsTotal, depsDone: t.depsDone, depsPending: t.depsPending, depStates: t.depStates,
+      notes: t.notes, deferred: t.deferred, acceptance: t.acceptance, artifacts: t.artifacts,
+      lease_until: t.lease_until, heartbeat: t.heartbeat, updated_at: t.updated_at,
+    }));
+    return { stage: s, module: g.module, status, doneCount, total: tasks.length, pct: tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0, commits, tasks };
   });
   // Queue readiness: queued tasks whose deps are all done vs still waiting on deps.
   const queued = views.filter((t) => (t.status || "todo") === "todo");

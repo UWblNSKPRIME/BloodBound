@@ -242,7 +242,10 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
   function full(iso){ if(!iso) return ""; var d = new Date(iso); return isNaN(d.getTime()) ? String(iso) : d.toLocaleString("ru-RU"); }
   function kb(n){ return n >= 1024 ? (n / 1024).toFixed(1) + " КБ" : n + " Б"; }
   function isHttp(){ return location.protocol === "http:" || location.protocol === "https:"; }
-  function rawLink(rel, text, title){ if(!isHttp()) return esc(text); return '<a href="/raw?p=' + encodeURIComponent(rel) + '" target="_blank" rel="noopener" title="' + esc(title || rel) + '">' + esc(text) + '</a>'; }
+  function rawLink(rel, text, title){
+    if(!isHttp() || !(rel.startsWith("wiki/") || rel.startsWith("coord/")) || rel.startsWith("coord/dashboard/")) return esc(text);
+    return '<a href="/raw?p=' + encodeURIComponent(rel) + '" target="_blank" rel="noopener" title="' + esc(title || rel) + '">' + esc(text) + '</a>';
+  }
   function statusLabel(s){ return s === "done" ? "готово" : (s === "claimed" || s === "in_progress") ? "в работе" : s === "blocked" ? "блок" : s === "review" ? "ревью" : s === "active" ? "активен" : s === "idle" ? "ожидает" : s === "offline" ? "офлайн" : "в очереди"; }
   function tr(s, n){ s = String(s || ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
   function TTL(){ var n = Number(DATA.leaseTtlMin); return n > 0 ? n : 30; }
@@ -368,12 +371,12 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
         '<div class="scom mono">' + esc(com) + '</div></button>';
     }).join("");
   }
-  function stageMap(){ var m = {}; (DATA.stages || []).forEach(function(s){ s.tasks.forEach(function(t){ m[t.id] = s; }); }); return m; }
   function renderTasks(){
-    var all = [], sm = stageMap();
+    var all = [];
     (DATA.stages || []).forEach(function(s){ s.tasks.forEach(function(t){ all.push({ t: t, s: s }); }); });
-    function match(t){
-      if(state.stage && t.id.indexOf(state.stage) !== 0 && String(sm[t.id] ? sm[t.id].stage : "") !== state.stage) return false;
+    function match(x){
+      if(state.stage && x.s.stage !== state.stage) return false;
+      var t = x.t;
       var st = t.status || "todo";
       if(state.filter === "active") return st === "claimed" || st === "in_progress" || st === "review";
       if(state.filter === "done") return st === "done";
@@ -381,7 +384,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
       if(state.filter === "ready") return st === "todo" && (!t.depsPending || t.depsPending.length === 0);
       return true;
     }
-    var list = all.filter(function(x){ return match(x.t); });
+    var list = all.filter(match);
     var tb = [];
     [["all", "все"], ["active", "в работе"], ["todo", "в очереди"], ["ready", "готовы к старту"], ["done", "готово"]].forEach(function(f){
       tb.push('<button class="fbtn' + (state.filter === f[0] ? " on" : "") + '" data-filter="' + f[0] + '">' + f[1] + '</button>');
