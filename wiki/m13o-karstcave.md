@@ -2,7 +2,7 @@
 task: E214-T1
 module: M13o
 title: KarstCaveSelector (game/terrain/StarKarstCave.hpp:10-59 + .cpp:10-112)
-status: review (ожидает E214-T2 независимую верификацию)
+status: done (E214-T2 r1 ACCEPT, codex-ver-10)
 source: OpenStarbound/source/game/terrain/StarKarstCave.hpp:10-59; StarKarstCave.cpp:10-112
 blood: main.blood:70516-70865 (код 70516-70727, тесты 70728-70865), 3 теста
 ---
@@ -63,4 +63,6 @@ blood: main.blood:70516-70865 (код 70516-70727, тесты 70728-70865), 3 т
 
 ## Верификация
 
-- Код `00582f8`. Ожидается независимая E214-T2. Отчёт IMP: `coord/reports/E214-T1--codex-imp-02--r1.md`.
+- Код `00582f8`. IMP: `coord/reports/E214-T1--codex-imp-02--r1.md`.
+- **E214-T2 r1 ACCEPT** (`codex-ver-10`): независимый Python-пересчёт XXH32/64 gate и четырёх layer seed, профилей, taper/перекрытия и LRU; сверены все контракты, ошибки и ленивая публикация слоёв. Отчёт: `coord/reports/E214-T2--codex-ver-10--r1.md`.
+- Повторные merged-main проверки верификатора: `blood check` ok; E214 3/3; полный native 319/319.

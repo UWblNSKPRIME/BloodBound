@@ -1,6 +1,6 @@
 # BloodBound — status board
 
-Обновлено (UTC): 2026-12-28T10:06:49Z
+Обновлено (UTC): 2026-12-28T10:16:55Z
 Ветка: main @ HEAD: 70a1b39 (wiki E212–E215). Код: 6b0a6f6 (E212 r2) / 00582f8 (E214+E215) / 6fb7b85 (E213) / 5fe380c (E204/E207 follow-up). Предыдущие закрытия: 507c927 (E211 CLOSED), 70302f5 (dashboard fixes).
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
@@ -17,7 +17,6 @@
 | ID | Статус | Владелец | Примечание |
 |---|---|---|---|
 | E212-T1 | review | orchestrator-01 (ORC) | r2 код 6b0a6f6: signed seed bits + int32 octaves. r1 REJECT закрыт исправлениями; ожидает E212-T2 r2 независимую верификацию. |
-| E214-T1 | review | orchestrator-01 (ORC) | KarstCaveSelector 00582f8: слои, сектора, кэши, 3 теста. Ожидает E214-T2. |
 | E215-T1 | review | orchestrator-01 (ORC) | zstd adapter 00582f8: std.compress.zstd, 3 теста. Ожидает E215-T2; consumers deferred. |
 | E216-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E216-T2 REJECT, 10 блокеров deferred. Wiki: wiki/m19a-lua-runtime.md |
 | E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E218-T2 REJECT (pak/PNG/Workshop/Adam7 и др. deferred). Wiki: wiki/m05r-runtime-io.md |
@@ -28,7 +27,7 @@
 |---|---|---|---|
 | codex-ver-08 | codex / gpt-6.3-astra (medium) | E212-T2 r1 DisplacementSelector 23672e0 | REJECT: seed bits, octaves int32. r2 код 6b0a6f6 ожидает r2 verifier |
 | E212-T2 r2 verifier | codex / gpt-6.3-astra (medium) | Независимая проверка 6b0a6f6 | Запускается |
-| E214-T2 verifier | codex / gpt-6.3-astra (medium) | Независимая проверка KarstCaveSelector 00582f8 | Запускается |
+| codex-ver-10 | codex / gpt-6.3-astra (medium) | E214-T2 r1 KarstCaveSelector 00582f8 | **ACCEPT, E214 закрыт** |
 | E215-T2 verifier | codex / gpt-6.3-astra (medium) | Независимая проверка zstd adapter 00582f8 | Запускается |
 | codex-ver-09 | codex / gpt-6.3-astra (medium) | E213-T2 r1 6fb7b85 | **ACCEPT, E213-T1 закрыт** |
 | codex-imp-01/02/03 | codex / gpt-6.3-astra (medium) | E213/E214/E215 sandbox | Влиты: 6fb7b85 / 00582f8 / 00582f8 |
@@ -37,6 +36,7 @@
 
 ## Последние результаты
 
+- **E214/M13o ЗАКРЫТ ACCEPT** (`codex-ver-10`): пересчитаны gate `a9c5fd0a -> 0.32635462284088135`, четыре layer seed, профили, границы/taper и LRU; `blood check` ok, E214 3/3, full 319/319. Отчёт `coord/reports/E214-T2--codex-ver-10--r1.md`.
 - E215/M25e: адаптер на std.compress.zstd (Blood 0.0.23): strict one-frame encode/decode, FSE/Huffman block type 2, Tiled tile-byte checks, streaming sender/receiver contexts, malformed/window/checksum tests, libzstd 1.5.7 round trip both ways. Код 00582f8, тесты 70926–71025. Подключение PathEmbed/TCP/P2P и совместимость с живым узлом deferred. Wiki: wiki/m25e-zstd-compressed.md.
 - E214/M13o KarstCaveSelector: ленивые caveDecision/layerHeightVariation/caveHeightVariation/caveFloorVariation, gate seed/y, секторный carve/taper, упорядоченные кэши. Код 00582f8, тесты 70728–70865. Регистрация/сканирование/store-load/композиция deferred. Wiki: wiki/m13o-karstcave.md.
 - E213/M13n WormCaveSelector: **ACCEPT**, модуль закрыт. Проверены XXH64-сектора, XXH32 turn salts, taper/движение, LRU 468750 совпадений. Код 6fb7b85, wiki/m13n-wormcave.md.
