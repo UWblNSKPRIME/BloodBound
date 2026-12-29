@@ -1,6 +1,6 @@
 # E216/M19p — Original Lua 5.3.6 through C FFI (hybrid runtime)
 
-Status: **in_progress** (E216-T1 r2; implementation commit `8a1cd50`; independent verification pending). The original Lua 5.3.6 from OpenStarbound now runs inside BloodBound through C FFI and executes `.patch.lua` in the live preview; `pkg/lua` stays as the fallback and long-term pure-Blood VM.
+Status: **Lua53 prototype ACCEPT** (E216-T1 r2, implementation commit `8a1cd50`; independent verifier `ver-lua53` r1 **ACCEPT**, report `coord/reports/E216-T1--ver-lua53--r1.md`, snapshot `main.blood` 116 189 lines SHA256 `0379dc5e…`). E216-T1 remains `in_progress` for the deferred blockers 2–4, 9–10 and E217 bindings. The original Lua 5.3.6 from OpenStarbound runs inside BloodBound through C FFI and executes `.patch.lua` in the live preview; `pkg/lua` stays as the fallback and long-term pure-Blood VM.
 
 Originals: `OpenStarbound/source/extern/lua` (Lua 5.3.6, `extern/lua.h:18-21`), `extern/lua.h`, `extern/luaconf.h`, `extern/lualib.h`, `extern/lauxlib.h`; `base/StarAssets.cpp:168-171,253-254` (`assets` global), `:327-424` (patch registration), `:1132-1215` (Lua/JSON patch application), `:1105-1118` (Image patch); `core/StarLua.cpp:287-309` (stdlib open), `core/scripting/StarUtilityLuaBindings.cpp:46-47,131` (`randUInt`, `makeRandomSource`).
 
@@ -31,9 +31,11 @@ Originals: `OpenStarbound/source/extern/lua` (Lua 5.3.6, `extern/lua.h:18-21`), 
 
 Closed by the original runtime:
 
-- **1 (part)**: `assets.exists`, `assets.json`, `sb.logInfo/logWarn/logError` exist; `sb.makeRandomSource()` without argument uses `os.time()` (same as `value or seconds`). Real stock patches now pass: `/interface/opensb/charcreation/charcreation.config` (was `attempt to index a nil value`) and `/cinematics/story/finale/finale.cinematic` (was the same; now 126 panels, last `endTime` 250.9 with `/opensb/credits/contributors.json`). Still open: `pushGlobalContext("assets", ...)` registration from Lua.
+- **1 (part)**: `assets.exists`, `assets.json`, `sb.logInfo/logWarn/logError` exist. Real stock patches now pass: `/interface/opensb/charcreation/charcreation.config` (was `attempt to index a nil value`) and `/cinematics/story/finale/finale.cinematic` (was the same; now 126 panels, last `endTime` 250.9 with `/opensb/credits/contributors.json`). Still open: `pushGlobalContext("assets", ...)` registration from Lua.
 - **5 (integers)**: 9007199254740993 survives JSON→Lua→arithmetic→JSON as an integer (`bloodbound.E216 lua53 original runtime keeps integers and runs patches`).
 - **6, 7, 8 (VM/library behaviour)**: `%q`/`%a`/`%g`, `__eq` selection, `xpcall` args, `error` level, `table.sort`/`concat` metamethod access are the original `lstrlib.c`, `lbaselib.c`, `ltablib.c`, `lvm.c` code, not a reimplementation.
+
+Known divergence (non-blocking, follow-up): `sb.makeRandomSource()` without argument uses `os.time()` seconds, while original `StarUtilityLuaBindings.cpp:131` + `StarRandom.cpp:8-10` seed `RandomSource()` from `Random::randu64()` (`monotonicTicks * 1099511628211 ^ rand()`); two no-arg calls in one second give identical sources in Blood. Stock `title.config.patch.lua` passes `os.time()` explicitly.
 
 Still open (deferred in `coord/tasks.json` E216-T1): `pushGlobalContext("assets", ...)`; patch assignment order/`.patchlist`/`onLoad`/`postLoad`/registration from Lua; per-source/path patch context cache and IOException skip; JSON patch nested group rollback and string references; Image patch path (`original:process`, `image:copyInto`); SBAsset6 limits boundary tests.
 
@@ -50,11 +52,22 @@ Still open (deferred in `coord/tasks.json` E216-T1): `pushGlobalContext("assets"
 |---|---|
 | `blood check main.blood` | `ok: check` |
 | `blood test --engine native main.blood -k 'bloodbound.E216'` | 7/7 passed |
-| `blood test --engine native main.blood` | 442/442 passed |
+| `blood test --engine native main.blood` | 442/442 passed at `8a1cd50`; 498/498 at E220g r11 snapshot (includes 7 E216) |
 | `blood lint main.blood` | 0 `: error lint`, 25 631 warnings (exit 1 from warnings) |
 | `blood build --release --opt 2 -o bloodbound.exe` | ok, 851 456 B, SHA256 `7393ec9e1d9cea36af5b3ef6bac4a2dd94c3968e12fc35368ac5ad1eca338c5c` |
 | `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` | exit 0, `OK 102 sources`, `Loaded /interface/title/starbound.png` |
 | `--json` on title / graphicsmenu / charcreation / finale | all exit 0, JSON returned (12 184 / 19 066 / 17 799 / 136 698 bytes) |
+
+## Independent verification (ver-lua53 r1, 2026-12-29)
+
+**Verdict: ACCEPT** (`coord/reports/E216-T1--ver-lua53--r1.md`). Verified on snapshot `main.blood` 116 189 lines SHA256 `0379dc5e82a50e8f9a74c4989b9ccce193bdbf7cc7efe47c6ccc1d1701e43fb4`:
+
+- `vendor/lua53` is byte-identical to `OpenStarbound/source/extern/lua` (33 Lua `.c` + 22 headers; 4 public headers identical; only shim/README/public headers added).
+- Shim keeps `luaL_loadbufferx`/`lua_pcall`/`lua_resume` inside C so no Lua `longjmp` crosses Blood frames; ABI matches `lua53_shim.h`.
+- i64/float transport, JSON prelude helpers, host bridge and `.patch.lua` routing match the original for stock patches.
+- Independent recomputations: title/graphicsmenu/charcreation/finale JSON outputs and all 12 added finale panels match hand-derived expectations; `diff -rq` clean; gates `check` ok, E216 7/7, full 497/497 at that snapshot.
+
+Non-blocking findings recorded by the verifier (follow-ups, not grounds for rejection): `sb.makeRandomSource()` default seed differs from `Random::randu64()`; `RandomSource` exposes only `randUInt`; `sb.log*` are no-ops without `formatLua` semantics; `assets` only has `exists`/`json` (and returns raw unpatched bytes); host requests only work inside the `patch()` coroutine; `os`/`io`/`debug`/`package` sandbox differs from StarLua safe mode; JSON prelude edge cases (non-numeric `jarray` keys, negative keys, malformed literals, hard limits); `pkg/lua` has no automatic fallback; prototype single active patch coroutine/static buffers; no dedicated lua53 tests for some VM edge cases (closed by byte-identical source identity).
 
 ## Known limits of the prototype
 
