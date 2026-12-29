@@ -1,7 +1,7 @@
 # BloodBound — status board
 
 Обновлено (UTC) 2026-12-29T09:55:00Z
-Ветка main, HEAD 7ca5605 (E216-T1 r2 Lua53 через C FFI; E220g r10 интегрирован, ждёт проверки; E220f r9 faa9e5e закрыт ACCEPT).
+Ветка main, HEAD d569305 (E220g r10: d569305, ждёт проверки; E216-T1 r2 Lua53 8a1cd50/7ca5605; E220f r9 faa9e5e закрыт ACCEPT).
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
