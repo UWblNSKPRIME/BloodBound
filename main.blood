@@ -6674,7 +6674,7 @@ test "M17c descriptor and itemconfig" {
     let loaded = desc_load_store(store.clone()) ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
     assert desc_equal(loaded.clone(), da.clone()) == true
 }
-pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } { live_args(std.os.args())? }
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } { provide { Lua53 } { live_args(std.os.args())? } }
 
 
 /// M02: Vec2/Vec3 f64, ported subset of StarVector.hpp (922 lines).
@@ -64207,11 +64207,601 @@ test "bloodbound.E216 verification fixes table sort" {
 }
 
 
+// E216p. Original Lua 5.3.6 (OpenStarbound source/extern/lua) through C FFI.
+// vendor/lua53 holds the unmodified 5.3.6 sources; lua53_shim.c is the C ABI.
+// Host requests (assets.exists/assets.json/json.*/log) yield out of a Lua coroutine
+// to Blood, which serves them with full capabilities and resumes the patch.
+extern service Lua53 {
+    fn version() -> std.ffi.CStr = "lua53_version"
+    fn new_state() -> Option<std.ffi.MutPtr<u8>> = "lua53_new_state"
+    fn close_state(st: std.ffi.MutPtr<u8>) = "lua53_close_state"
+    fn dostring(st: std.ffi.MutPtr<u8>, code: [u8], chunk: std.ffi.CStr, mut err: [u8]) -> i32 = "lua53_dostring"
+    fn set_string(st: std.ffi.MutPtr<u8>, name: std.ffi.CStr, value: [u8]) = "lua53_set_string"
+    fn set_i64(st: std.ffi.MutPtr<u8>, name: std.ffi.CStr, value: i64) = "lua53_set_i64"
+    fn patch_start(st: std.ffi.MutPtr<u8>, script: [u8], chunk: std.ffi.CStr, mut err: [u8]) -> i32 = "lua53_patch_start"
+    fn patch_step(st: std.ffi.MutPtr<u8>, kind: i32, answer: [u8], mut need: u64) -> i32 = "lua53_patch_step"
+    fn patch_fetch(st: std.ffi.MutPtr<u8>, mut op: [u8], mut arg: [u8], mut out: [u8]) -> i32 = "lua53_patch_fetch"
+}
+
+priv fn live53_prelude() -> str {
+    let code = ""
+    code.push("local function hint(t, kind)\n")
+    code.push("  local nils = {}\n")
+    code.push("  return setmetatable(t or {}, {__typehint=kind, __nils=nils, __newindex=function(self, k, v)\n")
+    code.push("    if v==nil then nils[k]=0 else nils[k]=nil end\n")
+    code.push("    rawset(self,k,v)\n")
+    code.push("  end})\n")
+    code.push("end\n")
+    code.push("function jarray(t) return hint(t,1) end\n")
+    code.push("function jobject(t) return hint(t,2) end\n")
+    code.push("function jremove(t,k)\n")
+    code.push("  local mt=getmetatable(t)\n")
+    code.push("  if mt and mt.__nils then mt.__nils[k]=nil end\n")
+    code.push("  rawset(t,k,nil)\n")
+    code.push("end\n")
+    code.push("function jsize(t)\n")
+    code.push("  local mt=getmetatable(t)\n")
+    code.push("  local list=mt and mt.__typehint==1\n")
+    code.push("  local high,count=0,0\n")
+    code.push("  local function add(k)\n")
+    code.push("    count=count+1\n")
+    code.push("    if type(k)=='number' and k>=0 and k%1==0 then high=math.max(high,k) else list=false end\n")
+    code.push("  end\n")
+    code.push("  if mt and mt.__nils then for k in pairs(mt.__nils) do add(k) end end\n")
+    code.push("  for k in pairs(t) do add(k) end\n")
+    code.push("  return list and high or count\n")
+    code.push("end\n")
+    code.push("function jresize(t,n)\n")
+    code.push("  assert(type(n)=='number' and n>=0 and n%1==0 and n<=262144,'invalid array size')\n")
+    code.push("  local mt=getmetatable(t)\n")
+    code.push("  local function trim(src)\n")
+    code.push("    local remove={}\n")
+    code.push("    for k in pairs(src) do if type(k)=='number' and k>n and k%1==0 then remove[#remove+1]=k end end\n")
+    code.push("    for _,k in ipairs(remove) do rawset(src,k,nil) end\n")
+    code.push("  end\n")
+    code.push("  if mt and mt.__nils then trim(mt.__nils) end\n")
+    code.push("  trim(t)\n")
+    code.push("  if n>0 then t[n]=t[n] end\n")
+    code.push("end\n")
+    code.push("function _bb_import(v)\n")
+    code.push("  if type(v)~='table' then return v end\n")
+    code.push("  if v[true]==3 then return nil end\n")
+    code.push("  local t=hint({},v[true])\n")
+    code.push("  for k,w in pairs(v) do if k~=true then t[k]=_bb_import(w) end end\n")
+    code.push("  return t\n")
+    code.push("end\n")
+    code.push("local active={}\n")
+    code.push("function _bb_export(v)\n")
+    code.push("  if type(v)~='table' then return v end\n")
+    code.push("  if active[v] then error('cyclic JSON table') end\n")
+    code.push("  active[v]=true\n")
+    code.push("  local mt=getmetatable(v)\n")
+    code.push("  local t={}\n")
+    code.push("  if type(mt)=='table' then\n")
+    code.push("    t[true]=mt.__typehint\n")
+    code.push("    if mt.__nils then for k in pairs(mt.__nils) do t[k]={[true]=3} end end\n")
+    code.push("  end\n")
+    code.push("  for k,w in pairs(v) do\n")
+    code.push("    if type(k)=='boolean' then error('invalid JSON key') end\n")
+    code.push("    t[k]=_bb_export(w)\n")
+    code.push("  end\n")
+    code.push("  active[v]=nil\n")
+    code.push("  return t\n")
+    code.push("end\n")
+    code.push("local function json_error(msg) error('json: '..msg) end\n")
+    code.push("local function skip_ws(s, i)\n")
+    code.push("  while true do\n")
+    code.push("    local _, j = string.find(s, '^[ \\t\\r\\n]*', i)\n")
+    code.push("    i = j + 1\n")
+    code.push("    local c = string.byte(s, i)\n")
+    code.push("    if c == 47 then\n")
+    code.push("      local d = string.byte(s, i+1)\n")
+    code.push("      if d == 47 then\n")
+    code.push("        local e = string.find(s, '[\\r\\n]', i)\n")
+    code.push("        if e then i = e + 1 else i = #s + 1 end\n")
+    code.push("      elseif d == 42 then\n")
+    code.push("        local e = string.find(s, '*/', i + 2, true)\n")
+    code.push("        if not e then json_error('unterminated comment') end\n")
+    code.push("        i = e + 2\n")
+    code.push("      else\n")
+    code.push("        return i\n")
+    code.push("      end\n")
+    code.push("    else\n")
+    code.push("      return i\n")
+    code.push("    end\n")
+    code.push("  end\n")
+    code.push("end\n")
+    code.push("local function parse_string(s, i)\n")
+    code.push("  i = i + 1\n")
+    code.push("  local out = {}\n")
+    code.push("  local start = i\n")
+    code.push("  while true do\n")
+    code.push("    local c = string.byte(s, i)\n")
+    code.push("    if not c then json_error('unterminated string') end\n")
+    code.push("    if c == 34 then\n")
+    code.push("      out[#out+1] = string.sub(s, start, i-1)\n")
+    code.push("      return table.concat(out), i + 1\n")
+    code.push("    elseif c == 92 then\n")
+    code.push("      out[#out+1] = string.sub(s, start, i-1)\n")
+    code.push("      local e = string.byte(s, i+1)\n")
+    code.push("      if e == 34 then out[#out+1] = '\"'; i = i + 2\n")
+    code.push("      elseif e == 92 then out[#out+1] = '\\\\'; i = i + 2\n")
+    code.push("      elseif e == 47 then out[#out+1] = '/'; i = i + 2\n")
+    code.push("      elseif e == 98 then out[#out+1] = '\\b'; i = i + 2\n")
+    code.push("      elseif e == 102 then out[#out+1] = '\\f'; i = i + 2\n")
+    code.push("      elseif e == 110 then out[#out+1] = '\\n'; i = i + 2\n")
+    code.push("      elseif e == 114 then out[#out+1] = '\\r'; i = i + 2\n")
+    code.push("      elseif e == 116 then out[#out+1] = '\\t'; i = i + 2\n")
+    code.push("      elseif e == 117 then\n")
+    code.push("        local cp = tonumber(string.sub(s, i+2, i+5), 16)\n")
+    code.push("        if not cp then json_error('bad unicode escape') end\n")
+    code.push("        i = i + 6\n")
+    code.push("        if cp >= 55296 and cp <= 56319 and string.sub(s, i, i+1) == '\\\\u' then\n")
+    code.push("          local lo = tonumber(string.sub(s, i+2, i+5), 16)\n")
+    code.push("          if lo and lo >= 56320 and lo <= 57343 then\n")
+    code.push("            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)\n")
+    code.push("            i = i + 6\n")
+    code.push("          end\n")
+    code.push("        end\n")
+    code.push("        if cp < 128 then out[#out+1] = string.char(cp)\n")
+    code.push("        elseif cp < 2048 then out[#out+1] = string.char(192 + math.floor(cp/64), 128 + cp % 64)\n")
+    code.push("        elseif cp < 65536 then out[#out+1] = string.char(224 + math.floor(cp/4096), 128 + math.floor(cp/64) % 64, 128 + cp % 64)\n")
+    code.push("        else out[#out+1] = string.char(240 + math.floor(cp/262144), 128 + math.floor(cp/4096) % 64, 128 + math.floor(cp/64) % 64, 128 + cp % 64) end\n")
+    code.push("      else json_error('bad escape') end\n")
+    code.push("      start = i\n")
+    code.push("    else\n")
+    code.push("      i = i + 1\n")
+    code.push("    end\n")
+    code.push("  end\n")
+    code.push("end\n")
+    code.push("local function parse_number(s, i)\n")
+    code.push("  local j = i\n")
+    code.push("  local c = string.byte(s, j)\n")
+    code.push("  if c == 45 then j = j + 1 end\n")
+    code.push("  while true do\n")
+    code.push("    c = string.byte(s, j)\n")
+    code.push("    if c and c >= 48 and c <= 57 then j = j + 1 else break end\n")
+    code.push("  end\n")
+    code.push("  local isint = true\n")
+    code.push("  c = string.byte(s, j)\n")
+    code.push("  if c == 46 then\n")
+    code.push("    isint = false\n")
+    code.push("    j = j + 1\n")
+    code.push("    while true do\n")
+    code.push("      c = string.byte(s, j)\n")
+    code.push("      if c and c >= 48 and c <= 57 then j = j + 1 else break end\n")
+    code.push("    end\n")
+    code.push("    c = string.byte(s, j)\n")
+    code.push("  end\n")
+    code.push("  if c == 101 or c == 69 then\n")
+    code.push("    isint = false\n")
+    code.push("    j = j + 1\n")
+    code.push("    c = string.byte(s, j)\n")
+    code.push("    if c == 43 or c == 45 then j = j + 1 end\n")
+    code.push("    while true do\n")
+    code.push("      c = string.byte(s, j)\n")
+    code.push("      if c and c >= 48 and c <= 57 then j = j + 1 else break end\n")
+    code.push("    end\n")
+    code.push("  end\n")
+    code.push("  local tok = string.sub(s, i, j-1)\n")
+    code.push("  local v = tonumber(tok)\n")
+    code.push("  if v == nil then json_error('bad number') end\n")
+    code.push("  if not isint then v = v + 0.0 end\n")
+    code.push("  return v, j\n")
+    code.push("end\n")
+    code.push("local parse_value\n")
+    code.push("local function parse_object(s, i)\n")
+    code.push("  local t = {[true]=2}\n")
+    code.push("  i = skip_ws(s, i+1)\n")
+    code.push("  if string.byte(s, i) == 125 then return t, i+1 end\n")
+    code.push("  while true do\n")
+    code.push("    i = skip_ws(s, i)\n")
+    code.push("    if string.byte(s, i) ~= 34 then json_error('expected key') end\n")
+    code.push("    local key\n")
+    code.push("    key, i = parse_string(s, i)\n")
+    code.push("    i = skip_ws(s, i)\n")
+    code.push("    if string.byte(s, i) ~= 58 then json_error('expected colon') end\n")
+    code.push("    i = skip_ws(s, i+1)\n")
+    code.push("    local val\n")
+    code.push("    val, i = parse_value(s, i)\n")
+    code.push("    t[key] = val\n")
+    code.push("    i = skip_ws(s, i)\n")
+    code.push("    local c = string.byte(s, i)\n")
+    code.push("    if c == 44 then i = i + 1\n")
+    code.push("    elseif c == 125 then return t, i+1\n")
+    code.push("    else json_error('expected , or }') end\n")
+    code.push("  end\n")
+    code.push("end\n")
+    code.push("local function parse_array(s, i)\n")
+    code.push("  local t = {[true]=1}\n")
+    code.push("  i = skip_ws(s, i+1)\n")
+    code.push("  if string.byte(s, i) == 93 then return t, i+1 end\n")
+    code.push("  local n = 0\n")
+    code.push("  while true do\n")
+    code.push("    i = skip_ws(s, i)\n")
+    code.push("    local val\n")
+    code.push("    val, i = parse_value(s, i)\n")
+    code.push("    n = n + 1\n")
+    code.push("    t[n] = val\n")
+    code.push("    i = skip_ws(s, i)\n")
+    code.push("    local c = string.byte(s, i)\n")
+    code.push("    if c == 44 then i = i + 1\n")
+    code.push("    elseif c == 93 then return t, i+1\n")
+    code.push("    else json_error('expected , or ]') end\n")
+    code.push("  end\n")
+    code.push("end\n")
+    code.push("parse_value = function(s, i)\n")
+    code.push("  local c = string.byte(s, i)\n")
+    code.push("  if c == 123 then return parse_object(s, i)\n")
+    code.push("  elseif c == 91 then return parse_array(s, i)\n")
+    code.push("  elseif c == 34 then return parse_string(s, i)\n")
+    code.push("  elseif c == 116 then return true, i + 4\n")
+    code.push("  elseif c == 102 then return false, i + 5\n")
+    code.push("  elseif c == 110 then return {[true]=3}, i + 4\n")
+    code.push("  else return parse_number(s, i) end\n")
+    code.push("end\n")
+    code.push("function json_decode(s)\n")
+    code.push("  local i = skip_ws(s, 1)\n")
+    code.push("  local v, j = parse_value(s, i)\n")
+    code.push("  j = skip_ws(s, j)\n")
+    code.push("  if j <= #s then json_error('trailing data') end\n")
+    code.push("  return v\n")
+    code.push("end\n")
+    code.push("local function quote_json(s)\n")
+    code.push("  local out = {'\"'}\n")
+    code.push("  for i = 1, #s do\n")
+    code.push("    local b = string.byte(s, i)\n")
+    code.push("    if b == 34 then out[#out+1] = '\\\\\"'\n")
+    code.push("    elseif b == 92 then out[#out+1] = '\\\\\\\\'\n")
+    code.push("    elseif b == 8 then out[#out+1] = '\\\\b'\n")
+    code.push("    elseif b == 12 then out[#out+1] = '\\\\f'\n")
+    code.push("    elseif b == 10 then out[#out+1] = '\\\\n'\n")
+    code.push("    elseif b == 13 then out[#out+1] = '\\\\r'\n")
+    code.push("    elseif b == 9 then out[#out+1] = '\\\\t'\n")
+    code.push("    elseif b < 32 then out[#out+1] = string.format('\\\\u%04x', b)\n")
+    code.push("    else out[#out+1] = string.sub(s, i, i) end\n")
+    code.push("  end\n")
+    code.push("  out[#out+1] = '\"'\n")
+    code.push("  return table.concat(out)\n")
+    code.push("end\n")
+    code.push("local function quote_number(v)\n")
+    code.push("  if math.type(v) == 'integer' then return string.format('%d', v) end\n")
+    code.push("  if v ~= v or v == math.huge or v == -math.huge then error('non-finite Lua number') end\n")
+    code.push("  local s = string.format('%.17g', v)\n")
+    code.push("  if not string.find(s, '[%.eE]') then s = s .. '.0' end\n")
+    code.push("  return s\n")
+    code.push("end\n")
+    code.push("local function json_encode_inner(v, budget, depth)\n")
+    code.push("  if depth > 96 then error('Lua nesting limit exceeded') end\n")
+    code.push("  if v == nil then return 'null' end\n")
+    code.push("  local tv = type(v)\n")
+    code.push("  if tv == 'boolean' then return v and 'true' or 'false' end\n")
+    code.push("  if tv == 'number' then return quote_number(v) end\n")
+    code.push("  if tv == 'string' then return quote_json(v) end\n")
+    code.push("  if tv ~= 'table' then error('cannot encode '..tv..' as JSON') end\n")
+    code.push("  local hintv = v[true]\n")
+    code.push("  if hintv == 3 then return 'null' end\n")
+    code.push("  local parts = {}\n")
+    code.push("  local isobj = false\n")
+    code.push("  if hintv == 2 then isobj = true\n")
+    code.push("  elseif hintv ~= 1 then\n")
+    code.push("    local count, highest, numeric = 0, 0, true\n")
+    code.push("    for k in pairs(v) do\n")
+    code.push("      count = count + 1\n")
+    code.push("      if type(k) == 'number' and k > 0 and k % 1 == 0 then\n")
+    code.push("        if k > highest then highest = k end\n")
+    code.push("      else numeric = false end\n")
+    code.push("    end\n")
+    code.push("    if not (numeric and count > 0 and count == highest) then isobj = true end\n")
+    code.push("  end\n")
+    code.push("  if isobj then\n")
+    code.push("    for k, w in pairs(v) do\n")
+    code.push("      if k ~= true then\n")
+    code.push("        local ks = k\n")
+    code.push("        if type(k) == 'number' then ks = string.format('%d', k) end\n")
+    code.push("        if type(ks) ~= 'string' then error('invalid JSON key') end\n")
+    code.push("        parts[#parts+1] = quote_json(ks) .. ':' .. json_encode_inner(w, budget, depth + 1)\n")
+    code.push("      end\n")
+    code.push("    end\n")
+    code.push("    return '{' .. table.concat(parts, ',') .. '}'\n")
+    code.push("  end\n")
+    code.push("  local highest = 0\n")
+    code.push("  for k in pairs(v) do\n")
+    code.push("    if type(k) == 'number' and k % 1 == 0 and k > highest then highest = k end\n")
+    code.push("  end\n")
+    code.push("  if highest > budget.n then error('Lua array size limit exceeded') end\n")
+    code.push("  budget.n = budget.n - highest\n")
+    code.push("  for i = 1, highest do parts[i] = json_encode_inner(v[i], budget, depth + 1) end\n")
+    code.push("  return '[' .. table.concat(parts, ',') .. ']'\n")
+    code.push("end\n")
+    code.push("function json_encode(v)\n")
+    code.push("  return json_encode_inner(v, {n=262144}, 0)\n")
+    code.push("end\n")
+    code.push("local seconds=_bb_time\n")
+    code.push("_bb_time=nil\n")
+    code.push("os={time=function() return seconds end}\n")
+    code.push("function _bb_host(op, arg)\n")
+    code.push("  local ok, res = coroutine.yield(op, arg or '')\n")
+    code.push("  if not ok then error(res or ('host error: '..tostring(op))) end\n")
+    code.push("  return res\n")
+    code.push("end\n")
+    code.push("assets={\n")
+    code.push("  exists=function(path) return _bb_host('assets.exists', path) == 'true' end,\n")
+    code.push("  json=function(path)\n")
+    code.push("    local text=_bb_host('assets.json', path)\n")
+    code.push("    if text==nil or text=='' then error('Asset not found '..tostring(path)) end\n")
+    code.push("    return _bb_import(json_decode(text))\n")
+    code.push("  end,\n")
+    code.push("}\n")
+    code.push("local function logargs(...)\n")
+    code.push("  local n=select('#',...)\n")
+    code.push("  local t={}\n")
+    code.push("  for i=1,n do t[i]=tostring((select(i,...))) end\n")
+    code.push("  return table.concat(t,' ')\n")
+    code.push("end\n")
+    code.push("sb={\n")
+    code.push("  makeRandomSource=function(value)\n")
+    code.push("    local id=tonumber(_bb_host('rand.seed', string.format('%d', value or seconds)))\n")
+    code.push("    if id == nil or id <= 0 then error('random source limit exceeded') end\n")
+    code.push("    return {randUInt=function(self,a,b)\n")
+    code.push("      local r=tonumber(_bb_host('rand.draw', string.format('%d\\n%d\\n%d', id, a or 0, b==nil and -1 or b)))\n")
+    code.push("      if r == nil or r < 0 then error('invalid randUInt range') end\n")
+    code.push("      return r\n")
+    code.push("    end}\n")
+    code.push("  end,\n")
+    code.push("  logInfo=function(...) _bb_host('log', logargs(...)) return end,\n")
+    code.push("  logWarn=function(...) _bb_host('log', logargs(...)) return end,\n")
+    code.push("  logError=function(...) _bb_host('log', logargs(...)) return end,\n")
+    code.push("  jsonMerge=function(a,b) return _bb_import(json_decode(_bb_host('json.merge', json_encode(_bb_export(a))..'\\n'..json_encode(_bb_export(b))))) end,\n")
+    code.push("  jsonEqual=function(a,b) return _bb_host('json.equal', json_encode(_bb_export(a))..'\\n'..json_encode(_bb_export(b))) == 'true' end,\n")
+    code.push("  jsonQuery=function(a,path,default)\n")
+    code.push("    local d = default == nil and 'null' or json_encode(_bb_export(default))\n")
+    code.push("    return _bb_import(json_decode(_bb_host('json.query', json_encode(_bb_export(a))..'\\n'..tostring(path)..'\\n'..d)))\n")
+    code.push("  end,\n")
+    code.push("}\n")
+    code
+}
+
+priv fn live53_text(buf: [u8]) -> str {
+    let n = std.bytes.find_byte(buf, 0u64, buf.len(), 0u8)
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+priv fn live53_split(arg: str, sep: u8) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let b = bytes_of_str(arg)
+    let start = 0u64
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == sep {
+            parts.push(std.text.from_utf8_slice(b[start..i]) ?? "")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts.push(std.text.from_utf8_slice(b[start..b.len()]) ?? "")
+    parts
+}
+
+priv fn live53_json(text: str) -> Option<std.json.Value> {
+    if star_json_parse_json(text) is .Some(v) { return .Some(v) }
+    let r: std.Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.Value.parse(text)?) } catch { e => .Err(e) }
+    if r is .Ok(v) { return .Some(v) }
+    .None
+}
+
+priv fn live53_i64(s: str) -> Option<i64> {
+    let b = bytes_of_str(s)
+    if b.len() == 0u64 || b.len() > 24u64 { return .None }
+    let i = 0u64
+    let neg = b[0] == 45u8
+    if neg { i = 1u64 }
+    if i >= b.len() { return .None }
+    let acc = 0i64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+        i += 1u64
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn live53_host(op: str, arg: str, assets: LiveAssets, mut rngs: Vec<RandSrc>) -> (bool, str) needs { std.sys.Host } {
+    if op == "rand.seed" {
+        let seed = live53_i64(arg) ?? 0i64
+        if rngs.len() >= 128u64 { return (false, "random source limit exceeded") }
+        rngs.push(rs_new(seed.to_u64()))
+        return (true, num_i64_str(rngs.len().to_i64()))
+    }
+    if op == "rand.draw" {
+        let parts = live53_split(arg, 10u8)
+        if parts.len() != 3u64 { return (false, "invalid randUInt request") }
+        let .Some(id) = live53_i64(parts[0]) else { return (false, "invalid randUInt id") }
+        let .Some(a) = live53_i64(parts[1]) else { return (false, "invalid randUInt range") }
+        let .Some(b) = live53_i64(parts[2]) else { return (false, "invalid randUInt range") }
+        let lo = if b < 0i64 { 0i64 } else { a }
+        let hi = if b < 0i64 { a } else { b }
+        if id <= 0i64 || id.to_u64() > rngs.len() || lo < 0i64 || hi < lo { return (false, "invalid randUInt range") }
+        let idx = id.to_u64() - 1u64
+        let draw = rs_randuint(rngs[idx], (hi - lo).to_u64())
+        rngs[idx] = draw.1
+        return (true, num_i64_str(draw.0.to_i64() + lo))
+    }
+    if op == "assets.exists" {
+        let found = live_asset(assets, arg)
+        if found.1 != "" { return (true, "false") }
+        return (true, "true")
+    }
+    if op == "assets.json" {
+        let raw = live_asset(assets, arg)
+        if raw.1 != "" { return (false, raw.1.clone()) }
+        return (true, bytes_to_str(raw.0))
+    }
+    if op == "log" { return (true, "ok") }
+    if op == "json.merge" {
+        let parts = live53_split(arg, 10u8)
+        if parts.len() != 2u64 { return (false, "invalid json.merge request") }
+        let .Some(a) = live53_json(parts[0]) else { return (false, "invalid json.merge left") }
+        let .Some(b) = live53_json(parts[1]) else { return (false, "invalid json.merge right") }
+        return (true, std.json.Value.encode(star_json_merge(a, b)))
+    }
+    if op == "json.equal" {
+        let parts = live53_split(arg, 10u8)
+        if parts.len() != 2u64 { return (false, "invalid json.equal request") }
+        let .Some(a) = live53_json(parts[0]) else { return (false, "invalid json.equal left") }
+        let .Some(b) = live53_json(parts[1]) else { return (false, "invalid json.equal right") }
+        return (true, if star_json_equal(a, b) { "true" } else { "false" })
+    }
+    if op == "json.query" {
+        let parts = live53_split(arg, 10u8)
+        if parts.len() != 3u64 { return (false, "invalid json.query request") }
+        let .Some(a) = live53_json(parts[0]) else { return (false, "invalid json.query document") }
+        let .Some(fallback) = live53_json(parts[2]) else { return (false, "invalid json.query default") }
+        let .Some(found) = star_json_query_or(a, parts[1], fallback) else { return (false, "invalid JSON query") }
+        return (true, std.json.Value.encode(found))
+    }
+    (false, "unknown host operation $op")
+}
+
+priv fn live53_script(source: [u8]) -> str {
+    let code = live53_prelude()
+    code.push(std.text.from_utf8_slice(source) ?? "")
+    code.push("\n_bb_co = coroutine.create(function()\n")
+    code.push("  local doc = _bb_import(json_decode(_bb_doc_json))\n")
+    code.push("  local result = patch(doc, _bb_path)\n")
+    code.push("  return json_encode(_bb_export(result))\n")
+    code.push("end)\n")
+    code
+}
+
+priv fn live_lua53_patch(doc: std.json.Value, path: str, source: [u8], seconds: i64, assets: LiveAssets) -> std.json.Value needs { std.sys.Host, Lua53 } fails { lua.Error } {
+    let st = Lua53.new_state() ?? { fail lua.Error.host("cannot create Lua state") }
+    defer Lua53.close_state(st)
+    let doc_json = std.json.Value.encode(doc)
+    let _ = Lua53.set_string(st, c"_bb_doc_json", bytes_of_str(doc_json).view_of())
+    let _ = Lua53.set_string(st, c"_bb_path", bytes_of_str(path).view_of())
+    let _ = Lua53.set_i64(st, c"_bb_time", seconds)
+    let rngs = Vec.new<RandSrc>()
+    let script = live53_script(source)
+    let serr: [u8; 512] = [0u8; 512]
+    if Lua53.patch_start(st, bytes_of_str(script).view_of(), c"=patch", mut serr) != 0 {
+        fail lua.Error.host("lua53: ${live53_text(serr)}")
+    }
+    let kind = 0i32
+    let answer = Vec.with_capacity_u8(16u64)
+    let done = false
+    let failed = ""
+    let result_json = ""
+    let steps = 0u64
+    while !done && steps < 4096u64 {
+        steps += 1u64
+        let need: u64 = 0u64
+        let rc = Lua53.patch_step(st, kind, answer.view_of(), mut need)
+        if rc < 0i32 { failed = "no active patch coroutine"; break }
+        let cap = need
+        if cap == 0u64 { failed = "empty patch step"; break }
+        let opb = std.bytes.Bytes.zeroed(cap)
+        let argb = std.bytes.Bytes.zeroed(cap)
+        let outb = std.bytes.Bytes.zeroed(cap)
+        let _ = Lua53.patch_fetch(st, mut opb, mut argb, mut outb)
+        if rc == 0i32 { result_json = live53_text(outb.view_of()); done = true; break }
+        if rc == 2i32 { failed = live53_text(outb.view_of()); break }
+        let op = live53_text(opb.view_of())
+        let arg = live53_text(argb.view_of())
+        let reply = live53_host(op, arg, assets, mut rngs)
+        kind = if reply.0 { 1i32 } else { 2i32 }
+        answer = Vec.with_capacity_u8(reply.1.len() + 1u64)
+        answer.push_str(reply.1)
+    }
+    if failed != "" { fail lua.Error.host("$path: $failed") }
+    if !done { fail lua.Error.host("$path: patch step limit exceeded") }
+    let .Some(value) = live53_json(result_json) else { fail lua.Error.host("$path: patch returned invalid JSON") }
+    if value is .Null { return doc.clone() }
+    value
+}
+
+test "bloodbound.E216 lua53 original runtime keeps integers and runs patches" {
+    let assets = LiveAssets { sources: [], order: [], dirs: [], names: [] }
+    let doc = std.json.Value.parse("{\"a\":[1,2.25,null,true],\"b\":{\"x\":1},\"big\":9007199254740993,\"s\":\"hi\\n\\u00e9\"}")?
+    provide { std.sys.Host } {
+        let r1 = provide { Lua53 } { try live_lua53_patch(doc, "/x", "function patch(t,p) assert(p=='/x'); assert(math.type(t.big)=='integer'); assert(t.big==9007199254740993); assert(t.a[4]==true and t.a[3]==nil); t.a[2]=t.a[2]+0.5; t.a[4]=t.b; t.n=jarray{9007199254740993,2.5}; return t end", 0, assets) }
+        let out = match r1 { .Ok(v) => v, .Err(e) => { let _ = try std.sys.Fs.write("C:/Users/freska/AppData/Local/Temp/opencode/lua53/err.txt", bytes_of_str(e.message)); assert false; std.json.Value.Null } }
+        assert star_json_opt_query_int(out, "big") == .Some(9007199254740993i64)
+        assert star_json_opt_query_int(out, "n[0]") == .Some(9007199254740993i64)
+        assert star_json_opt_query_int(out, "b.x") == .Some(1i64)
+        assert star_json_equal(out, std.json.Value.parse("{\"a\":[1,2.75,null,{\"x\":1}],\"b\":{\"x\":1},\"big\":9007199254740993,\"s\":\"hi\\n\\u00e9\",\"n\":[9007199254740993,2.5]}")?)
+        let kept = provide { Lua53 } { try live_lua53_patch(doc, "/x", "function patch(t) t.a=nil; return nil end", 0, assets) }
+        let kv = match kept { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+        assert star_json_equal(kv, doc)
+        assert (provide { Lua53 } { try live_lua53_patch(doc, "/x", "function patch(t) t[1]=t; return t end", 0, assets) }) is .Err(_)
+        assert (provide { Lua53 } { try live_lua53_patch(doc, "/x", "function patch(t) error('bad patch') end", 0, assets) }) is .Err(_)
+        assert (provide { Lua53 } { try live_lua53_patch(doc, "/x", "function patch(t) local x=assets.json('/missing') return x end", 0, assets) }) is .Err(_)
+        let noasset = provide { Lua53 } { try live_lua53_patch(doc, "/x", "function patch(t) if assets.exists('/missing') then t.y=1 end return t end", 0, assets) }
+        let nv = match noasset { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+        assert star_json_equal(nv, doc)
+    }
+}
+
+test "bloodbound.E216 lua53 matches pkg/lua on rng json and sort" {
+    let assets = LiveAssets { sources: [], order: [], dirs: [], names: [] }
+    let src = "function patch(t) local r=sb.makeRandomSource(os.time()); local c=sb.jsonMerge(t,{f={x=4}}); assert(sb.jsonQuery(c,'f.x',0)==4); assert(sb.jsonEqual(t.e,c.e)); assert(jsize(c.a)==4); jresize(c.a,1); jresize(c.a,3); jremove(c,'e'); local s={3,1,2}; table.sort(s,function(x,y) return x>y end); c.s=s; c.r1=r:randUInt(3000); c.r2=r:randUInt(3,8); return c end"
+    let doc = std.json.Value.parse("{\"a\":[true,null,3,null],\"e\":[],\"f\":{}}")?
+    let a = live_lua_patch(doc, "/x", src, 17)?
+    provide { std.sys.Host } {
+        let b = provide { Lua53 } { try live_lua53_patch(doc, "/x", src, 17, assets) }
+        let bv = match b { .Ok(v) => v, .Err(e) => { let _ = try std.sys.Fs.write("C:/Users/freska/AppData/Local/Temp/opencode/lua53/err2.txt", bytes_of_str(e.message)); assert false; std.json.Value.Null } }
+        assert star_json_equal(a, bv)
+        assert (provide { Lua53 } { try live_lua53_patch(doc, "/x", "function patch(t) t.a[300000]=1; return t end", 0, assets) }) is .Err(_)
+    }
+    assert (try live_lua_patch(doc, "/x", "function patch(t) t.a[300000]=1; return t end", 0)) is .Err(_)
+}
+
+test "bloodbound.E216 lua53 runs stock title patch identical to pkg/lua" {
+    let assets = LiveAssets { sources: [], order: [], dirs: [], names: [] }
+    let src = """
+        function patch(data)
+          for i, v in pairs(data.mainMenuButtons) do
+            if not v.rightAnchored then
+              v.offset[2] = v.offset[2] + (v.key == "quit" and -5 or 15)
+            end
+          end
+          data.skyBackdropDarken = jarray{0, 0, 0, 64}
+          local rng = sb.makeRandomSource(os.time())
+          local barst = rng:randUInt(3000) == 0 and "barst"
+          local terry = barst and rng:randUInt(5) == 0 and "starraria.png"
+          local logo = terry or ((barst or "starb") .. "ound.png")
+          data.backdropImages = jarray{
+            jarray{
+              jarray{0, 0}, 
+              "/interface/title/" .. logo,
+              terry and 0.75 or 0.5,
+              jarray{0.5, terry and 0.75 or 0.5},
+              { terry = terry }
+            }
+          }
+          data.scripts = jarray{"/interface/title/title.lua"}
+          return data
+        end
+        """
+    let doc = std.json.Value.parse("{\"mainMenuButtons\":[{\"key\":\"quit\",\"offset\":[10,20]},{\"key\":\"options\",\"offset\":[0,0]},{\"key\":\"mods\",\"rightAnchored\":true,\"offset\":[1,2]}]}")?
+    let a = live_lua_patch(doc, "/interface/windowconfig/title.config", src, 1000)?
+    provide { std.sys.Host } {
+        let b = provide { Lua53 } { try live_lua53_patch(doc, "/interface/windowconfig/title.config", src, 1000, assets) }
+        let bv = match b { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+        assert star_json_equal(a, bv)
+        assert star_json_opt_query_int(bv, "mainMenuButtons[0].offset[1]") == .Some(15i64)
+        assert star_json_opt_query_int(bv, "mainMenuButtons[1].offset[1]") == .Some(15i64)
+        assert star_json_opt_query_int(bv, "mainMenuButtons[2].offset[1]") == .Some(2i64)
+        assert star_json_opt_query_int(bv, "skyBackdropDarken[3]") == .Some(64i64)
+    }
+}
+
 priv fn live_fail(msg: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("BloodBound error - $msg\n")?
     1u8
 }
-priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53 } fails { std.sys.IoError } {
     let steam = std.sys.Env.var("STARBOUND_HOME") ?? "D:/Steam/steamapps/common/Starbound"
     let pack = ""
     let opensb = if live_exists("assets/opensb/_metadata") { "assets/opensb" } else { "../OpenStarbound/assets/opensb" }
@@ -64274,7 +64864,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.I
     live_present(assets, doc.0)?
 }
 
-priv fn live_json(assets: LiveAssets, query: str, seconds: i64) -> (std.json.Value, str) needs { std.sys.Host } {
+priv fn live_json(assets: LiveAssets, query: str, seconds: i64) -> (std.json.Value, str) needs { std.sys.Host, Lua53 } {
     let raw = live_asset(assets, query)
     if raw.1 != "" { return (.Null, raw.1.clone()) }
     let .Some(base) = star_json_parse_json(bytes_to_str(raw.0)) else { return (.Null, "Invalid JSON $query") }
@@ -64294,7 +64884,7 @@ priv fn live_json(assets: LiveAssets, query: str, seconds: i64) -> (std.json.Val
                 if patch.1 != "" { return (.Null, patch.1.clone()) }
                 let name = assets.names[ix]
                 if suffix == ".patch.lua" {
-                    let result = try live_lua_patch(out, query, patch.0.view_of(), seconds)
+                    let result = try live_lua53_patch(out, query, patch.0.view_of(), seconds, assets)
                     if result is .Ok(value) { out = value.clone() }
                     if result is .Err(e) { return (.Null, "$name $file - $e") }
                 } else {
