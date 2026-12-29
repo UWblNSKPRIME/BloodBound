@@ -1,60 +1,60 @@
-# BloodBound — принципы проектирования
+# BloodBound — design principles
 
-Правила, по которым агент принимает решения так, как это сделал бы владелец. Источник истины — этот файл; навык — `.agents/skills/design-principles/SKILL.md`.
-Все записи в статусе `proposed`: принимает или снимает их только владелец. Действовать без вопросов можно только по `accepted`.
+Rules that let an agent decide the way the owner would. This file is the source of truth; the skill is `.agents/skills/design-principles/SKILL.md`.
+All entries are `accepted` by the owner (2026-12-29).
 
-## P1. Оригинал OpenStarbound — единственный источник истины; утверждение цитирует реально прочитанные файл и строки
+## P1. The OpenStarbound original is the only source of truth; every claim cites the file and lines actually read
 
-- Why: паритет с C++ — цель порта; догадка о поведении оригинала неотличима от бага и всплывает только на верификации.
-- Cost: приходится читать оригинал и цитировать `file:line`; непрочитанное приходится помечать `Deferred`/`Injected` вместо того, чтобы «дописать по смыслу».
-- Source: `AGENTS.md`; `PIPELINE.md` §0, §1.4–1.5; отчёты верификаторов `coord/reports/E220-T1--ver-e220f-*.md`.
-- Status: proposed
+- Why: parity with the C++ is the goal; a guess about original behaviour is indistinguishable from a bug and only surfaces at verification.
+- Cost: you must read the original and cite `file:line`; unread behaviour is marked `Deferred`/`Injected` instead of being filled in by intuition.
+- Source: `AGENTS.md`; `docs/WORKFLOW.md` §3, §6; `coord/reports/E220-T1--ver-e220f-*.md`.
+- Status: accepted
 
-## P2. У `main.blood` один писатель — ORC; RCN/IMP/VER пишут только свои отчёты и части
+## P2. `main.blood` has one writer (ORC); RCN/IMP/VER write only their own reports and parts
 
-- Why: параллельные правки одного файла теряют изменения и ломают проверяемый снимок; верификатор должен читать неподвижный SHA.
-- Cost: интеграция и исправления сериализуются через ORC; части приходят из sandbox и требуют переноса.
-- Source: `PIPELINE.md` §1; `coord/action-log.jsonl` (записи E220f r8/r9).
-- Status: proposed
+- Why: parallel edits of one file lose changes and break the verified snapshot; a verifier must read an immovable SHA.
+- Cost: integration and fixes serialize through ORC; parts arrive from sandboxes and must be merged.
+- Source: `docs/WORKFLOW.md` §3; `coord/action-log.jsonl` (E220f r8/r9 rows).
+- Status: accepted
 
-## P3. Сначала value-модель, внешние эффекты — через явные injected seam
+## P3. Value model first; external effects go through explicit injected seams
 
-- Why: Lua VM, ассеты, мир/коллизии, сеть, рендер и аудио огромны; их отсутствие не должно блокировать проверяемую логику, а результаты должны быть детерминированными.
-- Cost: модель не запускает игру целиком; реальные ассеты и Lua проверяются только в интеграционных волнах (E220h, E226/E231).
-- Source: `wiki/m15e-object-lua-wire.md`, `wiki/m15f-controllers-monster.md` (Deferred/Injected); `PIPELINE.md` §1.4.
-- Status: proposed
+- Why: the Lua VM, assets, world/collisions, network, rendering and audio are huge; their absence must not block verifiable logic, and outcomes must be deterministic.
+- Cost: the model does not run the whole game; real assets and Lua are only checked in integration waves (E220h, E226/E231).
+- Source: `wiki/m15e-object-lua-wire.md`, `wiki/m15f-controllers-monster.md` (Deferred/Injected); `docs/WORKFLOW.md` §6.
+- Status: accepted
 
-## P4. Волна закрывается только независимым ACCEPT; автор реализации не может быть единственным верификатором
+## P4. A wave closes only after an independent ACCEPT; the implementation author cannot be the only verifier
 
-- Why: автор не видит собственных расхождений с оригиналом; REJECT-блокеры B1/B2 в E220f нашёл другой агент.
-- Cost: каждая волна требует отдельного прогона верификатора и времени на исправления и повторную проверку.
-- Source: `PIPELINE.md` §0, §1.3; `coord/reports/E220-T1--ver-e220f-controllers--r1.md` (BLOCKERS B1/B2), `--ver-e220f-ctrl--r2.md`, `--ver-e220f-mon--r2.md`.
-- Status: proposed
+- Why: an author cannot see their own divergences from the original; another agent found E220f blockers B1/B2.
+- Cost: every wave needs a separate verifier run plus time for fixes and re-verification.
+- Source: `docs/WORKFLOW.md` §6 step 8–9; `coord/reports/E220-T1--ver-e220f-controllers--r1.md`, `--ver-e220f-ctrl--r2.md`, `--ver-e220f-mon--r2.md`.
+- Status: accepted
 
-## P5. Каждое изменение заканчивается гейтами и зафиксированными артефактами гейтов
+## P5. Every change ends with gates and recorded gate artifacts
 
-- Why: без единого набора гейтов (check, full tests, lint 0 errors, release, preview) регрессии и сломанная сборка проходят незамеченными.
-- Cost: каждый цикл занимает минуты на прогон; lint и сборка требуют дисциплины.
-- Source: `AGENTS.md`; `PIPELINE.md` §10; `wiki/m15f-controllers-monster.md` раздел «Верификация»; `coord/reports/E220-T1--orc-impl--r9.md`.
-- Status: proposed
+- Why: without one gate set (check, full tests, lint 0 errors, release, preview) regressions and broken builds pass unnoticed.
+- Cost: each cycle costs minutes of runs; lint and build need discipline.
+- Source: `AGENTS.md`; `docs/WORKFLOW.md` §6 step 5; `wiki/m15f-controllers-monster.md` verification section; `coord/reports/E220-T1--orc-impl--r9.md`.
+- Status: accepted
 
-## P6. Расхождения с C++ документируются честно, а квирки оригинала воспроизводятся, а не «чинятся» молча
+## P6. Divergences from C++ are documented honestly, and original quirks are reproduced rather than silently fixed
 
-- Why: value-модель должна совпадать с оригиналом, включая баги; скрытое отличие невозможно отличить от ошибки при следующей верификации.
-- Cost: wiki и отчёты длиннее; часть квирков (f64 vs f32, insertion order, lenient JSON) приходится явно перечислять.
-- Source: `wiki/m15f-controllers-monster.md` «Отличия / Deferred / Injected»; `coord/reports/E220-T1--orc-impl--r9.md` (B1/B2); `coord/reports/E220-T1--ver-e220f-monster--r1.md` (квирки `mon_damage_sources`, `FlatHashTable`).
-- Status: proposed
+- Why: the value model must match the original, bugs included; a hidden difference cannot be told apart from an error at the next verification.
+- Cost: wiki and reports get longer; some quirks (f64 vs f32, insertion order, lenient JSON) must be listed explicitly.
+- Source: `wiki/m15f-controllers-monster.md` "Divergences / Deferred / Injected"; `coord/reports/E220-T1--orc-impl--r9.md` (B1/B2); `coord/reports/E220-T1--ver-e220f-monster--r1.md` (quirks in `mon_damage_sources`, `FlatHashTable`).
+- Status: accepted
 
-## P7. Переиспользовать существующие хелперы и не раздувать число файлов; новое — с уникальным префиксом
+## P7. Reuse existing helpers and keep the file count small; new code gets a unique prefix
 
-- Why: `main.blood` уже содержит тысячи функций; дублирование ломает единый источник поведения и тесты; префиксы дают однозначную трассировку к C++-классам.
-- Cost: приходится искать существующие функции и выбирать свободные префиксы (`stcv_` вместо занятого `stc_`).
-- Source: `wiki/m15f-controllers-monster.md` §1–4 (префиксы `mo_`/`stcv_`/`mvc_`/`amc_`/`mon_`); `PIPELINE.md` §1.1.
-- Status: proposed
+- Why: `main.blood` already holds thousands of functions; duplication breaks the single source of behaviour and tests, while prefixes give an unambiguous trace to C++ classes.
+- Cost: you must search for existing functions and pick free prefixes (`stcv_` instead of the taken `stc_`).
+- Source: `wiki/m15f-controllers-monster.md` §1–4 (prefixes `mo_`/`stcv_`/`mvc_`/`amc_`/`mon_`); `docs/WORKFLOW.md` §3.
+- Status: accepted
 
-## P8. Оригинал только читается; тулчейн и установки — только на D:
+## P8. The original is read-only; the toolchain and installs live on D: only
 
-- Why: оригинал — эталон для сверки; установка на C: ломает воспроизводимость стенда и ограничена правилами среды.
-- Cost: часть инструментов недоступна или требует обходных путей (кэш Blood на D:, blood.exe из D:).
-- Source: `AGENTS.md`; `PIPELINE.md` §0 (таблица путей); `coord/action-log.jsonl` (Codex CLI 403 и обходные пути).
-- Status: proposed
+- Why: the original is the reference for comparison; installing on `C:` breaks reproducibility and violates the environment rules.
+- Cost: some tools are unavailable or need workarounds (Blood cache on `D:`, `blood.exe` from `D:`).
+- Source: `AGENTS.md`; `docs/WORKFLOW.md` §2, §4; `coord/action-log.jsonl` (Codex CLI 403 and workarounds).
+- Status: accepted

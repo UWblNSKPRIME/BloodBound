@@ -1,29 +1,35 @@
-# BloodBound - правила для агентов
+# BloodBound — agent contract
 
-- Источник истины: OpenStarbound/source в D:\Projects\BloodStarBound (не править).
-- Каждое утверждение об оригинале цитирует файл + строки, которые реально читали.
-- Одна логическая часть = один коммит + одна страница wiki/.
-- После каждой правки: blood test; в конце части blood check + blood lint + сборка release.
-- Неразрешённые символы оригинала не выдумывать, помечать отложенными (пример: norm/vec2d в StarVector.hpp).
-- Тулчейн только с D: (LLVM/MSVC/Windows SDK), ничего не ставить на C:.
+- The original `OpenStarbound/source` under `D:\Projects\BloodStarBound` is the only source of truth and is read-only.
+- Every claim about the original cites the `file:line` you actually read; undefined symbols become `Deferred` or an explicit injected seam, never invented.
+- One logical part = one commit + one wiki page `wiki/m##-*.md`; one writer for `main.blood` — ORC only.
+- Never revert other agents' uncommitted changes in this shared checkout; stage only your files.
+- After every edit: `blood test`; at the end of a part: `blood check` + `blood lint` + release build.
+- Gates (all must be green before commit): `blood check main.blood` -> `ok: check`; targeted and full `blood test --engine native main.blood` -> `failed=0`; `blood lint` -> 0 `: error lint` lines (warnings and exit 1 are fine); release build ok; `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` -> exit 0, `OK 102 sources`.
+- Toolchain and cache live on `D:` (`BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-cache'`); install nothing on `C:`; never run two heavy `blood.exe` runs at once.
+- A wave closes only after an independent verifier (not the author) returns `ACCEPT`; fix `REJECT` blockers with regression tests, then re-verify.
+- Document divergences honestly: `Deferred`, `Injected`, `Divergence`; reproduce original quirks instead of silently fixing them.
+- New docs, skills, scripts, wiki pages and reports are in English; old Russian wiki/reports stay as evidence.
 
-## Навыки и рабочий процесс
+## Where to go next
 
-Проектные навыки лежат в `.agents/skills/` (версионируются с репозиторием; их читают Capy и другие агенты). Когда какой применять:
+- Deep process, gates, invariants and lessons: `docs/WORKFLOW.md`.
+- Goals: `docs/GOALS.md` (main goals: G1 mod compatibility, G2 multiplayer); principles: `docs/PRINCIPLES.md` (both `accepted`).
+- Significant decision -> append a row: `bash scripts/log.sh docs/decisions.tsv <phase> <decision> <why> <evidence> <result>`.
+- Verify the repo: `.agents/skills/verify-bloodbound/SKILL.md`; run `.agents/skills/verify-bloodbound/scripts/doctor.sh` first.
+- State checker: `bun scripts/check-workflow.mjs` (also runs from the `.githooks/pre-commit` hook; install with `bash scripts/install-hooks.sh`; `--no-verify` only in an emergency with an action-log note).
 
-- `verify-bloodbound` — как проверять проект: гейты `blood.exe`, preview на Workshop-ассетах, дашборд, coord-состояние и карта фич в `features/`. Перед проверкой запусти `.agents/skills/verify-bloodbound/scripts/doctor.sh`.
-- `create-verification-skill` / `maintain-verification-skill` — как создавать и поддерживать `verify-bloodbound`; проход обслуживания карты фич — после каждой закрытой волны (правит только `.agents/skills/verify-bloodbound/`).
-- `project-goals` — измеримые цели в `docs/GOALS.md`. Все записи сейчас `proposed`: принимает и снимает их только владелец.
-- `design-principles` — принципы решений в `docs/PRINCIPLES.md`. Все записи сейчас `proposed`.
-- `show-me-your-work` — журнал решений `docs/decisions.tsv` (TSV: ts, phase, decision, why, evidence, result). Строку добавляй helper'ом: `scripts/log.sh docs/decisions.tsv <phase> <decision> <why> <evidence> <result>`. Evidence — ссылка/путь (commit SHA, отчёт, file:line), не абзац.
-- `blast-radius` — перед правкой `main.blood` в общие типы, реестры и хелперы: найти, что сломается за пределами дифа, и доказать ключевой факт запуском кода/теста, а не текстом.
-- `benchmark-checklist` и `perf-evidence-report` — для любых замеров производительности (рендер, симуляция, тик): claim до замера, лимитер, повторы, счётчики «работа реально шла».
-- `recall` — при возобновлении долгого потока или волны: восстановить текущее состояние из coord/wiki/отчётов, затем продолжать.
-- `sharpen` — когда задача сформулирована широко: углубить постановку до решений, проверяемых экспериментом, и переписать промпт.
+## When to use which skill (`.agents/skills/`)
 
-Правила применения:
+- `verify-bloodbound` — prove gates, preview, dashboard, coord state and the feature map still work.
+- `maintain-verification-skill` / `create-verification-skill` — keep the feature map honest after each closed wave.
+- `blast-radius` — before editing shared types, registries or helpers in `main.blood`; prove the safety fact by running code.
+- `benchmark-checklist` + `perf-evidence-report` — any performance measurement or speedup claim.
+- `recall` — rebuild context when resuming a long thread or wave.
+- `sharpen` — when a task is stated broadly: deepen it to experiment-settled decisions and rewrite the prompt.
+- `project-goals`, `design-principles`, `show-me-your-work` — goals, principles and the decision log above.
 
-- В начале волны назови цель из `docs/GOALS.md`, которую она двигает, и применимые принципы из `docs/PRINCIPLES.md`.
-- Значимое решение (выбор подхода, отказ от варианта, исправление блокера) — строка в `docs/decisions.tsv`.
-- Перед закрытием волны прогони `verify-bloodbound` (гейты + затронутые фичи) и обнови `features/`, если поведение или команды изменились.
-- Статус `proposed` в GOALS/PRINCIPLES не даёт права действовать без вопроса; если принципы конфликтуют или не покрывают дорогое/необратимое решение — спроси владельца.
+## Stop rules
+
+- Missing dependency, unknown original symbol, red gate, or a secret in output: stop, record in coord/action-log, report; do not guess.
+- Paused work: leave `coord` consistent and the tree staged-free; resume from `docs/WORKFLOW.md` §6.
