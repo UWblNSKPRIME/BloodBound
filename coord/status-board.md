@@ -1,15 +1,15 @@
 # BloodBound — status board
 
-Обновлено (UTC) 2026-12-29T09:35:00Z
-Ветка main, HEAD 8a1cd50 (E216-T1 r2: оригинальная Lua 5.3.6 через C FFI; E220f r9 faa9e5e закрыт ACCEPT).
+Обновлено (UTC) 2026-12-29T09:55:00Z
+Ветка main, HEAD 7ca5605 (E216-T1 r2 Lua53 через C FFI; E220g r10 интегрирован, ждёт проверки; E220f r9 faa9e5e закрыт ACCEPT).
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
 - blood check main.blood -> ok.
-- blood test --engine native main.blood → **442/442** (439 + 3 E216p lua53). Targeted bloodbound.E220f 46/46 (impl1 22, impl2 8, impl3 9, impl4 7); targeted bloodbound.E220e 21/21; targeted bloodbound.E220 93/93.
+- blood test --engine native main.blood → **497/497** (439 + 3 E216p lua53 + 55 E220g). Targeted bloodbound.E220g 55/55 (items/ToolUser 19, Humanoid/Species 20, Npc/NpcDatabase 16). Targeted bloodbound.E220f 46/46 (impl1 22, impl2 8, impl3 9, impl4 7); targeted bloodbound.E220e 21/21; targeted bloodbound.E220 93/93.
 - VM/native targeted E204+E207 -> 2/2 each.
-- blood lint main.blood -> 0 errors (0 строк `: error lint`; 25 631 warning/advice, exit 1 из-за предупреждений).
-- blood build --release --opt 2 -o bloodbound.exe -> ok (bloodbound.exe 851 456 байт; SHA256 `7393ec9e1d9cea36af5b3ef6bac4a2dd94c3968e12fc35368ac5ad1eca338c5c` после E216p Lua53; в .gitignore).
+- blood lint main.blood -> 0 errors (0 строк `: error lint`; 32 312 warning/advice, exit 1 из-за предупреждений).
+- blood build --release --opt 2 -o bloodbound.exe -> ok (bloodbound.exe 851 456 байт; SHA256 `7393ec9e1d9cea36af5b3ef6bac4a2dd94c3968e12fc35368ac5ad1eca338c5c` без изменений после E216p и E220g — DCE; в .gitignore).
 - bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820 -> OK 102 sources, Loaded /interface/title/starbound.png, exit 0.
 
 ## Активные задачи (claimed / in_progress)
@@ -19,7 +19,7 @@
 | E216-T1 | in_progress | orchestrator-01 (ORC) | r2 `8a1cd50` (2026-12-29): оригинальная Lua 5.3.6 из OpenStarbound/extern/lua через C FFI (`vendor/lua53` + shim, coroutine host bridge), `.patch.lua` в `live_json` идёт через `live_lua53_patch`; закрыты блокеры E216-T2 1(часть),5,6,7,8; реальные `charcreation` и `finale` патчи проходят; `pkg/lua` оставлен запасным. Ждёт независимой проверки. Wiki: wiki/m19p-lua53-c-runtime.md, отчёт E216-T1--orc-impl--r2.md |
 | E218-T1 | in_progress | orchestrator-01 (ORC) | WIP 9666d0f + поправки c473a8d; E218-T2 REJECT (pak/PNG/Workshop/Adam7 и др. deferred). Wiki: wiki/m05r-runtime-io.md |
 | E219-T1 (E219a, E219b закрыты ACCEPT; E219c интегрирован cc25ebb, верификация codex-ver-14 blocked по CLI; E219d реализован ORC a8c0306, ждёт codex-ver-15) | in_progress | orchestrator-01 (ORC) | E219a ACCEPT codex-ver-12; E219b ACCEPT codex-ver-13 (closure 2a49680); E219c collision candidates cc25ebb (16/16, 335/335, lint 0, release/preview ok), независимая проверка blocked (5 попыток, отчёт не написан); E219d tick snapshot a8c0306: check ok, targeted 22/22, full 341/341, lint 0 errors, release/preview ok, wiki wiki/m14r-tick-snapshot.md, отчёт coord/reports/E219-T1--orc-impl--r1.md; независимая проверка codex-ver-15 — pending |
-| E220-T1 | in_progress | orchestrator-01 (ORC) | E220a–d ACCEPT; E220e **ACCEPT** ver-e220e r2; **E220f ACCEPT и закрыт (2026-12-29)** по двум r2-отчётам: `ver-e220f-ctrl r2` ACCEPT (coord/reports/E220-T1--ver-e220f-ctrl--r2.md: B1/B2 исправлены в r9 верно, регрессии реальные, новых расхождений в impl1/impl2 нет, check ok, targeted 46/46, full 439/439) и `ver-e220f-mon r2` ACCEPT (coord/reports/E220-T1--ver-e220f-mon--r2.md: impl3/impl4 без изменений кода кроме теста J2, мутационная проба роняет J2/B2/B1, check ok, 46/46, 439/439); проверенный снимок faa9e5e/HEAD 459fdaf, main.blood 94 242 строки SHA256 70fe0e87…, wiki m15f, отчёты r8/r9; следующие волны — E220g (Npc; recon готов: recon-npc.md, recon-humanoid.md, recon-items-tooluser.md в %TEMP%/opencode/E220g/), E220h (world master/slave/net deltas) |
+| E220-T1 | in_progress | orchestrator-01 (ORC) | E220a–d ACCEPT; E220e **ACCEPT** ver-e220e r2; **E220f ACCEPT и закрыт (2026-12-29)** по двум r2-отчётам: `ver-e220f-ctrl r2` ACCEPT (coord/reports/E220-T1--ver-e220f-ctrl--r2.md: B1/B2 исправлены в r9 верно, регрессии реальные, новых расхождений в impl1/impl2 нет, check ok, targeted 46/46, full 439/439) и `ver-e220f-mon r2` ACCEPT (coord/reports/E220-T1--ver-e220f-mon--r2.md: impl3/impl4 без изменений кода кроме теста J2, мутационная проба роняет J2/B2/B1, check ok, 46/46, 439/439); проверенный снимок faa9e5e/HEAD 459fdaf, main.blood 94 242 строки SHA256 70fe0e87…, wiki m15f, отчёты r8/r9; следующие волны — E220g (Npc; recon готов: recon-npc.md, recon-humanoid.md, recon-items-tooluser.md в %TEMP%/opencode/E220g/), E220h (world master/slave/net deltas); **E220g r10** интегрирован (impl3 items/ToolUser 94835-100845, impl2 Humanoid/Species 100846-106077, impl1 Npc/NpcDatabase 106078-110649; тесты 110650-116189, 55 блоков), main.blood 116 189 строк SHA256 0379dc5e…, check ok, targeted 55/55, full 497/497, lint 0 ошибок (32 312 warning), release ok (exe SHA 7393ec9e… без изменений — DCE), preview OK 102 sources; wiki m15g, отчёт r10; ждёт независимой проверки, следующая волна E220h |
 
 ## Независимая проверка / sandbox-агенты
 
