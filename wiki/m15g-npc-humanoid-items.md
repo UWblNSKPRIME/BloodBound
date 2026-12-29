@@ -1,17 +1,17 @@
 # E220g / M15g — Humanoid, SpeciesDatabase, Items, ToolUser, Npc value core
 
-Status: **implemented, r1 REJECT blockers fixed in r11, awaiting independent r2 verification** (ORC integration r10 2026-12-29; blocker fixes r11 2026-12-29). Three disjoint parts written in parallel by IMP subagents (recon inputs in `%TEMP%/opencode/E220g/recon-*.md`) and appended to `main.blood` by ORC. Independent r1 verification: items part REJECT (B1–B9), Npc/Humanoid part REJECT (part 2 B1; part 1 B2, B3; divergences D4, D5) — all fixed in r11 (report `coord/reports/E220-T1--orc-impl--r11.md`).
+Status: **implemented, r1 REJECT blockers fixed in r11; r2: items ACCEPT, Npc/Humanoid REJECT part 1 only (R1) — fixed in r12, awaiting r3 verification** (ORC integration r10 2026-12-29; blocker fixes r11 2026-12-29; r12 R1 fix 2026-12-29). Three disjoint parts written in parallel by IMP subagents (recon inputs in `%TEMP%/opencode/E220g/recon-*.md`) and appended to `main.blood` by ORC. Independent r1 verification: items part REJECT (B1–B9), Npc/Humanoid part REJECT (part 2 B1; part 1 B2, B3; divergences D4, D5) — all fixed in r11 (report `coord/reports/E220-T1--orc-impl--r11.md`). r2 verdicts: items part ACCEPT, Npc/Humanoid part REJECT for part 1 only (R1: untyped `innateStatusEffects`/`dropPools` get sites over-applied `npc_jget_arr_def`) — fixed in r12 (report `coord/reports/E220-T1--orc-impl--r12.md`).
 
 Originals: `game/StarHumanoid.cpp/.hpp`, `game/StarSpeciesDatabase.cpp/.hpp`, `game/StarItemDescriptor.cpp/.hpp`, `game/StarItem.cpp/.hpp`, `game/StarItemBag.cpp/.hpp`, `game/interfaces/Star*Item.hpp/.cpp`, `game/StarToolUser.cpp/.hpp`, `game/StarArmorWearer.cpp/.hpp`, `game/items/StarArmors.cpp`, `StarTools.cpp`, `StarCurrency.cpp`, `game/StarItemDrop.cpp/.hpp`, `game/StarItemDatabase.cpp/.hpp` (instantiation/load), `game/StarNpc.cpp/.hpp`, `game/StarNpcDatabase.cpp/.hpp`, `game/StarEmoteProcessor.cpp`, `game/StarEntitySplash.cpp`, `game/StarStatusTypes.cpp`, `game/StarSongbook.cpp`, `game/scripting/Star*LuaBindings.cpp`, `game/StarQuestDescriptor.cpp/.hpp`.
 
-## Line map (`main.blood`, 116 378 lines)
+## Line map (`main.blood`, 116 393 lines)
 
 | Part | Code | Tests |
 |---|---|---|
 | Part 3 — items, ToolUser, armor, tools, currency, ItemDrop, Lua bindings, Npc item glue (`eg_*`, `arm_*`, `tool_*`, `cur_*`, `tui_*`, `tu_*`, `aw_*`, `idrop_*`, `ilua_*`, `flua_*`, `npcv_*`, `NpcItemState`) | `94835-100822` | `110618-112723` (19 blocks) |
 | Part 2 — Humanoid + SpeciesDatabase (`hum_*`, `humi_*`, `humtime_*`, `spdb_*`, `Hum*`, `Spdb*`) | `100823-106054` | `112724-114750` (20 blocks) |
 | Part 1 — Npc + NpcDatabase (`npc_*`, `npcdb_*`, `npcv_*`, `Npc*`) | `106055-110617` | `114751-116172` (16 blocks) |
-| r2 blocker regressions (all three parts) | — | `116173-116378` (1 block) |
+| r2 blocker regressions (all three parts) + r12 R1 assertions | — | `116173-116393` (1 block) |
 
 ## Semantics covered
 
@@ -43,32 +43,40 @@ Originals: `game/StarHumanoid.cpp/.hpp`, `game/StarSpeciesDatabase.cpp/.hpp`, `g
 | Part 1 D4 JSON `statusControllerSettings` | JSON read path defaults to `Null`; generate/binary paths remain required |
 | Part 1 D5 `setOfferedQuests` | Raw JSON storage documented in header/wiki; `QuestArcDescriptor::fromJson` parsing/serialization deferred with quest subsystem; test uses valid string descriptor `"quest1"` |
 
+## r2 verification findings fixed in r12
+
+| Finding | Fix |
+|---|---|
+| Part 1 R1 — untyped `innateStatusEffects` / `dropPools` get sites | `npcdb_innate_effects` uses untyped `npc_jget_def(..., npc_empty_arr())` + `mon_j_to_array` error propagation; generate and core read `dropPools` use untyped `npc_jget_def(..., npc_empty_arr())` so `npc_jto_string_list` throws `Improper conversion to JsonArray from null` on explicit `null` (C++ `StarNpcDatabase.cpp:111,161,250,261,336,347`). Typed `npc_jget_*_def` helpers keep null->default semantics. Four regression assertions added in the r2 block (`116380-116393`): generate + JSON read with `innateStatusEffects:null` and `dropPools:null`. |
+
 ## Deferred / Injected / Divergences
 
 - **Deferred**: real Lua VM execution of entity callbacks (logged + injected replies), asset loading (species, humanoid configs, `.dance`, emotes, item DB json, status effects, name generator), ItemDrop physics/combine/update, world/tile side effects of tools, rendering/drawables/particles counts, TreasureDatabase/ItemDrop world, networking/delta engine, NameGenerator RNG, `QuestArcDescriptor::fromJson` parsing/serialization for `offeredQuests` (raw JSON stored).
 - **Injected seams**: `NpcAssetSeam`, `NpcGenSeam`, `NpcFuncSeam`, `NpcItemSeam`, `NpcScriptSeam`, `NpcWorld`, `SpdbAssets`, `SpdbLuaCreate`, `HumDance`, `HumArmorView`, `EgAssets`, `TuiRt`/`TuOwner`, `TreasureReply`.
 - **Divergences noted by parts**: `f64` instead of `f32` except where a part pins f32; insertion-order maps; `npcv_*` shared name between parts resolved by prefixes (part 3 uses `npcv_*` for items variant config, part 1 renamed its own to `npcv_default`/`npcv_to_json`/`npcv_variant_err`); part 3 models `DataStream` as tuple vectors; part 1 models net writes as JSON packets `{fromVersion, states}`; emote byte-vs-codepoint divergence from E186 documented by test; part 2 keeps `render`/`renderPortrait` as draw plans.
+- **Non-blocking r2 remark**: no test for array-index getters on `null` elements (`npc_jget_arr_int_def([null],0,7)` / `npc_jget_arr_obj_def([null],0,{})`); code path unchanged, matches C++ `StarJson.cpp:390-424`.
 - **Non-blocking r1 remarks still deferred**: `eg_j_arr_def` null handling for item `pickupSounds`/`itemTags`; bag out-of-range/throw differences; versioned wrapper error order; `idrop_new` clientEntityMode validation and idconfig defaults; `owning_entity` sentinel; `aw_net_load` flags; f32 rounding of cooldowns; part 1 directives all-`?` normalization; byte-vs-codepoint emote detection; invalid-enum fallbacks; `hum_str_replace` UTF-8; `scalenearest` prefix parsing; error-text models for UB/empty wrap.
 - Recon corrections confirmed against C++ by the parts are recorded in the part headers (e.g. `buildConfig` baseType override, `items` config slot arrays, `dance_cooldown` after first tick, `replaceTags` uses `<name>`).
 
 ## Tests
 
-56 blocks, all named `bloodbound.E220g ...`: 19 (items/ToolUser/etc.) + 20 (Humanoid/Species) + 16 (Npc/NpcDatabase) + 1 `r2 blocker regressions` (all r1 blockers with counterexample vectors).
+56 blocks, all named `bloodbound.E220g ...`: 19 (items/ToolUser/etc.) + 20 (Humanoid/Species) + 16 (Npc/NpcDatabase) + 1 `r2 blocker regressions` (all r1 blockers with counterexample vectors + 4 r12 R1 assertions).
 
-## Gates (ORC, 2026-12-29, r11)
+## Gates (ORC, 2026-12-29, r12)
 
 | Gate | Result |
 |---|---|
 | `blood check main.blood` | `ok: check` |
 | Targeted `-k 'bloodbound.E220g'` | 56/56 passed |
 | Full `blood test --engine native main.blood` | 498/498 passed |
-| `blood lint main.blood` | 0 `: error lint`, 32 448 warnings (exit 1 from warnings) |
+| `blood lint main.blood` | 0 `: error lint`, 32 463 warnings (exit 1 from warnings) |
 | `blood build --release --opt 2 -o bloodbound.exe` | ok, 851 456 B, SHA256 `7393ec9e1d9cea36af5b3ef6bac4a2dd94c3968e12fc35368ac5ad1eca338c5c` (unchanged vs E216p — DCE) |
 | `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` | exit 0, `OK 102 sources`, `Loaded /interface/title/starbound.png` |
 
-Snapshot: `main.blood` 116 378 lines, SHA256 `1faa60fc099d7cd786a860ae4cdaf573ab2900e7716f4b3202f79d219c1d443a`. Reports: `coord/reports/E220-T1--orc-impl--r10.md`, `coord/reports/E220-T1--orc-impl--r11.md`.
+Snapshot: `main.blood` 116 393 lines, SHA256 `c6232bee206a5388788694e843dc46d2e28be9115fa930060249886733b1aa28`. Reports: `coord/reports/E220-T1--orc-impl--r10.md`, `coord/reports/E220-T1--orc-impl--r11.md`, `coord/reports/E220-T1--orc-impl--r12.md`.
 
 ## Verification
 
 - **r1** (snapshot 116 189 lines, SHA256 `0379dc5e…`): `coord/reports/E220-T1--ver-e220g-items--r1.md` — **REJECT** (B1–B9); `coord/reports/E220-T1--ver-e220g-npc-hum--r1.md` — **REJECT** (part 2 B1; part 1 B2, B3, D4, D5).
-- **r2**: pending on snapshot `1faa60fc…` (expected: independent verifier re-checks each blocker and runs `blood check` / targeted tests). Verdict history will be appended here.
+- **r2** (snapshot `1faa60fc…`): `coord/reports/E220-T1--ver-e220g-items--r2.md` — **ACCEPT** (items B1–B9 fixed, 26/26 counterexample tests fail on `ba33319`, pass on `c4bdbee`); `coord/reports/E220-T1--ver-e220g-npc-hum--r2.md` — **REJECT part 1 only (R1)**, part 2 B1 and part 1 B2/B3/D4/D5 verified fixed. R1 fixed in r12 (snapshot `c6232bee…`).
+- **r3**: pending on snapshot `c6232bee…` (part 1 R1 fix only; part 2 and part 3 code unchanged since `c4bdbee`).
