@@ -89,6 +89,10 @@ header.top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-
 .p-blocked{color:#ffb3ad;border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.1)}
 .p-active{color:#9be3a7;border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.1)}
 .p-idle{color:var(--muted)}
+.p-working{color:#f0c96b;border-color:rgba(210,153,34,.5);background:rgba(210,153,34,.1)}
+.p-queued{color:#9ecbff;border-color:rgba(88,166,255,.45);background:rgba(88,166,255,.08)}
+.p-failed{color:#ffb3ad;border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.1)}
+.p-stopped{color:var(--muted)}
 .p-review{color:#d9c2ff;border-color:rgba(188,140,255,.5);background:rgba(188,140,255,.1)}
 .p-offline{color:var(--muted)}
 .p-stale{color:#ffb3ad;border-color:rgba(248,81,73,.55);background:rgba(248,81,73,.12)}
@@ -197,6 +201,10 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
         <h2>Агенты <span class="muted small" id="agentsub"></span></h2>
         <div id="agents"></div>
       </section>
+      <section class="panel">
+        <h2>Capy-агенты <span class="muted small" id="capyagentsub"></span></h2>
+        <div id="capyagents"></div>
+      </section>
     </div>
   </div>
   <div class="cols">
@@ -227,7 +235,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
 </main>
 <footer>
   <span id="footleft"></span>
-  <span>данные: coord/tasks.json · agents.json · action-log.jsonl · status-board.md · reports/ · wiki/ · git log</span>
+  <span>данные: coord/tasks.json · agents.json · capy-agents.json · action-log.jsonl · status-board.md · reports/ · wiki/ · git log</span>
 </footer>
 </div>
 <script id="snapshot" type="application/json">__SNAPSHOT__</script>
@@ -247,6 +255,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     return '<a href="/raw?p=' + encodeURIComponent(rel) + '" target="_blank" rel="noopener" title="' + esc(title || rel) + '">' + esc(text) + '</a>';
   }
   function statusLabel(s){ return s === "done" ? "готово" : (s === "claimed" || s === "in_progress") ? "в работе" : s === "blocked" ? "блок" : s === "review" ? "ревью" : s === "active" ? "активен" : s === "idle" ? "ожидает" : s === "offline" ? "офлайн" : "в очереди"; }
+  function capyStatusLabel(s){ return s === "working" ? "в работе" : s === "queued" ? "в очереди" : s === "done" ? "готово" : s === "failed" ? "ошибка" : s === "stopped" ? "остановлен" : s === "waiting" ? "ожидает" : s === "idle" ? "ожидает" : "черновик"; }
   function tr(s, n){ s = String(s || ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
   function TTL(){ var n = Number(DATA.leaseTtlMin); return n > 0 ? n : 30; }
   function sinceMin(iso){ if(!iso) return null; var t = new Date(iso).getTime(); return isNaN(t) ? null : (Date.now() - t) / 60000; }
@@ -453,6 +462,20 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
         (a.notes ? '<div class="notes">' + inlineMd(a.notes) + '</div>' : '') + '</div>';
     }).join("") || '<div class="empty">агентов нет</div>';
   }
+  function renderCapyAgents(){
+    var capy = DATA.capyAgents || {}, th = capy.threads || [];
+    $("capyagentsub").textContent = "(" + (capy.active || 0) + " активны, " + (capy.queued || 0) + " в очереди" + (capy.total ? " · " + capy.total + " субагентов" : "") + ")";
+    $("capyagents").innerHTML = th.map(function(t){
+      var subs = t.subagents || [];
+      var rows = subs.length ? subs.map(function(s){
+        var st = s.status || "idle";
+        var meta = esc(s.model || "") + (s.model ? " · " : "") + "ходов " + (s.turns || 0) + " · " + (s.tokens || 0).toLocaleString("ru-RU") + " токенов";
+        if(s.queued_since) meta += " · в очереди с " + esc(full(s.queued_since));
+        return '<div class="agent"><div class="an"><span class="tid">' + esc(t.code + " · Subagent " + s.path) + '</span><span>' + esc(s.title || "") + '</span><span class="pill p-' + esc(st) + '">' + capyStatusLabel(st) + '</span></div><div class="a-meta">' + meta + '</div></div>';
+      }).join("") : '<div class="empty">субагентов нет</div>';
+      return '<div class="agent"><div class="an"><span class="tid">' + esc(t.code) + '</span><span>' + esc(t.title || "") + '</span><span class="pill p-' + esc(t.status || "idle") + '">' + capyStatusLabel(t.status) + '</span><span class="muted small">' + subs.length + ' субагентов</span></div><div class="a-meta">активность ' + esc(ago(t.last_activity_at)) + '</div></div>' + rows;
+    }).join("") || '<div class="empty">данных Capy-агентов нет</div>';
+  }
   function renderLog(){
     var log = DATA.log || [];
     $("logsub").textContent = "(" + log.length + " последних из " + ((DATA.counters || {}).log || log.length) + ")";
@@ -491,7 +514,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     $("footleft").textContent = "снимок собран: " + full(DATA.generatedAt) + " · этапы " + ((DATA.counters || {}).stagesDone || 0) + "/" + ((DATA.counters || {}).stages || 0) + " · Wiki: wiki/00-plan-modules.md";
   }
   function renderAll(){
-    renderHead(); renderTiles(); renderAlerts(); renderNext(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
+    renderHead(); renderTiles(); renderAlerts(); renderNext(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderCapyAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
     var d = $("livedot"); if(d) d.className = "dot" + (activeAlerts().length ? " red" : ((DATA.counters || {}).activeAgents ? " amber" : ""));
   }
   document.addEventListener("click", function(e){

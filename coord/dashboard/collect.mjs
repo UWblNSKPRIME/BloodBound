@@ -65,9 +65,10 @@ export async function collectData(root = BLOODBOUND_ROOT) {
   const wikiDir = path.join(root, "wiki");
   const reportsDir = path.join(coord, "reports");
 
-  const [tasksRaw, agentsRaw, logRaw, statusRaw, reportFiles, wikiFiles] = await Promise.all([
+  const [tasksRaw, agentsRaw, capyAgentsRaw, logRaw, statusRaw, reportFiles, wikiFiles] = await Promise.all([
     readText(path.join(coord, "tasks.json"), "{}"),
     readText(path.join(coord, "agents.json"), "{}"),
+    readText(path.join(coord, "capy-agents.json"), "{}"),
     readText(path.join(coord, "action-log.jsonl"), ""),
     readText(path.join(coord, "status-board.md"), ""),
     readdir(reportsDir, { withFileTypes: true }).catch(() => []),
@@ -100,6 +101,20 @@ export async function collectData(root = BLOODBOUND_ROOT) {
 
   let agents = [];
   try { const a = JSON.parse(agentsRaw); agents = a.agents || []; } catch {}
+
+  let capyAgents = { updatedAt: null, threads: [], total: 0, active: 0, queued: 0 };
+  try {
+    const c = JSON.parse(capyAgentsRaw);
+    const threads = Array.isArray(c.threads) ? c.threads : [];
+    const flat = threads.flatMap((t) => (Array.isArray(t.subagents) ? t.subagents : []));
+    capyAgents = {
+      updatedAt: c.updated_at || null,
+      threads,
+      total: flat.length,
+      active: flat.filter((s) => s.status === "working" || s.status === "waiting").length,
+      queued: flat.filter((s) => s.status === "queued").length,
+    };
+  } catch {}
 
   const log = logRaw.split(/\r?\n/).filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   const logAsc = log.slice();
@@ -194,9 +209,10 @@ export async function collectData(root = BLOODBOUND_ROOT) {
     leaseTtlMin: LEASE_TTL_MIN,
     externalDone,
     nextSteps,
-    counters: { ...counts, stages: stages.length, stagesDone: stages.filter((s) => s.status === "done").length, stagesActive: stages.filter((s) => s.status === "active").length, wiki: wiki.length, reports: reports.length, log: log.length, activeAgents: agents.filter((a) => a.status === "active").length, totalAgents: agents.length, queued: queued.length, ready: readyCount, waiting: waitingCount },
+    counters: { ...counts, stages: stages.length, stagesDone: stages.filter((s) => s.status === "done").length, stagesActive: stages.filter((s) => s.status === "active").length, wiki: wiki.length, reports: reports.length, log: log.length, activeAgents: agents.filter((a) => a.status === "active").length, totalAgents: agents.length, queued: queued.length, ready: readyCount, waiting: waitingCount, capyAgents: capyAgents.total, capyAgentsActive: capyAgents.active, capyAgentsQueued: capyAgents.queued },
     active, blocked, stages,
     agents: agents.map((a) => ({ ...a })),
+    capyAgents,
     log: logDesc.slice(0, 60),
     reports, wiki,
     statusBoard: statusRaw || "",

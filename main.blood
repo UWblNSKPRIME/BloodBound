@@ -79973,9 +79973,8 @@ priv fn mo_vec_has_str(v: Vec<str>, s: str) -> bool {
 priv fn mo_f64_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 priv fn mo_f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
 priv fn mo_f64_clamp(v: f64, lo: f64, hi: f64) -> f64 {
-    if v < lo { return lo.clone() }
-    if v > hi { return hi.clone() }
-    v
+    let a = if v < lo { lo.clone() } else { v.clone() }
+    if hi < a { hi.clone() } else { a }
 }
 
 // =====================================================================
@@ -81012,14 +81011,13 @@ priv fn stcv_get_req(v: std.json.Value, key: str) -> (bool, str, std.json.Value)
     if e is .Some(x) { return (true, "".clone(), x.clone()) }
     (false, stcv_missing_key_err(key.clone()), std.json.Value.Null)
 }
-// Json::get(key, def): missing key or explicit Null -> def (StarJson.cpp:464-468).
+// Json::get(key, def): missing key -> def; a present value (including explicit Null) is returned as-is (StarJson.cpp:464-468).
 priv fn stcv_get_def(v: std.json.Value, key: str, def: std.json.Value) -> (bool, str, std.json.Value) {
     if (v is .Object { .. }) == false {
         return (false, stcv_key_err(v.clone()), std.json.Value.Null)
     }
     let e = star_json_get_key(v.clone(), key.clone())
     if e is .Some(x) {
-        if x is .Null { return (true, "".clone(), def.clone()) }
         return (true, "".clone(), x.clone())
     }
     (true, "".clone(), def.clone())
@@ -81097,13 +81095,20 @@ priv fn stcv_get_obj_req(v: std.json.Value, key: str) -> (bool, str, Vec<str>, V
     stcv_to_object(g.2.clone())
 }
 priv fn stcv_get_obj_def(v: std.json.Value, key: str, def: std.json.Value) -> (bool, str, Vec<str>, Vec<std.json.Value>) {
-    let g = stcv_get_def(v.clone(), key.clone(), def.clone())
+    let g = stcv_get_def(v.clone(), key.clone(), std.json.Value.Null)
     if g.0 == false { return (false, g.1.clone(), Vec.new<str>(), Vec.new<std.json.Value>()) }
+    if g.2 is .Null { return stcv_to_object(def.clone()) }
     stcv_to_object(g.2.clone())
 }
 priv fn stcv_get_arr_req(v: std.json.Value, key: str) -> (bool, str, Vec<std.json.Value>) {
     let g = stcv_get_req(v.clone(), key.clone())
     if g.0 == false { return (false, g.1.clone(), Vec.new<std.json.Value>()) }
+    stcv_to_array(g.2.clone())
+}
+priv fn stcv_get_arr_def(v: std.json.Value, key: str, def: Vec<std.json.Value>) -> (bool, str, Vec<std.json.Value>) {
+    let g = stcv_get_def(v.clone(), key.clone(), std.json.Value.Null)
+    if g.0 == false { return (false, g.1.clone(), Vec.new<std.json.Value>()) }
+    if g.2 is .Null { return (true, "".clone(), def.clone()) }
     stcv_to_array(g.2.clone())
 }
 priv fn stcv_opt_str(v: std.json.Value, key: str) -> (bool, str, Option<str>) {
@@ -81393,13 +81398,11 @@ priv fn stcv_dr_from_json(v: std.json.Value) -> StcvDrRes {
     let sk = stcv_get_str_def(v.clone(), "damageSourceKind".clone(), "".clone())
     if sk.0 == false { return StcvDrRes { ok: false, text: sk.1.clone(), req: r.clone() } }
     r.source_kind = sk.2.clone()
-    let se = stcv_get_def(v.clone(), "statusEffects".clone(), stcv_empty_list())
+    let se = stcv_get_arr_def(v.clone(), "statusEffects".clone(), Vec.new<std.json.Value>())
     if se.0 == false { return StcvDrRes { ok: false, text: se.1.clone(), req: r.clone() } }
-    let sea = stcv_to_array(se.2.clone())
-    if sea.0 == false { return StcvDrRes { ok: false, text: sea.1.clone(), req: r.clone() } }
     let i = 0u64
-    while i < sea.2.len() {
-        let e = stcv_json_to_ephemeral(sea.2[i].clone())
+    while i < se.2.len() {
+        let e = stcv_json_to_ephemeral(se.2[i].clone())
         if e.ok == false { return StcvDrRes { ok: false, text: e.text.clone(), req: r.clone() } }
         r.status_effects.push(e.eff.clone())
         i = i + 1u64
@@ -90181,6 +90184,9 @@ test "bloodbound.E220f boundaries zero negative empty missing" {
     assert rnm.ok && rnm.has && rnm.value == -5.0
     let rnp = mo_ss_res_percentage(rn.clone(), "negmax")
     assert rnp.ok && rnp.has && rnp.value == 1.0
+    // Star::clamp(v, 0.0f, maxValue) = min(max(v, 0.0f), maxValue); with maxValue < 0 the result is maxValue (StarMathCommon.hpp:150-152, StarStatSet.cpp:302)
+    let rnset = mo_ss_set_res_value(rn.clone(), "negmax", -1.0)
+    assert rnset.ok && mo_ss_resource_value(rnset.set.clone(), "negmax") == -5.0
 
     let rnegd = t1_res_max_delta_value(mo_ss_new(), "d", 100.0, 10.0)
     let rnegd1 = mo_ss_set_res_value(rnegd.clone(), "d", 50.0).set.clone()
@@ -90517,6 +90523,9 @@ test "bloodbound.E220f status controller config" {
     // initialValue present skips initialPercentage read (StarStatCollection.cpp:26-31)
     let e18 = stcv_from_config(stcvt_cfg("{\"resources\":{\"hp\":{\"maxValue\":10.0,\"initialValue\":3.0,\"initialPercentage\":\"bad\"}},\"minimumLiquidStatusEffectPercentage\":0.0,\"appliesEnvironmentStatusEffects\":false,\"appliesWeatherStatusEffects\":false}"), db.clone())
     assert e18.ok == true && stcv_resource(e18.ctrl.clone(), "hp".clone()) == 3.0
+    // explicit null for getObject(key, {}) keys falls back to the empty object (StarJson.cpp:512-517, StarStatCollection.cpp:9-12, StarStatusController.cpp:21)
+    let e19 = stcv_from_config(stcvt_cfg("{\"stats\":null,\"resources\":null,\"statusProperties\":null,\"minimumLiquidStatusEffectPercentage\":0.0,\"appliesEnvironmentStatusEffects\":false,\"appliesWeatherStatusEffects\":false}"), db.clone())
+    assert e19.ok == true && e19.ctrl.props_keys.len() == 0u64 && e19.ctrl.col.stats.resources.len() == 0u64 && stcv_stat(e19.ctrl.clone(), "healthMax".clone()) == 0.0
 }
 
 test "bloodbound.E220f status controller disk store load" {
@@ -91528,9 +91537,15 @@ test "bloodbound.E220f status controller resources and directives" {
     // diskLoad non-object store error
     let dl = stcv_disk_load(c0.clone(), stcvt_cfg("[]"))
     assert dl.ok == false && dl.text == "Cannot call get with key on Json type array, must be Object type".clone()
-    // primaryScriptSources null -> default empty
+    // primaryScriptSources null -> Json::get returns Null -> jsonToStringList throws (StarJson.cpp:464-468, StarStatusController.cpp:54)
     let pss = stcv_from_config(stcvt_cfg("{\"minimumLiquidStatusEffectPercentage\":0.0,\"appliesEnvironmentStatusEffects\":false,\"appliesWeatherStatusEffects\":false,\"primaryScriptSources\":null}"), db.clone())
-    assert pss.ok && pss.ctrl.primary_scripts.len() == 0u64
+    assert pss.ok == false && pss.text == "Improper conversion to JsonArray from null".clone()
+    // knockbackMomentum null -> Json::get returns Null -> jsonToVec2F throws (StarDamage.cpp:189)
+    let dkbn = stcv_dr_from_json(stcvt_cfg("{\"damage\":1,\"knockbackMomentum\":null}"))
+    assert dkbn.ok == false && dkbn.text == "Json not an array of size 2 in jsonToVec2F".clone()
+    // statusEffects null -> getArray(key, {}) falls back to empty list (StarDamage.cpp:192)
+    let dsen = stcv_dr_from_json(stcvt_cfg("{\"damage\":1,\"statusEffects\":null}"))
+    assert dsen.ok && dsen.req.status_effects.len() == 0u64
 }
 
 // ----- E220f IMP3 tests: MovementController + ActorMovementController value core -----
@@ -92400,6 +92415,14 @@ test "bloodbound.E220f actor tickMaster fly ambulation facing states" {
     let rj = amc_tick_master(j1.clone(), 0.1, e220f_gravity_zero, e220f_liquid_none, e220f_moving_none, e220f_collide_pass, no_force.clone(), e220f_anchor_none, e220f_poly_collision_false)
     assert e220f_near(mvc_x_velocity(rj.mc.clone()), 0.0) && e220f_near(mvc_y_velocity(rj.mc.clone()), 0.0)
     assert amc_walking(rj.clone()) == false && amc_running(rj.clone()) == false && amc_crouching(rj.clone()) == false && amc_flying(rj.clone()) == false
+    // J2: controlJump(true) under movementSuppressed clears controlJump (StarActorMovementController.cpp:728-736,883-891)
+    let j2 = e220f_actor_new()
+    j2.mc.on_ground = true
+    j2.base_modifiers.movement_suppressed = true
+    let j2c = amc_control_jump(j2.clone(), true)
+    let rj2 = amc_tick_master(j2c.clone(), 0.1, e220f_gravity_zero, e220f_liquid_none, e220f_moving_none, e220f_collide_pass, no_force.clone(), e220f_anchor_none, e220f_poly_collision_false)
+    assert e220f_near(mvc_y_velocity(rj2.mc.clone()), 0.0) && amc_jumping(rj2.clone()) == false
+    assert rj2.control_jump == false && rj2.control_jump_anyway == false
     // K: fallThroughSustain
     let k0 = e220f_actor_new()
     let k1 = amc_control_down(k0.clone())
