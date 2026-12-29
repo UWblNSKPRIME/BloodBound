@@ -1,0 +1,36 @@
+# Value modules in main.blood
+
+`main.blood` is one Blood module holding every ported value model and its tests. Each wave adds a section marked with a `// ----- E###/M## ... -----` header, a wiki page, a report and test blocks named `bloodbound.*`.
+
+## Sub-features
+
+- `value-tests` all test blocks compile and pass in the full run.
+- `value-sections` module headers in `main.blood` map to wiki pages and coord tasks.
+- `value-reports` every wave has an implementation report and (when closed) a verifier ACCEPT report.
+- `value-original` each section cites the original `OpenStarbound/source` files it ports.
+
+## How to get to it (user POV)
+
+- Search `main.blood` for `// ----- E` section headers.
+- Read `wiki/00-plan-modules.md` for the per-wave summary and `wiki/m*.md` for the detail pages.
+- Read `coord/reports/*.md` for the evidence of each run.
+
+## Driving it with shell
+
+Preconditions:
+
+- `doctor.sh` ended with `ok: check`.
+
+- **Count tests.** Run `grep -c '^test ' main.blood`. On the E220f snapshot it prints `439`.
+- **Run one wave's tests.** Run `blood.exe test --engine native main.blood -k 'bloodbound.E212'`. Output ends with `failed=0` and `passed` equal to `picked` (3 tests for E212 on the 2026-12-29 snapshot); record the actual numbers.
+- **Run the full suite.** Run `blood.exe test --engine native main.blood`. Output line starts with `ok listed=0 picked=439 executed=439 passed=439 failed=0 skipped=0 refused=0`.
+- **Check section coverage.** Run `grep -n '^// ----- E' main.blood | head -20` and `ls wiki | wc -l`; on the 2026-12-29 snapshot there are 278 wiki pages.
+- **Check reports.** Run `ls coord/reports | wc -l` and `ls coord/reports | grep -E 'E220-T1--(orc-impl|ver-e220f)'`; the E220f wave has `r8`, `r9`, `ver-e220f-controllers--r1`, `ver-e220f-monster--r1`, `ver-e220f-ctrl--r2`, `ver-e220f-mon--r2`.
+
+## Gotchas
+
+- `blood test -k` filters by test-name prefix; a wave with several parts has several prefixes (`E220a`, `E220b`, ...), so `-k 'bloodbound.E220'` selects all of them.
+- Some test names are not prefixed with a wave number (for example early core tests); only the full run proves the whole file.
+- Tests must stay independent of the wall clock, RNG state and asset files; random outcomes are injected in the value model.
+- Do not weaken or delete an existing test to make a change pass; add a regression instead.
+- `wiki/00-plan-modules.md` is the index; per-wave pages are `wiki/m*.md` and are cited from `coord/tasks.json` artifacts.

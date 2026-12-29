@@ -401,3 +401,20 @@ for task in topological_order(deps):
 ## 11. Пример текущего состояния цикла
 
 E211/M13j прошёл r1–r3 `REJECT`; исправление `014128f` получило r4 `ACCEPT` с независимым пересчётом `fast_float`. Следующий шаг — закрыть E211 в coord и влить подготовленный блок E212/M13k из sandbox, не копируя разошедшуюся базу целиком.
+
+---
+
+## 12. Навыки, цели, принципы, журнал решений и карта проверки
+
+- **Проектные навыки** — `.agents/skills/` (версионируются в репозитории; список и когда применять — в `AGENTS.md`):
+  - `verify-bloodbound` — навык проверки проекта: `SKILL.md`, `scripts/doctor.sh`, `scripts/dash-check.mjs`, карта фич `features/` (гейты и тесты, preview на Workshop-ассетах, дашборд, coord-состояние, value-модули, генерация мира, сущности/AI). Перед проверкой — `doctor.sh`, затем одна или несколько фич из `features/README.md`; доказательства — в `~/.capy/work/verify-bloodbound/<run-id>/`.
+  - `create-verification-skill` и `maintain-verification-skill` — создание и обслуживание `verify-bloodbound`; проход обслуживания — после каждой закрытой волны, правит только каталог навыка.
+  - `project-goals` — измеримые цели в `docs/GOALS.md` (G1–G7; все `proposed` до подтверждения владельцем).
+  - `design-principles` — принципы решений в `docs/PRINCIPLES.md` (P1–P8; все `proposed`).
+  - `show-me-your-work` — журнал решений `docs/decisions.tsv`; helper `scripts/log.sh <logfile> <phase> <decision> <why> <evidence> <result>`; одна строка на значимое решение, evidence — ссылка/путь.
+  - `blast-radius` — перед правкой `main.blood` в общие типы/реестры/хелперы; ключевой факт безопасности доказывается запуском, а не текстом.
+  - `benchmark-checklist` и `perf-evidence-report` — для любых замеров производительности.
+  - `recall` — восстановление контекста при возобновлении долгого потока/волны.
+  - `sharpen` — углубление широко сформулированной задачи до экспериментально проверяемых решений.
+- **В цикле §10**: в начале волны — назвать цель из `docs/GOALS.md` и применимые принципы; перед правкой общих типов — `blast-radius`; после `write_wiki; update_coord` — строка в `docs/decisions.tsv`; перед закрытием волны — проверка по `verify-bloodbound` и обновление `features/` при изменениях; для замеров — `benchmark-checklist` + `perf-evidence-report`.
+- **Статусы**: `proposed` в GOALS/PRINCIPLES не даёт права действовать без вопроса; `accepted`/`retired` присваивает только владелец.
