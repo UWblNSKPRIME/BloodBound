@@ -28,7 +28,8 @@ blood: main.blood:71565-71878 (code 71565-71651, fixture helpers 71653-71692, te
 ## Детали
 
 - f32-граница: публичные входы f64; план считает в f32 (сужение `mv_narrow`, расширение `mv_widen`); коллектор повторно сужает регион. `mv_poly_mean` — f32-среднее, затем расширяется в `V2` (f64).
-- Отличие от C++ (осознанное, по контракту gap-23): при `width == 0` возвращается прямо `t`, тогда как C++ считает `(t - s) + s`, что может округлить (например, `s = -2.25`, `t = 1e-8f`: контракт сохраняет `t`, C++ даёт 0). Поведение закреплено регрессионным тестом в `nearest image`.
+- Отличие D1 от C++ (осознанное, task-specified; подтверждено ORC 2026-12-30 по ver-e219c r1): при `width == 0` возвращается прямо `t`, тогда как C++ считает `(t - s) + s`, что может округлить (например, `s = -2.25`, `t = 1e-8f`: контракт сохраняет `t`, C++ даёт 0). Поведение закреплено регрессионным тестом в `nearest image`.
+- Отличие D2 от C++ (осознанное, task-specified; подтверждено ORC 2026-12-30 по ver-e219c r1): `mv_query_collisions` возвращает пустой результат раньше, если регион (или его f32-сужение) имеет `max <= min`; в оригинале проверки пустоты нет, и тайлы `region.padded(1)` с инклюзивным пересечением могли бы дать касание края. Закреплено тестом `zero-width region` в блоке `order and reset`.
 - `blocks` — фикстура колбэка `CollisionBlockM { kind, sx, sy, poly_x, poly_y, bounds }` в поданном порядке; фильтра `ccol_is_solid` нет, `Null=0`, `Platform=2`, `Dynamic=3`, `Slippery=4`, `Block=5` сохраняются; пропускается только `None=1`. Никакого добавления tile-origin, клиппинга/разрезания/смены обхода/SAT/дедупликации; `block.space` остаётся в системе координат callback'а.
 - Формула wrap: `anchor = Q.mn.x` (f32), X-обёртка применяется и к вершинам террейна (через сдвиг `d`), и к позиции moving-слота (`position.x`); `width` — неотрицательная ширина мира в мировых единицах, 0 = без обёртки.
 - Никаких velocity/sweep/экстраполяции у moving-слотов: позиция берётся как подана (после X-обёртки).
@@ -61,4 +62,4 @@ blood: main.blood:71565-71878 (code 71565-71651, fixture helpers 71653-71692, te
   - `blood lint main.blood` → 0 строк `: error lint` (21760 warnings, 18075 advice; в диапазоне сниппета 71565+ диагностик 0);
   - `blood build --release --opt 2 -o bloodbound.exe` → `ok: built bloodbound.main -> bloodbound.exe` (6.6 с);
   - `.\bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` → `OK 102 sources`, `resolved /interface/windowconfig/title.config`, `Loaded /interface/title/starbound.png`, exit 0.
-- Независимая проверка E219c: `codex-ver-14` — ожидается (отчёт `coord/reports/E219-T2--codex-ver-14--r1.md`).
+- Независимая проверка E219c: `coord/reports/E219-T1--ver-e219c--r1.md` (BLOO-5, 2026-12-29): **ACCEPT** — все 15 контрактных векторов совпали, гейты зелёные; расхождения D1 (width 0 -> прямое t) и D2 (ранний выход для пустого региона) подтверждены ORC 2026-12-30 как task-specified и записаны в раздел «Детали». E219c закрыт.

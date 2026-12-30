@@ -72497,10 +72497,13 @@ priv fn mv_lfunit(a: LV2) -> LV2 {
     if m == 0.0f32 { return a }
     LV2 { x: a.x / m, y: a.y / m }
 }
-// WorldGeometry::limit: xwrap(pfmod) X and yclamp [0, nextafter(height, 0)] Y.
+// WorldGeometry::limit: X wraps with pfmod (width 0 disables), Y is clamped to
+// [0, nextafter(height, 0)] (StarWorldGeometry.hpp:179-185). m_size[1] is unsigned, so
+// std::nextafter picks the double overload and clamp<float> narrows the bound back to
+// f32; for an integer height up to 2^24 that is the height itself.
 priv fn mv_limit_f32(p: LV2, width: i64, height: f32) -> LV2 {
     let x = if width == 0i64 { p.x } else { pfmod_f32(p.x, width.to_f32()) }
-    let hi = if height > 0.0f32 { std.f32.from_bits(height.to_bits() - 1u32) } else { 0.0f32 }
+    let hi = if height > 0.0f32 { std.f64.from_bits(height.to_f64().to_bits() - 1u64).to_f32() } else { 0.0f32 }
     LV2 { x: x, y: lfclamp(p.y, 0.0f32, hi) }
 }
 // WorldGeometry::diff: X wraps (operands reduced separately), Y subtracts.
@@ -73255,6 +73258,43 @@ test "bloodbound.E219d substep response" {
     assert o21.state.null_colliding && o21.state.colliding && o21.state.on_ground
     e219d_id_is(o21, 17i64, 3u64); e219d_rel_is(o21, 0.0, 1.0)
     e219d_vnear(o21.state.surf_pos, 5.0, 3.0, 0.0001)
+}
+
+test "bloodbound.E219d limit top boundary" {
+    // B1: the yclamp bound is (float)nextafter((double)(unsigned)height, 0) (StarWorldGeometry.hpp:179-181),
+    // which is the height itself for integer heights; nextafter-down f32 height would give 31.9999981f.
+    let hi32 = mv_limit_f32(LV2 { x: 4.0f32, y: 32.0f32 }, 8i64, 32.0f32)
+    assert hi32.y == 32.0f32 && hi32.y.to_bits() == 0x42000000u32
+    let over = mv_limit_f32(LV2 { x: 4.0f32, y: 32.025f32 }, 8i64, 32.0f32)
+    assert over.y == 32.0f32 && over.x == 4.0f32
+    assert mv_limit_f32(LV2 { x: 1.0f32, y: 5.0f32 }, 8i64, 0.0f32).y == 0.0f32
+    assert mv_limit_f32(LV2 { x: 1.0f32, y: -1.0f32 }, 8i64, 32.0f32).y == 0.0f32
+
+    // Upward move through the top: pos (4,31.9), vel (0,1), dt 0.125 -> movement (0,0.125) is limited to y 32.0.
+    let p = e219d_params()
+    let sc = e219d_scene()
+    let st = e219d_state()
+    st.pos = V2 { x: 4.0, y: 31.9 }
+    st.vel = V2 { x: 0.0, y: 1.0 }
+    let o = move_tick_master_snapshot(p.clone(), st.clone(), e219d_frame(16.0), sc.clone(), Option<MvColId>.None)
+    assert o.state.pos.y == 32.0
+    e219d_pos(o.state, 4.0, 32.0)
+    e219d_vel(o.state, 0.0, -1.0)
+
+    // Carry at the top: a zero platform delta keeps y at 32.0, so the tick takes the resting countdown path.
+    let p2 = e219d_params()
+    let sc2 = e219d_scene()
+    sc2.moving.push(e219d_a(5.0, 3.0))
+    let st2 = e219d_state()
+    st2.pos = V2 { x: 4.0, y: 32.0 }
+    st2.vel = V2 { x: 0.0, y: 0.0 }
+    st2.resting = true
+    st2.rest_ticks = 2i64
+    st2.surf_pos = V2 { x: 5.0, y: 3.0 }
+    st2.surf_vel = V2 { x: 0.0, y: 0.0 }
+    let o2 = move_tick_master_snapshot(p2.clone(), st2.clone(), e219d_frame(0.0), sc2.clone(), e219_id(17i64, 3u64))
+    assert o2.state.pos.y == 32.0
+    assert o2.state.resting && o2.state.rest_ticks == 1i64
 }
 
 // ----- E220a / M22a: EntityMap value registry (ids, unique ids, add/remove/lookup) -----

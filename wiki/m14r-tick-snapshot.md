@@ -2,7 +2,7 @@
 task: E219-T1
 module: M14r
 slice: E219d real collision substeps in the master tick (move_tick_master_snapshot + mv_tick_step)
-status: implemented by ORC, ORC gates green; independent verification pending (2026-12-28)
+status: implemented by ORC, ORC gates green; ver-e219d r1 REJECT (B1 yclamp bound) fixed 2026-12-30, re-verification pending
 source: OpenStarbound/source/game/StarMovementController.cpp:245-247,281-286,342-351,365-376,477-696,718-739,856-993,1073-1117; StarMovementController.hpp:18-70,280-292; source/base/StarWorldGeometry.hpp:164-169,179-185,210-232; source/core/StarMathCommon.hpp:209-214,237-248; source/core/StarVector.hpp:474-478,665-671; source/core/StarPoly.hpp:262-264,374-377
 blood: main.blood:71879-72669 (code 71879-72177, test helpers 72180-72232, tests 72234-72669), 6 test blocks / 21 derived vectors
 ---
@@ -16,7 +16,7 @@ blood: main.blood:71879-72669 (code 71879-72177, test helpers 72180-72232, tests
 | Контракт оригинала | Blood |
 |---|---|
 | MC:477-499 (старт кадра) | 72038-72058: входящий ID ищется в `scene.moving` через `mv_find_slot` (точные `ent`+`index`, `assert count <= 1`, слот может быть вне запроса); `delta = (mv_diff_f32(surf_raw.x, s.surf_pos.x, width), surf_raw.y - s.surf_pos.y)`; `mv_translate` (лимит + wake); `nsv = delta/dt`; `nv = vel - surf_vel + nsv` через `mv_set_vel` (клэмп + wake); `surf_vel = nsv`. Если слота нет — обнуляются только `surf_pos`/`surf_vel`, скорость не трогается |
-| MC:281-286,342-351,365-376; WG:164-169,179-185,210-232; Math:209-214,237-248 | `mv_limit_f32` 71911-71915 (X `pfmod` при `width != 0`, Y `clamp [0, nextafter-down(height)]`), `mv_diff_f32` 71917-71923 (X wrap, Y вычитание), `mv_clamp_speed_f32` 71924-71931 (только `speed_limit`, направление сохраняется, ноль остаётся нулём), `mv_set_pos` 71933-71937 (сначала лимит, wake при изменении любой компоненты), `mv_translate` 71938-71940, `mv_set_vel` 71942-71946 (сначала клэмп, wake при `|old-new| > .0001`, счётчик rest не сбрасывает) |
+| MC:281-286,342-351,365-376; WG:164-169,179-185,210-232; Math:209-214,237-248 | `mv_limit_f32` 71911-71915 (X `pfmod` при `width != 0`, Y `clamp [0, (float)nextafter((double)height, 0)]`: для целых высот граница равна самой высоте, `m_size[1]` — unsigned, поэтому `std::nextafter` выбирает double-перегрузку; исправлено в r13 по ver-e219d B1), `mv_diff_f32` 71917-71923 (X wrap, Y вычитание), `mv_clamp_speed_f32` 71924-71931 (только `speed_limit`, направление сохраняется, ноль остаётся нулём), `mv_set_pos` 71933-71937 (сначала лимит, wake при изменении любой компоненты), `mv_translate` 71938-71940, `mv_set_vel` 71942-71946 (сначала клэмп, wake при `|old-new| > .0001`, счётчик rest не сбрасывает) |
 | MC:501-531 (расписание) | 72059-72073: отсчёт rest (wake только ниже нуля); `rel = zero` если resting, иначе `vel`; `original_movement = rel*dt` до вычитания `surf_vel`; при surface `rel -= surf_vel`; сброс correction в 0, slope в (1,0), selected в None; `steps = floor(|rel|*dt/maxStep) + 1` при `maxStep > 0`, иначе 1; rest → 0 |
 | MC:245-247,533-543 (bypass) | 72079-72088: при `!collision_enabled || local.verts.len() == 0` — `translate` на `movement`, slope flat, `surf_vel = 0`, очистка colliding/stuck/null_colliding/sticking/on_ground; ни плана, ни солвера, ни обновления ID |
 | MC:281-286,545-560; Poly:374-377 | `mv_tick_body` 71974-71985: f32-вершины локального полигона поворачиваются вокруг начала координат `(x*c - y*s, x*s + y*c)` и сдвигаются на текущую лимитированную позицию; `mv_tick_step` 72005-72020: `speed = |rel|`, `vdir = rel/speed` (ноль при `speed == 0`), `ignore = scene.ignore_platform || rel.y > 0`, `zero_g = !gravity_enabled || gravity_mult == 0 || world_g == 0`; `C = max_correction`, `P = Pbase + Pfactor*speed` в f32; `m = rel*dt_steps`; `mv_query_plan` → `mv_query_collisions` → `mv_collision_move(..., slope_enable && !zero_g, C, P, sort_center, dt_steps)` (E219b сам масштабирует P на `60h` и ε, C не масштабируется) |
@@ -32,6 +32,7 @@ blood: main.blood:71879-72669 (code 71879-72177, test helpers 72180-72232, tests
 - Плоский список только присутствующих слотов не отличает отсутствующую сущность от отсутствующего индекса: оба случая трактуются как «локального слота нет, сохранить входящий local» (при наличии входящего resolved-слота).
 - `frame.world_g` используется и для zeroG, и для хвостовой гравитации/rest-теста вместо живого `world()->gravity(position())`.
 - `width == 0` в `mv_diff_f32` возвращает прямое вычитание (отличие E219c, закреплённое регрессией).
+- `mv_limit_f32`: граница Y — f32-значение `nextafter((double)(unsigned)height, 0)` (для целых высот сама высота; 0 остаётся 0). До r13 стояла nextafter-down f32-высота (31.9999981f при height 32), это был блокер B1 ver-e219d r1; регрессии в блоке `bloodbound.E219d limit top boundary`.
 - `mv_find_slot` отвергает дубликаты ID (`assert count <= 1`); разрежённые индексы сохраняются; слот для входящего ID ищется по всему снимку, включая слоты вне запроса.
 - `blocks`/`moving` — фикстуры колбэка/снимка; кэша, CollisionGenerator и живых запросов нет.
 
@@ -60,4 +61,5 @@ blood: main.blood:71879-72669 (code 71879-72177, test helpers 72180-72232, tests
   - `blood lint main.blood` → 0 строк `: error lint` (только pre-existing warnings/advice; exit 1 из-за предупреждений);
   - `blood build --release --opt 2 -o bloodbound.exe` → `ok: built bloodbound.main -> bloodbound.exe` (1 255 424 байта);
   - `.\bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` → `OK 102 sources`, `resolved /interface/windowconfig/title.config`, `Loaded /interface/title/starbound.png`, exit 0.
-- Независимая проверка E219d: ожидается (планируемый верификатор `codex-ver-15`; отчёт `coord/reports/E219-T2--codex-ver-15--r1.md`), пока Codex CLI недоступен — не проводилась.
+- Независимая проверка E219d: `coord/reports/E219-T1--ver-e219d--r1.md` (BLOO-5, 2026-12-29): 21 вектор совпал, но **REJECT** по B1 — `mv_limit_f32` брал nextafter-down f32-высоту вместо `(float)nextafter((double)(unsigned)height, 0)`.
+- B1 исправлено ORC 2026-12-30 (отчёт `coord/reports/E219-T1--orc-impl--r2.md`): `mv_limit_f32` 72500-72508, новый блок `bloodbound.E219d limit top boundary` 73263-73295 (битовая граница 32.0f, выход за верх, height 0, два контрастных тик-вектора). Гейты: check ok, E219d 7/7, full 517/517, lint 0 ошибок (32 745 warning), release ok (exe SHA без изменений), preview OK 102 sources; снимок 119 337 строк SHA256 7a1c298b…. Ждёт перепроверки BLOO-5.
