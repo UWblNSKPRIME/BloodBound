@@ -121867,3 +121867,1725 @@ test "bloodbound.E217a entity dispatch conversion" {
     let r_hosterr = luab_entity_dispatch(methods.clone(), ctx.clone(), "name".clone(), noargs.clone(), luab_reply_err("boom".clone()))
     assert r_hosterr.ok == false && r_hosterr.err == "boom".clone()
 }
+
+// ----- E221a / M16r (part 1): PlayerInventory value core (game/StarPlayerInventory.cpp) -----
+// OpenStarbound truth: game/StarPlayerInventory.hpp:41-243, game/StarPlayerInventory.cpp:17-40
+// (itemAllowedInBag / itemAllowedAsEquipment), :42-96 (ctor config/bags/currencies/custom bar),
+// :98-100 (itemsAt), :102-122 (stackWith), :124-128 (takeSlot), :130-147 (exchangeItems),
+// :149-173 (setItem), :175-188 (consumeSlot), :190-199 (slotValid), :418-464 (armor getters,
+// equipment(testMask), bagContents), :630-653 (currencies), :786-795 (equipment visibility),
+// :899-935 (forEveryItem/allItems/itemSummary), :937-969 (cleanup), :995-1054
+// (checkInventoryFilter), :1056-1078 (retrieve), :1080-1092 (swapCustomBarLinks).
+// Also: game/StarInventoryTypes.hpp:9-67 (EquipmentSlot/EssentialItem/InventorySlot/BagSlot u8),
+// core/StarJson.cpp:181-587,1015-1035 (Json get/opt/contains/toX error texts),
+// core/StarMaybe.hpp:274-295 (value() returns default, no throw), game/StarItemDatabase.cpp:184-193
+// (itemType/itemTags via itemData), :33-59 (ItemTypeNames; GrapplingHook 21 absent),
+// game/StarItem.cpp:81-147 (setCount/stackableWith/stackWith/consume/take).
+// Scope: pure value model over E220g EgItem/EgItemDb/EgDesc/EgBag and E184 InvSlot/ActionBarLoc.
+// Assets (/player.config:inventory, /currencies.config, /player.config:inventoryFilters) are
+// injected via PinvConfig; Root::singleton().configuration()->getPath("inventory.pickupToActionBar")
+// is injected as PinvConfig.pickup_to_action_bar. Net elements (ctor :64-92, netStore/writeNetDelta,
+// netElementsNeedLoad/Store), load/store, addItems/addToBags/itemsCanFit/consumeItems/takeItems/
+// availableItems, swap/action-bar/custom-bar mutators and bag condense/sort are later E221 waves
+// (E221b-E221e) and are NOT implemented here.
+// Documented divergences / seams:
+// - ItemPtr shared identity is modeled by value (EgItem in Option slots). Pointer-identity effects
+//   (sortBag link remap in E221d) will be documented there.
+// - StringMap/HashMap/JsonObject iteration order in C++ is hash-dependent; Blood keeps the injected
+//   config order for currencies and JSON object order for bags/config (as E220g does for maps).
+// - BagSlot.second is uint8_t in C++: jsonToInventorySlot truncates location.toUInt() to u8 and
+//   forEveryItem narrows size_t i to u8. E184 invt_slot_from_json stores the raw i64, so pinv_*
+//   normalizes bag slots with & 255 (pinv_slot_norm) everywhere.
+// - C++ ctor priority-sorts bag names (stable_sort over HashMap keys) only to insert into
+//   Map<String, ItemBagPtr> and Map<String, List<NetElementData>> (both std::map, key order); the
+//   priority order is therefore unobservable. We keep the stable priority order in inv.bag_order
+//   and store bags sorted by name; priority is still read for every bag in a >=2-bag list (and
+//   skipped for a single bag) to preserve getInt("priority", 0) errors.
+// - UB sites are flagged errors instead of crashing: missing bag in setItem (m_bags[name]->setItem
+//   on a null ItemBagPtr) and exchangeItems dereferencing an empty ItemPtr in the EquipmentSlot
+//   count() check return etype "NullDeref".
+// - Json object formatting in the "Invalid inventory slot {}" error uses Blood insertion order
+//   ({"type":..,"location":..}); C++ outputUtf8Json iterates FlatHashMap in hash order.
+// Prefix: pinv_ / Pinv*. Tests: bloodbound.E221a.
+
+priv struct PinvCfgBag { name: str, size: u64, priority: i64 }
+priv struct PinvConfig {
+    player_inventory: std.json.Value,
+    currencies_config: std.json.Value,
+    inventory_filters: std.json.Value,
+    pickup_to_action_bar: bool,
+}
+priv struct PinvBag { slots: Vec<Option<EgItem>> }
+priv struct Pinv {
+    cfg: PinvConfig,
+    equipment: Vec<(i64, Option<EgItem>)>,
+    bags: Vec<(str, PinvBag)>,
+    bag_order: Vec<str>,
+    swap_slot: Option<EgItem>,
+    swap_return_slot: Option<InvSlot>,
+    trash_slot: Option<EgItem>,
+    essential: Vec<(i64, Option<EgItem>)>,
+    currencies: Vec<(str, u64)>,
+    custom_bar_group: u64,
+    custom_bar: Vec<(Option<InvSlot>, Option<InvSlot>)>,
+    selected_action_bar: ActionBarLoc,
+    inventory_load_overflow: Vec<EgItem>,
+    equipment_visibility_mask: u32,
+}
+priv struct PinvRes { ok: bool, etype: str, err: str, inv: Pinv }
+priv struct PinvSlotRes { ok: bool, etype: str, err: str, inv: Pinv, item: Option<EgItem> }
+priv struct PinvFlagRes { ok: bool, etype: str, err: str, inv: Pinv, flag: bool }
+priv struct PinvBoolRes { ok: bool, etype: str, err: str, value: bool }
+priv struct PinvItemRes { ok: bool, etype: str, err: str, inv: Pinv, item: Option<EgItem> }
+
+priv fn pinv_empty_cfg() -> PinvConfig {
+    PinvConfig {
+        player_inventory: std.json.Value.Null,
+        currencies_config: std.json.Value.Null,
+        inventory_filters: empty_json_obj(),
+        pickup_to_action_bar: false,
+    }
+}
+priv fn pinv_cfg(player_inventory: std.json.Value, currencies_config: std.json.Value, inventory_filters: std.json.Value, pickup_to_action_bar: bool) -> PinvConfig {
+    PinvConfig {
+        player_inventory: player_inventory.clone(),
+        currencies_config: currencies_config.clone(),
+        inventory_filters: inventory_filters.clone(),
+        pickup_to_action_bar: pickup_to_action_bar,
+    }
+}
+priv fn pinv_empty_slots(n: u64) -> Vec<Option<EgItem>> {
+    let out = Vec.new<Option<EgItem>>()
+    let i = 0u64
+    while i < n { out.push(.None); i = i + 1u64 }
+    out.clone()
+}
+priv fn pinv_empty_cbar(groups: u64, indexes: u64) -> Vec<(Option<InvSlot>, Option<InvSlot>)> {
+    let out = Vec.new<(Option<InvSlot>, Option<InvSlot>)>()
+    let none_slot: Option<InvSlot> = .None
+    let i = 0u64
+    while i < groups {
+        let j = 0u64
+        while j < indexes { out.push((none_slot.clone(), none_slot.clone())); j = j + 1u64 }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn pinv_empty(cfg: PinvConfig) -> Pinv {
+    Pinv {
+        cfg: cfg.clone(),
+        equipment: Vec.new<(i64, Option<EgItem>)>(),
+        bags: Vec.new<(str, PinvBag)>(),
+        bag_order: Vec.new<str>(),
+        swap_slot: .None,
+        swap_return_slot: .None,
+        trash_slot: .None,
+        essential: Vec.new<(i64, Option<EgItem>)>(),
+        currencies: Vec.new<(str, u64)>(),
+        custom_bar_group: 0u64,
+        custom_bar: Vec.new<(Option<InvSlot>, Option<InvSlot>)>(),
+        selected_action_bar: invt_bar_empty(),
+        inventory_load_overflow: Vec.new<EgItem>(),
+        equipment_visibility_mask: 0xFFFFFFFFu32,
+    }
+}
+priv fn pinv_res_err(etype: str, err: str, inv: Pinv) -> PinvRes {
+    PinvRes { ok: false, etype: etype.clone(), err: err.clone(), inv: inv.clone() }
+}
+priv fn pinv_res_ok(inv: Pinv) -> PinvRes {
+    PinvRes { ok: true, etype: "".clone(), err: "".clone(), inv: inv.clone() }
+}
+priv fn pinv_slot_res_err(etype: str, err: str, inv: Pinv) -> PinvSlotRes {
+    PinvSlotRes { ok: false, etype: etype.clone(), err: err.clone(), inv: inv.clone(), item: .None }
+}
+priv fn pinv_slot_res_ok(inv: Pinv, item: Option<EgItem>) -> PinvSlotRes {
+    PinvSlotRes { ok: true, etype: "".clone(), err: "".clone(), inv: inv.clone(), item: item.clone() }
+}
+priv fn pinv_flag_res_err(etype: str, err: str, inv: Pinv) -> PinvFlagRes {
+    PinvFlagRes { ok: false, etype: etype.clone(), err: err.clone(), inv: inv.clone(), flag: false }
+}
+priv fn pinv_flag_res_ok(inv: Pinv, flag: bool) -> PinvFlagRes {
+    PinvFlagRes { ok: true, etype: "".clone(), err: "".clone(), inv: inv.clone(), flag: flag }
+}
+priv fn pinv_item_res_err(etype: str, err: str, inv: Pinv) -> PinvItemRes {
+    PinvItemRes { ok: false, etype: etype.clone(), err: err.clone(), inv: inv.clone(), item: .None }
+}
+priv fn pinv_item_res_ok(inv: Pinv, item: Option<EgItem>) -> PinvItemRes {
+    PinvItemRes { ok: true, etype: "".clone(), err: "".clone(), inv: inv.clone(), item: item.clone() }
+}
+priv fn pinv_str_res_ok(value: str) -> (bool, str, str, str) { (true, "".clone(), "".clone(), value.clone()) }
+priv fn pinv_str_res_err(etype: str, err: str) -> (bool, str, str, str) { (false, etype.clone(), err.clone(), "".clone()) }
+priv fn pinv_bool_res_err(etype: str, err: str) -> (bool, str, str, bool) { (false, etype.clone(), err.clone(), false) }
+priv fn pinv_bool_res_ok(v: bool) -> (bool, str, str, bool) { (true, "".clone(), "".clone(), v) }
+
+// ----- Slot normalization / equality (BagSlot.second is uint8_t; E184 keeps raw i64) -----
+priv fn pinv_slot_norm(s: InvSlot) -> InvSlot {
+    if s.kind == 1i64 {
+        let loc = s.bag_location.to_u64() & 255u64
+        return InvSlot { kind: 1i64, equipment: s.equipment.clone(), bag_type: s.bag_type.clone(), bag_location: loc.to_i64() }
+    }
+    s.clone()
+}
+priv fn pinv_slot_eq(a0: InvSlot, b0: InvSlot) -> bool {
+    let a = pinv_slot_norm(a0.clone())
+    let b = pinv_slot_norm(b0.clone())
+    if a.kind != b.kind { return false }
+    if a.kind == 0i64 { return a.equipment == b.equipment }
+    if a.kind == 1i64 { return a.bag_type == b.bag_type && a.bag_location == b.bag_location }
+    true
+}
+priv fn pinv_opt_slot_eq(a: Option<InvSlot>, b: Option<InvSlot>) -> bool {
+    if a is .Some(xa) {
+        if b is .Some(xb) { return pinv_slot_eq(xa.clone(), xb.clone()) }
+        return false
+    }
+    b is .None
+}
+priv fn pinv_slot_json_text(s: InvSlot) -> str {
+    invt_slot_to_json(pinv_slot_norm(s.clone())).encode()
+}
+priv fn pinv_invalid_slot_err(s: InvSlot) -> str {
+    let m = "Invalid inventory slot ".clone()
+    m.push(pinv_slot_json_text(s.clone()))
+    m
+}
+
+// ----- Map-like lookups (equipment/essential std::map keyed by enum, bags std::map keyed by String) -----
+priv fn pinv_bag_find(bags: Vec<(str, PinvBag)>, name: str) -> i64 {
+    let i = 0u64
+    while i < bags.len() {
+        if bags[i].0.clone() == name.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn pinv_bags_insert(bags0: Vec<(str, PinvBag)>, name: str, bag: PinvBag) -> Vec<(str, PinvBag)> {
+    let out = Vec.new<(str, PinvBag)>()
+    let placed = false
+    let i = 0u64
+    while i < bags0.len() {
+        if placed == false && apath_str_cmp(name.clone(), bags0[i].0.clone()) < 0i64 {
+            out.push((name.clone(), bag.clone()))
+            placed = true
+        }
+        out.push(bags0[i].clone())
+        i = i + 1u64
+    }
+    if placed == false { out.push((name.clone(), bag.clone())) }
+    out.clone()
+}
+priv fn pinv_eq_find(eq: Vec<(i64, Option<EgItem>)>, slot: i64) -> i64 {
+    let i = 0u64
+    while i < eq.len() {
+        if eq[i].0.clone() == slot.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn pinv_eq_get(inv: Pinv, slot: i64) -> Option<EgItem> {
+    let idx = pinv_eq_find(inv.equipment.clone(), slot.clone())
+    if idx < 0i64 { return .None }
+    inv.equipment[idx.to_u64()].1.clone()
+}
+priv fn pinv_eq_set(eq0: Vec<(i64, Option<EgItem>)>, slot: i64, item: Option<EgItem>) -> Vec<(i64, Option<EgItem>)> {
+    let idx = pinv_eq_find(eq0.clone(), slot.clone())
+    if idx >= 0i64 {
+        let cur = eq0[idx.to_u64()].clone()
+        let out = eq0.clone()
+        out[idx.to_u64()] = (cur.0.clone(), item.clone())
+        return out.clone()
+    }
+    let out = Vec.new<(i64, Option<EgItem>)>()
+    let placed = false
+    let i = 0u64
+    while i < eq0.len() {
+        if placed == false && slot < eq0[i].0.clone() {
+            out.push((slot.clone(), item.clone()))
+            placed = true
+        }
+        out.push(eq0[i].clone())
+        i = i + 1u64
+    }
+    if placed == false { out.push((slot.clone(), item.clone())) }
+    out.clone()
+}
+priv fn pinv_ess_set(eq0: Vec<(i64, Option<EgItem>)>, key: i64, item: Option<EgItem>) -> Vec<(i64, Option<EgItem>)> {
+    pinv_eq_set(eq0.clone(), key.clone(), item.clone())
+}
+priv fn pinv_ess_get(ess: Vec<(i64, Option<EgItem>)>, key: i64) -> Option<EgItem> {
+    let i = 0u64
+    while i < ess.len() {
+        if ess[i].0.clone() == key.clone() { return ess[i].1.clone() }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn pinv_cur_find(curs: Vec<(str, u64)>, name: str) -> i64 {
+    let i = 0u64
+    while i < curs.len() {
+        if curs[i].0.clone() == name.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn pinv_cur_ensure(curs0: Vec<(str, u64)>, name: str) -> Vec<(str, u64)> {
+    let curs = curs0.clone()
+    if pinv_cur_find(curs.clone(), name.clone()) < 0i64 {
+        curs.push((name.clone(), 0u64))
+    }
+    curs.clone()
+}
+priv fn pinv_bag_entry(names: Vec<str>, entries: Vec<std.json.Value>, name: str) -> std.json.Value {
+    let i = 0u64
+    while i < names.len() {
+        if names[i].clone() == name.clone() { return entries[i].clone() }
+        i = i + 1u64
+    }
+    std.json.Value.Null
+}
+priv fn pinv_bag_entry_index(names: Vec<str>, name: str) -> i64 {
+    let i = 0u64
+    while i < names.len() {
+        if names[i].clone() == name.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn pinv_str_in(xs: Vec<str>, s: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i].clone() == s.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// ----- Constructor (StarPlayerInventory.cpp:42-96; net element registration deferred to E221e) -----
+priv fn pinv_new(cfg: PinvConfig) -> PinvRes {
+    let config = cfg.player_inventory.clone()
+    let inv = pinv_empty(cfg.clone())
+    let bg = eg_j_get(config.clone(), "itemBags".clone())
+    if bg.0 == false { return pinv_res_err("JsonException".clone(), bg.1.clone(), inv.clone()) }
+    let bo = eg_j_to_object(bg.2.clone())
+    if bo.0 == false { return pinv_res_err("JsonException".clone(), bo.1.clone(), inv.clone()) }
+    let pairs = sc_obj_pairs(bo.2.clone())
+    let names = pairs.0.clone()
+    let entries = pairs.1.clone()
+    // stable insertion sort of bag names by priority (getInt("priority", 0)); a 1-element list
+    // never evaluates the comparator, matching List::sorted/stable_sort.
+    let order = names.clone()
+    let j = 1u64
+    while j < order.len() {
+        let key_name = order[j].clone()
+        let ki = pinv_bag_entry_index(names.clone(), key_name.clone())
+        let key_entry = entries[ki.to_u64()].clone()
+        let kp = eg_j_int_def(key_entry.clone(), "priority".clone(), 0i64)
+        if kp.0 == false { return pinv_res_err("JsonException".clone(), kp.1.clone(), inv.clone()) }
+        let m = j
+        while m > 0u64 {
+            let prev_name = order[m - 1u64].clone()
+            let pi = pinv_bag_entry_index(names.clone(), prev_name.clone())
+            let prev_entry = entries[pi.to_u64()].clone()
+            let pp = eg_j_int_def(prev_entry.clone(), "priority".clone(), 0i64)
+            if pp.0 == false { return pinv_res_err("JsonException".clone(), pp.1.clone(), inv.clone()) }
+            if kp.2 < pp.2 {
+                order[m] = prev_name.clone()
+                m = m - 1u64
+            } else {
+                break
+            }
+        }
+        order[m] = key_name.clone()
+        j = j + 1u64
+    }
+    let bags = Vec.new<(str, PinvBag)>()
+    let bag_order = Vec.new<str>()
+    let k = 0u64
+    while k < order.len() {
+        let nm = order[k].clone()
+        let ei = pinv_bag_entry_index(names.clone(), nm.clone())
+        let ent = entries[ei.to_u64()].clone()
+        let sz = eg_j_uint_req(ent.clone(), "size".clone())
+        if sz.0 == false { return pinv_res_err("JsonException".clone(), sz.1.clone(), inv.clone()) }
+        let bag = PinvBag { slots: pinv_empty_slots(sz.2.clone()) }
+        bags = pinv_bags_insert(bags.clone(), nm.clone(), bag.clone())
+        bag_order.push(nm.clone())
+        k = k + 1u64
+    }
+    // /currencies.config: iterateObject() -> key -> 0 (HashMap order in C++; injected config order here)
+    if (cfg.currencies_config is .Object { .. }) == false {
+        let ce = "Improper conversion to JsonObject from ".clone()
+        ce.push(star_json_type_name(cfg.currencies_config.clone()))
+        return pinv_res_err("JsonException".clone(), ce, inv.clone())
+    }
+    let cp = sc_obj_pairs(cfg.currencies_config.clone())
+    let currencies = Vec.new<(str, u64)>()
+    let ci = 0u64
+    while ci < cp.0.len() {
+        currencies.push((cp.0[ci].clone(), 0u64))
+        ci = ci + 1u64
+    }
+    let cg = eg_j_uint_req(config.clone(), "customBarGroups".clone())
+    if cg.0 == false { return pinv_res_err("JsonException".clone(), cg.1.clone(), inv.clone()) }
+    let cidx = eg_j_uint_req(config.clone(), "customBarIndexes".clone())
+    if cidx.0 == false { return pinv_res_err("JsonException".clone(), cidx.1.clone(), inv.clone()) }
+    let out = pinv_empty(cfg.clone())
+    out.bags = bags.clone()
+    out.bag_order = bag_order.clone()
+    out.currencies = currencies.clone()
+    out.custom_bar = pinv_empty_cbar(cg.2.clone(), cidx.2.clone())
+    pinv_res_ok(out.clone())
+}
+
+// ----- JSON filter helpers (core/StarJson.cpp semantics) -----
+priv fn pinv_json_contains(v: std.json.Value, key: str) -> (bool, str, bool) {
+    if (v is .Object { .. }) == false {
+        return (false, "contains() called on improper json type".clone(), false)
+    }
+    let e = star_json_get_key(v.clone(), key.clone())
+    if e is .Some(_) { return (true, "".clone(), true) }
+    (true, "".clone(), false)
+}
+// Json::get(key) required
+priv fn pinv_json_get_req(v: std.json.Value, key: str) -> (bool, str, std.json.Value) {
+    eg_j_get(v.clone(), key.clone())
+}
+// Json::getArray(key) = get(key).toArray()
+priv fn pinv_json_get_array(v: std.json.Value, key: str) -> (bool, str, Vec<std.json.Value>) {
+    let g = eg_j_get(v.clone(), key.clone())
+    if g.0 == false { return (false, g.1.clone(), Vec.new<std.json.Value>()) }
+    let a = eg_j_to_array(g.2.clone())
+    if a.0 == false { return (false, a.1.clone(), Vec.new<std.json.Value>()) }
+    let out = Vec.new<std.json.Value>()
+    let i = 0u64
+    while i < a.2.len() {
+        let e = a.2.at_view(i)
+        if e is .Some(x) { out.push(x.to_owned()) }
+        i = i + 1u64
+    }
+    (true, "".clone(), out.clone())
+}
+// Json::opt(key): missing or explicit Null -> Nothing (StarJson.cpp:526-531)
+priv fn pinv_json_opt(v: std.json.Value, key: str) -> (bool, str, Option<std.json.Value>) {
+    eg_j_opt(v.clone(), key.clone())
+}
+// Json::optArray(key): ptr throws key error on non-object; missing/Null -> Nothing; non-array -> toArray error
+priv fn pinv_json_opt_array(v: std.json.Value, key: str) -> (bool, str, Option<Vec<std.json.Value>>) {
+    if (v is .Object { .. }) == false { return (false, stcv_key_err(v.clone()), .None) }
+    let e = star_json_get_key(v.clone(), key.clone())
+    if e is .None { return (true, "".clone(), .None) }
+    let x = e ?? std.json.Value.Null
+    if x is .Null { return (true, "".clone(), .None) }
+    let a = eg_j_to_array(x.clone())
+    if a.0 == false { return (false, a.1.clone(), .None) }
+    let out = Vec.new<std.json.Value>()
+    let i = 0u64
+    while i < a.2.len() {
+        let el = a.2.at_view(i)
+        if el is .Some(y) { out.push(y.to_owned()) }
+        i = i + 1u64
+    }
+    (true, "".clone(), .Some(out.clone()))
+}
+// Json::get(key, def): missing -> def; present (even Null) returned as-is
+priv fn pinv_json_get_def(v: std.json.Value, key: str, def: std.json.Value) -> (bool, str, std.json.Value) {
+    eg_j_get_def(v.clone(), key.clone(), def.clone())
+}
+priv fn pinv_json_arr_has_str(arr: Vec<std.json.Value>, s: str) -> bool {
+    let i = 0u64
+    while i < arr.len() {
+        let cmp = std.json.Value.Str { value: s.clone() }
+        if star_json_equal(arr[i].clone(), cmp.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// ----- Item type name / DB lookups (ItemDatabase::itemType/itemTags -> itemData) -----
+priv fn pinv_item_type_name(idb: EgItemDb, item_name: str) -> (bool, str, str, str) {
+    let d = eg_idb_item_data(idb.clone(), item_name.clone())
+    if d.ok == false { return (false, "ItemException".clone(), d.err.clone(), "".clone()) }
+    let typ = d.data.typ.clone()
+    if typ == 21i64 || typ < 0i64 || typ > 25i64 {
+        let m = "Key '".clone()
+        m.push(num_i64_str(typ.clone()))
+        m.push("' not found in Map::get()".clone())
+        return (false, "MapException".clone(), m, "".clone())
+    }
+    pinv_str_res_ok(eg_item_type_name(typ.clone()))
+}
+
+// ----- itemAllowedInBag / itemAllowedAsEquipment / checkInventoryFilter -----
+priv fn pinv_check_inventory_filter(item: EgItem, filter_name: str, cfg: PinvConfig, idb: EgItemDb) -> (bool, str, str, bool) {
+    let filter_config = std.json.Value.Null
+    let item_filters = eg_item_instance_value(item.config.clone(), item.params.clone(), "inventoryFilters".clone(), std.json.Value.Null)
+    if item_filters is .Object { .. } {
+        let o1 = pinv_json_opt(item_filters.clone(), filter_name.clone())
+        if o1.0 == false { return pinv_bool_res_err("JsonException".clone(), o1.1.clone()) }
+        filter_config = if o1.2 is .Some(x) { x.clone() } else { std.json.Value.Null }
+        if (filter_config is .Object { .. }) == false {
+            let o2 = pinv_json_opt(item_filters.clone(), "default".clone())
+            if o2.0 == false { return pinv_bool_res_err("JsonException".clone(), o2.1.clone()) }
+            filter_config = if o2.2 is .Some(x) { x.clone() } else { std.json.Value.Null }
+        }
+    }
+    if (filter_config is .Object { .. }) == false {
+        let config = cfg.inventory_filters.clone()
+        let o1 = pinv_json_opt(config.clone(), filter_name.clone())
+        if o1.0 == false { return pinv_bool_res_err("JsonException".clone(), o1.1.clone()) }
+        filter_config = if o1.2 is .Some(x) { x.clone() } else { std.json.Value.Null }
+        if (filter_config is .Object { .. }) == false {
+            let g = pinv_json_get_def(config.clone(), "default".clone(), empty_json_obj())
+            if g.0 == false { return pinv_bool_res_err("JsonException".clone(), g.1.clone()) }
+            filter_config = g.2.clone()
+        }
+    }
+    // ItemTypeNames.getRight(itemDatabase->itemType(items->name())) runs before any filter check.
+    let itn = pinv_item_type_name(idb.clone(), item.name.clone())
+    if itn.0 == false { return (false, itn.1.clone(), itn.2.clone(), false) }
+    let type_name = itn.3.clone()
+    let cw = pinv_json_contains(filter_config.clone(), "typeWhitelist".clone())
+    if cw.0 == false { return pinv_bool_res_err("JsonException".clone(), cw.1.clone()) }
+    if cw.2 {
+        let arr = pinv_json_get_array(filter_config.clone(), "typeWhitelist".clone())
+        if arr.0 == false { return pinv_bool_res_err("JsonException".clone(), arr.1.clone()) }
+        if pinv_json_arr_has_str(arr.2.clone(), type_name.clone()) == false { return pinv_bool_res_ok(false) }
+    }
+    let cb = pinv_json_contains(filter_config.clone(), "typeBlacklist".clone())
+    if cb.0 == false { return pinv_bool_res_err("JsonException".clone(), cb.1.clone()) }
+    if cb.2 {
+        let arr = pinv_json_get_array(filter_config.clone(), "typeBlacklist".clone())
+        if arr.0 == false { return pinv_bool_res_err("JsonException".clone(), arr.1.clone()) }
+        if pinv_json_arr_has_str(arr.2.clone(), type_name.clone()) { return pinv_bool_res_ok(false) }
+    }
+    let d = eg_idb_item_data(idb.clone(), item.name.clone())
+    if d.ok == false { return (false, "ItemException".clone(), d.err.clone(), false) }
+    let item_tags = d.data.tags.clone()
+    let tw = pinv_json_contains(filter_config.clone(), "tagWhitelist".clone())
+    if tw.0 == false { return pinv_bool_res_err("JsonException".clone(), tw.1.clone()) }
+    if tw.2 {
+        let arr = pinv_json_get_array(filter_config.clone(), "tagWhitelist".clone())
+        if arr.0 == false { return pinv_bool_res_err("JsonException".clone(), arr.1.clone()) }
+        let matched = 0u64
+        let k = 0u64
+        while k < arr.2.len() {
+            let ts = eg_j_to_str(arr.2[k].clone())
+            if ts.0 == false { return pinv_bool_res_err("JsonException".clone(), ts.1.clone()) }
+            if pinv_str_in(item_tags.clone(), ts.2.clone()) { matched = matched + 1u64 }
+            k = k + 1u64
+        }
+        if matched == 0u64 { return pinv_bool_res_ok(false) }
+    }
+    let tb = pinv_json_contains(filter_config.clone(), "tagBlacklist".clone())
+    if tb.0 == false { return pinv_bool_res_err("JsonException".clone(), tb.1.clone()) }
+    if tb.2 {
+        let arr = pinv_json_get_array(filter_config.clone(), "tagBlacklist".clone())
+        if arr.0 == false { return pinv_bool_res_err("JsonException".clone(), arr.1.clone()) }
+        let matched = 0u64
+        let k = 0u64
+        while k < arr.2.len() {
+            let ts = eg_j_to_str(arr.2[k].clone())
+            if ts.0 == false { return pinv_bool_res_err("JsonException".clone(), ts.1.clone()) }
+            if pinv_str_in(item_tags.clone(), ts.2.clone()) { matched = matched + 1u64 }
+            k = k + 1u64
+        }
+        if matched > 0u64 { return pinv_bool_res_ok(false) }
+    }
+    let item_category = item.category.clone()
+    let caw = pinv_json_opt_array(filter_config.clone(), "categoryWhitelist".clone())
+    if caw.0 == false { return pinv_bool_res_err("JsonException".clone(), caw.1.clone()) }
+    if caw.2 is .Some(list) {
+        let found = false
+        let k = 0u64
+        while k < list.len() {
+            let cs = eg_j_to_str(list[k].clone())
+            if cs.0 == false { return pinv_bool_res_err("JsonException".clone(), cs.1.clone()) }
+            if cs.2.clone() == item_category.clone() { found = true }
+            k = k + 1u64
+        }
+        if found == false { return pinv_bool_res_ok(false) }
+    }
+    let cab = pinv_json_opt_array(filter_config.clone(), "categoryBlacklist".clone())
+    if cab.0 == false { return pinv_bool_res_err("JsonException".clone(), cab.1.clone()) }
+    if cab.2 is .Some(list) {
+        let found = false
+        let k = 0u64
+        while k < list.len() {
+            let cs = eg_j_to_str(list[k].clone())
+            if cs.0 == false { return pinv_bool_res_err("JsonException".clone(), cs.1.clone()) }
+            if cs.2.clone() == item_category.clone() { found = true }
+            k = k + 1u64
+        }
+        if found { return pinv_bool_res_ok(false) }
+    }
+    pinv_bool_res_ok(true)
+}
+priv fn pinv_item_allowed_in_bag(item: Option<EgItem>, bag_type: str, cfg: PinvConfig, idb: EgItemDb) -> (bool, str, str, bool) {
+    if item is .None { return pinv_bool_res_ok(true) }
+    let it = item ?? eg_item_dummy()
+    pinv_check_inventory_filter(it.clone(), bag_type.clone(), cfg.clone(), idb.clone())
+}
+priv fn pinv_item_allowed_as_equipment(item: Option<EgItem>, slot: i64) -> bool {
+    if item is .None { return true }
+    let it = item ?? eg_item_dummy()
+    let typ = it.item_type.clone()
+    if slot == 0i64 || slot == 4i64 { return typ == EG_IT_HEADARMOR }
+    if slot == 1i64 || slot == 5i64 { return typ == EG_IT_CHESTARMOR }
+    if slot == 2i64 || slot == 6i64 { return typ == EG_IT_LEGSARMOR }
+    if slot == 3i64 || slot == 7i64 { return typ == EG_IT_BACKARMOR }
+    typ == EG_IT_HEADARMOR || typ == EG_IT_CHESTARMOR || typ == EG_IT_LEGSARMOR || typ == EG_IT_BACKARMOR
+}
+
+// ----- Slot access (retrieve :1056-1078, itemsAt :98-100, slotValid :190-199, bagContents :461-464) -----
+priv fn pinv_retrieve(inv0: Pinv, slot0: InvSlot) -> PinvSlotRes {
+    let slot = pinv_slot_norm(slot0.clone())
+    let inv = inv0.clone()
+    if slot.kind == 0i64 {
+        let idx = pinv_eq_find(inv.equipment.clone(), slot.equipment.clone())
+        if idx < 0i64 {
+            inv.equipment = pinv_eq_set(inv.equipment.clone(), slot.equipment.clone(), .None)
+            return pinv_slot_res_ok(inv.clone(), .None)
+        }
+        let u = idx.to_u64()
+        let cur = inv.equipment[u].1.clone()
+        if cur is .Some(it) {
+            if it.count == 0u64 {
+                let e = inv.equipment[u].clone()
+                inv.equipment[u] = (e.0.clone(), .None)
+                return pinv_slot_res_ok(inv.clone(), .None)
+            }
+            return pinv_slot_res_ok(inv.clone(), .Some(it.clone()))
+        }
+        return pinv_slot_res_ok(inv.clone(), .None)
+    }
+    if slot.kind == 1i64 {
+        let bi = pinv_bag_find(inv.bags.clone(), slot.bag_type.clone())
+        if bi < 0i64 {
+            return pinv_slot_res_err("ItemException".clone(), pinv_invalid_slot_err(slot.clone()), inv.clone())
+        }
+        let ubi = bi.to_u64()
+        let bag = inv.bags[ubi].1.clone()
+        let loc = slot.bag_location.to_u64()
+        if loc >= bag.slots.len() {
+            let m = "out of range list::at(${loc})".clone()
+            return pinv_slot_res_err("OutOfRangeException".clone(), m, inv.clone())
+        }
+        let cur = bag.slots[loc].clone()
+        if cur is .Some(it) {
+            if it.count == 0u64 {
+                bag.slots[loc] = .None
+                let bn = inv.bags[ubi].0.clone()
+                inv.bags[ubi] = (bn.clone(), bag.clone())
+                return pinv_slot_res_ok(inv.clone(), .None)
+            }
+            return pinv_slot_res_ok(inv.clone(), .Some(it.clone()))
+        }
+        return pinv_slot_res_ok(inv.clone(), .None)
+    }
+    if slot.kind == 2i64 {
+        if inv.swap_slot is .Some(it) {
+            if it.count == 0u64 {
+                inv.swap_slot = .None
+                return pinv_slot_res_ok(inv.clone(), .None)
+            }
+            return pinv_slot_res_ok(inv.clone(), .Some(it.clone()))
+        }
+        return pinv_slot_res_ok(inv.clone(), .None)
+    }
+    if inv.trash_slot is .Some(it) {
+        if it.count == 0u64 {
+            inv.trash_slot = .None
+            return pinv_slot_res_ok(inv.clone(), .None)
+        }
+        return pinv_slot_res_ok(inv.clone(), .Some(it.clone()))
+    }
+    pinv_slot_res_ok(inv.clone(), .None)
+}
+priv fn pinv_slot_store(inv0: Pinv, slot0: InvSlot, item: Option<EgItem>) -> PinvSlotRes {
+    let slot = pinv_slot_norm(slot0.clone())
+    let inv = inv0.clone()
+    if slot.kind == 0i64 {
+        inv.equipment = pinv_eq_set(inv.equipment.clone(), slot.equipment.clone(), item.clone())
+        return pinv_slot_res_ok(inv.clone(), item.clone())
+    }
+    if slot.kind == 1i64 {
+        let bi = pinv_bag_find(inv.bags.clone(), slot.bag_type.clone())
+        if bi < 0i64 {
+            return pinv_slot_res_err("ItemException".clone(), pinv_invalid_slot_err(slot.clone()), inv.clone())
+        }
+        let ubi = bi.to_u64()
+        let bag = inv.bags[ubi].1.clone()
+        let loc = slot.bag_location.to_u64()
+        if loc >= bag.slots.len() {
+            let m = "out of range list::at(${loc})".clone()
+            return pinv_slot_res_err("OutOfRangeException".clone(), m, inv.clone())
+        }
+        bag.slots[loc] = item.clone()
+        let bn = inv.bags[ubi].0.clone()
+        inv.bags[ubi] = (bn.clone(), bag.clone())
+        return pinv_slot_res_ok(inv.clone(), item.clone())
+    }
+    if slot.kind == 2i64 {
+        inv.swap_slot = item.clone()
+        return pinv_slot_res_ok(inv.clone(), item.clone())
+    }
+    inv.trash_slot = item.clone()
+    pinv_slot_res_ok(inv.clone(), item.clone())
+}
+priv fn pinv_items_at(inv0: Pinv, slot0: InvSlot) -> PinvSlotRes {
+    pinv_retrieve(inv0.clone(), slot0.clone())
+}
+priv fn pinv_slot_valid(inv: Pinv, slot0: InvSlot) -> bool {
+    let slot = pinv_slot_norm(slot0.clone())
+    if slot.kind == 1i64 {
+        let bi = pinv_bag_find(inv.bags.clone(), slot.bag_type.clone())
+        if bi < 0i64 { return false }
+        let bag = inv.bags[bi.to_u64()].1.clone()
+        if slot.bag_location.to_u64() >= bag.slots.len() { return false }
+    }
+    true
+}
+priv fn pinv_bag_contents(inv: Pinv, name: str) -> Option<PinvBag> {
+    let bi = pinv_bag_find(inv.bags.clone(), name.clone())
+    if bi < 0i64 { return .None }
+    .Some(inv.bags[bi.to_u64()].1.clone())
+}
+
+// ----- stackWith (:102-122), takeSlot (:124-128), exchangeItems (:130-147), setItem (:149-173), consumeSlot (:175-188) -----
+priv fn pinv_take_slot(inv0: Pinv, slot0: InvSlot) -> PinvSlotRes {
+    let inv = inv0.clone()
+    let slot = pinv_slot_norm(slot0.clone())
+    if slot.kind == 2i64 { inv.swap_return_slot = .None }
+    let r = pinv_retrieve(inv.clone(), slot.clone())
+    if r.ok == false { return r.clone() }
+    let taken = r.item.clone()
+    let s = pinv_slot_store(r.inv.clone(), slot.clone(), .None)
+    if s.ok == false { return pinv_slot_res_err(s.etype.clone(), s.err.clone(), s.inv.clone()) }
+    pinv_slot_res_ok(s.inv.clone(), taken.clone())
+}
+priv fn pinv_stack_with(inv0: Pinv, slot0: InvSlot, items0: Option<EgItem>) -> PinvItemRes {
+    let slot = pinv_slot_norm(slot0.clone())
+    let inv = inv0.clone()
+    if items0 is .None { return pinv_item_res_ok(inv.clone(), .None) }
+    let items = items0 ?? eg_item_dummy()
+    if items.count == 0u64 { return pinv_item_res_ok(inv.clone(), .None) }
+    if slot.kind == 0i64 {
+        let r = pinv_retrieve(inv.clone(), slot.clone())
+        if r.ok == false { return pinv_item_res_err(r.etype.clone(), r.err.clone(), r.inv.clone()) }
+        inv = r.inv.clone()
+        if r.item is .None && pinv_item_allowed_as_equipment(.Some(items.clone()), slot.equipment.clone()) {
+            let tk = eg_item_take(items.clone(), 1u64)
+            items = tk.0.clone()
+            inv.equipment = pinv_eq_set(inv.equipment.clone(), slot.equipment.clone(), tk.1.clone())
+        }
+    } else {
+        let r = pinv_retrieve(inv.clone(), slot.clone())
+        if r.ok == false { return pinv_item_res_err(r.etype.clone(), r.err.clone(), r.inv.clone()) }
+        inv = r.inv.clone()
+        let dest = r.item.clone()
+        let mutdest = dest.clone()
+        if dest is .Some(d) {
+            if eg_item_stackable_with(d.clone(), items.clone()) {
+                let sw = eg_item_stack_with(d.clone(), items.clone())
+                mutdest = .Some(sw.0.clone())
+                items = sw.1.clone()
+            }
+        }
+        if mutdest is .None {
+            let tk = eg_item_take(items.clone(), items.count.clone())
+            items = tk.0.clone()
+            mutdest = tk.1.clone()
+        }
+        let s = pinv_slot_store(inv.clone(), slot.clone(), mutdest.clone())
+        if s.ok == false { return pinv_item_res_err(s.etype.clone(), s.err.clone(), s.inv.clone()) }
+        inv = s.inv.clone()
+    }
+    if items.count == 0u64 { return pinv_item_res_ok(inv.clone(), .None) }
+    pinv_item_res_ok(inv.clone(), .Some(items.clone()))
+}
+priv fn pinv_swap_custom_bar_links(inv0: Pinv, a: InvSlot, b: InvSlot) -> Pinv {
+    let inv = inv0.clone()
+    let ci = 0u64
+    while ci < inv.custom_bar.len() {
+        let link = inv.custom_bar[ci].clone()
+        let f = link.0.clone()
+        let s = link.1.clone()
+        if pinv_opt_slot_eq(f.clone(), .Some(a.clone())) { f = .Some(b.clone()) }
+        else if pinv_opt_slot_eq(f.clone(), .Some(b.clone())) { f = .Some(a.clone()) }
+        if pinv_opt_slot_eq(s.clone(), .Some(a.clone())) { s = .Some(b.clone()) }
+        else if pinv_opt_slot_eq(s.clone(), .Some(b.clone())) { s = .Some(a.clone()) }
+        inv.custom_bar[ci] = (f.clone(), s.clone())
+        ci = ci + 1u64
+    }
+    inv
+}
+priv fn pinv_exchange_items(inv0: Pinv, first0: InvSlot, second0: InvSlot, idb: EgItemDb) -> PinvFlagRes {
+    let first = pinv_slot_norm(first0.clone())
+    let second = pinv_slot_norm(second0.clone())
+    let inv = inv0.clone()
+    let r1 = pinv_retrieve(inv.clone(), first.clone())
+    if r1.ok == false { return pinv_flag_res_err(r1.etype.clone(), r1.err.clone(), r1.inv.clone()) }
+    inv = r1.inv.clone()
+    let first_items = r1.item.clone()
+    let r2 = pinv_retrieve(inv.clone(), second.clone())
+    if r2.ok == false { return pinv_flag_res_err(r2.etype.clone(), r2.err.clone(), r2.inv.clone()) }
+    inv = r2.inv.clone()
+    let second_items = r2.item.clone()
+    if first.kind == 1i64 {
+        let af = pinv_item_allowed_in_bag(second_items.clone(), first.bag_type.clone(), inv.cfg.clone(), idb.clone())
+        if af.0 == false { return pinv_flag_res_err(af.1.clone(), af.2.clone(), inv.clone()) }
+        if af.3 == false { return pinv_flag_res_ok(inv.clone(), false) }
+    }
+    if second.kind == 1i64 {
+        let af = pinv_item_allowed_in_bag(first_items.clone(), second.bag_type.clone(), inv.cfg.clone(), idb.clone())
+        if af.0 == false { return pinv_flag_res_err(af.1.clone(), af.2.clone(), inv.clone()) }
+        if af.3 == false { return pinv_flag_res_ok(inv.clone(), false) }
+    }
+    if first.kind == 0i64 {
+        if second_items is .None {
+            return pinv_flag_res_err("NullDeref".clone(), "Null ItemPtr in PlayerInventory::exchangeItems count()".clone(), inv.clone())
+        }
+        let si = second_items ?? eg_item_dummy()
+        if si.count > 1u64 || pinv_item_allowed_as_equipment(second_items.clone(), first.equipment.clone()) == false {
+            return pinv_flag_res_ok(inv.clone(), false)
+        }
+    }
+    if second.kind == 0i64 {
+        if first_items is .None {
+            return pinv_flag_res_err("NullDeref".clone(), "Null ItemPtr in PlayerInventory::exchangeItems count()".clone(), inv.clone())
+        }
+        let fi = first_items ?? eg_item_dummy()
+        if fi.count > 1u64 || pinv_item_allowed_as_equipment(first_items.clone(), second.equipment.clone()) == false {
+            return pinv_flag_res_ok(inv.clone(), false)
+        }
+    }
+    let s1 = pinv_slot_store(inv.clone(), first.clone(), second_items.clone())
+    if s1.ok == false { return pinv_flag_res_err(s1.etype.clone(), s1.err.clone(), s1.inv.clone()) }
+    inv = s1.inv.clone()
+    let s2 = pinv_slot_store(inv.clone(), second.clone(), first_items.clone())
+    if s2.ok == false { return pinv_flag_res_err(s2.etype.clone(), s2.err.clone(), s2.inv.clone()) }
+    inv = s2.inv.clone()
+    inv = pinv_swap_custom_bar_links(inv.clone(), first.clone(), second.clone())
+    pinv_flag_res_ok(inv.clone(), true)
+}
+@overflow(wrap)
+priv fn pinv_cur_add_plain(curs0: Vec<(str, u64)>, name: str, amount: u64) -> Vec<(str, u64)> {
+    let curs = pinv_cur_ensure(curs0.clone(), name.clone())
+    let idx = pinv_cur_find(curs.clone(), name.clone()).to_u64()
+    let cur = curs[idx].clone()
+    curs[idx] = (cur.0.clone(), cur.1.clone() + amount)
+    curs.clone()
+}
+priv fn pinv_set_item(inv0: Pinv, slot0: InvSlot, item: Option<EgItem>, idb: EgItemDb) -> PinvFlagRes {
+    let slot = pinv_slot_norm(slot0.clone())
+    let inv = inv0.clone()
+    if item is .Some(itv) {
+        if itv.item_type == EG_IT_CURRENCY {
+            inv.currencies = pinv_cur_add_plain(inv.currencies.clone(), cur_type(itv.clone()), cur_total_value(itv.clone()))
+            return pinv_flag_res_ok(inv.clone(), true)
+        }
+    }
+    if slot.kind == 0i64 {
+        if pinv_item_allowed_as_equipment(item.clone(), slot.equipment.clone()) {
+            inv.equipment = pinv_eq_set(inv.equipment.clone(), slot.equipment.clone(), item.clone())
+            return pinv_flag_res_ok(inv.clone(), true)
+        }
+        return pinv_flag_res_ok(inv.clone(), false)
+    }
+    if slot.kind == 2i64 {
+        inv.swap_slot = item.clone()
+        return pinv_flag_res_ok(inv.clone(), true)
+    }
+    if slot.kind == 3i64 {
+        inv.trash_slot = item.clone()
+        return pinv_flag_res_ok(inv.clone(), true)
+    }
+    let af = pinv_item_allowed_in_bag(item.clone(), slot.bag_type.clone(), inv.cfg.clone(), idb.clone())
+    if af.0 == false { return pinv_flag_res_err(af.1.clone(), af.2.clone(), inv.clone()) }
+    if af.3 == false { return pinv_flag_res_ok(inv.clone(), false) }
+    let bi = pinv_bag_find(inv.bags.clone(), slot.bag_type.clone())
+    if bi < 0i64 {
+        let m = "Null ItemBagPtr for bag '".clone()
+        m.push(slot.bag_type.clone())
+        m.push("' in PlayerInventory::setItem".clone())
+        return pinv_flag_res_err("NullDeref".clone(), m, inv.clone())
+    }
+    let ubi = bi.to_u64()
+    let bag = inv.bags[ubi].1.clone()
+    let loc = slot.bag_location.to_u64()
+    if loc >= bag.slots.len() {
+        let m = "out of range list::at(${loc})".clone()
+        return pinv_flag_res_err("OutOfRangeException".clone(), m, inv.clone())
+    }
+    if bag.slots[loc] is .Some(cur) {
+        if cur.count == 0u64 { bag.slots[loc] = .None }
+    }
+    bag.slots[loc] = item.clone()
+    let bn = inv.bags[ubi].0.clone()
+    inv.bags[ubi] = (bn.clone(), bag.clone())
+    pinv_flag_res_ok(inv.clone(), true)
+}
+priv fn pinv_consume_slot(inv0: Pinv, slot0: InvSlot, count: u64) -> PinvFlagRes {
+    let inv = inv0.clone()
+    if count == 0u64 { return pinv_flag_res_ok(inv.clone(), true) }
+    let r = pinv_retrieve(inv.clone(), slot0.clone())
+    if r.ok == false { return pinv_flag_res_err(r.etype.clone(), r.err.clone(), r.inv.clone()) }
+    inv = r.inv.clone()
+    if r.item is .None { return pinv_flag_res_ok(inv.clone(), false) }
+    let it = r.item ?? eg_item_dummy()
+    if it.count >= count {
+        let left = it.count - count
+        let stored: Option<EgItem> = if left == 0u64 { .None } else {
+            let ni = it.clone()
+            ni.count = left
+            .Some(ni.clone())
+        }
+        let s = pinv_slot_store(inv.clone(), slot0.clone(), stored.clone())
+        if s.ok == false { return pinv_flag_res_err(s.etype.clone(), s.err.clone(), s.inv.clone()) }
+        return pinv_flag_res_ok(s.inv.clone(), true)
+    }
+    pinv_flag_res_ok(inv.clone(), false)
+}
+
+// ----- Armor / equipment accessors and visibility mask (:418-464, :786-795) -----
+priv fn pinv_is_armor_type(it: EgItem) -> bool {
+    let t = it.item_type.clone()
+    t == EG_IT_HEADARMOR || t == EG_IT_CHESTARMOR || t == EG_IT_LEGSARMOR || t == EG_IT_BACKARMOR
+}
+priv fn pinv_armor_slot(inv: Pinv, slot: i64, typ: i64) -> Option<EgItem> {
+    let o = pinv_eq_get(inv.clone(), slot.clone())
+    if o is .Some(it) {
+        if it.item_type == typ { return .Some(it.clone()) }
+    }
+    .None
+}
+priv fn pinv_head_armor(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 0i64, EG_IT_HEADARMOR) }
+priv fn pinv_chest_armor(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 1i64, EG_IT_CHESTARMOR) }
+priv fn pinv_legs_armor(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 2i64, EG_IT_LEGSARMOR) }
+priv fn pinv_back_armor(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 3i64, EG_IT_BACKARMOR) }
+priv fn pinv_head_cosmetic(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 4i64, EG_IT_HEADARMOR) }
+priv fn pinv_chest_cosmetic(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 5i64, EG_IT_CHESTARMOR) }
+priv fn pinv_legs_cosmetic(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 6i64, EG_IT_LEGSARMOR) }
+priv fn pinv_back_cosmetic(inv: Pinv) -> Option<EgItem> { pinv_armor_slot(inv.clone(), 7i64, EG_IT_BACKARMOR) }
+priv fn pinv_equipment_visibility(inv: Pinv, slot: i64) -> bool {
+    let sh = (slot.to_u64() & 31u64).to_u32()
+    ((inv.equipment_visibility_mask >> sh) & 1u32) != 0u32
+}
+priv fn pinv_equipment(inv: Pinv, slot: i64, test_mask: bool) -> Option<EgItem> {
+    if test_mask && pinv_equipment_visibility(inv.clone(), slot.clone()) == false { return .None }
+    let o = pinv_eq_get(inv.clone(), slot.clone())
+    if o is .Some(it) {
+        if pinv_is_armor_type(it.clone()) { return .Some(it.clone()) }
+    }
+    .None
+}
+priv fn pinv_set_equipment_visibility(inv0: Pinv, slot: i64, visible: bool) -> Pinv {
+    let inv = inv0.clone()
+    let sh = (slot.to_u64() & 31u64).to_u32()
+    let bit = 1u32 << sh
+    if visible {
+        inv.equipment_visibility_mask = inv.equipment_visibility_mask | bit
+    } else {
+        inv.equipment_visibility_mask = inv.equipment_visibility_mask & (0xFFFFFFFFu32 - bit)
+    }
+    inv.clone()
+}
+
+// ----- Currencies (:630-653) -----
+priv fn pinv_available_currencies(inv: Pinv) -> Vec<(str, u64)> { inv.currencies.clone() }
+priv fn pinv_currency(inv: Pinv, currency_type: str) -> u64 {
+    let idx = pinv_cur_find(inv.currencies.clone(), currency_type.clone())
+    if idx < 0i64 { return 0u64 }
+    inv.currencies[idx.to_u64()].1.clone()
+}
+@overflow(wrap)
+priv fn pinv_add_currency(inv0: Pinv, currency_type: str, amount: u64) -> PinvRes {
+    let inv = inv0.clone()
+    let curs = pinv_cur_ensure(inv.currencies.clone(), currency_type.clone())
+    inv.currencies = curs.clone()
+    let idx = pinv_cur_find(curs.clone(), currency_type.clone()).to_u64()
+    let prev = curs[idx].1.clone()
+    let nt0 = prev + amount
+    let nt = if nt0 < prev { 18446744073709551615u64 } else { nt0 }
+    let g = eg_j_get(inv.cfg.currencies_config.clone(), currency_type.clone())
+    if g.0 == false { return pinv_res_err("JsonException".clone(), g.1.clone(), inv.clone()) }
+    let mx = eg_j_uint_def(g.2.clone(), "playerMax".clone(), 18446744073709551615u64)
+    if mx.0 == false { return pinv_res_err("JsonException".clone(), mx.1.clone(), inv.clone()) }
+    let capped = if mx.2 < nt { mx.2 } else { nt }
+    curs[idx] = (curs[idx].0.clone(), capped.clone())
+    inv.currencies = curs.clone()
+    pinv_res_ok(inv.clone())
+}
+priv fn pinv_consume_currency(inv0: Pinv, currency_type: str, amount: u64) -> PinvFlagRes {
+    let inv = inv0.clone()
+    let curs = pinv_cur_ensure(inv.currencies.clone(), currency_type.clone())
+    let idx = pinv_cur_find(curs.clone(), currency_type.clone()).to_u64()
+    let cur = curs[idx].1.clone()
+    if cur >= amount {
+        curs[idx] = (curs[idx].0.clone(), cur - amount)
+        inv.currencies = curs.clone()
+        return pinv_flag_res_ok(inv.clone(), true)
+    }
+    inv.currencies = curs.clone()
+    pinv_flag_res_ok(inv.clone(), false)
+}
+
+// ----- Swap / essential accessors (:608-628) -----
+priv fn pinv_swap_slot_item(inv: Pinv) -> Option<EgItem> { inv.swap_slot.clone() }
+priv fn pinv_essential_item(inv: Pinv, item: i64) -> Option<EgItem> {
+    pinv_ess_get(inv.essential.clone(), item.clone())
+}
+priv fn pinv_set_essential_item(inv0: Pinv, item: i64, val: Option<EgItem>) -> Pinv {
+    let inv = inv0.clone()
+    inv.essential = pinv_ess_set(inv.essential.clone(), item.clone(), val.clone())
+    inv.clone()
+}
+
+// ----- Iteration / summary / cleanup (:899-969, :782-784) -----
+priv fn pinv_for_every_item(inv0: Pinv) -> (Pinv, Vec<(InvSlot, EgItem)>) {
+    let inv = inv0.clone()
+    let out = Vec.new<(InvSlot, EgItem)>()
+    let ei = 0u64
+    while ei < inv.equipment.len() {
+        let e = inv.equipment[ei].clone()
+        if e.1 is .Some(it) {
+            out.push((invt_slot_equipment(e.0.clone()), it.clone()))
+        }
+        ei = ei + 1u64
+    }
+    let bi = 0u64
+    while bi < inv.bags.len() {
+        let bname = inv.bags[bi].0.clone()
+        let bag = inv.bags[bi].1.clone()
+        let si = 0u64
+        while si < bag.slots.len() {
+            let cur = bag.slots[si].clone()
+            if cur is .Some(it) {
+                if it.count == 0u64 {
+                    bag.slots[si] = .None
+                } else {
+                    // BagSlot.second is uint8_t: size_t i narrows mod 256 (cpp:909).
+                    out.push((invt_slot_bag(bname.clone(), (si & 255u64).to_i64()), it.clone()))
+                }
+            }
+            si = si + 1u64
+        }
+        let bn = inv.bags[bi].0.clone()
+        inv.bags[bi] = (bn.clone(), bag.clone())
+        bi = bi + 1u64
+    }
+    if inv.swap_slot is .Some(it) { out.push((invt_slot_swap(), it.clone())) }
+    if inv.trash_slot is .Some(it) { out.push((invt_slot_trash(), it.clone())) }
+    (inv.clone(), out.clone())
+}
+priv fn pinv_all_items(inv0: Pinv) -> Vec<EgItem> {
+    let fe = pinv_for_every_item(inv0.clone())
+    let out = Vec.new<EgItem>()
+    let i = 0u64
+    while i < fe.1.len() { out.push(fe.1[i].1.clone()); i = i + 1u64 }
+    out.clone()
+}
+@overflow(wrap)
+priv fn pinv_item_summary(inv0: Pinv) -> Vec<(str, u64)> {
+    let fe = pinv_for_every_item(inv0.clone())
+    let names = Vec.new<str>()
+    let sums = Vec.new<u64>()
+    let i = 0u64
+    while i < fe.1.len() {
+        let nm = fe.1[i].1.name.clone()
+        let cnt = fe.1[i].1.count.clone()
+        let idx = pinv_str_in_index(names.clone(), nm.clone())
+        if idx < 0i64 {
+            names.push(nm.clone())
+            sums.push(cnt.clone())
+        } else {
+            let u = idx.to_u64()
+            sums[u] = sums[u].clone() + cnt
+        }
+        i = i + 1u64
+    }
+    let order = Vec.new<u64>()
+    let j = 0u64
+    while j < names.len() { order.push(j.clone()); j = j + 1u64 }
+    let a = 1u64
+    while a < order.len() {
+        let key = order[a].clone()
+        let m = a
+        while m > 0u64 {
+            if apath_str_cmp(names[key.clone()].clone(), names[order[m - 1u64].clone()].clone()) < 0i64 {
+                order[m] = order[m - 1u64].clone()
+                m = m - 1u64
+            } else {
+                break
+            }
+        }
+        order[m] = key.clone()
+        a = a + 1u64
+    }
+    let out = Vec.new<(str, u64)>()
+    let k = 0u64
+    while k < order.len() {
+        let u = order[k].clone()
+        out.push((names[u].clone(), sums[u].clone()))
+        k = k + 1u64
+    }
+    out.clone()
+}
+priv fn pinv_str_in_index(xs: Vec<str>, s: str) -> i64 {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i].clone() == s.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn pinv_cleanup(inv0: Pinv) -> PinvRes {
+    let inv = inv0.clone()
+    let bi = 0u64
+    while bi < inv.bags.len() {
+        let bag = inv.bags[bi].1.clone()
+        let si = 0u64
+        while si < bag.slots.len() {
+            if bag.slots[si] is .Some(it) {
+                if it.count == 0u64 { bag.slots[si] = .None }
+            }
+            si = si + 1u64
+        }
+        let bn = inv.bags[bi].0.clone()
+        inv.bags[bi] = (bn.clone(), bag.clone())
+        bi = bi + 1u64
+    }
+    let ei = 0u64
+    while ei < inv.equipment.len() {
+        let e = inv.equipment[ei].clone()
+        if e.1 is .Some(it) {
+            if it.count == 0u64 { inv.equipment[ei] = (e.0.clone(), .None) }
+        }
+        ei = ei + 1u64
+    }
+    if inv.swap_slot is .Some(it) {
+        if it.count == 0u64 { inv.swap_slot = .None }
+    }
+    if inv.trash_slot is .Some(it) {
+        if it.count == 0u64 { inv.trash_slot = .None }
+    }
+    let ci = 0u64
+    while ci < inv.custom_bar.len() {
+        let link = inv.custom_bar[ci].clone()
+        let primary: Option<EgItem> = .None
+        let secondary: Option<EgItem> = .None
+        if link.0 is .Some(sl) {
+            let r = pinv_retrieve(inv.clone(), sl.clone())
+            if r.ok == false { return pinv_res_err(r.etype.clone(), r.err.clone(), r.inv.clone()) }
+            inv = r.inv.clone()
+            primary = r.item.clone()
+        }
+        if link.1 is .Some(sl) {
+            let r = pinv_retrieve(inv.clone(), sl.clone())
+            if r.ok == false { return pinv_res_err(r.etype.clone(), r.err.clone(), r.inv.clone()) }
+            inv = r.inv.clone()
+            secondary = r.item.clone()
+        }
+        let mutfirst = link.0.clone()
+        let mutsecond = link.1.clone()
+        if primary is .None { mutfirst = .None }
+        if secondary is .None { mutsecond = .None }
+        if eg_item_safe_two_handed(primary.clone()) { mutsecond = .None }
+        if eg_item_safe_two_handed(secondary.clone()) { mutsecond = .None }
+        inv.custom_bar[ci] = (mutfirst.clone(), mutsecond.clone())
+        ci = ci + 1u64
+    }
+    pinv_res_ok(inv.clone())
+}
+priv fn pinv_pull_overflow(inv0: Pinv) -> (Pinv, Vec<EgItem>) {
+    let inv = inv0.clone()
+    let out = inv.inventory_load_overflow.clone()
+    inv.inventory_load_overflow = Vec.new<EgItem>()
+    (inv.clone(), out.clone())
+}
+
+// ----- E221a tests: PlayerInventory core value model (vectors computed from StarPlayerInventory.cpp) -----
+priv fn t221a_j(text: str) -> std.json.Value { star_json_parse_value(text.clone()) ?? std.json.Value.Null }
+priv fn t221a_vdb() -> VDb { vdb_new(t221a_j("{\"Item\": 2}"), std.json.Value.Null) }
+priv fn t221a_idb() -> EgItemDb {
+    let idb = eg_idb_new(eg_assets_default(), t221a_vdb())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "stone".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"stone\",\"rarity\":\"common\",\"maxStack\":100,\"price\":10}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "dirt".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"dirt\",\"rarity\":\"common\",\"maxStack\":100}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "twostone".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"twostone\",\"rarity\":\"common\",\"maxStack\":100,\"twoHanded\":true}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_HEADARMOR, "hat".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"hat\",\"rarity\":\"common\",\"maxStack\":1,\"maleFrames\":\"hat_m.png\",\"femaleFrames\":\"hat_f.png\",\"mask\":\"\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_HEADARMOR, "hat2".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"hat2\",\"rarity\":\"common\",\"maxStack\":1,\"maleFrames\":\"hat2_m.png\",\"femaleFrames\":\"hat2_f.png\",\"mask\":\"\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_CHESTARMOR, "chest".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"chest\",\"rarity\":\"common\",\"maxStack\":1,\"maleFrames\":{\"body\":\"b.png\",\"frontSleeve\":\"fs.png\",\"backSleeve\":\"bs.png\"},\"femaleFrames\":{\"body\":\"fb.png\",\"frontSleeve\":\"ffs.png\",\"backSleeve\":\"fbs.png\"},\"colorOptions\":[\"?a\",\"?b\",\"?c\",\"?d\"]}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_LEGSARMOR, "legs".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"legs\",\"rarity\":\"common\",\"maxStack\":1,\"maleFrames\":\"l_m.png\",\"femaleFrames\":\"l_f.png\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_BACKARMOR, "back".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"back\",\"rarity\":\"common\",\"maxStack\":1,\"maleFrames\":\"bk_m.png\",\"femaleFrames\":\"bk_f.png\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_CURRENCY, "pixel".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"pixel\",\"rarity\":\"common\",\"maxStack\":9999,\"currency\":\"money\",\"value\":10}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_CURRENCY, "pixel2".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"pixel2\",\"rarity\":\"common\",\"maxStack\":9999,\"currency\":\"pixels\",\"value\":10}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "tagged".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"tagged\",\"rarity\":\"common\",\"maxStack\":100,\"itemTags\":[\"a\",\"b\"],\"category\":\"blocks\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "block".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"block\",\"rarity\":\"common\",\"maxStack\":100,\"category\":\"blocks\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "filteritem".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"filteritem\",\"rarity\":\"common\",\"maxStack\":100,\"inventoryFilters\":{\"main\":{\"typeWhitelist\":[\"generic\"]},\"default\":{\"typeWhitelist\":[\"currency\"]}}}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "filtdefault".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"filtdefault\",\"rarity\":\"common\",\"maxStack\":100,\"inventoryFilters\":{\"main\":\"notobject\",\"default\":{\"typeWhitelist\":[\"generic\"]}}}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "filtbad".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"filtbad\",\"rarity\":\"common\",\"maxStack\":100,\"inventoryFilters\":\"nope\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "filtnull".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"filtnull\",\"rarity\":\"common\",\"maxStack\":100,\"inventoryFilters\":{\"default\":null}}"), empty_json_obj())
+    eg_idb_add_def(idb, EG_IT_GENERIC, "filtempty".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"filtempty\",\"rarity\":\"common\",\"maxStack\":100,\"inventoryFilters\":{}}"), empty_json_obj())
+}
+priv fn t221a_item(idb: EgItemDb, spec: str) -> EgItem {
+    let r = eg_idb_from_json(idb.clone(), std.json.Value.Str { value: spec.clone() }, .None, .None, Vec.new<BuilderOutcome>(), .None)
+    assert r.ok
+    r.item ?? eg_item_dummy()
+}
+priv fn t221a_cfg() -> PinvConfig {
+    pinv_cfg(
+        t221a_j("{\"itemBags\":{\"main\":{\"size\":4,\"priority\":10},\"objects\":{\"size\":2,\"priority\":5},\"extra\":{\"size\":1}},\"customBarGroups\":2,\"customBarIndexes\":3}"),
+        t221a_j("{\"money\":{\"playerMax\":1000},\"pixels\":{}}"),
+        t221a_j("{\"default\":{}}"),
+        false)
+}
+priv fn t221a_cfg_f(filters: std.json.Value) -> PinvConfig {
+    pinv_cfg(
+        t221a_j("{\"itemBags\":{\"main\":{\"size\":4,\"priority\":10},\"objects\":{\"size\":2,\"priority\":5},\"extra\":{\"size\":1}},\"customBarGroups\":2,\"customBarIndexes\":3}"),
+        t221a_j("{\"money\":{\"playerMax\":1000},\"pixels\":{}}"),
+        filters.clone(),
+        false)
+}
+priv fn t221a_opt_count(o: Option<EgItem>) -> u64 {
+    if o is .Some(it) { it.count.clone() } else { 0u64 }
+}
+priv fn t221a_opt_name(o: Option<EgItem>) -> str {
+    if o is .Some(it) { it.name.clone() } else { "".clone() }
+}
+
+test "bloodbound.E221a constructor config and bags" {
+    let r = pinv_new(t221a_cfg())
+    assert r.ok && r.etype == "" && r.err == ""
+    let inv = r.inv.clone()
+    assert inv.bags.len() == 3u64
+    assert inv.bags[0u64].0.clone() == "extra" && inv.bags[1u64].0.clone() == "main" && inv.bags[2u64].0.clone() == "objects"
+    assert inv.bag_order.len() == 3u64 && inv.bag_order[0u64].clone() == "extra" && inv.bag_order[1u64].clone() == "objects" && inv.bag_order[2u64].clone() == "main"
+    assert inv.bags[0u64].1.slots.len() == 1u64 && inv.bags[1u64].1.slots.len() == 4u64 && inv.bags[2u64].1.slots.len() == 2u64
+    let bc = pinv_bag_contents(inv.clone(), "main".clone())
+    assert bc is .Some(_)
+    let bcm = pinv_bag_contents(inv.clone(), "nope".clone())
+    assert bcm is .None
+    assert inv.currencies.len() == 2u64 && inv.currencies[0u64].0.clone() == "money" && inv.currencies[0u64].1.clone() == 0u64 && inv.currencies[1u64].0.clone() == "pixels" && inv.currencies[1u64].1.clone() == 0u64
+    assert inv.custom_bar.len() == 6u64
+    assert inv.custom_bar[0u64].0 is .None && inv.custom_bar[5u64].1 is .None
+    assert inv.custom_bar_group == 0u64
+    assert invt_bar_kind(inv.selected_action_bar.clone()) == 2i64
+    assert inv.equipment_visibility_mask == 4294967295u32
+    assert inv.equipment.len() == 0u64 && inv.essential.len() == 0u64 && inv.swap_slot is .None && inv.trash_slot is .None && inv.inventory_load_overflow.len() == 0u64
+    assert inv.cfg.pickup_to_action_bar == false
+    let e1 = pinv_new(pinv_cfg(std.json.Value.Null, t221a_j("{}"), t221a_j("{}"), false))
+    assert e1.ok == false && e1.etype == "JsonException".clone() && e1.err == "Cannot call get with key on Json type null, must be Object type".clone()
+    let e2 = pinv_new(pinv_cfg(t221a_j("{}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e2.ok == false && e2.err == "No such key in Json::get(\"itemBags\")".clone()
+    let e3 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":[]}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e3.ok == false && e3.err == "Improper conversion to JsonObject from array".clone()
+    let e4 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{\"main\":{}},\"customBarGroups\":1,\"customBarIndexes\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e4.ok == false && e4.err == "No such key in Json::get(\"size\")".clone()
+    let e5 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{\"main\":{\"size\":\"x\"}},\"customBarGroups\":1,\"customBarIndexes\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e5.ok == false && e5.err == "Improper conversion to unsigned int from string".clone()
+    let e6 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{},\"customBarIndexes\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e6.ok == false && e6.err == "No such key in Json::get(\"customBarGroups\")".clone()
+    let e7 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{},\"customBarGroups\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e7.ok == false && e7.err == "No such key in Json::get(\"customBarIndexes\")".clone()
+    let e8 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{},\"customBarGroups\":0,\"customBarIndexes\":0}"), std.json.Value.Null, t221a_j("{}"), false))
+    assert e8.ok == false && e8.err == "Improper conversion to JsonObject from null".clone()
+    // single bag: sorted comparator is never called, so a bad priority is ignored
+    let o1 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{\"main\":{\"size\":2,\"priority\":\"bad\"}},\"customBarGroups\":1,\"customBarIndexes\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert o1.ok && o1.inv.bags.len() == 1u64 && o1.inv.bags[0u64].1.slots.len() == 2u64
+    // two bags: priority is read -> conversion error
+    let e9 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{\"a\":{\"size\":1,\"priority\":\"bad\"},\"b\":{\"size\":1}},\"customBarGroups\":1,\"customBarIndexes\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e9.ok == false && e9.err == "Improper conversion to int from string".clone()
+    // explicit null priority -> default 0 (getInt key,def uses *p truthiness)
+    let o2 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{\"a\":{\"size\":1,\"priority\":null},\"b\":{\"size\":2,\"priority\":1}},\"customBarGroups\":1,\"customBarIndexes\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert o2.ok && o2.inv.bag_order[0u64].clone() == "a" && o2.inv.bag_order[1u64].clone() == "b"
+    let e10 = pinv_new(pinv_cfg(t221a_j("{\"itemBags\":{\"a\":5},\"customBarGroups\":1,\"customBarIndexes\":1}"), t221a_j("{}"), t221a_j("{}"), false))
+    assert e10.ok == false && e10.etype == "JsonException".clone() && e10.err == "Cannot call get with key on Json type int, must be Object type".clone()
+}
+
+test "bloodbound.E221a allowed equipment and bag filters" {
+    let idb = t221a_idb()
+    let stone = t221a_item(idb.clone(), "stone")
+    let hat = t221a_item(idb.clone(), "hat")
+    let chest = t221a_item(idb.clone(), "chest")
+    let legs = t221a_item(idb.clone(), "legs")
+    let back = t221a_item(idb.clone(), "back")
+    let pixel = t221a_item(idb.clone(), "pixel")
+    assert pinv_item_allowed_as_equipment(.None, 0i64) && pinv_item_allowed_as_equipment(.None, 19i64)
+    assert pinv_item_allowed_as_equipment(.Some(hat.clone()), 0i64) && pinv_item_allowed_as_equipment(.Some(hat.clone()), 4i64) && pinv_item_allowed_as_equipment(.Some(hat.clone()), 8i64) && pinv_item_allowed_as_equipment(.Some(hat.clone()), 19i64) && pinv_item_allowed_as_equipment(.Some(hat.clone()), 99i64)
+    assert pinv_item_allowed_as_equipment(.Some(hat.clone()), 1i64) == false && pinv_item_allowed_as_equipment(.Some(hat.clone()), 5i64) == false
+    assert pinv_item_allowed_as_equipment(.Some(chest.clone()), 1i64) && pinv_item_allowed_as_equipment(.Some(chest.clone()), 5i64) && pinv_item_allowed_as_equipment(.Some(chest.clone()), 0i64) == false
+    assert pinv_item_allowed_as_equipment(.Some(legs.clone()), 2i64) && pinv_item_allowed_as_equipment(.Some(legs.clone()), 6i64) && pinv_item_allowed_as_equipment(.Some(legs.clone()), 1i64) == false
+    assert pinv_item_allowed_as_equipment(.Some(back.clone()), 3i64) && pinv_item_allowed_as_equipment(.Some(back.clone()), 7i64) && pinv_item_allowed_as_equipment(.Some(back.clone()), 2i64) == false
+    assert pinv_item_allowed_as_equipment(.Some(stone.clone()), 0i64) == false && pinv_item_allowed_as_equipment(.Some(stone.clone()), 8i64) == false && pinv_item_allowed_as_equipment(.Some(stone.clone()), 99i64) == false
+    let cfg = t221a_cfg()
+    let fi = t221a_item(idb.clone(), "filteritem")
+    let a1 = pinv_item_allowed_in_bag(.Some(fi.clone()), "main".clone(), cfg.clone(), idb.clone())
+    assert a1.0 && a1.3
+    let a2 = pinv_item_allowed_in_bag(.Some(fi.clone()), "objects".clone(), cfg.clone(), idb.clone())
+    assert a2.0 && a2.3 == false
+    let a3 = pinv_item_allowed_in_bag(.Some(fi.clone()), "extra".clone(), cfg.clone(), idb.clone())
+    assert a3.0 && a3.3 == false
+    let a4 = pinv_item_allowed_in_bag(.None, "anything".clone(), cfg.clone(), idb.clone())
+    assert a4.0 && a4.3
+    // pixel (currency) in objects: filteritem not used; default {} allows
+    let a5 = pinv_item_allowed_in_bag(.Some(pixel.clone()), "objects".clone(), cfg.clone(), idb.clone())
+    assert a5.0 && a5.3
+    // item filter main is non-object -> item default whitelists generic
+    let fd = t221a_item(idb.clone(), "filtdefault")
+    let b1 = pinv_item_allowed_in_bag(.Some(fd.clone()), "main".clone(), cfg.clone(), idb.clone())
+    assert b1.0 && b1.3
+    let b2 = pinv_item_allowed_in_bag(.Some(fd.clone()), "objects".clone(), cfg.clone(), idb.clone())
+    assert b2.0 && b2.3
+    // non-object item inventoryFilters -> global /player.config:inventoryFilters
+    let gcfg = t221a_cfg_f(t221a_j("{\"main\":{\"typeWhitelist\":[\"headarmor\"]},\"default\":{}}"))
+    let fb = t221a_item(idb.clone(), "filtbad")
+    let c1 = pinv_item_allowed_in_bag(.Some(fb.clone()), "main".clone(), gcfg.clone(), idb.clone())
+    assert c1.0 && c1.3 == false
+    let c2 = pinv_item_allowed_in_bag(.Some(fb.clone()), "objects".clone(), gcfg.clone(), idb.clone())
+    assert c2.0 && c2.3
+    // tagged item global filters: typeWhitelist headarmor rejects generic
+    let tagged = t221a_item(idb.clone(), "tagged")
+    let c3 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), gcfg.clone(), idb.clone())
+    assert c3.0 && c3.3 == false
+    let tg1 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"tagWhitelist\":[\"b\",\"z\"]}}")), idb.clone())
+    assert tg1.0 && tg1.3
+    let tg2 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"tagWhitelist\":[\"z\"]}}")), idb.clone())
+    assert tg2.0 && tg2.3 == false
+    let tg3 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"tagWhitelist\":[]}}")), idb.clone())
+    assert tg3.0 && tg3.3 == false
+    let tg4 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"tagBlacklist\":[\"a\"]}}")), idb.clone())
+    assert tg4.0 && tg4.3 == false
+    let tg5 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"tagBlacklist\":[\"z\"]}}")), idb.clone())
+    assert tg5.0 && tg5.3
+    let block = t221a_item(idb.clone(), "block")
+    let ct1 = pinv_item_allowed_in_bag(.Some(block.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"categoryWhitelist\":[\"blocks\",\"x\"]}}")), idb.clone())
+    assert ct1.0 && ct1.3
+    let ct2 = pinv_item_allowed_in_bag(.Some(block.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"categoryWhitelist\":[\"x\"]}}")), idb.clone())
+    assert ct2.0 && ct2.3 == false
+    let ct3 = pinv_item_allowed_in_bag(.Some(block.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"categoryBlacklist\":[\"blocks\"]}}")), idb.clone())
+    assert ct3.0 && ct3.3 == false
+    let ct4 = pinv_item_allowed_in_bag(.Some(block.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"categoryBlacklist\":[\"x\"]}}")), idb.clone())
+    assert ct4.0 && ct4.3
+    let tb1 = pinv_item_allowed_in_bag(.Some(stone.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"typeBlacklist\":[\"generic\"]}}")), idb.clone())
+    assert tb1.0 && tb1.3 == false
+    let tb2 = pinv_item_allowed_in_bag(.Some(hat.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"typeBlacklist\":[\"generic\"]}}")), idb.clone())
+    assert tb2.0 && tb2.3
+    // typeWhitelist with non-string element: Json equality -> no match, no throw
+    let tw1 = pinv_item_allowed_in_bag(.Some(stone.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"typeWhitelist\":[1]}}")), idb.clone())
+    assert tw1.0 && tw1.3 == false
+    // filtempty: inventoryFilters {} has no named/default -> global fallback
+    let fe = t221a_item(idb.clone(), "filtempty")
+    let gf2 = t221a_cfg_f(t221a_j("{\"main\":{\"typeWhitelist\":[\"generic\"]}}"))
+    let ff1 = pinv_item_allowed_in_bag(.Some(fe.clone()), "main".clone(), gf2.clone(), idb.clone())
+    assert ff1.0 && ff1.3
+}
+
+test "bloodbound.E221a filter errors" {
+    let idb = t221a_idb()
+    let stone = t221a_item(idb.clone(), "stone")
+    let cfg = t221a_cfg()
+    let ghost = stone.clone()
+    ghost.name = "ghost".clone()
+    let e1 = pinv_item_allowed_in_bag(.Some(ghost.clone()), "main".clone(), cfg.clone(), idb.clone())
+    assert e1.0 == false && e1.1 == "ItemException".clone() && e1.2 == "No such item 'ghost'".clone()
+    let idb21 = eg_idb_add_def(idb.clone(), 21i64, "hook".clone(), "/items/".clone(), t221a_j("{\"itemName\":\"hook\",\"rarity\":\"common\",\"maxStack\":1}"), empty_json_obj())
+    let hook = stone.clone()
+    hook.name = "hook".clone()
+    let e2 = pinv_item_allowed_in_bag(.Some(hook.clone()), "main".clone(), cfg.clone(), idb21.clone())
+    assert e2.0 == false && e2.1 == "MapException".clone() && e2.2 == "Key '21' not found in Map::get()".clone()
+    let e3 = pinv_item_allowed_in_bag(.Some(stone.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"typeWhitelist\":\"generic\"}}")), idb.clone())
+    assert e3.0 == false && e3.2 == "Improper conversion to JsonArray from string".clone()
+    let tagged = t221a_item(idb.clone(), "tagged")
+    let e4 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"tagWhitelist\":[1,\"b\"]}}")), idb.clone())
+    assert e4.0 == false && e4.2 == "Cannot convert from int to string".clone()
+    let e5 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"categoryWhitelist\":[true,\"blocks\"]}}")), idb.clone())
+    assert e5.0 == false && e5.2 == "Cannot convert from bool to string".clone()
+    let e6 = pinv_item_allowed_in_bag(.Some(stone.clone()), "other".clone(), t221a_cfg_f(t221a_j("{\"default\":null}")), idb.clone())
+    assert e6.0 == false && e6.2 == "contains() called on improper json type".clone()
+    let e7 = pinv_item_allowed_in_bag(.Some(stone.clone()), "main".clone(), t221a_cfg_f(t221a_j("[]")), idb.clone())
+    assert e7.0 == false && e7.2 == "Cannot call get with key on Json type array, must be Object type".clone()
+    let ok1 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"categoryWhitelist\":null}}")), idb.clone())
+    assert ok1.0 && ok1.3
+    let fdnull = t221a_item(idb.clone(), "filtnull")
+    let ok2 = pinv_item_allowed_in_bag(.Some(fdnull.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"typeWhitelist\":[\"currency\"]}}")), idb.clone())
+    assert ok2.0 && ok2.3 == false
+    let e8 = pinv_item_allowed_in_bag(.Some(tagged.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{\"tagBlacklist\":[2]}}")), idb.clone())
+    assert e8.0 == false && e8.2 == "Cannot convert from int to string".clone()
+    // empty filter object still resolves item type first (ghost -> ItemException)
+    let e9 = pinv_item_allowed_in_bag(.Some(ghost.clone()), "main".clone(), t221a_cfg_f(t221a_j("{\"main\":{}}")), idb.clone())
+    assert e9.0 == false && e9.2 == "No such item 'ghost'".clone()
+}
+
+test "bloodbound.E221a retrieve slot valid and accessors" {
+    let idb = t221a_idb()
+    let stone = t221a_item(idb.clone(), "stone")
+    let hat = t221a_item(idb.clone(), "hat")
+    let hat2 = t221a_item(idb.clone(), "hat2")
+    let chest = t221a_item(idb.clone(), "chest")
+    let r = pinv_new(t221a_cfg())
+    assert r.ok
+    let inv = r.inv.clone()
+    let g0 = pinv_items_at(inv.clone(), invt_slot_equipment(0i64))
+    assert g0.ok && g0.item is .None && g0.inv.equipment.len() == 1u64 && g0.inv.equipment[0u64].0.clone() == 0i64
+    let g0b = pinv_items_at(g0.inv.clone(), invt_slot_equipment(0i64))
+    assert g0b.ok && g0b.inv.equipment.len() == 1u64
+    let gb = pinv_items_at(inv.clone(), invt_slot_bag("nope".clone(), 0i64))
+    assert gb.ok == false && gb.etype == "ItemException".clone() && gb.err == "Invalid inventory slot {\"type\":\"nope\",\"location\":0}".clone()
+    let go = pinv_items_at(inv.clone(), invt_slot_bag("main".clone(), 4i64))
+    assert go.ok == false && go.etype == "OutOfRangeException".clone() && go.err == "out of range list::at(4)".clone()
+    let gt = pinv_items_at(inv.clone(), invt_slot_bag("main".clone(), 257i64))
+    assert gt.ok && gt.item is .None
+    let gt2 = pinv_items_at(inv.clone(), invt_slot_bag("main".clone(), 260i64))
+    assert gt2.ok == false && gt2.err == "out of range list::at(4)".clone()
+    assert pinv_slot_valid(inv.clone(), invt_slot_equipment(0i64))
+    assert pinv_slot_valid(inv.clone(), invt_slot_swap()) && pinv_slot_valid(inv.clone(), invt_slot_trash())
+    assert pinv_slot_valid(inv.clone(), invt_slot_bag("main".clone(), 3i64))
+    assert pinv_slot_valid(inv.clone(), invt_slot_bag("main".clone(), 4i64)) == false
+    assert pinv_slot_valid(inv.clone(), invt_slot_bag("nope".clone(), 0i64)) == false
+    assert pinv_slot_valid(inv.clone(), invt_slot_bag("main".clone(), 255i64)) == false
+    let s1 = pinv_set_item(inv.clone(), invt_slot_equipment(0i64), .Some(hat.clone()), idb.clone())
+    assert s1.ok && s1.flag
+    let s2 = pinv_set_item(s1.inv.clone(), invt_slot_swap(), .Some(stone.clone()), idb.clone())
+    assert s2.ok && s2.flag
+    let s3 = pinv_set_item(s2.inv.clone(), invt_slot_trash(), .Some(stone.clone()), idb.clone())
+    assert s3.ok && s3.flag
+    let s4 = pinv_set_item(s3.inv.clone(), invt_slot_bag("main".clone(), 1i64), .Some(stone.clone()), idb.clone())
+    assert s4.ok && s4.flag
+    let inv2 = s4.inv.clone()
+    assert t221a_opt_name(pinv_items_at(inv2.clone(), invt_slot_equipment(0i64)).item.clone()) == "hat".clone()
+    assert t221a_opt_count(pinv_items_at(inv2.clone(), invt_slot_swap()).item.clone()) == 1u64
+    assert t221a_opt_count(pinv_items_at(inv2.clone(), invt_slot_trash()).item.clone()) == 1u64
+    assert t221a_opt_count(pinv_items_at(inv2.clone(), invt_slot_bag("main".clone(), 1i64)).item.clone()) == 1u64
+    assert t221a_opt_count(pinv_items_at(inv2.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == 0u64
+    let s5 = pinv_set_item(inv2.clone(), invt_slot_equipment(1i64), .Some(hat.clone()), idb.clone())
+    assert s5.ok && s5.flag == false && pinv_eq_get(s5.inv.clone(), 1i64) is .None
+    let s6 = pinv_set_item(inv2.clone(), invt_slot_equipment(0i64), .Some(stone.clone()), idb.clone())
+    assert s6.ok && s6.flag == false && t221a_opt_name(pinv_eq_get(s6.inv.clone(), 0i64)) == "hat".clone()
+    let s7 = pinv_set_item(inv.clone(), invt_slot_equipment(2i64), .None, idb.clone())
+    assert s7.ok && s7.flag && s7.inv.equipment.len() == 1u64 && s7.inv.equipment[0u64].0.clone() == 2i64
+    let s8 = pinv_set_item(inv2.clone(), invt_slot_bag("main".clone(), 4i64), .Some(stone.clone()), idb.clone())
+    assert s8.ok == false && s8.etype == "OutOfRangeException".clone() && s8.err == "out of range list::at(4)".clone()
+    let s9 = pinv_set_item(inv2.clone(), invt_slot_bag("nope".clone(), 0i64), .Some(stone.clone()), idb.clone())
+    assert s9.ok == false && s9.etype == "NullDeref".clone() && s9.err == "Null ItemBagPtr for bag 'nope' in PlayerInventory::setItem".clone()
+    let fi = t221a_item(idb.clone(), "filteritem")
+    let s10 = pinv_set_item(inv2.clone(), invt_slot_bag("nope".clone(), 0i64), .Some(fi.clone()), idb.clone())
+    assert s10.ok && s10.flag == false
+    let zero = stone.clone()
+    zero.count = 0u64
+    let z1 = pinv_set_item(inv.clone(), invt_slot_swap(), .Some(zero.clone()), idb.clone())
+    assert z1.ok && z1.flag && z1.inv.swap_slot is .Some(_)
+    let z2 = pinv_items_at(z1.inv.clone(), invt_slot_swap())
+    assert z2.ok && z2.item is .None && z2.inv.swap_slot is .None
+    let z3 = pinv_set_item(inv.clone(), invt_slot_bag("main".clone(), 0i64), .Some(zero.clone()), idb.clone())
+    assert z3.ok && z3.flag
+    let z4 = pinv_items_at(z3.inv.clone(), invt_slot_bag("main".clone(), 0i64))
+    assert z4.ok && z4.item is .None && z4.inv.bags[1u64].1.slots[0u64] is .None
+    let a1 = pinv_set_item(inv.clone(), invt_slot_equipment(0i64), .Some(hat.clone()), idb.clone())
+    let a2 = pinv_set_item(a1.inv.clone(), invt_slot_equipment(4i64), .Some(hat2.clone()), idb.clone())
+    let a3 = pinv_set_item(a2.inv.clone(), invt_slot_equipment(1i64), .Some(chest.clone()), idb.clone())
+    assert t221a_opt_name(pinv_head_armor(a3.inv.clone())) == "hat".clone()
+    assert t221a_opt_name(pinv_head_cosmetic(a3.inv.clone())) == "hat2".clone()
+    assert t221a_opt_name(pinv_chest_armor(a3.inv.clone())) == "chest".clone()
+    assert pinv_legs_armor(a3.inv.clone()) is .None && pinv_back_armor(a3.inv.clone()) is .None
+    assert t221a_opt_name(pinv_equipment(a3.inv.clone(), 0i64, false)) == "hat".clone()
+    assert t221a_opt_name(pinv_equipment(a3.inv.clone(), 4i64, false)) == "hat2".clone()
+    assert pinv_equipment(a3.inv.clone(), 2i64, false) is .None
+    assert pinv_equipment(a3.inv.clone(), 0i64, true) is .Some(_)
+    let v1 = pinv_set_equipment_visibility(a3.inv.clone(), 0i64, false)
+    assert v1.equipment_visibility_mask == 4294967294u32
+    assert pinv_equipment(v1.clone(), 0i64, true) is .None
+    assert pinv_equipment(v1.clone(), 0i64, false) is .Some(_)
+    let v2 = pinv_set_equipment_visibility(v1.clone(), 19i64, false)
+    assert v2.equipment_visibility_mask == 4294443006u32
+    let v3 = pinv_set_equipment_visibility(v2.clone(), 0i64, true)
+    assert v3.equipment_visibility_mask == 4294443007u32
+    let v4 = pinv_set_equipment_visibility(v3.clone(), 19i64, true)
+    assert v4.equipment_visibility_mask == 4294967295u32
+}
+
+test "bloodbound.E221a stack take exchange consume" {
+    let idb = t221a_idb()
+    let stone = t221a_item(idb.clone(), "stone")
+    let dirt = t221a_item(idb.clone(), "dirt")
+    let hat = t221a_item(idb.clone(), "hat")
+    let hat2 = t221a_item(idb.clone(), "hat2")
+    let chest = t221a_item(idb.clone(), "chest")
+    let r = pinv_new(t221a_cfg())
+    let inv = r.inv.clone()
+    let w0 = pinv_stack_with(inv.clone(), invt_slot_bag("main".clone(), 0i64), .None)
+    assert w0.ok && w0.item is .None && w0.inv.bags[1u64].1.slots[0u64] is .None
+    let zero = stone.clone()
+    zero.count = 0u64
+    let w0b = pinv_stack_with(inv.clone(), invt_slot_bag("main".clone(), 0i64), .Some(zero.clone()))
+    assert w0b.ok && w0b.item is .None
+    let big = stone.clone()
+    big.count = 150u64
+    let w1 = pinv_stack_with(inv.clone(), invt_slot_bag("main".clone(), 0i64), .Some(big.clone()))
+    assert w1.ok && w1.item is .None && t221a_opt_count(pinv_items_at(w1.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == 100u64
+    let w2 = pinv_stack_with(inv.clone(), invt_slot_bag("main".clone(), 0i64), .Some(stone.clone()))
+    assert w2.ok && w2.item is .None && t221a_opt_count(pinv_items_at(w2.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == 1u64
+    let s80 = stone.clone()
+    s80.count = 80u64
+    let base = pinv_set_item(inv.clone(), invt_slot_bag("main".clone(), 0i64), .Some(s80.clone()), idb.clone()).inv.clone()
+    let inc = stone.clone()
+    inc.count = 30u64
+    let w3 = pinv_stack_with(base.clone(), invt_slot_bag("main".clone(), 0i64), .Some(inc.clone()))
+    assert w3.ok && t221a_opt_count(w3.item.clone()) == 10u64 && t221a_opt_count(pinv_items_at(w3.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == 100u64
+    let incp = stone.clone()
+    incp.count = 5u64
+    incp.params = t221a_j("{\"a\":1}")
+    let w4 = pinv_stack_with(base.clone(), invt_slot_bag("main".clone(), 0i64), .Some(incp.clone()))
+    assert w4.ok && t221a_opt_count(w4.item.clone()) == 5u64 && t221a_opt_count(pinv_items_at(w4.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == 80u64
+    let w5 = pinv_stack_with(inv.clone(), invt_slot_equipment(0i64), .Some(hat.clone()))
+    assert w5.ok && w5.item is .None && t221a_opt_count(pinv_eq_get(w5.inv.clone(), 0i64)) == 1u64
+    let w6 = pinv_stack_with(w5.inv.clone(), invt_slot_equipment(0i64), .Some(hat2.clone()))
+    assert w6.ok && t221a_opt_name(w6.item.clone()) == "hat2".clone() && t221a_opt_name(pinv_eq_get(w6.inv.clone(), 0i64)) == "hat".clone()
+    let w7 = pinv_stack_with(inv.clone(), invt_slot_equipment(1i64), .Some(stone.clone()))
+    assert w7.ok && t221a_opt_count(w7.item.clone()) == 1u64 && w7.inv.equipment.len() == 1u64 && w7.inv.equipment[0u64].1 is .None
+    let w8 = pinv_stack_with(inv.clone(), invt_slot_bag("nope".clone(), 0i64), .Some(stone.clone()))
+    assert w8.ok == false && w8.etype == "ItemException".clone()
+    let w9 = pinv_stack_with(inv.clone(), invt_slot_bag("main".clone(), 4i64), .Some(stone.clone()))
+    assert w9.ok == false && w9.etype == "OutOfRangeException".clone() && w9.err == "out of range list::at(4)".clone()
+    let w10 = pinv_stack_with(inv.clone(), invt_slot_swap(), .Some(stone.clone()))
+    assert w10.ok && w10.item is .None && t221a_opt_count(pinv_items_at(w10.inv.clone(), invt_slot_swap()).item.clone()) == 1u64
+    let t0 = pinv_take_slot(inv.clone(), invt_slot_bag("main".clone(), 0i64))
+    assert t0.ok && t0.item is .None
+    let t1 = pinv_take_slot(w2.inv.clone(), invt_slot_bag("main".clone(), 0i64))
+    assert t1.ok && t221a_opt_name(t1.item.clone()) == "stone".clone() && pinv_items_at(t1.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item is .None
+    let sw0 = inv.clone()
+    sw0.swap_slot = .Some(stone.clone())
+    sw0.swap_return_slot = .Some(invt_slot_bag("main".clone(), 0i64))
+    let t2 = pinv_take_slot(sw0.clone(), invt_slot_swap())
+    assert t2.ok && t221a_opt_name(t2.item.clone()) == "stone".clone() && t2.inv.swap_return_slot is .None && t2.inv.swap_slot is .None
+    let t3 = pinv_take_slot(w5.inv.clone(), invt_slot_equipment(0i64))
+    assert t3.ok && t221a_opt_name(t3.item.clone()) == "hat".clone() && t3.inv.equipment.len() == 1u64 && t3.inv.equipment[0u64].1 is .None
+    let ex0 = inv.clone()
+    ex0.bags[1u64].1.slots[0u64] = .Some(stone.clone())
+    ex0.bags[1u64].1.slots[1u64] = .Some(dirt.clone())
+    ex0.custom_bar[0u64] = (.Some(invt_slot_bag("main".clone(), 0i64)), .Some(invt_slot_bag("main".clone(), 1i64)))
+    ex0.custom_bar[1u64] = (.Some(invt_slot_bag("main".clone(), 1i64)), .None)
+    let ex1 = pinv_exchange_items(ex0.clone(), invt_slot_bag("main".clone(), 0i64), invt_slot_bag("main".clone(), 1i64), idb.clone())
+    assert ex1.ok && ex1.flag
+    assert t221a_opt_name(pinv_items_at(ex1.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == "dirt".clone()
+    assert t221a_opt_name(pinv_items_at(ex1.inv.clone(), invt_slot_bag("main".clone(), 1i64)).item.clone()) == "stone".clone()
+    assert pinv_opt_slot_eq(ex1.inv.custom_bar[0u64].0.clone(), .Some(invt_slot_bag("main".clone(), 1i64)))
+    assert pinv_opt_slot_eq(ex1.inv.custom_bar[0u64].1.clone(), .Some(invt_slot_bag("main".clone(), 0i64)))
+    assert pinv_opt_slot_eq(ex1.inv.custom_bar[1u64].0.clone(), .Some(invt_slot_bag("main".clone(), 0i64)))
+    assert ex1.inv.custom_bar[1u64].1 is .None
+    // bag filter rejection (main whitelists generic; hat moved into main rejected)
+    let gcfg = t221a_cfg_f(t221a_j("{\"main\":{\"typeWhitelist\":[\"generic\"]},\"default\":{}}"))
+    let f0 = pinv_new(gcfg.clone()).inv.clone()
+    f0.bags[1u64].1.slots[0u64] = .Some(hat.clone())
+    f0.bags[1u64].1.slots[1u64] = .Some(stone.clone())
+    let fex = pinv_exchange_items(f0.clone(), invt_slot_bag("main".clone(), 0i64), invt_slot_bag("main".clone(), 1i64), idb.clone())
+    assert fex.ok && fex.flag == false
+    assert t221a_opt_name(pinv_items_at(fex.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == "hat".clone()
+    assert t221a_opt_name(pinv_items_at(fex.inv.clone(), invt_slot_bag("main".clone(), 1i64)).item.clone()) == "stone".clone()
+    // equipment exchange: bag -> empty head slot allowed; wrong armor rejected; count > 1 rejected; empty counterpart NullDeref
+    let eq0 = inv.clone()
+    eq0.bags[1u64].1.slots[0u64] = .Some(hat.clone())
+    let eq1 = pinv_exchange_items(eq0.clone(), invt_slot_bag("main".clone(), 0i64), invt_slot_equipment(0i64), idb.clone())
+    assert eq1.ok && eq1.flag
+    assert t221a_opt_name(pinv_eq_get(eq1.inv.clone(), 0i64)) == "hat".clone()
+    assert pinv_items_at(eq1.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item is .None
+    let eq2 = pinv_exchange_items(eq1.inv.clone(), invt_slot_equipment(0i64), invt_slot_equipment(1i64), idb.clone())
+    assert eq2.ok == false && eq2.etype == "NullDeref".clone()
+    let eq3 = inv.clone()
+    eq3.equipment = pinv_eq_set(eq3.equipment.clone(), 0i64, .Some(hat.clone()))
+    eq3.equipment = pinv_eq_set(eq3.equipment.clone(), 1i64, .Some(chest.clone()))
+    let eq3r = pinv_exchange_items(eq3.clone(), invt_slot_equipment(0i64), invt_slot_equipment(1i64), idb.clone())
+    assert eq3r.ok && eq3r.flag == false
+    let eq4 = inv.clone()
+    eq4.bags[1u64].1.slots[0u64] = .Some(stone.clone())
+    eq4.bags[1u64].1.slots[1u64] = .Some(stone.clone())
+    let eq4r = pinv_exchange_items(eq4.clone(), invt_slot_bag("main".clone(), 0i64), invt_slot_equipment(0i64), idb.clone())
+    assert eq4r.ok && eq4r.flag == false
+    let eq5 = pinv_exchange_items(inv.clone(), invt_slot_bag("nope".clone(), 0i64), invt_slot_swap(), idb.clone())
+    assert eq5.ok == false && eq5.etype == "ItemException".clone()
+    let eq6 = inv.clone()
+    eq6.swap_slot = .Some(stone.clone())
+    eq6.trash_slot = .Some(dirt.clone())
+    let eq6r = pinv_exchange_items(eq6.clone(), invt_slot_swap(), invt_slot_trash(), idb.clone())
+    assert eq6r.ok && eq6r.flag
+    assert t221a_opt_name(eq6r.inv.swap_slot.clone()) == "dirt".clone() && t221a_opt_name(eq6r.inv.trash_slot.clone()) == "stone".clone()
+    let c0 = pinv_consume_slot(inv.clone(), invt_slot_bag("nope".clone(), 0i64), 0u64)
+    assert c0.ok && c0.flag
+    let c1 = pinv_consume_slot(inv.clone(), invt_slot_bag("main".clone(), 0i64), 1u64)
+    assert c1.ok && c1.flag == false
+    let c5 = stone.clone()
+    c5.count = 5u64
+    let cbase = pinv_set_item(inv.clone(), invt_slot_bag("main".clone(), 0i64), .Some(c5.clone()), idb.clone()).inv.clone()
+    let c2 = pinv_consume_slot(cbase.clone(), invt_slot_bag("main".clone(), 0i64), 2u64)
+    assert c2.ok && c2.flag && t221a_opt_count(pinv_items_at(c2.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == 3u64
+    let c3 = pinv_consume_slot(c2.inv.clone(), invt_slot_bag("main".clone(), 0i64), 3u64)
+    assert c3.ok && c3.flag && pinv_items_at(c3.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item is .None
+    let c4 = pinv_consume_slot(cbase.clone(), invt_slot_bag("main".clone(), 0i64), 6u64)
+    assert c4.ok && c4.flag == false && t221a_opt_count(pinv_items_at(c4.inv.clone(), invt_slot_bag("main".clone(), 0i64)).item.clone()) == 5u64
+}
+
+test "bloodbound.E221a currencies wrap cap errors" {
+    let idb = t221a_idb()
+    let pixel = t221a_item(idb.clone(), "pixel")
+    let pixel2 = t221a_item(idb.clone(), "pixel2")
+    let r = pinv_new(t221a_cfg())
+    let inv = r.inv.clone()
+    assert pinv_currency(inv.clone(), "money".clone()) == 0u64
+    assert pinv_currency(inv.clone(), "bogus".clone()) == 0u64 && inv.currencies.len() == 2u64
+    let cc0 = pinv_consume_currency(inv.clone(), "bogus".clone(), 5u64)
+    assert cc0.ok && cc0.flag == false && cc0.inv.currencies.len() == 3u64 && pinv_currency(cc0.inv.clone(), "bogus".clone()) == 0u64
+    let ac1 = pinv_add_currency(inv.clone(), "money".clone(), 600u64)
+    assert ac1.ok && pinv_currency(ac1.inv.clone(), "money".clone()) == 600u64
+    let ac2 = pinv_add_currency(ac1.inv.clone(), "money".clone(), 600u64)
+    assert ac2.ok && pinv_currency(ac2.inv.clone(), "money".clone()) == 1000u64
+    let ac3 = pinv_add_currency(inv.clone(), "pixels".clone(), 18446744073709551610u64)
+    assert ac3.ok && pinv_currency(ac3.inv.clone(), "pixels".clone()) == 18446744073709551610u64
+    let ac4 = pinv_add_currency(ac3.inv.clone(), "pixels".clone(), 10u64)
+    assert ac4.ok && pinv_currency(ac4.inv.clone(), "pixels".clone()) == 18446744073709551615u64
+    let ac5 = pinv_add_currency(inv.clone(), "bogus".clone(), 7u64)
+    assert ac5.ok == false && ac5.etype == "JsonException".clone() && ac5.err == "No such key in Json::get(\"bogus\")".clone()
+    assert ac5.inv.currencies.len() == 3u64 && pinv_currency(ac5.inv.clone(), "bogus".clone()) == 0u64
+    let cfg_bad = pinv_cfg(t221a_j("{\"itemBags\":{},\"customBarGroups\":0,\"customBarIndexes\":0}"), t221a_j("{\"money\":{\"playerMax\":\"x\"}}"), t221a_j("{}"), false)
+    let inv_bad = pinv_new(cfg_bad.clone()).inv.clone()
+    let ac6 = pinv_add_currency(inv_bad.clone(), "money".clone(), 5u64)
+    assert ac6.ok == false && ac6.err == "Improper conversion to unsigned int from string".clone() && pinv_currency(ac6.inv.clone(), "money".clone()) == 0u64
+    let cfg_null = pinv_cfg(t221a_j("{\"itemBags\":{},\"customBarGroups\":0,\"customBarIndexes\":0}"), t221a_j("{\"money\":{\"playerMax\":null}}"), t221a_j("{}"), false)
+    let inv_null = pinv_new(cfg_null.clone()).inv.clone()
+    let ac7 = pinv_add_currency(inv_null.clone(), "money".clone(), 5u64)
+    assert ac7.ok && pinv_currency(ac7.inv.clone(), "money".clone()) == 5u64
+    let cc1 = pinv_consume_currency(ac2.inv.clone(), "money".clone(), 400u64)
+    assert cc1.ok && cc1.flag && pinv_currency(cc1.inv.clone(), "money".clone()) == 600u64
+    let cc2 = pinv_consume_currency(cc1.inv.clone(), "money".clone(), 601u64)
+    assert cc2.ok && cc2.flag == false && pinv_currency(cc2.inv.clone(), "money".clone()) == 600u64
+    let si1 = pinv_set_item(inv.clone(), invt_slot_swap(), .Some(pixel.clone()), idb.clone())
+    assert si1.ok && si1.flag && pinv_currency(si1.inv.clone(), "money".clone()) == 10u64 && si1.inv.swap_slot is .None
+    let si2 = pinv_set_item(inv.clone(), invt_slot_bag("nope".clone(), 0i64), .Some(pixel.clone()), idb.clone())
+    assert si2.ok && si2.flag && pinv_currency(si2.inv.clone(), "money".clone()) == 10u64
+    let p3 = pixel.clone()
+    p3.count = 3u64
+    let si3 = pinv_set_item(inv.clone(), invt_slot_trash(), .Some(p3.clone()), idb.clone())
+    assert si3.ok && pinv_currency(si3.inv.clone(), "money".clone()) == 30u64
+    let wrap0 = ac4.inv.clone()
+    let si4 = pinv_set_item(wrap0.clone(), invt_slot_swap(), .Some(pixel2.clone()), idb.clone())
+    assert si4.ok && si4.flag && pinv_currency(si4.inv.clone(), "pixels".clone()) == 9u64
+    let bigp = pixel.clone()
+    bigp.count = 200u64
+    let si5 = pinv_set_item(inv.clone(), invt_slot_swap(), .Some(bigp.clone()), idb.clone())
+    assert si5.ok && pinv_currency(si5.inv.clone(), "money".clone()) == 2000u64
+    let av = pinv_available_currencies(si5.inv.clone())
+    assert av.len() == 2u64 && av[0u64].0.clone() == "money" && av[0u64].1.clone() == 2000u64
+}
+
+test "bloodbound.E221a iteration summary cleanup and links" {
+    let idb = t221a_idb()
+    let stone = t221a_item(idb.clone(), "stone")
+    let dirt = t221a_item(idb.clone(), "dirt")
+    let hat = t221a_item(idb.clone(), "hat")
+    let hat2 = t221a_item(idb.clone(), "hat2")
+    let back = t221a_item(idb.clone(), "back")
+    let twostone = t221a_item(idb.clone(), "twostone")
+    let r = pinv_new(t221a_cfg())
+    let inv = r.inv.clone()
+    let s0 = inv.clone()
+    s0.equipment = pinv_eq_set(s0.equipment.clone(), 0i64, .Some(hat.clone()))
+    s0.equipment = pinv_eq_set(s0.equipment.clone(), 3i64, .Some(back.clone()))
+    s0.equipment = pinv_eq_set(s0.equipment.clone(), 4i64, .Some(hat2.clone()))
+    let st3 = stone.clone()
+    st3.count = 3u64
+    let st5 = stone.clone()
+    st5.count = 5u64
+    let di2 = dirt.clone()
+    di2.count = 2u64
+    let s1 = pinv_set_item(s0.clone(), invt_slot_bag("extra".clone(), 0i64), .Some(st3.clone()), idb.clone()).inv.clone()
+    let s2 = pinv_set_item(s1.clone(), invt_slot_bag("main".clone(), 0i64), .Some(st5.clone()), idb.clone()).inv.clone()
+    let s3 = pinv_set_item(s2.clone(), invt_slot_bag("main".clone(), 2i64), .Some(di2.clone()), idb.clone()).inv.clone()
+    let s4 = pinv_set_item(s3.clone(), invt_slot_swap(), .Some(stone.clone()), idb.clone()).inv.clone()
+    let s5 = pinv_set_item(s4.clone(), invt_slot_trash(), .Some(dirt.clone()), idb.clone()).inv.clone()
+    let s6 = pinv_set_essential_item(s5.clone(), 0i64, .Some(stone.clone()))
+    let fe = pinv_for_every_item(s6.clone())
+    assert fe.1.len() == 8u64
+    assert fe.1[0u64].0.kind.clone() == 0i64 && fe.1[0u64].0.equipment.clone() == 0i64 && fe.1[0u64].1.name.clone() == "hat".clone()
+    assert fe.1[1u64].0.equipment.clone() == 3i64 && fe.1[1u64].1.name.clone() == "back".clone()
+    assert fe.1[2u64].0.equipment.clone() == 4i64 && fe.1[2u64].1.name.clone() == "hat2".clone()
+    assert fe.1[3u64].0.kind.clone() == 1i64 && fe.1[3u64].0.bag_type.clone() == "extra".clone() && fe.1[3u64].0.bag_location.clone() == 0i64 && fe.1[3u64].1.count.clone() == 3u64
+    assert fe.1[4u64].0.bag_type.clone() == "main".clone() && fe.1[4u64].0.bag_location.clone() == 0i64 && fe.1[4u64].1.count.clone() == 5u64
+    assert fe.1[5u64].0.bag_type.clone() == "main".clone() && fe.1[5u64].0.bag_location.clone() == 2i64 && fe.1[5u64].1.name.clone() == "dirt".clone()
+    assert fe.1[6u64].0.kind.clone() == 2i64 && fe.1[6u64].1.name.clone() == "stone".clone()
+    assert fe.1[7u64].0.kind.clone() == 3i64 && fe.1[7u64].1.name.clone() == "dirt".clone()
+    let all = pinv_all_items(s6.clone())
+    assert all.len() == 8u64
+    let sm = pinv_item_summary(s6.clone())
+    assert sm.len() == 5u64 && sm[0u64].0.clone() == "back".clone() && sm[0u64].1.clone() == 1u64 && sm[1u64].0.clone() == "dirt".clone() && sm[1u64].1.clone() == 3u64 && sm[2u64].0.clone() == "hat".clone() && sm[2u64].1.clone() == 1u64 && sm[3u64].0.clone() == "hat2".clone() && sm[3u64].1.clone() == 1u64 && sm[4u64].0.clone() == "stone".clone() && sm[4u64].1.clone() == 9u64
+    assert t221a_opt_name(pinv_essential_item(s6.clone(), 0i64)) == "stone".clone()
+    assert pinv_essential_item(s6.clone(), 1i64) is .None
+    let es = pinv_set_essential_item(s6.clone(), 2i64, .Some(hat.clone()))
+    assert es.essential.len() == 2u64 && es.essential[0u64].0.clone() == 0i64 && es.essential[1u64].0.clone() == 2i64
+    let es2 = pinv_set_essential_item(es.clone(), 0i64, .None)
+    assert pinv_essential_item(es2.clone(), 0i64) is .None && t221a_opt_name(pinv_essential_item(es2.clone(), 2i64)) == "hat".clone()
+    let z0 = stone.clone()
+    z0.count = 0u64
+    let q0 = pinv_set_item(inv.clone(), invt_slot_bag("main".clone(), 0i64), .Some(z0.clone()), idb.clone()).inv.clone()
+    let q1 = pinv_set_item(q0.clone(), invt_slot_equipment(0i64), .Some(hat.clone()), idb.clone()).inv.clone()
+    let hat0 = hat.clone()
+    hat0.count = 0u64
+    q1.equipment = pinv_eq_set(q1.equipment.clone(), 0i64, .Some(hat0.clone()))
+    let q2 = pinv_set_item(q1.clone(), invt_slot_swap(), .Some(z0.clone()), idb.clone()).inv.clone()
+    let q3 = pinv_set_item(q2.clone(), invt_slot_trash(), .Some(z0.clone()), idb.clone()).inv.clone()
+    let qfe = pinv_for_every_item(q3.clone())
+    assert qfe.1.len() == 3u64
+    assert qfe.1[0u64].0.equipment.clone() == 0i64 && qfe.1[0u64].1.count.clone() == 0u64
+    assert qfe.1[1u64].0.kind.clone() == 2i64 && qfe.1[1u64].1.count.clone() == 0u64
+    assert qfe.1[2u64].0.kind.clone() == 3i64 && qfe.1[2u64].1.count.clone() == 0u64
+    assert qfe.0.bags[1u64].1.slots[0u64] is .None
+    let cl = pinv_cleanup(q3.clone())
+    assert cl.ok && cl.inv.equipment.len() == 1u64 && cl.inv.equipment[0u64].1 is .None && cl.inv.swap_slot is .None && cl.inv.trash_slot is .None && cl.inv.bags[1u64].1.slots[0u64] is .None
+    let c0 = inv.clone()
+    c0.bags[1u64].1.slots[0u64] = .Some(stone.clone())
+    c0.bags[1u64].1.slots[1u64] = .Some(dirt.clone())
+    c0.bags[1u64].1.slots[2u64] = .Some(twostone.clone())
+    c0.bags[1u64].1.slots[3u64] = .Some(stone.clone())
+    c0.custom_bar[0u64] = (.Some(invt_slot_bag("main".clone(), 0i64)), .Some(invt_slot_bag("main".clone(), 1i64)))
+    c0.custom_bar[1u64] = (.Some(invt_slot_bag("main".clone(), 2i64)), .Some(invt_slot_bag("main".clone(), 3i64)))
+    c0.custom_bar[2u64] = (.Some(invt_slot_bag("main".clone(), 3i64)), .Some(invt_slot_bag("main".clone(), 2i64)))
+    c0.custom_bar[3u64] = (.Some(invt_slot_bag("main".clone(), 0i64)), .None)
+    let c1 = pinv_cleanup(c0.clone())
+    assert c1.ok
+    assert pinv_opt_slot_eq(c1.inv.custom_bar[0u64].0.clone(), .Some(invt_slot_bag("main".clone(), 0i64)))
+    assert pinv_opt_slot_eq(c1.inv.custom_bar[0u64].1.clone(), .Some(invt_slot_bag("main".clone(), 1i64)))
+    assert pinv_opt_slot_eq(c1.inv.custom_bar[1u64].0.clone(), .Some(invt_slot_bag("main".clone(), 2i64)))
+    assert c1.inv.custom_bar[1u64].1 is .None
+    assert pinv_opt_slot_eq(c1.inv.custom_bar[2u64].0.clone(), .Some(invt_slot_bag("main".clone(), 3i64)))
+    assert c1.inv.custom_bar[2u64].1 is .None
+    assert pinv_opt_slot_eq(c1.inv.custom_bar[3u64].0.clone(), .Some(invt_slot_bag("main".clone(), 0i64)))
+    assert c1.inv.custom_bar[3u64].1 is .None
+    let c2 = inv.clone()
+    c2.custom_bar[0u64] = (.Some(invt_slot_bag("nope".clone(), 0i64)), .None)
+    let c2r = pinv_cleanup(c2.clone())
+    assert c2r.ok == false && c2r.etype == "ItemException".clone() && c2r.err == "Invalid inventory slot {\"type\":\"nope\",\"location\":0}".clone()
+    let c3 = inv.clone()
+    c3.custom_bar[0u64] = (.Some(invt_slot_equipment(5i64)), .None)
+    let c3r = pinv_cleanup(c3.clone())
+    assert c3r.ok && c3r.inv.equipment.len() == 1u64 && c3r.inv.equipment[0u64].0.clone() == 5i64 && c3r.inv.custom_bar[0u64].0 is .None
+    let sl = inv.clone()
+    sl.custom_bar[0u64] = (.Some(invt_slot_bag("main".clone(), 0i64)), .Some(invt_slot_bag("main".clone(), 1i64)))
+    sl.custom_bar[1u64] = (.Some(invt_slot_bag("main".clone(), 1i64)), .None)
+    sl.custom_bar[2u64] = (.Some(invt_slot_swap()), .Some(invt_slot_trash()))
+    let sl2 = pinv_swap_custom_bar_links(sl.clone(), invt_slot_bag("main".clone(), 0i64), invt_slot_bag("main".clone(), 1i64))
+    assert pinv_opt_slot_eq(sl2.custom_bar[0u64].0.clone(), .Some(invt_slot_bag("main".clone(), 1i64)))
+    assert pinv_opt_slot_eq(sl2.custom_bar[0u64].1.clone(), .Some(invt_slot_bag("main".clone(), 0i64)))
+    assert pinv_opt_slot_eq(sl2.custom_bar[1u64].0.clone(), .Some(invt_slot_bag("main".clone(), 0i64)))
+    assert pinv_opt_slot_eq(sl2.custom_bar[2u64].0.clone(), .Some(invt_slot_swap()))
+    assert pinv_opt_slot_eq(sl2.custom_bar[2u64].1.clone(), .Some(invt_slot_trash()))
+    let po0 = inv.clone()
+    po0.inventory_load_overflow = Vec.new<EgItem>()
+    po0.inventory_load_overflow.push(stone.clone())
+    let po = pinv_pull_overflow(po0.clone())
+    assert po.1.len() == 1u64 && po.1[0u64].name.clone() == "stone".clone() && po.0.inventory_load_overflow.len() == 0u64
+    let bigcfg = pinv_cfg(t221a_j("{\"itemBags\":{\"big\":{\"size\":257}},\"customBarGroups\":0,\"customBarIndexes\":0}"), t221a_j("{}"), t221a_j("{}"), false)
+    let bigr = pinv_new(bigcfg.clone())
+    assert bigr.ok
+    let bi = bigr.inv.clone()
+    bi.bags[0u64].1.slots[0u64] = .Some(stone.clone())
+    bi.bags[0u64].1.slots[256u64] = .Some(dirt.clone())
+    let bfe = pinv_for_every_item(bi.clone())
+    assert bfe.1.len() == 2u64 && bfe.1[0u64].0.bag_location.clone() == 0i64 && bfe.1[1u64].0.bag_location.clone() == 0i64
+}
