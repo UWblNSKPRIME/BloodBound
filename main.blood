@@ -132231,3 +132231,413 @@ priv fn rd_test_vec_prim1(p: RdPrimitive) -> Vec<RdPrimitive> {
     v.push(p.clone())
     v
 }
+
+// ----- E226/M23g: window/context host value model (SdlPlatform lifecycle) -----
+// Sources read in original: application/StarMainApplication_sdl.cpp:440-605 (startup,
+// window flags, GL version probe, post-context Show/Raise/GetWindowSize/Swap/VSync/
+// StopTextInput), 640-664 and 783-797 (shutdown), 836-1069 (Controller),
+// 1177-1190 (VSync), 1192-1215 (cursor size gate), 1308-1359 (initial state);
+// application/StarApplication.hpp:19-24 (WindowMode); core/StarTickRateMonitor.cpp:41-85.
+// OS/driver calls are injected outcomes; the live adapter (SDL3 dynamically loaded from
+// the shipped SDL3.dll, or Win32/WGL fallback) is Deferred to the adapter part.
+// SDL3 flag bits used only for decoding/creation flags: OPENGL=0x2, RESIZABLE=0x20,
+// HIGH_PIXEL_DENSITY=0x2000, FULLSCREEN=0x1, BORDERLESS=0x10, MAXIMIZED=0x80,
+// INPUT_FOCUS=0x200 (SDL3 SDL_video.h). WindowMode order follows StarApplication.hpp:19-24
+// and reuses window_mode_name (main.blood:4739).
+
+priv struct WndState {
+    window_mode: i64,
+    win_w: i64,
+    win_h: i64,
+    display_scale: f64,
+    title: str,
+    vsync: bool,
+    max_frame_skip: i64,
+    cursor_visible: bool,
+    cursor_hardware: bool,
+    accepting_text_input: bool,
+    audio_enabled: bool,
+    quit_requested: bool,
+    borderless_workaround: bool,
+    text_area_has: bool,
+    text_area_xmin: i64,
+    text_area_ymin: i64,
+    text_area_xmax: i64,
+    text_area_ymax: i64,
+    text_area_caret: i64,
+    update_ticker: TickmAp,
+    render_ticker: TickmMon,
+    update_rate: f64,
+    render_rate: f64
+}
+
+priv struct WndGlPick { ok: bool, attempts: i64, major: i64, minor: i64 }
+
+priv struct WndTextAreaRes { state: WndState, op: i64, x: i64, y: i64, w: i64, h: i64, caret: i64 }
+
+// SdlPlatform member defaults (StarMainApplication_sdl.cpp:1310-1353).
+priv fn wnd_state_new(now: f64) -> WndState {
+    WndState {
+        window_mode: 0i64,
+        win_w: 800i64,
+        win_h: 600i64,
+        display_scale: 1.0,
+        title: "Starbound".clone(),
+        vsync: true,
+        max_frame_skip: 5i64,
+        cursor_visible: true,
+        cursor_hardware: true,
+        accepting_text_input: false,
+        audio_enabled: false,
+        quit_requested: false,
+        borderless_workaround: false,
+        text_area_has: false,
+        text_area_xmin: 0i64,
+        text_area_ymin: 0i64,
+        text_area_xmax: 0i64,
+        text_area_ymax: 0i64,
+        text_area_caret: 0i64,
+        update_ticker: tickm_ap_new(60.0, 1.0, now.clone()),
+        render_ticker: tickm_new(1.0, now.clone()),
+        update_rate: 0.0,
+        render_rate: 0.0
+    }
+}
+
+// StarMainApplication_sdl.cpp:512-518: macOS drops HIGH_PIXEL_DENSITY.
+priv fn wnd_create_flags(macos: bool) -> i64 {
+    if macos.clone() { 0x22i64 } else { 0x2022i64 }
+}
+
+// Error templates (StarMainApplication_sdl.cpp:466,478,487,494,498,516,592).
+priv fn wnd_err_sdl_init(err: str) -> str { let o = "Couldn't initialize SDL: ".clone(); o.push(err.clone()); o.clone() }
+priv fn wnd_err_sdl_video(err: str) -> str { let o = "Couldn't initialize SDL Video: ".clone(); o.push(err.clone()); o.clone() }
+priv fn wnd_err_sdl_controller(err: str) -> str { let o = "Couldn't initialize SDL Controller: ".clone(); o.push(err.clone()); o.clone() }
+priv fn wnd_err_sdl_audio(err: str) -> str { let o = "Couldn't initialize SDL Audio: ".clone(); o.push(err.clone()); o.clone() }
+priv fn wnd_err_startup_exception() -> str { "Application threw exception during startup".clone() }
+priv fn wnd_err_create_window(err: str) -> str { let o = "Application: Could not create SDL Window: ".clone(); o.push(err.clone()); o.clone() }
+priv fn wnd_err_create_context(err: str) -> str { let o = "Application: Could not create OpenGL context: ".clone(); o.push(err.clone()); o.clone() }
+
+// Logger lines of setVSyncEnabled (StarMainApplication_sdl.cpp:1180-1188).
+priv fn wnd_log_adaptive_vsync() -> str { "Application: Enabling adaptive VSync".clone() }
+priv fn wnd_log_adaptive_fallback() -> str { "Application: Enabling adaptive VSync, falling back to full VSync".clone() }
+priv fn wnd_log_disable_vsync() -> str { "Application: Disabling VSync".clone() }
+
+// Version probe list (StarMainApplication_sdl.cpp:582): 4.6 down to 3.1.
+priv fn wnd_gl_version_at(i: i64) -> (i64, i64) {
+    if i == 0i64 { return (4i64, 6i64) }
+    if i == 1i64 { return (4i64, 5i64) }
+    if i == 2i64 { return (4i64, 4i64) }
+    if i == 3i64 { return (4i64, 3i64) }
+    if i == 4i64 { return (4i64, 2i64) }
+    if i == 5i64 { return (4i64, 1i64) }
+    if i == 6i64 { return (4i64, 0i64) }
+    if i == 7i64 { return (3i64, 3i64) }
+    if i == 8i64 { return (3i64, 2i64) }
+    (3i64, 1i64)
+}
+
+// StarMainApplication_sdl.cpp:581-600: forward-compatible core, try 4.6..3.1, first
+// success wins; all ten attempts are made before the context error is thrown.
+priv fn wnd_gl_select(outcomes: Vec<bool>) -> WndGlPick {
+    let i = 0i64
+    while i < 10i64 {
+        let idx = i.to_u64()
+        let ok = if idx < outcomes.len() { outcomes[idx].clone() } else { false }
+        if ok.clone() {
+            let v = wnd_gl_version_at(i.clone())
+            return WndGlPick { ok: true, attempts: i.clone() + 1i64, major: v.0.clone(), minor: v.1.clone() }
+        }
+        i += 1i64
+    }
+    WndGlPick { ok: false, attempts: 10i64, major: -1i64, minor: -1i64 }
+}
+
+// StarMainApplication_sdl.cpp:594-605: Show, Raise, GetWindowSize, first Swap, VSync
+// (adaptive -1, fallback 1), StopTextInput. The swap result is ignored in the original.
+priv fn wnd_startup_after_context(s0: WndState, adaptive_ok: bool, width: i64, height: i64) -> (WndState, Vec<str>) {
+    let s = s0.clone()
+    s.win_w = width.clone()
+    s.win_h = height.clone()
+    let ops = Vec.new<str>()
+    ops.push("SDL_ShowWindow".clone())
+    ops.push("SDL_RaiseWindow".clone())
+    ops.push("SDL_GetWindowSize".clone())
+    ops.push("SDL_GL_SwapWindow".clone())
+    ops.push("SDL_GL_SetSwapInterval(-1)".clone())
+    if adaptive_ok.clone() == false { ops.push("SDL_GL_SetSwapInterval(1)".clone()) }
+    ops.push("SDL_StopTextInput".clone())
+    (s, ops)
+}
+
+// StarMainApplication_sdl.cpp:836-852: isFocused checks SDL_WINDOW_INPUT_FOCUS (0x200).
+priv fn wnd_is_focused(flags: i64) -> bool { (flags.clone() & 0x200i64) != 0i64 }
+
+// StarMainApplication_sdl.cpp:1086-1096: Maximized > Fullscreen > Borderless > Normal.
+priv fn wnd_mode_from_flags(flags: i64) -> i64 {
+    if (flags.clone() & 0x80i64) != 0i64 { return 1i64 }
+    if (flags.clone() & 0x1i64) != 0i64 { return 2i64 }
+    if (flags.clone() & 0x10i64) != 0i64 { return 3i64 }
+    0i64
+}
+
+// StarMainApplication_sdl.cpp:840-845 + StarTickRateMonitor.cpp:48-61.
+priv fn wnd_set_target_update_rate(s0: WndState, rate: f64) -> WndState {
+    let s = s0.clone()
+    let t = s.update_ticker.clone()
+    t.target = rate.clone()
+    s.update_ticker = t
+    s
+}
+
+priv fn wnd_set_update_track_window(s0: WndState, window: f64, now: f64) -> WndState {
+    let s = s0.clone()
+    s.update_ticker = tickm_ap_set_window(s.update_ticker.clone(), window.clone(), now.clone())
+    s
+}
+
+// StarMainApplication_sdl.cpp:848-852, 965-983, 953-956, 1067-1069.
+priv fn wnd_set_application_title(s0: WndState, title: str) -> WndState { let s = s0.clone(); s.title = title.clone(); s }
+priv fn wnd_set_max_frame_skip(s0: WndState, max_frame_skip: i64) -> WndState { let s = s0.clone(); s.max_frame_skip = max_frame_skip.clone(); s }
+priv fn wnd_set_cursor_visible(s0: WndState, cursor_visible: bool) -> WndState { let s = s0.clone(); s.cursor_visible = cursor_visible.clone(); s }
+priv fn wnd_set_cursor_hardware(s0: WndState, cursor_hardware: bool) -> WndState { let s = s0.clone(); s.cursor_hardware = cursor_hardware.clone(); s }
+priv fn wnd_set_borderless_workaround(s0: WndState, enabled: bool) -> WndState { let s = s0.clone(); s.borderless_workaround = enabled.clone(); s }
+priv fn wnd_quit(s0: WndState) -> WndState { let s = s0.clone(); s.quit_requested = true; s }
+
+// StarMainApplication_sdl.cpp:958-963, 1177-1190: repeat of the same value is a no-op;
+// enabling tries -1 then 1 on failure; disabling calls 0.
+priv fn wnd_set_vsync(s0: WndState, v_sync: bool, adaptive_ok: bool) -> (WndState, Vec<i64>) {
+    let calls = Vec.new<i64>()
+    if s0.vsync.clone() == v_sync.clone() { return (s0.clone(), calls) }
+    let s = s0.clone()
+    s.vsync = v_sync.clone()
+    if v_sync.clone() {
+        calls.push(-1i64)
+        if adaptive_ok.clone() == false { calls.push(1i64) }
+    } else {
+        calls.push(0i64)
+    }
+    (s, calls)
+}
+
+// StarMainApplication_sdl.cpp:973-975: SDL_WarpMouseInWindow, no Y inversion.
+priv fn wnd_set_cursor_position(s0: WndState, x: i64, y: i64) -> (WndState, i64, i64) { (s0.clone(), x.clone(), y.clone()) }
+
+// StarMainApplication_sdl.cpp:985-994: Start/StopTextInput only on transition.
+priv fn wnd_set_accepting_text_input(s0: WndState, accepting: bool) -> (WndState, i64) {
+    if accepting.clone() == s0.accepting_text_input.clone() { return (s0.clone(), 0i64) }
+    let s = s0.clone()
+    s.accepting_text_input = accepting.clone()
+    let op = if accepting.clone() { 1i64 } else { 2i64 }
+    (s, op)
+}
+
+// StarMainApplication_sdl.cpp:996-1010: skip when the (RectI, caret) pair is unchanged
+// (even if the window height changed); otherwise pass (xmin, H-ymax, width, height)
+// and caret, or clear with (NULL, 0). Returns op: 0 none, 1 set rect, 2 clear.
+priv fn wnd_set_text_area(s0: WndState, has_area: bool, xmin: i64, ymin: i64, xmax: i64, ymax: i64, caret: i64) -> WndTextAreaRes {
+    let same = if has_area.clone() == false { s0.text_area_has.clone() == false } else {
+        s0.text_area_has.clone() && xmin.clone() == s0.text_area_xmin.clone() && ymin.clone() == s0.text_area_ymin.clone() && xmax.clone() == s0.text_area_xmax.clone() && ymax.clone() == s0.text_area_ymax.clone() && caret.clone() == s0.text_area_caret.clone()
+    }
+    if same.clone() { return WndTextAreaRes { state: s0.clone(), op: 0i64, x: 0i64, y: 0i64, w: 0i64, h: 0i64, caret: 0i64 } }
+    let s = s0.clone()
+    s.text_area_has = has_area.clone()
+    if has_area.clone() == false {
+        s.text_area_xmin = 0i64; s.text_area_ymin = 0i64; s.text_area_xmax = 0i64; s.text_area_ymax = 0i64; s.text_area_caret = 0i64
+        return WndTextAreaRes { state: s, op: 2i64, x: 0i64, y: 0i64, w: 0i64, h: 0i64, caret: 0i64 }
+    }
+    s.text_area_xmin = xmin.clone(); s.text_area_ymin = ymin.clone(); s.text_area_xmax = xmax.clone(); s.text_area_ymax = ymax.clone(); s.text_area_caret = caret.clone()
+    let rx = xmin.clone()
+    let ry = s.win_h.clone() - ymax.clone()
+    let rw = xmax.clone() - xmin.clone()
+    let rh = ymax.clone() - ymin.clone()
+    WndTextAreaRes { state: s, op: 1i64, x: rx, y: ry, w: rw, h: rh, caret: caret.clone() }
+}
+
+// StarMainApplication_sdl.cpp:1192-1195: MaxCursorSize = 128; reject when hardware is
+// off, scale is 0, max side > 128, or area > 128^2.
+priv fn wnd_cursor_scaled(w: i64, h: i64, scale: i64) -> (i64, i64) { (w.clone() * scale.clone(), h.clone() * scale.clone()) }
+priv fn wnd_cursor_allowed(hardware: bool, scale: i64, w: i64, h: i64) -> bool {
+    if hardware.clone() == false || scale.clone() == 0i64 { return false }
+    let sc = wnd_cursor_scaled(w.clone(), h.clone(), scale.clone())
+    let mx = if sc.0.clone() > sc.1.clone() { sc.0.clone() } else { sc.1.clone() }
+    if mx.clone() > 128i64 { return false }
+    if sc.0.clone() * sc.1.clone() > 16384i64 { return false }
+    true
+}
+
+// StarMainApplication_sdl.cpp:1031-1041, 1067-1069, 719-776; existing tick core reused.
+priv fn wnd_update_rate(s: WndState) -> f64 { s.update_rate.clone() }
+priv fn wnd_render_fps(s: WndState) -> f64 { s.render_rate.clone() }
+priv fn wnd_display_scale(s: WndState) -> f64 { s.display_scale.clone() }
+priv fn wnd_updates_behind(s: WndState, now: f64) -> i64 { app_steps_behind(tickm_ap_ticks_behind(s.update_ticker.clone(), now.clone()), s.max_frame_skip.clone()) }
+priv fn wnd_spare_milliseconds(s: WndState, now: f64) -> i64 { std.f64.round(tickm_ap_spare_time(s.update_ticker.clone(), now.clone()) * 1000.0).to_i64() }
+priv fn wnd_tick_update(s0: WndState, now: f64) -> WndState { let s = s0.clone(); let r = tickm_ap_tick(s.update_ticker.clone(), 1.0, now.clone()); s.update_ticker = r.0.clone(); s.update_rate = r.1.clone(); s }
+priv fn wnd_tick_render(s0: WndState, now: f64) -> WndState { let s = s0.clone(); let r = tickm_tick(s.render_ticker.clone(), 1.0, now.clone()); s.render_ticker = r.0.clone(); s.render_rate = r.1.clone(); s }
+priv fn wnd_reset_tickers(s0: WndState, now: f64) -> WndState { let s = s0.clone(); s.update_ticker = tickm_ap_reset(s.update_ticker.clone(), now.clone()); s.render_ticker = tickm_reset(s.render_ticker.clone(), now.clone()); s }
+
+// E226-T1 sandbox tests: window/context lifecycle value model (injected outcomes).
+// Independent vectors from coord/reports/E226-T1--codex-rcn-18--r1.md §6 and
+// OpenStarbound/source/application/StarMainApplication_sdl.cpp:440-605,836-1069,1177-1215,1308-1359.
+
+test "E226 window/context lifecycle defaults and startup" {
+    let s0 = wnd_state_new(10.0)
+    assert s0.window_mode == 0i64 && window_mode_name(s0.window_mode) == "Normal"
+    assert s0.win_w == 800i64 && s0.win_h == 600i64
+    assert s0.title == "Starbound" && s0.vsync && s0.max_frame_skip == 5i64
+    assert s0.cursor_visible && s0.cursor_hardware && s0.accepting_text_input == false
+    assert s0.audio_enabled == false && s0.quit_requested == false && s0.borderless_workaround == false
+    assert s0.display_scale == 1.0 && s0.update_rate == 0.0 && s0.render_rate == 0.0
+    assert s0.update_ticker.target == 60.0 && s0.update_ticker.mon.window == 1.0 && s0.render_ticker.window == 1.0
+    assert wnd_create_flags(false) == 8226i64 && wnd_create_flags(true) == 34i64
+
+    // GL version probe: 4.6..3.1, first success wins, 10 attempts on total failure.
+    let p0 = wnd_gl_select([true, false, false, false, false, false, false, false, false, false])
+    assert p0.ok && p0.attempts == 1i64 && p0.major == 4i64 && p0.minor == 6i64
+    let p1 = wnd_gl_select([false, true, false, false, false, false, false, false, false, false])
+    assert p1.ok && p1.attempts == 2i64 && p1.major == 4i64 && p1.minor == 5i64
+    let p2 = wnd_gl_select([false, false, false, false, false, false, false, false, false, true])
+    assert p2.ok && p2.attempts == 10i64 && p2.major == 3i64 && p2.minor == 1i64
+    let p3 = wnd_gl_select([false, false, false, false, false, false, false, false, false, false])
+    assert p3.ok == false && p3.attempts == 10i64 && p3.major == -1i64 && p3.minor == -1i64
+
+    // Error templates and VSync log strings (exact original text).
+    assert wnd_err_sdl_init("boom") == "Couldn't initialize SDL: boom"
+    assert wnd_err_sdl_video("boom") == "Couldn't initialize SDL Video: boom"
+    assert wnd_err_sdl_controller("boom") == "Couldn't initialize SDL Controller: boom"
+    assert wnd_err_sdl_audio("boom") == "Couldn't initialize SDL Audio: boom"
+    assert wnd_err_startup_exception() == "Application threw exception during startup"
+    assert wnd_err_create_window("boom") == "Application: Could not create SDL Window: boom"
+    assert wnd_err_create_context("boom") == "Application: Could not create OpenGL context: boom"
+    assert wnd_log_adaptive_vsync() == "Application: Enabling adaptive VSync"
+    assert wnd_log_adaptive_fallback() == "Application: Enabling adaptive VSync, falling back to full VSync"
+    assert wnd_log_disable_vsync() == "Application: Disabling VSync"
+
+    // Post-context sequence: Show, Raise, GetWindowSize, Swap, VSync, StopTextInput.
+    let st = wnd_startup_after_context(s0.clone(), false, 800i64, 600i64)
+    assert st.0.win_w == 800i64 && st.0.win_h == 600i64
+    assert st.1.len() == 7u64
+    assert st.1[0] == "SDL_ShowWindow" && st.1[1] == "SDL_RaiseWindow" && st.1[2] == "SDL_GetWindowSize"
+    assert st.1[3] == "SDL_GL_SwapWindow" && st.1[4] == "SDL_GL_SetSwapInterval(-1)"
+    assert st.1[5] == "SDL_GL_SetSwapInterval(1)" && st.1[6] == "SDL_StopTextInput"
+    let st2 = wnd_startup_after_context(s0.clone(), true, 1024i64, 768i64)
+    assert st2.0.win_w == 1024i64 && st2.0.win_h == 768i64 && st2.1.len() == 6u64
+    assert st2.1[4] == "SDL_GL_SetSwapInterval(-1)" && st2.1[5] == "SDL_StopTextInput"
+
+    // VSync: repeat is no-op; enable tries -1 then 1; disable calls 0.
+    let v0 = wnd_set_vsync(s0.clone(), true, false)
+    assert v0.1.len() == 0u64 && v0.0.vsync
+    let v1 = wnd_set_vsync(s0.clone(), false, false)
+    assert v1.0.vsync == false && v1.1.len() == 1u64 && v1.1[0] == 0i64
+    let v2 = wnd_set_vsync(v1.0.clone(), false, false)
+    assert v2.1.len() == 0u64 && v2.0.vsync == false
+    let v3 = wnd_set_vsync(v1.0.clone(), true, false)
+    assert v3.0.vsync && v3.1.len() == 2u64 && v3.1[0] == -1i64 && v3.1[1] == 1i64
+    let v4 = wnd_set_vsync(v1.0.clone(), true, true)
+    assert v4.0.vsync && v4.1.len() == 1u64 && v4.1[0] == -1i64
+
+    let s1 = wnd_set_application_title(s0.clone(), "BloodBound")
+    assert s1.title == "BloodBound" && s1.win_w == 800i64
+    let s2 = wnd_set_max_frame_skip(s1.clone(), 0i64)
+    assert s2.max_frame_skip == 0i64
+    let s3 = wnd_set_cursor_visible(s2.clone(), false)
+    assert s3.cursor_visible == false && s3.cursor_hardware
+    let s4 = wnd_set_cursor_hardware(s3.clone(), false)
+    assert s4.cursor_hardware == false
+    let s5 = wnd_set_borderless_workaround(s4.clone(), true)
+    assert s5.borderless_workaround
+    let s6 = wnd_quit(s5.clone())
+    assert s6.quit_requested && s5.quit_requested == false
+    assert wnd_update_rate(s0.clone()) == 0.0 && wnd_render_fps(s0.clone()) == 0.0 && wnd_display_scale(s0.clone()) == 1.0
+
+    // Focus bit and mode flags priority (Maximized > Fullscreen > Borderless > Normal).
+    assert wnd_is_focused(512i64) && wnd_is_focused(0i64) == false && wnd_is_focused(511i64) == false
+    assert wnd_mode_from_flags(128i64 + 1i64 + 16i64) == 1i64 && window_mode_name(wnd_mode_from_flags(128i64 + 1i64 + 16i64)) == "Maximized"
+    assert wnd_mode_from_flags(1i64 + 16i64) == 2i64 && window_mode_name(wnd_mode_from_flags(1i64 + 16i64)) == "Fullscreen"
+    assert wnd_mode_from_flags(16i64) == 3i64 && window_mode_name(wnd_mode_from_flags(16i64)) == "Borderless"
+    assert wnd_mode_from_flags(0i64) == 0i64 && window_mode_name(wnd_mode_from_flags(0i64)) == "Normal"
+}
+
+test "E226 window tick rates, cursor gate and text input state" {
+    // Update target/window: setTargetTickRate assigns only; setWindow refills ticks.
+    let s0 = wnd_state_new(10.0)
+    let s1 = wnd_set_target_update_rate(s0.clone(), 30.0)
+    assert s1.update_ticker.target == 30.0 && s1.update_ticker.mon.ticks == 0.0
+    let s2 = wnd_set_update_track_window(s1.clone(), 2.0, 11.0)
+    assert s2.update_ticker.mon.window == 2.0 && s2.update_ticker.mon.ticks == 60.0 && s2.update_ticker.mon.last == 11.0
+    let s3 = wnd_set_update_track_window(s2.clone(), 2.0, 15.0)
+    assert s3.update_ticker.mon.last == 11.0 && s3.update_ticker.mon.ticks == 60.0
+
+    // Updates-behind steps reuse app_steps_behind: behind=-2 -> 1, 2.6 -> 3, 60 -> 6 at skip=5.
+    let b0 = s0.clone()
+    let r0 = tickm_ap_tick(b0.update_ticker.clone(), 62.0, 10.0)
+    b0.update_ticker = r0.0.clone()
+    assert wnd_updates_behind(b0.clone(), 10.0) == 1i64
+    let b1 = s0.clone()
+    let r1 = tickm_ap_tick(b1.update_ticker.clone(), 57.4, 10.0)
+    b1.update_ticker = r1.0.clone()
+    assert wnd_updates_behind(b1.clone(), 10.0) == 3i64
+    let b2 = s0.clone()
+    let r2 = tickm_ap_tick(b2.update_ticker.clone(), 0.0, 10.0)
+    b2.update_ticker = r2.0.clone()
+    assert wnd_updates_behind(b2.clone(), 10.0) == 6i64
+    let b3 = wnd_set_max_frame_skip(b2.clone(), 0i64)
+    assert wnd_updates_behind(b3.clone(), 10.0) == 1i64
+
+    // Spare time milliseconds: spareTime 0.0016 -> 2 ms, 0.0004 -> 0 ms (round).
+    let p0 = s0.clone()
+    let q0 = tickm_ap_tick(p0.update_ticker.clone(), 60.096, 10.0)
+    p0.update_ticker = q0.0.clone()
+    assert wnd_spare_milliseconds(p0.clone(), 10.0) == 2i64
+    let p1 = s0.clone()
+    let q1 = tickm_ap_tick(p1.update_ticker.clone(), 60.024, 10.0)
+    p1.update_ticker = q1.0.clone()
+    assert wnd_spare_milliseconds(p1.clone(), 10.0) == 0i64
+
+    // Actual tick helpers: one tick in a fresh window gives rate 1.0 (1 tick / 1 s).
+    let t0 = wnd_tick_update(s0.clone(), 10.0)
+    assert t0.update_rate == 1.0 && t0.update_ticker.mon.last == 10.0 && t0.update_ticker.mon.ticks == 1.0
+    let t1 = wnd_tick_render(t0.clone(), 10.0)
+    assert t1.render_rate == 1.0 && t1.render_ticker.last == 10.0 && t1.render_ticker.ticks == 1.0
+    // reset: update approacher reset is a no-op (same window); render monitor resets.
+    let t2 = wnd_reset_tickers(t1.clone(), 12.0)
+    assert t2.update_ticker.mon.ticks == 1.0 && t2.update_ticker.mon.last == 10.0
+    assert t2.render_ticker.ticks == 0.0 && t2.render_ticker.last == 11.0
+
+    // Cursor size gate (S:1192-1195): 64x64 scale 2 -> 128x128 allowed; 65x64 scale 2 -> 130x128 rejected.
+    let cs0 = wnd_cursor_scaled(64i64, 64i64, 2i64)
+    assert cs0.0 == 128i64 && cs0.1 == 128i64 && wnd_cursor_allowed(true, 2i64, 64i64, 64i64)
+    assert wnd_cursor_allowed(true, 2i64, 65i64, 64i64) == false
+    assert wnd_cursor_allowed(true, 1i64, 128i64, 128i64)
+    assert wnd_cursor_allowed(true, 1i64, 129i64, 1i64) == false
+    assert wnd_cursor_allowed(true, 1i64, 1i64, 129i64) == false
+    assert wnd_cursor_allowed(false, 1i64, 16i64, 16i64) == false
+    assert wnd_cursor_allowed(true, 0i64, 16i64, 16i64) == false
+
+    // Text input: only transitions produce Start/Stop calls.
+    let ti0 = wnd_set_accepting_text_input(s0.clone(), true)
+    assert ti0.1 == 1i64 && ti0.0.accepting_text_input
+    let ti1 = wnd_set_accepting_text_input(ti0.0.clone(), true)
+    assert ti1.1 == 0i64 && ti1.0.accepting_text_input
+    let ti2 = wnd_set_accepting_text_input(ti1.0.clone(), false)
+    assert ti2.1 == 2i64 && ti2.0.accepting_text_input == false
+    let ti3 = wnd_set_accepting_text_input(ti2.0.clone(), false)
+    assert ti3.1 == 0i64
+
+    // Text area: H=600, rect=(10,20)..(40,60), caret=2 -> (10,540,30,40),2 once;
+    // repeat is skipped even after window height changes; reset clears once.
+    let ta0 = wnd_set_text_area(s0.clone(), true, 10i64, 20i64, 40i64, 60i64, 2i64)
+    assert ta0.op == 1i64 && ta0.x == 10i64 && ta0.y == 540i64 && ta0.w == 30i64 && ta0.h == 40i64 && ta0.caret == 2i64
+    let ta0s = ta0.state.clone()
+    ta0s.win_h = 700i64
+    let ta1 = wnd_set_text_area(ta0s.clone(), true, 10i64, 20i64, 40i64, 60i64, 2i64)
+    assert ta1.op == 0i64 && ta1.state.win_h == 700i64
+    let ta2 = wnd_set_text_area(ta0.state.clone(), false, 0i64, 0i64, 0i64, 0i64, 0i64)
+    assert ta2.op == 2i64 && ta2.x == 0i64 && ta2.y == 0i64 && ta2.w == 0i64 && ta2.h == 0i64 && ta2.caret == 0i64
+    let ta3 = wnd_set_text_area(ta2.state.clone(), false, 0i64, 0i64, 0i64, 0i64, 0i64)
+    assert ta3.op == 0i64
+
+    // Cursor warp keeps coordinates (no Y inversion).
+    let wp = wnd_set_cursor_position(s0.clone(), 10i64, 20i64)
+    assert wp.1 == 10i64 && wp.2 == 20i64 && wp.0.vsync && wp.0.win_h == 600i64
+}
