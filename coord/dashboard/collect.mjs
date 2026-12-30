@@ -30,6 +30,7 @@ function statusRank(s) {
 }
 
 export const LEASE_TTL_MIN = 30;
+export const CAPY_AGENTS_STALE_MIN = 30;
 
 // Lines of a "## <heading>" section of a markdown document (until the next "## ").
 function mdSection(text, headingPrefix) {
@@ -159,6 +160,31 @@ export async function collectData(root = BLOODBOUND_ROOT) {
   const waitingCount = queued.length - readyCount;
   const nextSteps = parseNextSteps(statusRaw);
 
+  // Plan derived from the task registry: active waves, ready todo waves and waves flagged as awaiting independent verification.
+  const pendingVerRe = /(awaiting independent verification|independent verification pending|verification pending|ждёт независимой проверки|ожидает независимой проверки)/i;
+  const pendingVerification = [];
+  for (const t of views) {
+    if ((t.status || "todo") === "done") continue;
+    // Only the module field tracks the current wave state; notes keep the whole history and would match old waves.
+    for (const clause of String(t.module || "").split(/[;\n]+/)) {
+      if (!pendingVerRe.test(clause)) continue;
+      for (const wave of new Set(clause.match(/\bE\d{3}[a-z]\b/g) || [])) {
+        if (pendingVerification.some((x) => x.wave === wave)) continue;
+        const clauseCommit = (clause.match(/\b[0-9a-f]{7}\b/) || [])[0] || null;
+        const notesCommit = ((String(t.notes || "").match(new RegExp(wave + "[^\\n]{0,400}?\\b([0-9a-f]{7})\\b")) || [])[1]) || null;
+        const commit = clauseCommit || notesCommit;
+        pendingVerification.push({ wave, task: t.id, note: clause.trim(), commit });
+      }
+    }
+  }
+  const planItem = (t) => ({ id: t.id, title: t.title || "", module: t.module || "", owner: t.owner || null, status: t.status || "todo", commit: t.commit || null, updated_at: t.updated_at || null });
+  const derivedPlan = {
+    inProgress: active.map(planItem),
+    pendingVerification,
+    ready: queued.filter((t) => t.depsPending.length === 0).map(planItem),
+    waiting: queued.filter((t) => t.depsPending.length > 0).map(planItem),
+  };
+
   const reports = [];
   for (const f of reportFiles) {
     if (!f.isFile() || !f.name.endsWith(".md")) continue;
@@ -190,7 +216,7 @@ export async function collectData(root = BLOODBOUND_ROOT) {
   const branch = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]);
   const dirty = git(root, ["status", "--porcelain"]).split(/\r?\n/).filter((l) => l.trim()).length;
 
-  const tm = /Тесты:\s*(\d+)\s*\/\s*(\d+)/.exec(statusRaw || "");
+  const tm = /Тесты:\s*(\d+)\s*\/\s*(\d+)/.exec(statusRaw || "") || /blood test --engine native main\.blood[^\n]*?\*\*(\d+)\s*\/\s*(\d+)\*\*/.exec(statusRaw || "");
   const tests = tm ? { passed: Number(tm[1]), total: Number(tm[2]) } : null;
   const hm = /HEAD:\s*`([0-9a-f]+)`/.exec(statusRaw || "");
   const sbHead = hm ? hm[1] : null;
@@ -207,8 +233,10 @@ export async function collectData(root = BLOODBOUND_ROOT) {
     git: { branch, head, recent, dirty },
     tests, sbHead,
     leaseTtlMin: LEASE_TTL_MIN,
+    capyAgentsStaleMin: CAPY_AGENTS_STALE_MIN,
     externalDone,
     nextSteps,
+    derivedPlan,
     counters: { ...counts, stages: stages.length, stagesDone: stages.filter((s) => s.status === "done").length, stagesActive: stages.filter((s) => s.status === "active").length, wiki: wiki.length, reports: reports.length, log: log.length, activeAgents: agents.filter((a) => a.status === "active").length, totalAgents: agents.length, queued: queued.length, ready: readyCount, waiting: waitingCount, capyAgents: capyAgents.total, capyAgentsActive: capyAgents.active, capyAgentsQueued: capyAgents.queued },
     active, blocked, stages,
     agents: agents.map((a) => ({ ...a })),
@@ -221,5 +249,5 @@ export async function collectData(root = BLOODBOUND_ROOT) {
 
 if (import.meta.main) {
   const d = await collectData();
-  console.log(JSON.stringify({ counters: d.counters, head: d.git.head, branch: d.git.branch, dirty: d.git.dirty, tests: d.tests, nextSteps: d.nextSteps.length, leaseTtlMin: d.leaseTtlMin }, null, 1));
+  console.log(JSON.stringify({ counters: d.counters, head: d.git.head, branch: d.git.branch, dirty: d.git.dirty, tests: d.tests, nextSteps: d.nextSteps.length, leaseTtlMin: d.leaseTtlMin, pendingVerification: d.derivedPlan.pendingVerification.map((p) => p.wave) }, null, 1));
 }

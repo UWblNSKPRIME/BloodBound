@@ -116391,3 +116391,2907 @@ test "bloodbound.E220g r2 blocker regressions" {
     let rjdp = npcdb_read_variant_json(npct_db_with(cfg_null_dp.clone()), vj.clone(), npc_gen_seam_default(), npc_func_seam_default())
     assert rjdp.ok == false && rjdp.etype == "JsonException".clone() && rjdp.text == "Improper conversion to JsonArray from null".clone()
 }
+
+// ----- E220h / M15h: world roles and net-delta orchestration (shared model) -----
+// Original: StarGameTypes.cpp:66-88, StarGameTypes.hpp:120-139, StarEntity.cpp:29-47,170-180,
+// StarException_windows.cpp:170-193, StarWorldServer.cpp:553-564,646-692,981-1010,1069-1070,
+// 1087-1096,1141-1153,2399-2449,2625-2647, StarWorldClient.cpp:223-233,235-268,958-1009,
+// 1354-1395,1520-1534,1619-1635,1755-1788,2244-2253.
+// Value model: EmMap/EmEntity stay in E220a/b; role metadata, client connections and net
+// deltas live in WsvServer/WclClient. Seam callbacks are plain function parameters (Blood
+// refuses fn-typed struct fields); payload bytes stay opaque until per-entity net models
+// exist. Events are model instrumentation, not C++ output.
+priv const WSV_SERVER_CONNECTION: u64 = 0u64
+priv const WSV_MIN_CLIENT_CONNECTION: u64 = 1u64
+priv const WSV_MAX_CLIENT_CONNECTION: u64 = 16383u64
+priv const WSV_MIN_SUBWORLD_CONNECTION: u64 = 16384u64
+priv const WSV_MAX_SUBWORLD_CONNECTION: u64 = 32766u64
+priv const WSV_ENTITY_SPACE: i64 = 65536i64
+priv const WSV_MAX_SERVER_ENTITY_ID: i64 = 2147483647i64
+priv const WSV_MODE_MASTER: i64 = 0i64
+priv const WSV_MODE_SLAVE: i64 = 1i64
+priv const WSV_CEM_SLAVE_ONLY: i64 = 0i64
+priv const WSV_CEM_MASTER_ALLOWED: i64 = 1i64
+priv const WSV_CEM_PRESENCE_MASTER: i64 = 2i64
+
+priv struct WsvErr { etype: str, text: str }
+priv fn wsv_ok() -> WsvErr { WsvErr { etype: "", text: "" } }
+priv fn wsv_err(etype: str, text: str) -> WsvErr { WsvErr { etype: etype.clone(), text: text.clone() } }
+// StarException_windows.cpp:170-193: what() = "(Type)" or "(Type) message"; empty error -> "".
+priv fn wsv_what(e: WsvErr) -> str {
+    if e.etype == "" && e.text == "" { return "" }
+    if e.text == "" { return "(${e.etype})" }
+    "(${e.etype}) ${e.text}"
+}
+// StarGameTypes.cpp:66-76. ServerConnectionId (0) -> [1, MaxServerEntityId];
+// 1..MaxClientSubWorldConnectionId (32766) -> negative client id space; else error.
+priv fn wsv_conn_space(conn: u64) -> (i64, i64, WsvErr) {
+    if conn == WSV_SERVER_CONNECTION { return (1i64, WSV_MAX_SERVER_ENTITY_ID, wsv_ok()) }
+    if conn >= WSV_MIN_CLIENT_CONNECTION && conn <= WSV_MAX_SUBWORLD_CONNECTION {
+        let begin = -(conn.to_i64()) * WSV_ENTITY_SPACE
+        return (begin, begin + 65535i64, wsv_ok())
+    }
+    (0i64, 0i64, wsv_err("StarException", "Invalid connection id in clientEntitySpace(${conn})"))
+}
+// StarGameTypes.cpp:78-81.
+priv fn wsv_entity_id_in_space(id: i64, conn: u64) -> (bool, WsvErr) {
+    let sp = wsv_conn_space(conn)
+    if sp.2.etype != "" { return (false, sp.2.clone()) }
+    (id >= sp.0 && id <= sp.1, wsv_ok())
+}
+// StarGameTypes.cpp:83-88: id > 0 -> ServerConnectionId; else (-id - 1) / 65536 + 1.
+// C++ truncating division: id 0 yields 1; -2147352577 yields 32767 (outside client range).
+priv fn wsv_connection_for_entity(id: i64) -> u64 {
+    if id > 0i64 { return WSV_SERVER_CONNECTION }
+    ((-id - 1i64) / WSV_ENTITY_SPACE + 1i64).to_u64()
+}
+// Caller-supplied entity accessors (stands in for position/metaBoundBox/uniqueId/
+// clientEntityMode/masterOnly/shouldDestroy).
+priv struct WsvEntSpec {
+    ent_type: i64,
+    pos_x: f64, pos_y: f64,
+    box_mn_x: f64, box_mn_y: f64,
+    box_mx_x: f64, box_mx_y: f64,
+    unique_id: Option<str>,
+    client_entity_mode: i64,
+    master_only: bool,
+    should_destroy: bool,
+}
+priv fn wsv_spec_entity(id: i64, spec: WsvEntSpec) -> EmEntity {
+    em_entity_new(id, spec.ent_type, V2 { x: spec.pos_x, y: spec.pos_y }, V2 { x: spec.box_mn_x, y: spec.box_mn_y }, V2 { x: spec.box_mx_x, y: spec.box_mx_y }, spec.unique_id.clone())
+}
+// Role metadata kept beside EmMap (keyed by entity id); origin_connection is the
+// ConnectionId passed to Entity::init (StarEntity.hpp:48-83).
+priv struct WsvRole {
+    id: i64,
+    origin_connection: u64,
+    client_entity_mode: i64,
+    master_only: bool,
+    should_destroy: bool,
+}
+priv struct WsvClient {
+    client_id: u64,
+    admin: bool,
+    local: bool,
+    can_modify: bool,
+    rules: str,
+    interp_enabled: bool,
+    interp_extrapolation_hint: f64,
+    interp_lead_time: f64,
+    pending_forward: bool,
+    slaves_net_version: Vec<(i64, u64)>,
+}
+priv struct WsvCacheEntry { rules: str, entity_id: i64, from_version: u64, delta: Vec<u8>, new_version: u64 }
+priv struct WsvServer {
+    map: EmMap,
+    roles: Vec<WsvRole>,
+    clients: Vec<WsvClient>,
+    net_cache: Vec<WsvCacheEntry>,
+    events: Vec<str>,
+}
+priv struct WsvCreatePkt { client: u64, entity_type: i64, store: Vec<u8>, first_state: Vec<u8>, entity_id: i64 }
+priv struct WsvDestroyPkt { client: u64, entity_id: i64, final_state: Vec<u8>, death: bool }
+priv struct WsvUpdateSetPkt { for_connection: u64, deltas: Vec<EntDelta> }
+priv struct WsvSpawnPkt { client: u64, entity_type: i64, store: Vec<u8>, first_state: Vec<u8> }
+priv struct WsvOut {
+    creates: Vec<WsvCreatePkt>,
+    updates: Vec<WsvUpdateSetPkt>,
+    destroys: Vec<WsvDestroyPkt>,
+    spawns: Vec<WsvSpawnPkt>,
+}
+priv fn wsv_out_new() -> WsvOut {
+    WsvOut { creates: Vec.new<WsvCreatePkt>(), updates: Vec.new<WsvUpdateSetPkt>(), destroys: Vec.new<WsvDestroyPkt>(), spawns: Vec.new<WsvSpawnPkt>() }
+}
+priv struct WsvRecvRes { ok: bool, err: WsvErr, warns: Vec<str>, out: WsvOut, entity_id: i64 }
+priv fn wsv_recv_ok() -> WsvRecvRes { WsvRecvRes { ok: true, err: wsv_ok(), warns: Vec.new<str>(), out: wsv_out_new(), entity_id: 0i64 } }
+priv struct WsvStepRes { ok: bool, err: WsvErr, visited: Vec<i64>, removed: Vec<i64>, out: WsvOut }
+priv fn wsv_step_ok() -> WsvStepRes { WsvStepRes { ok: true, err: wsv_ok(), visited: Vec.new<i64>(), removed: Vec.new<i64>(), out: wsv_out_new() } }
+priv struct WsvWriteOut { delta: Vec<u8>, version: u64, err: WsvErr }
+priv fn wsv_write_ok(delta: Vec<u8>, version: u64) -> WsvWriteOut { WsvWriteOut { delta: delta.clone(), version: version, err: wsv_ok() } }
+priv struct WsvLoadOut { ok: bool, handle: i64, err: WsvErr }
+priv fn wsv_load_ok(handle: i64) -> WsvLoadOut { WsvLoadOut { ok: true, handle: handle, err: wsv_ok() } }
+priv struct WsvStoreOut { bytes: Vec<u8>, err: WsvErr }
+priv fn wsv_store_ok(bytes: Vec<u8>) -> WsvStoreOut { WsvStoreOut { bytes: bytes.clone(), err: wsv_ok() } }
+priv struct WsvDestroyOut { particles: i64, audios: i64, err: WsvErr }
+priv fn wsv_destroy_ok(particles: i64, audios: i64) -> WsvDestroyOut { WsvDestroyOut { particles: particles, audios: audios, err: wsv_ok() } }
+priv struct WsvUpdateOut { should_destroy: bool, err: WsvErr, full: str }
+priv fn wsv_update_ok(should_destroy: bool) -> WsvUpdateOut { WsvUpdateOut { should_destroy: should_destroy, err: wsv_ok(), full: "" } }
+// Client side.
+priv struct WclTimer { delay: f64, kind: i64, entity_id: i64 }
+priv struct WclClient {
+    client_id: u64,
+    in_world: bool,
+    rules: str,
+    interp_enabled: bool,
+    interp_extrapolation_hint: f64,
+    interp_lead_time: f64,
+    map: EmMap,
+    roles: Vec<WsvRole>,
+    master_net_version: Vec<(i64, u64)>,
+    startup_hidden: Vec<i64>,
+    timers: Vec<WclTimer>,
+    seen_errors: Vec<str>,
+    events: Vec<str>,
+}
+priv struct WclStepRes { ok: bool, err: WsvErr, visited: Vec<i64>, removed: Vec<i64>, presence: Vec<i64>, out: WsvOut }
+priv fn wcl_step_ok() -> WclStepRes { WclStepRes { ok: true, err: wsv_ok(), visited: Vec.new<i64>(), removed: Vec.new<i64>(), presence: Vec.new<i64>(), out: wsv_out_new() } }
+
+// ----- E220h / M15h: WorldServer role and net-delta facade (server part) -----
+// Original: StarEntity.cpp:29-47,170-180; StarGameTypes.cpp:66-88;
+// StarWorldServer.cpp:553-564,646-692,944-1104,1141-1153,2399-2449,2625-2647;
+// StarEntityMap.cpp:40-82,92-143; StarMap.hpp:168-204; StarException_windows.cpp:170-193.
+// Value model: EmMap/EmEntity from E220a/b; role metadata, clients and net deltas live
+// here. Seam callbacks are plain function parameters (Blood refuses fn-typed struct
+// fields). Events are model instrumentation, not C++ output.
+
+// Generic Entity::init/uninit (StarEntity.cpp:29-47,170-180) on EmEntity plus its
+// companion role record (the role carries origin_connection, which EmEntity lacks).
+// Exact EntityException texts in check order: null world -> null id -> already
+// initialized. uninit clears mode and id only; origin_connection is preserved, as in
+// the original base Entity::uninit (StarEntity.cpp:43-47; see also mon_uninit).
+priv fn wsv_ent_init(world_ok: bool, e0: EmEntity, r0: WsvRole, mode: i64, origin: u64) -> (EmEntity, WsvRole, WsvErr) {
+    let e = e0.clone()
+    let r = r0.clone()
+    if !world_ok { return (e.clone(), r.clone(), wsv_err("EntityException", "Entity::init called with null world pointer")) }
+    if e.id == 0i64 { return (e.clone(), r.clone(), wsv_err("EntityException", "Entity::init called with null entity id")) }
+    if e.mode is .Some(_) { return (e.clone(), r.clone(), wsv_err("EntityException", "Entity::init called when already initialized")) }
+    e.mode = .Some(mode)
+    r.id = e.id
+    r.origin_connection = origin
+    (e, r, wsv_ok())
+}
+priv fn wsv_ent_uninit(e0: EmEntity, r0: WsvRole) -> (EmEntity, WsvRole, WsvErr) {
+    let e = e0.clone()
+    let r = r0.clone()
+    e.mode = Option<i64>.None
+    e.id = 0i64
+    r.id = 0i64
+    (e, r, wsv_ok())
+}
+priv fn wsv_ent_is_master(e: EmEntity) -> bool {
+    if e.mode is .Some(m) { m.clone() == WSV_MODE_MASTER } else { false }
+}
+priv fn wsv_ent_is_slave(e: EmEntity) -> bool {
+    if e.mode is .Some(m) { m.clone() == WSV_MODE_SLAVE } else { false }
+}
+priv fn wsv_err_nonempty(e: WsvErr) -> bool { e.etype != "" || e.text != "" }
+priv fn wsv_bool_str(b: bool) -> str { if b { "true".clone() } else { "false".clone() } }
+// TileEntity subclasses in the original: Plant and Object (StarPlant.hpp:17, StarObject.hpp:28-29).
+priv fn wsv_is_tile_type(t: i64) -> bool { t == 0i64 || t == 1i64 }
+priv fn wsv_client_index(clients: Vec<WsvClient>, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < clients.len() {
+        if clients[i].client_id == client_id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn wsv_role_index(roles: Vec<WsvRole>, id: i64) -> i64 {
+    let i = 0u64
+    while i < roles.len() {
+        if roles[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn wsv_role(roles: Vec<WsvRole>, id: i64) -> Option<WsvRole> {
+    let ri = wsv_role_index(roles.clone(), id)
+    if ri < 0i64 { return Option<WsvRole>.None }
+    .Some(roles[ri.to_u64()].clone())
+}
+priv fn wsv_role_origin(roles: Vec<WsvRole>, id: i64) -> u64 {
+    let ri = wsv_role_index(roles.clone(), id)
+    if ri < 0i64 { return 0u64 }
+    roles[ri.to_u64()].origin_connection
+}
+priv fn wsv_role_master_only(roles: Vec<WsvRole>, id: i64) -> bool {
+    let ri = wsv_role_index(roles.clone(), id)
+    if ri < 0i64 { return false }
+    roles[ri.to_u64()].master_only
+}
+priv fn wsv_role_new(id: i64, spec: WsvEntSpec) -> WsvRole {
+    WsvRole {
+        id: id,
+        origin_connection: 0u64,
+        client_entity_mode: spec.client_entity_mode,
+        master_only: spec.master_only,
+        should_destroy: spec.should_destroy,
+    }
+}
+priv fn wsv_ver_index(versions: Vec<(i64, u64)>, id: i64) -> i64 {
+    let i = 0u64
+    while i < versions.len() {
+        if versions[i].0 == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+// maybeTake analog (StarMap.hpp:168-178): removes the key and returns its version.
+priv fn wsv_take_version(versions: Vec<(i64, u64)>, id: i64) -> (Vec<(i64, u64)>, Option<u64>) {
+    let out = Vec.new<(i64, u64)>()
+    let found = Option<u64>.None
+    let taken = false
+    let i = 0u64
+    while i < versions.len() {
+        let p = versions[i].clone()
+        if p.0 == id && !taken {
+            found = .Some(p.1)
+            taken = true
+        } else {
+            out.push(p.clone())
+        }
+        i = i + 1u64
+    }
+    (out, found)
+}
+priv fn wsv_set_version(versions: Vec<(i64, u64)>, id: i64, ver: u64) -> Vec<(i64, u64)> {
+    let out = Vec.new<(i64, u64)>()
+    let i = 0u64
+    while i < versions.len() {
+        let p = versions[i].clone()
+        if p.0 == id { out.push((id, ver)) } else { out.push(p.clone()) }
+        i = i + 1u64
+    }
+    out
+}
+// EntityUpdateSetPacket.deltas.value(entityId) default (StarMap.hpp:197-204).
+priv fn wsv_delta_lookup(deltas: Vec<EntDelta>, id: i64) -> Vec<u8> {
+    let i = 0u64
+    while i < deltas.len() {
+        if deltas[i].entity_id == id { return deltas[i].delta.clone() }
+        i = i + 1u64
+    }
+    Vec.new<u8>()
+}
+priv fn wsv_update_idx(updates: Vec<WsvUpdateSetPkt>, conn: u64) -> i64 {
+    let i = 0u64
+    while i < updates.len() {
+        if updates[i].for_connection == conn { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn wsv_cache_index(cache: Vec<WsvCacheEntry>, rules: str, id: i64, ver: u64) -> i64 {
+    let i = 0u64
+    while i < cache.len() {
+        let ce = cache[i].clone()
+        if ce.rules == rules && ce.entity_id == id && ce.from_version == ver { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn wsv_in_ids(ids: Vec<i64>, id: i64) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == id { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn wsv_unique_ids(ids: Vec<i64>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < ids.len() {
+        if !wsv_in_ids(out.clone(), ids[i]) { out.push(ids[i]) }
+        i = i + 1u64
+    }
+    out
+}
+
+// StarWorldServer.cpp:1803-1810 constructor equivalent: server id space 1..INT32_MAX.
+priv fn wsv_new(world_w: f64, world_h: f64, begin_id: i64, end_id: i64) -> WsvServer {
+    WsvServer {
+        map: em_new_world(world_w, world_h, begin_id, end_id),
+        roles: Vec.new<WsvRole>(),
+        clients: Vec.new<WsvClient>(),
+        net_cache: Vec.new<WsvCacheEntry>(),
+        events: Vec.new<str>(),
+    }
+}
+// ClientWorldInfo ctor (StarWorldServer.cpp:3040-3041) + ClientInfo (StarWorldServer.hpp:307-311).
+// Duplicate client id guard is model-only (OrderedHashMap::add behavior not read).
+priv fn wsv_add_client(s0: WsvServer, client_id: u64, admin: bool, local: bool, can_modify: bool, rules: str, interp_enabled: bool, extrap_hint: f64, lead_time: f64) -> (WsvServer, WsvErr) {
+    let s = s0.clone()
+    if wsv_client_index(s.clients.clone(), client_id) >= 0i64 {
+        return (s, wsv_err("StarException", "Duplicate client id ${client_id}"))
+    }
+    s.clients.push(WsvClient {
+        client_id: client_id,
+        admin: admin,
+        local: local,
+        can_modify: can_modify,
+        rules: rules.clone(),
+        interp_enabled: interp_enabled,
+        interp_extrapolation_hint: extrap_hint,
+        interp_lead_time: lead_time,
+        pending_forward: false,
+        slaves_net_version: Vec.new<(i64, u64)>(),
+    })
+    (s, wsv_ok())
+}
+// WorldServer::addEntity(entity, connection, entityId) (StarWorldServer.cpp:1144-1153):
+// reserveEntityId -> init(..., Master, connection) -> addEntity -> updateTileEntityTiles.
+// The tile hook is an event for Plant/Object (E220h does not model tile arrays).
+// On init/add failure the reserved next_id side effect is kept (no rollback, as in C++).
+priv fn wsv_add_local(s0: WsvServer, spec: WsvEntSpec, connection: u64, requested_id: i64) -> (WsvServer, i64, WsvErr) {
+    let s = s0.clone()
+    let res = em_reserve_specific(s.map.clone(), requested_id)
+    if res.2 != "" {
+        return (s.clone(), 0i64, wsv_err("EntityMapException", res.2.clone()))
+    }
+    s.map = res.0.clone()
+    let id = res.1.clone()
+    let e0 = wsv_spec_entity(id, spec.clone())
+    let r0 = wsv_role_new(id, spec.clone())
+    let ini = wsv_ent_init(true, e0, r0, WSV_MODE_MASTER, connection)
+    if wsv_err_nonempty(ini.2) {
+        return (s.clone(), 0i64, ini.2.clone())
+    }
+    let add = em_add(s.map.clone(), ini.0.clone())
+    if add.1 != "" {
+        return (s.clone(), 0i64, wsv_err("EntityMapException", add.1.clone()))
+    }
+    s.map = add.0.clone()
+    s.roles.push(ini.1.clone())
+    s.events.push("init:${id}:Master:${connection}")
+    s.events.push("add:${id}")
+    if wsv_is_tile_type(spec.ent_type) {
+        s.events.push("tile:${id}:add")
+    }
+    (s, id, wsv_ok())
+}
+// WorldServer::removeEntity (StarWorldServer.cpp:2625-2647). Exact order:
+// lookup -> tile cleanup -> andDie destroy(nullptr) -> per-client maybeTake + final
+// writeNetState + EntityDestroyPacket -> map remove -> uninit. The final delta is
+// written after destroy and before map removal/uninit, per client version and rules.
+// On seam error the exception propagates immediately with state as left so far.
+priv fn wsv_remove_entity(s0: WsvServer, id: i64, and_die: bool, write: fn(i64, u64, str) -> WsvWriteOut, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr, tile: fn(i64, bool) -> WsvErr) -> (WsvServer, Vec<WsvDestroyPkt>, WsvErr) {
+    let s = s0.clone()
+    let packets = Vec.new<WsvDestroyPkt>()
+    let oe = em_entity(s.map.clone(), id)
+    if oe is .None {
+        return (s, packets, wsv_ok())
+    }
+    let ent = oe.unwrap_or(em_entity_new(0i64, 0i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, Option<str>.None))
+    if wsv_is_tile_type(ent.ent_type) {
+        let tr = tile(id, true)
+        if wsv_err_nonempty(tr) {
+            return (s, packets, tr.clone())
+        }
+        s.events.push("tile:${id}:remove")
+    }
+    if and_die {
+        let dr = destroy(id, false)
+        if wsv_err_nonempty(dr.err) {
+            return (s, packets, dr.err.clone())
+        }
+        s.events.push("destroy:${id}:false:${dr.particles}:${dr.audios}")
+    }
+    let ci = 0u64
+    while ci < s.clients.len() {
+        let cl = s.clients[ci].clone()
+        let tv = wsv_take_version(cl.slaves_net_version.clone(), id)
+        cl.slaves_net_version = tv.0.clone()
+        s.clients[ci] = cl.clone()
+        let vv = tv.1.clone()
+        if vv is .Some(ver) {
+            let w = write(id, ver, cl.rules.clone())
+            if wsv_err_nonempty(w.err) {
+                return (s, packets, w.err.clone())
+            }
+            s.events.push("write:${id}:${ver}:${cl.rules}->${w.version}:${w.delta.len()}")
+            packets.push(WsvDestroyPkt { client: cl.client_id, entity_id: id, final_state: w.delta.clone(), death: and_die })
+        }
+        ci = ci + 1u64
+    }
+    let rm = em_remove(s.map.clone(), id)
+    s.map = rm.0.clone()
+    let nr = Vec.new<WsvRole>()
+    let ri = 0u64
+    while ri < s.roles.len() {
+        if s.roles[ri].id != id { nr.push(s.roles[ri].clone()) }
+        ri = ri + 1u64
+    }
+    s.roles = nr.clone()
+    s.events.push("map.remove:${id}")
+    let ur = uninit(id)
+    if wsv_err_nonempty(ur) {
+        return (s, packets, ur.clone())
+    }
+    s.events.push("uninit:${id}")
+    (s, packets, wsv_ok())
+}
+// Incoming SpawnEntityPacket (StarWorldServer.cpp:553-564). Clients without Build may
+// not spawn Object/Plant; the packet is silently dropped. On any load/read/add error
+// the warn is logged and the packet dropped (no rollback of a reserved next_id).
+priv fn wsv_handle_spawn_entity(s0: WsvServer, client_id: u64, spec: WsvEntSpec, entity_type: i64, store: Vec<u8>, first_state: Vec<u8>, load: fn(i64, Vec<u8>, str) -> WsvLoadOut, read: fn(i64, Vec<u8>, f64, str) -> WsvErr) -> (WsvServer, WsvRecvRes) {
+    let s = s0.clone()
+    let res = wsv_recv_ok()
+    let ci = wsv_client_index(s.clients.clone(), client_id)
+    if ci < 0i64 {
+        res.ok = false
+        res.err = wsv_err("MapException", "Key '${client_id}' not found in Map::get()")
+        return (s, res)
+    }
+    let cl = s.clients[ci.to_u64()].clone()
+    if !(cl.can_modify || !(entity_type == 0i64 || entity_type == 1i64)) {
+        return (s, res)
+    }
+    let rules = cl.rules.clone()
+    let ld = load(entity_type, store.clone(), rules.clone())
+    if ld.ok == false {
+        res.warns.push("WorldServer: rejected SpawnEntity from client ${client_id}: ${wsv_what(ld.err.clone())}")
+        return (s, res)
+    }
+    s.events.push("load:${entity_type}:${store.len()}:${rules}->${ld.handle}")
+    let rd = read(ld.handle, first_state.clone(), 0.0, rules.clone())
+    if wsv_err_nonempty(rd) {
+        res.warns.push("WorldServer: rejected SpawnEntity from client ${client_id}: ${wsv_what(rd.clone())}")
+        return (s, res)
+    }
+    s.events.push("read:${ld.handle}:${first_state.len()}:${mo_fmt_f64(0.0)}:${rules}")
+    let ar = wsv_add_local(s.clone(), spec.clone(), client_id, 0i64)
+    s = ar.0.clone()
+    if wsv_err_nonempty(ar.2) {
+        res.warns.push("WorldServer: rejected SpawnEntity from client ${client_id}: ${wsv_what(ar.2.clone())}")
+        return (s, res)
+    }
+    res.entity_id = ar.1.clone()
+    (s, res)
+}
+// Incoming EntityCreatePacket (StarWorldServer.cpp:646-665). Illegal id-space check
+// happens before the try and is fatal (WorldServerException). Duplicate id removes
+// the old entity with andDie=false first. load/read happen before init(Slave); the
+// entity is added directly to the map (no reserve, no tile hook). Failures inside the
+// try only log the warn (no rollback).
+priv fn wsv_handle_entity_create(s0: WsvServer, client_id: u64, spec: WsvEntSpec, entity_type: i64, store: Vec<u8>, first_state: Vec<u8>, entity_id: i64, write: fn(i64, u64, str) -> WsvWriteOut, read: fn(i64, Vec<u8>, f64, str) -> WsvErr, load: fn(i64, Vec<u8>, str) -> WsvLoadOut, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr, tile: fn(i64, bool) -> WsvErr) -> (WsvServer, WsvRecvRes) {
+    let s = s0.clone()
+    let res = wsv_recv_ok()
+    let ci = wsv_client_index(s.clients.clone(), client_id)
+    if ci < 0i64 {
+        res.ok = false
+        res.err = wsv_err("MapException", "Key '${client_id}' not found in Map::get()")
+        return (s, res)
+    }
+    let chk = wsv_entity_id_in_space(entity_id, client_id)
+    if chk.0 == false {
+        res.ok = false
+        if wsv_err_nonempty(chk.1) {
+            res.err = chk.1.clone()
+        } else {
+            res.err = wsv_err("WorldServerException", "WorldServer received entity create packet with illegal entity id ${entity_id}.")
+        }
+        return (s, res)
+    }
+    let cl = s.clients[ci.to_u64()].clone()
+    let rules = cl.rules.clone()
+    if em_contains(s.map.clone(), entity_id) {
+        s.events.push("error:WorldServer received duplicate entity create packet from client, deleting old entity ${entity_id}")
+        let rr = wsv_remove_entity(s.clone(), entity_id, false, write, destroy, uninit, tile)
+        s = rr.0.clone()
+        let di = 0u64
+        while di < rr.1.len() {
+            res.out.destroys.push(rr.1[di].clone())
+            di = di + 1u64
+        }
+        if wsv_err_nonempty(rr.2) {
+            res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(rr.2.clone())}")
+            return (s, res)
+        }
+    }
+    let ld = load(entity_type, store.clone(), rules.clone())
+    if ld.ok == false {
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(ld.err.clone())}")
+        return (s, res)
+    }
+    s.events.push("load:${entity_type}:${store.len()}:${rules}->${ld.handle}")
+    let rd = read(ld.handle, first_state.clone(), 0.0, rules.clone())
+    if wsv_err_nonempty(rd) {
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(rd.clone())}")
+        return (s, res)
+    }
+    s.events.push("read:${ld.handle}:${first_state.len()}:${mo_fmt_f64(0.0)}:${rules}")
+    let e0 = wsv_spec_entity(entity_id, spec.clone())
+    let r0 = wsv_role_new(entity_id, spec.clone())
+    let ini = wsv_ent_init(true, e0, r0, WSV_MODE_SLAVE, client_id)
+    if wsv_err_nonempty(ini.2) {
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(ini.2.clone())}")
+        return (s, res)
+    }
+    let ad = em_add(s.map.clone(), ini.0.clone())
+    if ad.1 != "" {
+        let em = wsv_err("EntityMapException", ad.1.clone())
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(em)}")
+        return (s, res)
+    }
+    s.map = ad.0.clone()
+    s.roles.push(ini.1.clone())
+    s.events.push("init:${entity_id}:Slave:${client_id}")
+    s.events.push("add:${entity_id}")
+    if cl.interp_enabled {
+        s.events.push("enableInterp:${entity_id}:${mo_fmt_f64(cl.interp_extrapolation_hint)}")
+    }
+    res.entity_id = entity_id
+    (s, res)
+}
+// Incoming EntityUpdateSetPacket (StarWorldServer.cpp:666-675). The server ignores
+// forConnection and filters by connectionForEntity(entityId) == sender clientId.
+// Missing delta entries read an empty ByteArray. starAssert(isSlave) is compiled out
+// in release: log assert:not-slave and still read. pendingForward is set after the
+// loop; a read error returns before setting it (no catch).
+priv fn wsv_handle_entity_update_set(s0: WsvServer, client_id: u64, deltas: Vec<EntDelta>, lead_time: f64, read: fn(i64, Vec<u8>, f64, str) -> WsvErr) -> (WsvServer, WsvRecvRes) {
+    let s = s0.clone()
+    let res = wsv_recv_ok()
+    let ci = wsv_client_index(s.clients.clone(), client_id)
+    if ci < 0i64 {
+        res.ok = false
+        res.err = wsv_err("MapException", "Key '${client_id}' not found in Map::get()")
+        return (s, res)
+    }
+    let rules = s.clients[ci.to_u64()].rules.clone()
+    let i = 0u64
+    while i < s.map.entries.len() {
+        let e = s.map.entries[i].clone()
+        if wsv_connection_for_entity(e.id) == client_id {
+            if !wsv_ent_is_slave(e.clone()) {
+                s.events.push("assert:not-slave:${e.id}")
+            }
+            let delta = wsv_delta_lookup(deltas.clone(), e.id)
+            let rr = read(e.id, delta.clone(), lead_time, rules.clone())
+            if wsv_err_nonempty(rr) {
+                res.ok = false
+                res.err = rr.clone()
+                return (s, res)
+            }
+            s.events.push("read:${e.id}:${delta.len()}:${mo_fmt_f64(lead_time)}:${rules}")
+        }
+        i = i + 1u64
+    }
+    let cl = s.clients[ci.to_u64()].clone()
+    cl.pending_forward = true
+    s.clients[ci.to_u64()] = cl.clone()
+    (s, res)
+}
+// Incoming EntityDestroyPacket (StarWorldServer.cpp:677-692). Outer permission check
+// (admin || owner connection || server connection) happens before entity lookup; the
+// inner server-space gate requires canModify or originConnection == sender. Allowed
+// packets read the final state, disable interpolation, then removeEntity(id, death).
+priv fn wsv_handle_entity_destroy(s0: WsvServer, client_id: u64, entity_id: i64, final_state: Vec<u8>, death: bool, lead_time: f64, write: fn(i64, u64, str) -> WsvWriteOut, read: fn(i64, Vec<u8>, f64, str) -> WsvErr, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr, tile: fn(i64, bool) -> WsvErr) -> (WsvServer, WsvRecvRes) {
+    let s = s0.clone()
+    let res = wsv_recv_ok()
+    let ci = wsv_client_index(s.clients.clone(), client_id)
+    if ci < 0i64 {
+        res.ok = false
+        res.err = wsv_err("MapException", "Key '${client_id}' not found in Map::get()")
+        return (s, res)
+    }
+    let cl = s.clients[ci.to_u64()].clone()
+    let ec = wsv_connection_for_entity(entity_id)
+    if !(cl.admin || ec == client_id || ec == WSV_SERVER_CONNECTION) {
+        res.warns.push("WorldServer: rejecting EntityDestroy from client ${client_id} of other client entity ${entity_id}")
+        return (s, res)
+    }
+    let oe = em_entity(s.map.clone(), entity_id)
+    if oe is .Some(_) {
+        let allowed = ec != WSV_SERVER_CONNECTION || cl.can_modify || wsv_role_origin(s.roles.clone(), entity_id) == client_id
+        if allowed {
+            let rules = cl.rules.clone()
+            let rr = read(entity_id, final_state.clone(), lead_time, rules.clone())
+            if wsv_err_nonempty(rr) {
+                res.ok = false
+                res.err = rr.clone()
+                return (s, res)
+            }
+            s.events.push("read:${entity_id}:${final_state.len()}:${mo_fmt_f64(lead_time)}:${rules}")
+            s.events.push("disableInterp:${entity_id}")
+            let rm = wsv_remove_entity(s.clone(), entity_id, death, write, destroy, uninit, tile)
+            s = rm.0.clone()
+            let di = 0u64
+            while di < rm.1.len() {
+                res.out.destroys.push(rm.1[di].clone())
+                di = di + 1u64
+            }
+            if wsv_err_nonempty(rm.2) {
+                res.ok = false
+                res.err = rm.2.clone()
+                return (s, res)
+            }
+        }
+    }
+    (s, res)
+}
+// Server entity section of WorldServer::queueUpdatePackets (StarWorldServer.cpp:2399-2449).
+// Out-of-monitored-region tracked ids get EntityDestroyPacket(empty, death=false) and
+// lose tracking; update sets exist for ServerConnectionId when sendRemoteUpdates ||
+// local, and for each other pendingForward client. Tracked entities write only when
+// an update set exists for their connection; untracked non-masterOnly entities always
+// get first write + netStore + create. Cache is keyed by (rules, entityId, version).
+priv fn wsv_queue_update_packets(s0: WsvServer, client_id: u64, send_remote_updates: bool, monitored_ids: Vec<i64>, write: fn(i64, u64, str) -> WsvWriteOut, store: fn(i64, str) -> WsvStoreOut) -> (WsvServer, WsvOut, WsvErr) {
+    let s = s0.clone()
+    let out = wsv_out_new()
+    let ci = wsv_client_index(s.clients.clone(), client_id)
+    if ci < 0i64 {
+        return (s, out, wsv_err("MapException", "Key '${client_id}' not found in Map::get()"))
+    }
+    let cl = s.clients[ci.to_u64()].clone()
+    let rules = cl.rules.clone()
+    let mon = wsv_unique_ids(monitored_ids.clone())
+    let kept = Vec.new<(i64, u64)>()
+    let vi0 = 0u64
+    while vi0 < cl.slaves_net_version.len() {
+        let p = cl.slaves_net_version[vi0].clone()
+        if wsv_in_ids(mon.clone(), p.0) {
+            kept.push(p.clone())
+        } else {
+            out.destroys.push(WsvDestroyPkt { client: client_id, entity_id: p.0, final_state: Vec.new<u8>(), death: false })
+        }
+        vi0 = vi0 + 1u64
+    }
+    cl.slaves_net_version = kept.clone()
+    s.clients[ci.to_u64()] = cl.clone()
+    if send_remote_updates || cl.local {
+        out.updates.push(WsvUpdateSetPkt { for_connection: WSV_SERVER_CONNECTION, deltas: Vec.new<EntDelta>() })
+    }
+    let pi = 0u64
+    while pi < s.clients.len() {
+        let p = s.clients[pi].clone()
+        if p.client_id != client_id && p.pending_forward {
+            out.updates.push(WsvUpdateSetPkt { for_connection: p.client_id, deltas: Vec.new<EntDelta>() })
+        }
+        pi = pi + 1u64
+    }
+    let mi = 0u64
+    while mi < mon.len() {
+        let id = mon[mi]
+        let oe = em_entity(s.map.clone(), id)
+        if oe is .Some(ent) {
+            let conn = wsv_connection_for_entity(id)
+            if conn != client_id {
+                let vlist = s.clients[ci.to_u64()].slaves_net_version.clone()
+                let vi = wsv_ver_index(vlist.clone(), id)
+                if vi >= 0i64 {
+                    let ver = vlist[vi.to_u64()].1
+                    let ui = wsv_update_idx(out.updates.clone(), conn)
+                    if ui >= 0i64 {
+                        let cidx = wsv_cache_index(s.net_cache.clone(), rules.clone(), id, ver)
+                        let delta = Vec.new<u8>()
+                        let newv = ver
+                        if cidx >= 0i64 {
+                            let ce = s.net_cache[cidx.to_u64()].clone()
+                            s.events.push("cache:${id}:${ver}:${rules}")
+                            delta = ce.delta.clone()
+                            newv = ce.new_version
+                        } else {
+                            let w = write(id, ver, rules.clone())
+                            if wsv_err_nonempty(w.err) {
+                                return (s, out, w.err.clone())
+                            }
+                            s.events.push("write:${id}:${ver}:${rules}->${w.version}:${w.delta.len()}")
+                            s.net_cache.push(WsvCacheEntry { rules: rules.clone(), entity_id: id, from_version: ver, delta: w.delta.clone(), new_version: w.version })
+                            delta = w.delta.clone()
+                            newv = w.version
+                        }
+                        if delta.len() > 0u64 {
+                            let up = out.updates[ui.to_u64()].clone()
+                            up.deltas.push(EntDelta { entity_id: id, delta: delta.clone() })
+                            out.updates[ui.to_u64()] = up.clone()
+                        }
+                        let cl2 = s.clients[ci.to_u64()].clone()
+                        cl2.slaves_net_version = wsv_set_version(cl2.slaves_net_version.clone(), id, newv)
+                        s.clients[ci.to_u64()] = cl2.clone()
+                    }
+                } else {
+                    if !wsv_role_master_only(s.roles.clone(), id) {
+                        let w = write(id, 0u64, rules.clone())
+                        if wsv_err_nonempty(w.err) {
+                            return (s, out, w.err.clone())
+                        }
+                        s.events.push("write:${id}:0:${rules}->${w.version}:${w.delta.len()}")
+                        let cl2 = s.clients[ci.to_u64()].clone()
+                        cl2.slaves_net_version.push((id, w.version))
+                        s.clients[ci.to_u64()] = cl2.clone()
+                        let st = store(id, rules.clone())
+                        if wsv_err_nonempty(st.err) {
+                            return (s, out, st.err.clone())
+                        }
+                        s.events.push("store:${id}:${rules}:${st.bytes.len()}")
+                        out.creates.push(WsvCreatePkt { client: client_id, entity_type: ent.ent_type, store: st.bytes.clone(), first_state: w.delta.clone(), entity_id: id })
+                    }
+                }
+            }
+        }
+        mi = mi + 1u64
+    }
+    (s, out, wsv_ok())
+}
+// End-of-update cleanup (StarWorldServer.cpp:1093-1096): clear net state cache and
+// reset pendingForward on every client after all queueUpdatePackets calls.
+priv fn wsv_end_tick(s0: WsvServer) -> WsvServer {
+    let s = s0.clone()
+    s.net_cache = Vec.new<WsvCacheEntry>()
+    let i = 0u64
+    while i < s.clients.len() {
+        let cl = s.clients[i].clone()
+        cl.pending_forward = false
+        s.clients[i] = cl.clone()
+        i = i + 1u64
+    }
+    s
+}
+// Entity pass + deferred removal of WorldServer::update (StarWorldServer.cpp:981-1010,1069-1070).
+// Sorted by entityType ascending; per entity: update -> tile hook (Plant/Object) ->
+// em_set_entity_info. Only Master entities with destroy are queued; removals run after
+// the whole pass with andDie=true. On update/tile/info error the pass stops and nothing
+// is removed (C++ exception aborts updateAllEntities before the removal loop).
+// Intermediate script/damage/wiring/weather/liquid/storage phases (1004-1067) are deferred.
+priv fn wsv_world_step(s0: WsvServer, dt: f64, step: u64, do_break_checks: bool, write: fn(i64, u64, str) -> WsvWriteOut, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr, update: fn(i64, f64, u64) -> WsvUpdateOut, tile: fn(i64, bool) -> WsvErr) -> (WsvServer, WsvStepRes) {
+    let s = s0.clone()
+    let res = wsv_step_ok()
+    let ids = Vec.new<i64>()
+    let types = Vec.new<i64>()
+    let i0 = 0u64
+    while i0 < s.map.entries.len() {
+        ids.push(s.map.entries[i0].id)
+        types.push(s.map.entries[i0].ent_type)
+        i0 = i0 + 1u64
+    }
+    let order = em_sort_ids_by_type(ids.clone(), types.clone())
+    let k = 0u64
+    while k < order.len() {
+        let id = order[k]
+        res.visited.push(id)
+        let u = update(id, dt, step)
+        if wsv_err_nonempty(u.err) {
+            res.ok = false
+            res.err = u.err.clone()
+            return (s, res)
+        }
+        let idx = em_index(s.map.clone(), id)
+        if idx >= 0i64 {
+            s.map.entries[idx.to_u64()].destroy = u.should_destroy
+        }
+        let ri = wsv_role_index(s.roles.clone(), id)
+        if ri >= 0i64 {
+            let rl = s.roles[ri.to_u64()].clone()
+            rl.should_destroy = u.should_destroy
+            s.roles[ri.to_u64()] = rl.clone()
+        }
+        s.events.push("update:${id}:${wsv_bool_str(u.should_destroy)}")
+        let ecur = em_entity(s.map.clone(), id)
+        let ent_type = ecur.unwrap_or(em_entity_new(0i64, 0i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, Option<str>.None)).ent_type
+        if wsv_is_tile_type(ent_type) {
+            let tr = tile(id, do_break_checks)
+            if wsv_err_nonempty(tr) {
+                res.ok = false
+                res.err = tr.clone()
+                return (s, res)
+            }
+            s.events.push("tile:${id}")
+        }
+        if idx >= 0i64 {
+            let info = em_set_entity_info(s.map.clone(), idx)
+            s.map = info.0.clone()
+            if info.1 != "" {
+                res.ok = false
+                res.err = wsv_err("EntityMapException", info.1.clone())
+                return (s, res)
+            }
+        }
+        k = k + 1u64
+    }
+    let queue = Vec.new<i64>()
+    let q = 0u64
+    while q < res.visited.len() {
+        let id = res.visited[q]
+        let oe = em_entity(s.map.clone(), id)
+        if oe is .Some(ent) {
+            if ent.destroy && wsv_ent_is_master(ent.clone()) {
+                queue.push(id)
+            }
+        }
+        q = q + 1u64
+    }
+    let rk = 0u64
+    while rk < queue.len() {
+        let id = queue[rk]
+        let rm = wsv_remove_entity(s.clone(), id, true, write, destroy, uninit, tile)
+        s = rm.0.clone()
+        let di = 0u64
+        while di < rm.1.len() {
+            res.out.destroys.push(rm.1[di].clone())
+            di = di + 1u64
+        }
+        if wsv_err_nonempty(rm.2) {
+            res.ok = false
+            res.err = rm.2.clone()
+            return (s, res)
+        }
+        res.removed.push(id)
+        rk = rk + 1u64
+    }
+    (s, res)
+}
+
+// ----- E220h server test fixtures (pure seam callbacks; unique e220h_ names) -----
+priv fn e220h_t_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s.clone()) }
+priv fn e220h_t_beq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn e220h_t_dummy() -> EmEntity {
+    em_entity_new(0i64, 0i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, Option<str>.None)
+}
+priv fn e220h_t_spec(ent_type: i64) -> WsvEntSpec {
+    WsvEntSpec {
+        ent_type: ent_type,
+        pos_x: 10.0, pos_y: 20.0,
+        box_mn_x: 0.0, box_mn_y: 0.0,
+        box_mx_x: 10.0, box_mx_y: 10.0,
+        unique_id: Option<str>.None,
+        client_entity_mode: WSV_CEM_SLAVE_ONLY,
+        master_only: false,
+        should_destroy: false,
+    }
+}
+priv fn e220h_t_write(id: i64, from_ver: u64, rules: str) -> WsvWriteOut {
+    if rules == "ERRW" {
+        return WsvWriteOut { delta: Vec.new<u8>(), version: from_ver, err: wsv_err("IOException", "write boom") }
+    }
+    if id == 11i64 && from_ver == 3u64 {
+        return wsv_write_ok(Vec.new<u8>(), 4u64)
+    }
+    let delta = e220h_t_bytes("w:${id}:${from_ver}:${rules}")
+    let newv = from_ver + 1u64
+    if from_ver == 2u64 { newv = 7u64 }
+    if from_ver == 5u64 { newv = 9u64 }
+    wsv_write_ok(delta, newv)
+}
+priv fn e220h_t_read(id: i64, delta: Vec<u8>, lead: f64, rules: str) -> WsvErr {
+    if delta.len() > 0u64 && delta[0u64] == 255u8 { return wsv_err("IOException", "bad read") }
+    if rules == "ERRR" { return wsv_err("IOException", "read boom") }
+    wsv_ok()
+}
+priv fn e220h_t_store(id: i64, rules: str) -> WsvStoreOut {
+    if rules == "ERRST" { return WsvStoreOut { bytes: Vec.new<u8>(), err: wsv_err("IOException", "store boom") } }
+    wsv_store_ok(e220h_t_bytes("st:${id}:${rules}"))
+}
+priv fn e220h_t_load(entity_type: i64, store: Vec<u8>, rules: str) -> WsvLoadOut {
+    if store.len() > 0u64 && store[0u64] == 255u8 {
+        return WsvLoadOut { ok: false, handle: 0i64, err: wsv_err("EntityException", "bad store") }
+    }
+    if store.len() > 0u64 && store[0u64] == 254u8 {
+        return WsvLoadOut { ok: false, handle: 0i64, err: wsv_err("IOException", "load boom") }
+    }
+    wsv_load_ok(900i64)
+}
+priv fn e220h_t_destroy(id: i64, render_cb: bool) -> WsvDestroyOut {
+    if id == -9999i64 { return WsvDestroyOut { particles: 0i64, audios: 0i64, err: wsv_err("StarException", "destroy boom") } }
+    let p = if id < 0i64 { 0i64 - id } else { id }
+    wsv_destroy_ok(p, p + 1i64)
+}
+priv fn e220h_t_uninit(id: i64) -> WsvErr {
+    if id == -9998i64 { return wsv_err("StarException", "uninit boom") }
+    wsv_ok()
+}
+priv fn e220h_t_tile(id: i64, flag: bool) -> WsvErr {
+    if id == -9997i64 { return wsv_err("StarException", "tile boom") }
+    wsv_ok()
+}
+priv fn e220h_t_update(id: i64, dt: f64, step: u64) -> WsvUpdateOut {
+    if step == 99u64 && id == 5i64 {
+        return WsvUpdateOut { should_destroy: false, err: wsv_err("StarException", "update boom"), full: "(StarException) update boom" }
+    }
+    let sd = id == 3i64 || id == 4i64 || id == 5i64
+    wsv_update_ok(sd)
+}
+priv fn e220h_t_clear(s0: WsvServer) -> WsvServer {
+    let s = s0.clone()
+    s.events = Vec.new<str>()
+    s
+}
+priv fn e220h_t_track(s0: WsvServer, cid: u64, id: i64, ver: u64) -> WsvServer {
+    let s = s0.clone()
+    let ci = wsv_client_index(s.clients.clone(), cid).to_u64()
+    let cl = s.clients[ci].clone()
+    cl.slaves_net_version.push((id, ver))
+    s.clients[ci] = cl.clone()
+    s
+}
+priv fn e220h_t_addc(s0: WsvServer, cid: u64, rules: str) -> WsvServer {
+    let r = wsv_add_client(s0, cid, false, false, false, rules.clone(), false, 0.0, 0.0)
+    r.0
+}
+priv fn e220h_t_create(s0: WsvServer, cid: u64, spec: WsvEntSpec, etype: i64, store: Vec<u8>, first: Vec<u8>, eid: i64) -> (WsvServer, WsvRecvRes) {
+    wsv_handle_entity_create(s0, cid, spec, etype, store, first, eid, e220h_t_write, e220h_t_read, e220h_t_load, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+}
+priv fn e220h_t_remove(s0: WsvServer, id: i64, and_die: bool) -> (WsvServer, Vec<WsvDestroyPkt>, WsvErr) {
+    wsv_remove_entity(s0, id, and_die, e220h_t_write, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+}
+
+test "bloodbound.E220h connection space and entity ids" {
+    let sp0 = wsv_conn_space(0u64)
+    assert sp0.0 == 1i64 && sp0.1 == 2147483647i64 && sp0.2.etype == "" && sp0.2.text == ""
+    let sp1 = wsv_conn_space(1u64)
+    assert sp1.0 == -65536i64 && sp1.1 == -1i64 && sp1.2.etype == ""
+    let sp2 = wsv_conn_space(2u64)
+    assert sp2.0 == -131072i64 && sp2.1 == -65537i64 && sp2.2.etype == ""
+    let sp3 = wsv_conn_space(16383u64)
+    assert sp3.0 == -1073676288i64 && sp3.1 == -1073610753i64
+    let sp4 = wsv_conn_space(16384u64)
+    assert sp4.0 == -1073741824i64 && sp4.1 == -1073676289i64
+    let sp5 = wsv_conn_space(32766u64)
+    assert sp5.0 == -2147352576i64 && sp5.1 == -2147287041i64
+    let sp6 = wsv_conn_space(32767u64)
+    assert sp6.0 == 0i64 && sp6.1 == 0i64 && sp6.2.etype == "StarException" && sp6.2.text == "Invalid connection id in clientEntitySpace(32767)"
+    assert wsv_what(sp6.2.clone()) == "(StarException) Invalid connection id in clientEntitySpace(32767)"
+    assert wsv_what(wsv_err("EntityException", "m")) == "(EntityException) m"
+    assert wsv_what(wsv_err("StarException", "")) == "(StarException)"
+    assert wsv_what(wsv_ok()) == ""
+    assert wsv_connection_for_entity(1i64) == 0u64
+    assert wsv_connection_for_entity(0i64) == 1u64
+    assert wsv_connection_for_entity(-1i64) == 1u64
+    assert wsv_connection_for_entity(-65536i64) == 1u64
+    assert wsv_connection_for_entity(-65537i64) == 2u64
+    assert wsv_connection_for_entity(-131072i64) == 2u64
+    assert wsv_connection_for_entity(-2147352577i64) == 32767u64
+    assert wsv_connection_for_entity(-2147352576i64) == 32766u64
+    assert wsv_connection_for_entity(-2147287041i64) == 32766u64
+    let is1 = wsv_entity_id_in_space(-1i64, 1u64)
+    assert is1.0 == true && is1.1.etype == ""
+    assert wsv_entity_id_in_space(-65536i64, 1u64).0 == true
+    assert wsv_entity_id_in_space(-65537i64, 1u64).0 == false
+    assert wsv_entity_id_in_space(0i64, 1u64).0 == false
+    assert wsv_entity_id_in_space(1i64, 0u64).0 == true
+    assert wsv_entity_id_in_space(2147483647i64, 0u64).0 == true
+    let bad = wsv_entity_id_in_space(-1i64, 32767u64)
+    assert bad.0 == false && bad.1.etype == "StarException" && bad.1.text == "Invalid connection id in clientEntitySpace(32767)"
+}
+
+test "bloodbound.E220h entity init uninit role flags" {
+    let e0 = em_entity_new(5i64, 7i64, V2 { x: 1.0, y: 2.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 4.0, y: 4.0 }, Option<str>.None)
+    let r0 = WsvRole { id: 5i64, origin_connection: 0u64, client_entity_mode: WSV_CEM_SLAVE_ONLY, master_only: false, should_destroy: false }
+    let a = wsv_ent_init(false, e0.clone(), r0.clone(), WSV_MODE_MASTER, 7u64)
+    assert wsv_err_nonempty(a.2) && a.2.etype == "EntityException" && a.2.text == "Entity::init called with null world pointer"
+    assert a.0.mode is .None && a.1.origin_connection == 0u64
+    let e_zero = em_entity_new(0i64, 7i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 4.0, y: 4.0 }, Option<str>.None)
+    let b = wsv_ent_init(true, e_zero.clone(), r0.clone(), WSV_MODE_MASTER, 7u64)
+    assert wsv_err_nonempty(b.2) && b.2.etype == "EntityException" && b.2.text == "Entity::init called with null entity id"
+    let e_init = e0.clone()
+    e_init.mode = .Some(WSV_MODE_MASTER)
+    let c = wsv_ent_init(true, e_init.clone(), r0.clone(), WSV_MODE_MASTER, 7u64)
+    assert wsv_err_nonempty(c.2) && c.2.etype == "EntityException" && c.2.text == "Entity::init called when already initialized"
+    assert c.0.mode is .Some(_)
+    assert wsv_ent_is_master(e_init.clone()) && !wsv_ent_is_slave(e_init.clone())
+    let d = wsv_ent_init(true, e0.clone(), r0.clone(), WSV_MODE_MASTER, 7u64)
+    assert !wsv_err_nonempty(d.2)
+    assert wsv_ent_is_master(d.0.clone()) && !wsv_ent_is_slave(d.0.clone())
+    assert d.1.origin_connection == 7u64 && d.1.id == 5i64 && d.0.id == 5i64
+    let sl = wsv_ent_init(true, e0.clone(), r0.clone(), WSV_MODE_SLAVE, 1u64)
+    assert !wsv_err_nonempty(sl.2) && wsv_ent_is_slave(sl.0.clone()) && !wsv_ent_is_master(sl.0.clone())
+    assert sl.1.origin_connection == 1u64
+    let u = wsv_ent_uninit(d.0.clone(), d.1.clone())
+    assert !wsv_err_nonempty(u.2)
+    assert u.0.mode is .None && u.0.id == 0i64
+    assert !wsv_ent_is_master(u.0.clone()) && !wsv_ent_is_slave(u.0.clone())
+    assert u.1.id == 0i64
+    // StarEntity.cpp:43-47: base uninit leaves originConnection untouched (recon V2 row says 0;
+    // server recon 1.1/6.3 and mon_uninit agree with the original).
+    assert u.1.origin_connection == 7u64
+}
+
+test "bloodbound.E220h server add local master" {
+    let sA = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let a1 = wsv_add_local(sA, e220h_t_spec(7i64), 0u64, 0i64)
+    assert !wsv_err_nonempty(a1.2) && a1.1 == 1i64
+    let s1 = a1.0.clone()
+    assert s1.map.next_id == 2i64 && em_size(s1.map.clone()) == 1i64
+    let e1 = em_entity(s1.map.clone(), 1i64).unwrap_or(e220h_t_dummy())
+    assert e1.id == 1i64 && wsv_ent_is_master(e1.clone()) && !wsv_ent_is_slave(e1.clone())
+    assert wsv_role_index(s1.roles.clone(), 1i64) == 0i64 && wsv_role_origin(s1.roles.clone(), 1i64) == 0u64
+    assert s1.events.len() == 2u64
+    assert s1.events[0u64] == "init:1:Master:0"
+    assert s1.events[1u64] == "add:1"
+    let sB = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let b1 = wsv_add_local(sB, e220h_t_spec(7i64), 7u64, 5i64)
+    assert !wsv_err_nonempty(b1.2) && b1.1 == 5i64
+    let sB1 = b1.0.clone()
+    assert sB1.map.next_id == 1i64
+    assert wsv_role_origin(sB1.roles.clone(), 5i64) == 7u64
+    assert sB1.events.len() == 2u64 && sB1.events[0u64] == "init:5:Master:7" && sB1.events[1u64] == "add:5"
+    let b2 = wsv_add_local(sB1.clone(), e220h_t_spec(7i64), 0u64, 0i64)
+    assert !wsv_err_nonempty(b2.2) && b2.1 == 1i64
+    let sB2 = b2.0.clone()
+    assert sB2.map.next_id == 2i64 && em_size(sB2.map.clone()) == 2i64
+    assert sB2.events.len() == 4u64 && sB2.events[2u64] == "init:1:Master:0" && sB2.events[3u64] == "add:1"
+    let c1 = wsv_add_local(sB1.clone(), e220h_t_spec(7i64), 3u64, 5i64)
+    assert !wsv_err_nonempty(c1.2) && c1.1 == 6i64
+    let sC = c1.0.clone()
+    assert sC.map.next_id == 7i64 && em_size(sC.map.clone()) == 2i64
+    assert wsv_role_origin(sC.roles.clone(), 6i64) == 3u64
+    assert sC.events.len() == 4u64 && sC.events[2u64] == "init:6:Master:3" && sC.events[3u64] == "add:6"
+    // V4: full map (begin 1, end 3 -> capacity 2)
+    let sf = wsv_new(100.0, 100.0, 1i64, 3i64)
+    let f1 = wsv_add_local(sf, e220h_t_spec(7i64), 0u64, 0i64)
+    let f2 = wsv_add_local(f1.0.clone(), e220h_t_spec(7i64), 0u64, 0i64)
+    assert f1.1 == 1i64 && f2.1 == 2i64 && em_size(f2.0.map.clone()) == 2i64
+    let f3 = wsv_add_local(f2.0.clone(), e220h_t_spec(7i64), 0u64, 0i64)
+    assert f3.2.etype == "EntityMapException" && f3.2.text == "No more entity id space in EntityMap::reserveEntityId"
+    assert em_size(f3.0.map.clone()) == 2i64 && f3.0.map.next_id == 3i64 && f3.0.events.len() == 4u64
+    // V4: negative bound box; reserve side effect kept, map/roles/events unchanged
+    let sn = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let bad_box = e220h_t_spec(7i64)
+    bad_box.box_mn_x = 5.0
+    bad_box.box_mx_x = 1.0
+    let nb = wsv_add_local(sn, bad_box, 0u64, 0i64)
+    assert nb.2.etype == "EntityMapException"
+    assert nb.2.text == "Entity id: 1 type: 7 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    assert em_size(nb.0.map.clone()) == 0i64 && nb.0.map.next_id == 2i64 && nb.0.roles.len() == 0u64 && nb.0.events.len() == 0u64
+    // V4: duplicate unique id
+    let su = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sp_u = e220h_t_spec(7i64)
+    sp_u.unique_id = .Some("u".clone())
+    let u1 = wsv_add_local(su, sp_u.clone(), 0u64, 0i64)
+    assert !wsv_err_nonempty(u1.2) && u1.1 == 1i64
+    let u2 = wsv_add_local(u1.0.clone(), sp_u.clone(), 0u64, 0i64)
+    assert u2.2.etype == "EntityMapException"
+    assert u2.2.text == "Duplicate entity unique id (u) on entity id (2) in EntityMap::addEntity"
+    assert em_size(u2.0.map.clone()) == 1i64 && em_contains(u2.0.map.clone(), 2i64) == false
+    assert u2.0.map.next_id == 3i64 && u2.0.roles.len() == 1u64
+}
+
+test "bloodbound.E220h server entity create slave and reject" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "R".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "R".clone())
+    let s3 = e220h_t_addc(s2, 32767u64, "R".clone())
+    let dup = wsv_add_client(s3.clone(), 1u64, false, false, false, "R".clone(), false, 0.0, 0.0)
+    assert dup.1.etype == "StarException" && dup.1.text == "Duplicate client id 1"
+    let s = s3.clone()
+    let store = [1u8, 2u8].to_vec()
+    let first = [3u8, 4u8].to_vec()
+    let sp8 = e220h_t_spec(8i64)
+    // V5: illegal id-space ids are fatal (WorldServerException) and change nothing
+    let r5 = e220h_t_create(s.clone(), 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), 5i64)
+    assert r5.1.ok == false && r5.1.err.etype == "WorldServerException"
+    assert r5.1.err.text == "WorldServer received entity create packet with illegal entity id 5."
+    assert r5.1.warns.len() == 0u64 && r5.0.events.len() == 0u64 && em_size(r5.0.map.clone()) == 0i64
+    let r0 = e220h_t_create(s.clone(), 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), 0i64)
+    assert r0.1.ok == false && r0.1.err.etype == "WorldServerException"
+    assert r0.1.err.text == "WorldServer received entity create packet with illegal entity id 0."
+    let r_other = e220h_t_create(s.clone(), 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -70000i64)
+    assert r_other.1.ok == false && r_other.1.err.text == "WorldServer received entity create packet with illegal entity id -70000."
+    let r_badconn = e220h_t_create(s.clone(), 32767u64, sp8.clone(), 8i64, store.clone(), first.clone(), -1i64)
+    assert r_badconn.1.ok == false && r_badconn.1.err.etype == "StarException"
+    assert r_badconn.1.err.text == "Invalid connection id in clientEntitySpace(32767)"
+    // V6: Slave create success, read before init, no interpolation
+    let r6 = e220h_t_create(s.clone(), 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -5i64)
+    assert r6.1.ok == true && r6.1.warns.len() == 0u64 && r6.1.entity_id == -5i64
+    assert r6.1.out.destroys.len() == 0u64 && r6.1.out.creates.len() == 0u64
+    let s6 = r6.0.clone()
+    assert em_size(s6.map.clone()) == 1i64
+    let e6 = em_entity(s6.map.clone(), -5i64).unwrap_or(e220h_t_dummy())
+    assert e6.id == -5i64 && wsv_ent_is_slave(e6.clone()) && !wsv_ent_is_master(e6.clone())
+    assert wsv_role_index(s6.roles.clone(), -5i64) == 0i64 && wsv_role_origin(s6.roles.clone(), -5i64) == 1u64
+    assert s6.map.next_id == 1i64
+    assert s6.events.len() == 4u64
+    assert s6.events[0u64] == "load:8:2:R->900"
+    assert s6.events[1u64] == "read:900:2:0:R"
+    assert s6.events[2u64] == "init:-5:Slave:1"
+    assert s6.events[3u64] == "add:-5"
+    // V6 repeat: client interpolation enabled -> enableInterp after add
+    let si0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let aci = wsv_add_client(si0, 1u64, false, false, false, "R".clone(), true, 2.5, 0.25)
+    let ri = e220h_t_create(aci.0.clone(), 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -5i64)
+    assert ri.1.ok == true && ri.1.warns.len() == 0u64
+    assert ri.0.events.len() == 5u64
+    assert ri.0.events[0u64] == "load:8:2:R->900"
+    assert ri.0.events[1u64] == "read:900:2:0:R"
+    assert ri.0.events[2u64] == "init:-5:Slave:1"
+    assert ri.0.events[3u64] == "add:-5"
+    assert ri.0.events[4u64] == "enableInterp:-5:2.5"
+    // V7a: load failure caught -> warn, no read/init/add
+    let ra = e220h_t_create(s.clone(), 1u64, sp8.clone(), 8i64, [255u8].to_vec(), first.clone(), -5i64)
+    assert ra.1.ok == true && ra.1.warns.len() == 1u64
+    assert ra.1.warns[0u64] == "WorldServer: rejected EntityCreate from client 1: (EntityException) bad store"
+    assert ra.0.events.len() == 0u64 && em_size(ra.0.map.clone()) == 0i64
+    // V7b: read failure caught -> warn, load event only, no init/add
+    let rb = e220h_t_create(s.clone(), 1u64, sp8.clone(), 8i64, store.clone(), [255u8].to_vec(), -5i64)
+    assert rb.1.ok == true && rb.1.warns.len() == 1u64
+    assert rb.1.warns[0u64] == "WorldServer: rejected EntityCreate from client 1: (IOException) bad read"
+    assert rb.0.events.len() == 1u64 && rb.0.events[0u64] == "load:8:2:R->900"
+    assert em_size(rb.0.map.clone()) == 0i64
+    // V7c: em_add duplicate unique id caught -> warn, map unchanged
+    let sc0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sc1 = e220h_t_addc(sc0, 1u64, "R".clone())
+    let sp_u = e220h_t_spec(8i64)
+    sp_u.unique_id = .Some("u".clone())
+    let al = wsv_add_local(sc1, sp_u.clone(), 0u64, 1i64)
+    assert !wsv_err_nonempty(al.2) && al.1 == 1i64
+    let sc = e220h_t_clear(al.0.clone())
+    let rc = e220h_t_create(sc.clone(), 1u64, sp_u.clone(), 8i64, store.clone(), first.clone(), -5i64)
+    assert rc.1.ok == true && rc.1.warns.len() == 1u64
+    assert rc.1.warns[0u64] == "WorldServer: rejected EntityCreate from client 1: (EntityMapException) Duplicate entity unique id (u) on entity id (-5) in EntityMap::addEntity"
+    assert rc.0.events.len() == 2u64 && rc.0.events[0u64] == "load:8:2:R->900" && rc.0.events[1u64] == "read:900:2:0:R"
+    assert em_size(rc.0.map.clone()) == 1i64 && em_contains(rc.0.map.clone(), -5i64) == false
+    assert rc.0.roles.len() == 1u64
+}
+
+test "bloodbound.E220h server entity create duplicate replace" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "R".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "S".clone())
+    let store = [1u8, 2u8].to_vec()
+    let first = [3u8, 4u8].to_vec()
+    let sp8 = e220h_t_spec(8i64)
+    let cr = e220h_t_create(s2, 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -5i64)
+    assert cr.1.ok == true && em_contains(cr.0.map.clone(), -5i64)
+    let st = e220h_t_track(cr.0.clone(), 2u64, -5i64, 3u64)
+    let s = e220h_t_clear(st.clone())
+    let r = e220h_t_create(s.clone(), 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -5i64)
+    assert r.1.ok == true && r.1.warns.len() == 0u64
+    assert r.1.out.destroys.len() == 1u64
+    let dp = r.1.out.destroys[0u64].clone()
+    assert dp.client == 2u64 && dp.entity_id == -5i64 && dp.death == false
+    assert e220h_t_beq(dp.final_state.clone(), e220h_t_bytes("w:-5:3:S"))
+    let sr = r.0.clone()
+    assert sr.events.len() == 8u64
+    assert sr.events[0u64] == "error:WorldServer received duplicate entity create packet from client, deleting old entity -5"
+    assert sr.events[1u64] == "write:-5:3:S->4:8"
+    assert sr.events[2u64] == "map.remove:-5"
+    assert sr.events[3u64] == "uninit:-5"
+    assert sr.events[4u64] == "load:8:2:R->900"
+    assert sr.events[5u64] == "read:900:2:0:R"
+    assert sr.events[6u64] == "init:-5:Slave:1"
+    assert sr.events[7u64] == "add:-5"
+    assert sr.clients[1u64].slaves_net_version.len() == 0u64
+    assert sr.clients[0u64].slaves_net_version.len() == 0u64
+    assert em_size(sr.map.clone()) == 1i64
+    let en = em_entity(sr.map.clone(), -5i64).unwrap_or(e220h_t_dummy())
+    assert wsv_ent_is_slave(en.clone()) && wsv_role_origin(sr.roles.clone(), -5i64) == 1u64
+    assert sr.roles.len() == 1u64
+}
+
+test "bloodbound.E220h server spawn entity gates and errors" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sA = e220h_t_addc(s0, 1u64, "R".clone())
+    let store = [1u8, 2u8].to_vec()
+    let first = [3u8, 4u8].to_vec()
+    let rO = wsv_handle_spawn_entity(sA.clone(), 1u64, e220h_t_spec(1i64), 1i64, store.clone(), first.clone(), e220h_t_load, e220h_t_read)
+    assert rO.1.ok == true && rO.1.warns.len() == 0u64 && rO.1.entity_id == 0i64
+    assert rO.0.events.len() == 0u64 && em_size(rO.0.map.clone()) == 0i64
+    let rP = wsv_handle_spawn_entity(sA.clone(), 1u64, e220h_t_spec(0i64), 0i64, store.clone(), first.clone(), e220h_t_load, e220h_t_read)
+    assert rP.1.ok == true && rP.1.warns.len() == 0u64 && rP.0.events.len() == 0u64 && em_size(rP.0.map.clone()) == 0i64
+    let rM = wsv_handle_spawn_entity(sA.clone(), 1u64, e220h_t_spec(7i64), 7i64, store.clone(), first.clone(), e220h_t_load, e220h_t_read)
+    assert rM.1.ok == true && rM.1.warns.len() == 0u64 && rM.1.entity_id == 1i64
+    let sM = rM.0.clone()
+    assert em_size(sM.map.clone()) == 1i64
+    let eM = em_entity(sM.map.clone(), 1i64).unwrap_or(e220h_t_dummy())
+    assert wsv_ent_is_master(eM.clone()) && wsv_role_origin(sM.roles.clone(), 1i64) == 1u64
+    assert sM.events.len() == 4u64
+    assert sM.events[0u64] == "load:7:2:R->900"
+    assert sM.events[1u64] == "read:900:2:0:R"
+    assert sM.events[2u64] == "init:1:Master:1"
+    assert sM.events[3u64] == "add:1"
+    // can_modify=true allows Object (TileEntity) and emits tile add event
+    let sB0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let acb = wsv_add_client(sB0, 1u64, false, false, true, "R".clone(), false, 0.0, 0.0)
+    let rOB = wsv_handle_spawn_entity(acb.0.clone(), 1u64, e220h_t_spec(1i64), 1i64, store.clone(), first.clone(), e220h_t_load, e220h_t_read)
+    assert rOB.1.ok == true && rOB.1.entity_id == 1i64 && rOB.1.warns.len() == 0u64
+    assert rOB.0.events.len() == 5u64
+    assert rOB.0.events[0u64] == "load:1:2:R->900"
+    assert rOB.0.events[1u64] == "read:900:2:0:R"
+    assert rOB.0.events[2u64] == "init:1:Master:1"
+    assert rOB.0.events[3u64] == "add:1"
+    assert rOB.0.events[4u64] == "tile:1:add"
+    assert wsv_role_origin(rOB.0.roles.clone(), 1i64) == 1u64
+    // load error
+    let rL = wsv_handle_spawn_entity(sA.clone(), 1u64, e220h_t_spec(7i64), 7i64, [255u8].to_vec(), first.clone(), e220h_t_load, e220h_t_read)
+    assert rL.1.ok == true && rL.1.warns.len() == 1u64
+    assert rL.1.warns[0u64] == "WorldServer: rejected SpawnEntity from client 1: (EntityException) bad store"
+    assert rL.0.events.len() == 0u64 && em_size(rL.0.map.clone()) == 0i64
+    // read error
+    let rR = wsv_handle_spawn_entity(sA.clone(), 1u64, e220h_t_spec(7i64), 7i64, store.clone(), [255u8].to_vec(), e220h_t_load, e220h_t_read)
+    assert rR.1.ok == true && rR.1.warns.len() == 1u64
+    assert rR.1.warns[0u64] == "WorldServer: rejected SpawnEntity from client 1: (IOException) bad read"
+    assert rR.0.events.len() == 1u64 && rR.0.events[0u64] == "load:7:2:R->900"
+    assert em_size(rR.0.map.clone()) == 0i64
+    // add error: negative box; reserve side effect kept
+    let bad = e220h_t_spec(7i64)
+    bad.box_mn_x = 5.0
+    bad.box_mx_x = 1.0
+    let rAdd = wsv_handle_spawn_entity(sA.clone(), 1u64, bad, 7i64, store.clone(), first.clone(), e220h_t_load, e220h_t_read)
+    assert rAdd.1.ok == true && rAdd.1.warns.len() == 1u64
+    assert rAdd.1.warns[0u64] == "WorldServer: rejected SpawnEntity from client 1: (EntityMapException) Entity id: 1 type: 7 bound box is negative or beyond the maximum entity bound box size in EntityMap::addEntity"
+    assert rAdd.0.events.len() == 2u64 && rAdd.0.events[0u64] == "load:7:2:R->900" && rAdd.0.events[1u64] == "read:900:2:0:R"
+    assert em_size(rAdd.0.map.clone()) == 0i64 && rAdd.0.map.next_id == 2i64
+    // missing client
+    let rMiss = wsv_handle_spawn_entity(sA.clone(), 9u64, e220h_t_spec(7i64), 7i64, store.clone(), first.clone(), e220h_t_load, e220h_t_read)
+    assert rMiss.1.ok == false && rMiss.1.err.etype == "MapException" && rMiss.1.err.text == "Key '9' not found in Map::get()"
+}
+
+test "bloodbound.E220h server entity update set owned and blank delta" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "R".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "S".clone())
+    let store = [1u8, 2u8].to_vec()
+    let first = [3u8, 4u8].to_vec()
+    let sp8 = e220h_t_spec(8i64)
+    let s3 = e220h_t_create(s2, 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -5i64).0
+    let s4 = e220h_t_create(s3, 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -6i64).0
+    let s5 = wsv_add_local(s4, e220h_t_spec(7i64), 0u64, 7i64).0
+    let s6 = e220h_t_create(s5, 2u64, sp8.clone(), 8i64, store.clone(), first.clone(), -70000i64).0
+    let s = e220h_t_clear(s6)
+    let dl = Vec.new<EntDelta>()
+    dl.push(EntDelta { entity_id: -5i64, delta: [9u8].to_vec() })
+    let r = wsv_handle_entity_update_set(s.clone(), 1u64, dl.clone(), 0.5, e220h_t_read)
+    assert r.1.ok == true && !wsv_err_nonempty(r.1.err) && r.1.warns.len() == 0u64
+    let sr = r.0.clone()
+    assert sr.events.len() == 2u64
+    assert sr.events[0u64] == "read:-5:1:0.5:R"
+    assert sr.events[1u64] == "read:-6:0:0.5:R"
+    assert sr.clients[0u64].pending_forward == true && sr.clients[1u64].pending_forward == false
+    // Master entity in sender space: release starAssert no-op logs assert but still reads
+    let idx5 = em_index(sr.map.clone(), -5i64).to_u64()
+    sr.map.entries[idx5].mode = .Some(WSV_MODE_MASTER)
+    let sM = e220h_t_clear(sr.clone())
+    let rM = wsv_handle_entity_update_set(sM.clone(), 1u64, dl.clone(), 0.5, e220h_t_read)
+    assert rM.1.ok == true
+    assert rM.0.events.len() == 3u64
+    assert rM.0.events[0u64] == "assert:not-slave:-5"
+    assert rM.0.events[1u64] == "read:-5:1:0.5:R"
+    assert rM.0.events[2u64] == "read:-6:0:0.5:R"
+    // read error: ok=false, pending_forward stays previous (false), -6 not read
+    let sR = rM.0.clone()
+    sR.map.entries[idx5].mode = .Some(WSV_MODE_SLAVE)
+    let cl = sR.clients[0u64].clone()
+    cl.pending_forward = false
+    sR.clients[0u64] = cl.clone()
+    let sE = e220h_t_clear(sR.clone())
+    let dlErr = Vec.new<EntDelta>()
+    dlErr.push(EntDelta { entity_id: -5i64, delta: [255u8].to_vec() })
+    let rE = wsv_handle_entity_update_set(sE.clone(), 1u64, dlErr.clone(), 0.5, e220h_t_read)
+    assert rE.1.ok == false && rE.1.err.etype == "IOException" && rE.1.err.text == "bad read"
+    assert rE.0.events.len() == 0u64 && rE.0.clients[0u64].pending_forward == false
+}
+
+test "bloodbound.E220h server entity destroy permissions and ordering" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "R".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "S".clone())
+    let s3 = e220h_t_addc(s2, 3u64, "R".clone())
+    let ac3 = wsv_add_client(s3.clone(), 4u64, true, false, false, "R".clone(), false, 0.0, 0.0)
+    let s4 = ac3.0.clone()
+    let store = [1u8, 2u8].to_vec()
+    let first = [3u8, 4u8].to_vec()
+    let sp8 = e220h_t_spec(8i64)
+    let s5 = e220h_t_create(s4, 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -5i64).0
+    let s6 = e220h_t_create(s5, 2u64, sp8.clone(), 8i64, store.clone(), first.clone(), -70000i64).0
+    let s7 = wsv_add_local(s6, e220h_t_spec(7i64), 0u64, 7i64).0
+    let s = e220h_t_clear(s7)
+    // (a) non-admin client 1 on client 2's entity: warn, no read/remove
+    let ra = wsv_handle_entity_destroy(s.clone(), 1u64, -70000i64, [7u8].to_vec(), false, 0.25, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert ra.1.ok == true && ra.1.warns.len() == 1u64
+    assert ra.1.warns[0u64] == "WorldServer: rejecting EntityDestroy from client 1 of other client entity -70000"
+    assert ra.0.events.len() == 0u64 && em_contains(ra.0.map.clone(), -70000i64) == true
+    // (b) missing entity in another client's space still warns (check before lookup)
+    let rb = wsv_handle_entity_destroy(s.clone(), 1u64, -70001i64, [7u8].to_vec(), false, 0.25, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert rb.1.ok == true && rb.1.warns.len() == 1u64
+    assert rb.1.warns[0u64] == "WorldServer: rejecting EntityDestroy from client 1 of other client entity -70001"
+    assert rb.0.events.len() == 0u64
+    // (c) admin client 4 allowed on client 2's entity, death=false
+    let sC = e220h_t_clear(e220h_t_track(s.clone(), 1u64, -70000i64, 2u64))
+    let rc = wsv_handle_entity_destroy(sC, 4u64, -70000i64, [7u8, 8u8].to_vec(), false, 0.25, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert rc.1.ok == true && rc.1.warns.len() == 0u64
+    assert rc.1.out.destroys.len() == 1u64
+    let dC = rc.1.out.destroys[0u64].clone()
+    assert dC.client == 1u64 && dC.entity_id == -70000i64 && dC.death == false
+    assert e220h_t_beq(dC.final_state.clone(), e220h_t_bytes("w:-70000:2:R"))
+    assert rc.0.events.len() == 5u64
+    assert rc.0.events[0u64] == "read:-70000:2:0.25:R"
+    assert rc.0.events[1u64] == "disableInterp:-70000"
+    assert rc.0.events[2u64] == "write:-70000:2:R->7:12"
+    assert rc.0.events[3u64] == "map.remove:-70000"
+    assert rc.0.events[4u64] == "uninit:-70000"
+    assert em_contains(rc.0.map.clone(), -70000i64) == false
+    // (d) server entity origin 0, client can_modify=false: silent skip
+    let sD = e220h_t_clear(rc.0.clone())
+    let rd = wsv_handle_entity_destroy(sD.clone(), 1u64, 7i64, [1u8].to_vec(), false, 0.0, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert rd.1.ok == true && rd.1.warns.len() == 0u64 && rd.0.events.len() == 0u64
+    assert em_contains(rd.0.map.clone(), 7i64) == true
+    // (e) server entity origin 1, can_modify=false: allowed; death=true; final delta to tracker
+    let sE0 = wsv_add_local(rd.0.clone(), e220h_t_spec(7i64), 1u64, 8i64).0
+    let sE = e220h_t_clear(e220h_t_track(sE0, 2u64, 8i64, 0u64))
+    let re = wsv_handle_entity_destroy(sE, 1u64, 8i64, [5u8].to_vec(), true, 0.0, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert re.1.ok == true && re.1.warns.len() == 0u64 && re.1.out.destroys.len() == 1u64
+    let dE = re.1.out.destroys[0u64].clone()
+    assert dE.client == 2u64 && dE.entity_id == 8i64 && dE.death == true
+    assert e220h_t_beq(dE.final_state.clone(), e220h_t_bytes("w:8:0:S"))
+    assert re.0.events.len() == 6u64
+    assert re.0.events[0u64] == "read:8:1:0:R"
+    assert re.0.events[1u64] == "disableInterp:8"
+    assert re.0.events[2u64] == "destroy:8:false:8:9"
+    assert re.0.events[3u64] == "write:8:0:S->1:7"
+    assert re.0.events[4u64] == "map.remove:8"
+    assert re.0.events[5u64] == "uninit:8"
+    assert em_contains(re.0.map.clone(), 8i64) == false
+    // (f) own entity -5, death=true, tracked by client 2
+    let sF = e220h_t_clear(e220h_t_track(re.0.clone(), 2u64, -5i64, 2u64))
+    let rf = wsv_handle_entity_destroy(sF, 1u64, -5i64, [3u8].to_vec(), true, 0.5, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert rf.1.ok == true && rf.1.warns.len() == 0u64 && rf.1.out.destroys.len() == 1u64
+    let dF = rf.1.out.destroys[0u64].clone()
+    assert dF.client == 2u64 && dF.entity_id == -5i64 && dF.death == true
+    assert e220h_t_beq(dF.final_state.clone(), e220h_t_bytes("w:-5:2:S"))
+    assert rf.0.events.len() == 6u64
+    assert rf.0.events[0u64] == "read:-5:1:0.5:R"
+    assert rf.0.events[1u64] == "disableInterp:-5"
+    assert rf.0.events[2u64] == "destroy:-5:false:5:6"
+    assert rf.0.events[3u64] == "write:-5:2:S->7:8"
+    assert rf.0.events[4u64] == "map.remove:-5"
+    assert rf.0.events[5u64] == "uninit:-5"
+    // (g) can_modify=true removes server entity origin 0, death=false, no tracker
+    let sg0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let acg = wsv_add_client(sg0, 1u64, false, false, true, "R".clone(), false, 0.0, 0.0)
+    let sg1 = wsv_add_local(acg.0.clone(), e220h_t_spec(7i64), 0u64, 9i64).0
+    let sg = e220h_t_clear(sg1)
+    let rg = wsv_handle_entity_destroy(sg, 1u64, 9i64, Vec.new<u8>(), false, 0.0, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert rg.1.ok == true && rg.1.warns.len() == 0u64 && rg.1.out.destroys.len() == 0u64
+    assert rg.0.events.len() == 4u64
+    assert rg.0.events[0u64] == "read:9:0:0:R"
+    assert rg.0.events[1u64] == "disableInterp:9"
+    assert rg.0.events[2u64] == "map.remove:9"
+    assert rg.0.events[3u64] == "uninit:9"
+    // (h) missing server entity: no-op
+    let rh = wsv_handle_entity_destroy(sg.clone(), 1u64, 10i64, [1u8].to_vec(), false, 0.0, e220h_t_write, e220h_t_read, e220h_t_destroy, e220h_t_uninit, e220h_t_tile)
+    assert rh.1.ok == true && rh.1.warns.len() == 0u64 && rh.0.events.len() == 0u64
+}
+
+test "bloodbound.E220h server remove entity final delta before uninit" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "A".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "B".clone())
+    let s3 = e220h_t_addc(s2, 3u64, "C".clone())
+    let store = [1u8, 2u8].to_vec()
+    let first = [3u8, 4u8].to_vec()
+    let sp8 = e220h_t_spec(8i64)
+    let s4 = e220h_t_create(s3, 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -5i64).0
+    let s5 = e220h_t_track(s4, 1u64, -5i64, 2u64)
+    let s6 = e220h_t_track(s5, 2u64, -5i64, 5u64)
+    let s = e220h_t_clear(s6)
+    let r = e220h_t_remove(s.clone(), -5i64, true)
+    assert !wsv_err_nonempty(r.2) && r.1.len() == 2u64
+    let sr = r.0.clone()
+    assert sr.events.len() == 5u64
+    assert sr.events[0u64] == "destroy:-5:false:5:6"
+    assert sr.events[1u64] == "write:-5:2:A->7:8"
+    assert sr.events[2u64] == "write:-5:5:B->9:8"
+    assert sr.events[3u64] == "map.remove:-5"
+    assert sr.events[4u64] == "uninit:-5"
+    let p0 = r.1[0u64].clone()
+    let p1 = r.1[1u64].clone()
+    assert p0.client == 1u64 && p0.entity_id == -5i64 && p0.death == true
+    assert e220h_t_beq(p0.final_state.clone(), e220h_t_bytes("w:-5:2:A"))
+    assert p1.client == 2u64 && p1.entity_id == -5i64 && p1.death == true
+    assert e220h_t_beq(p1.final_state.clone(), e220h_t_bytes("w:-5:5:B"))
+    assert sr.clients[0u64].slaves_net_version.len() == 0u64
+    assert sr.clients[1u64].slaves_net_version.len() == 0u64
+    assert sr.clients[2u64].slaves_net_version.len() == 0u64
+    assert em_contains(sr.map.clone(), -5i64) == false && sr.roles.len() == 0u64
+    // unknown id: no-op
+    let su = e220h_t_clear(sr.clone())
+    let ru = e220h_t_remove(su, 999i64, true)
+    assert !wsv_err_nonempty(ru.2) && ru.1.len() == 0u64 && ru.0.events.len() == 0u64
+    // empty delta from write still emits a destroy packet
+    let s11a = wsv_add_local(sr.clone(), sp8.clone(), 0u64, 11i64).0
+    let s11b = e220h_t_clear(e220h_t_track(s11a, 2u64, 11i64, 3u64))
+    let r11 = e220h_t_remove(s11b, 11i64, false)
+    assert !wsv_err_nonempty(r11.2) && r11.1.len() == 1u64
+    let p11 = r11.1[0u64].clone()
+    assert p11.client == 2u64 && p11.entity_id == 11i64 && p11.death == false && p11.final_state.len() == 0u64
+    assert r11.0.events.len() == 3u64
+    assert r11.0.events[0u64] == "write:11:3:B->4:0"
+    assert r11.0.events[1u64] == "map.remove:11"
+    assert r11.0.events[2u64] == "uninit:11"
+    // write error on client 1: version 2 removed, no packet, client 2 not reached, map intact
+    let sw0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sw1 = e220h_t_addc(sw0, 1u64, "ERRW".clone())
+    let sw2 = e220h_t_addc(sw1, 2u64, "B".clone())
+    let sw3 = e220h_t_create(sw2, 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -7i64).0
+    let sw4 = e220h_t_track(sw3, 1u64, -7i64, 2u64)
+    let sw5 = e220h_t_clear(e220h_t_track(sw4, 2u64, -7i64, 5u64))
+    let rw = e220h_t_remove(sw5, -7i64, false)
+    assert rw.2.etype == "IOException" && rw.2.text == "write boom"
+    assert rw.1.len() == 0u64 && rw.0.events.len() == 0u64
+    assert rw.0.clients[0u64].slaves_net_version.len() == 0u64
+    assert rw.0.clients[1u64].slaves_net_version.len() == 1u64
+    assert rw.0.clients[1u64].slaves_net_version[0u64].0 == -7i64
+    assert rw.0.clients[1u64].slaves_net_version[0u64].1 == 5u64
+    assert em_contains(rw.0.map.clone(), -7i64) == true && wsv_role_index(rw.0.roles.clone(), -7i64) >= 0i64
+    // destroy error aborts before writes/map removal
+    let sD0 = e220h_t_create(sw2, 1u64, sp8.clone(), 8i64, store.clone(), first.clone(), -9999i64).0
+    let sD = e220h_t_clear(sD0)
+    let rD = e220h_t_remove(sD, -9999i64, true)
+    assert rD.2.etype == "StarException" && rD.2.text == "destroy boom"
+    assert rD.1.len() == 0u64 && rD.0.events.len() == 0u64
+    assert em_contains(rD.0.map.clone(), -9999i64) == true
+    // tile entity remove calls tile hook before map removal
+    let sT0 = e220h_t_create(sw2, 1u64, e220h_t_spec(1i64), 1i64, store.clone(), first.clone(), -9i64).0
+    let sT = e220h_t_clear(sT0)
+    let rT = e220h_t_remove(sT, -9i64, false)
+    assert !wsv_err_nonempty(rT.2) && rT.1.len() == 0u64
+    assert rT.0.events.len() == 3u64
+    assert rT.0.events[0u64] == "tile:-9:remove"
+    assert rT.0.events[1u64] == "map.remove:-9"
+    assert rT.0.events[2u64] == "uninit:-9"
+}
+
+test "bloodbound.E220h server queue update packets create update out of range" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "R".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "R".clone())
+    let s3 = wsv_add_local(s2, e220h_t_spec(7i64), 0u64, 10i64).0
+    let s4 = wsv_add_local(s3, e220h_t_spec(8i64), 0u64, 11i64).0
+    let sp12 = e220h_t_spec(8i64)
+    sp12.master_only = true
+    let s5 = wsv_add_local(s4, sp12.clone(), 0u64, 12i64).0
+    let s6 = e220h_t_create(s5, 1u64, e220h_t_spec(8i64), 8i64, [1u8, 2u8].to_vec(), [3u8, 4u8].to_vec(), -5i64).0
+    let s7 = e220h_t_track(s6, 1u64, 10i64, 4u64)
+    let s = e220h_t_clear(s7)
+    let mon = Vec.new<i64>()
+    mon.push(11i64); mon.push(12i64); mon.push(-5i64)
+    let q = wsv_queue_update_packets(s.clone(), 1u64, true, mon.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(q.2)
+    let sq = q.0.clone()
+    assert q.1.destroys.len() == 1u64
+    let d10 = q.1.destroys[0u64].clone()
+    assert d10.client == 1u64 && d10.entity_id == 10i64 && d10.death == false && d10.final_state.len() == 0u64
+    assert q.1.updates.len() == 1u64 && q.1.updates[0u64].for_connection == 0u64 && q.1.updates[0u64].deltas.len() == 0u64
+    assert q.1.creates.len() == 1u64
+    let c11 = q.1.creates[0u64].clone()
+    assert c11.client == 1u64 && c11.entity_type == 8i64 && c11.entity_id == 11i64
+    assert e220h_t_beq(c11.store.clone(), e220h_t_bytes("st:11:R"))
+    assert e220h_t_beq(c11.first_state.clone(), e220h_t_bytes("w:11:0:R"))
+    assert sq.events.len() == 2u64
+    assert sq.events[0u64] == "write:11:0:R->1:8"
+    assert sq.events[1u64] == "store:11:R:7"
+    assert sq.clients[0u64].slaves_net_version.len() == 1u64
+    assert sq.clients[0u64].slaves_net_version[0u64].0 == 11i64
+    assert sq.clients[0u64].slaves_net_version[0u64].1 == 1u64
+    assert em_contains(sq.map.clone(), 12i64) == true
+    // pendingForward on another client adds its update set even when empty
+    let ci2 = wsv_client_index(sq.clients.clone(), 2u64).to_u64()
+    let cl2 = sq.clients[ci2].clone()
+    cl2.pending_forward = true
+    sq.clients[ci2] = cl2.clone()
+    let s8 = e220h_t_clear(sq.clone())
+    let mon2 = Vec.new<i64>()
+    mon2.push(11i64); mon2.push(12i64)
+    let q2 = wsv_queue_update_packets(s8.clone(), 1u64, true, mon2.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(q2.2)
+    assert q2.1.updates.len() == 2u64
+    assert q2.1.updates[0u64].for_connection == 0u64 && q2.1.updates[0u64].deltas.len() == 1u64
+    assert q2.1.updates[0u64].deltas[0u64].entity_id == 11i64
+    assert e220h_t_beq(q2.1.updates[0u64].deltas[0u64].delta.clone(), e220h_t_bytes("w:11:1:R"))
+    assert q2.1.updates[1u64].for_connection == 2u64 && q2.1.updates[1u64].deltas.len() == 0u64
+    assert q2.0.events.len() == 1u64 && q2.0.events[0u64] == "write:11:1:R->2:8"
+    // V14: existing version without update set: no write, version unchanged; unversioned still created
+    let sv0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sv1 = e220h_t_addc(sv0, 1u64, "R".clone())
+    let sv2 = wsv_add_local(sv1, e220h_t_spec(8i64), 0u64, 11i64).0
+    let sv3 = wsv_add_local(sv2, e220h_t_spec(8i64), 0u64, 13i64).0
+    let sv4 = e220h_t_track(sv3, 1u64, 11i64, 3u64)
+    let sv = e220h_t_clear(sv4)
+    let mv = Vec.new<i64>()
+    mv.push(11i64); mv.push(13i64)
+    let qv = wsv_queue_update_packets(sv.clone(), 1u64, false, mv.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(qv.2)
+    let sqv = qv.0.clone()
+    assert qv.1.updates.len() == 0u64 && qv.1.destroys.len() == 0u64 && qv.1.creates.len() == 1u64
+    assert qv.1.creates[0u64].entity_id == 13i64 && qv.1.creates[0u64].entity_type == 8i64
+    assert e220h_t_beq(qv.1.creates[0u64].store.clone(), e220h_t_bytes("st:13:R"))
+    assert e220h_t_beq(qv.1.creates[0u64].first_state.clone(), e220h_t_bytes("w:13:0:R"))
+    assert sqv.events.len() == 2u64
+    assert sqv.events[0u64] == "write:13:0:R->1:8"
+    assert sqv.events[1u64] == "store:13:R:7"
+    assert sqv.clients[0u64].slaves_net_version.len() == 2u64
+    assert sqv.clients[0u64].slaves_net_version[0u64].0 == 11i64 && sqv.clients[0u64].slaves_net_version[0u64].1 == 3u64
+    assert sqv.clients[0u64].slaves_net_version[1u64].0 == 13i64 && sqv.clients[0u64].slaves_net_version[1u64].1 == 1u64
+    // with update set: empty delta updates version, empty update-set packet still appended;
+    // tracked entity 13 out of monitored ids gets an out-of-range destroy (no write)
+    let m11 = Vec.new<i64>()
+    m11.push(11i64)
+    let qe = wsv_queue_update_packets(sqv.clone(), 1u64, true, m11.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(qe.2)
+    assert qe.1.updates.len() == 1u64 && qe.1.updates[0u64].for_connection == 0u64 && qe.1.updates[0u64].deltas.len() == 0u64
+    assert qe.1.creates.len() == 0u64 && qe.1.destroys.len() == 1u64
+    assert qe.1.destroys[0u64].client == 1u64 && qe.1.destroys[0u64].entity_id == 13i64 && qe.1.destroys[0u64].death == false
+    assert qe.1.destroys[0u64].final_state.len() == 0u64
+    assert qe.0.events.len() == 3u64 && qe.0.events[2u64] == "write:11:3:R->4:0"
+    assert qe.0.clients[0u64].slaves_net_version.len() == 1u64
+    assert qe.0.clients[0u64].slaves_net_version[0u64].0 == 11i64 && qe.0.clients[0u64].slaves_net_version[0u64].1 == 4u64
+    // non-empty deltas for tracked entities
+    let sqe = e220h_t_track(qe.0.clone(), 1u64, 13i64, 1u64)
+    let qn = wsv_queue_update_packets(sqe.clone(), 1u64, true, mv.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(qn.2)
+    assert qn.1.updates.len() == 1u64 && qn.1.updates[0u64].deltas.len() == 2u64
+    assert qn.1.updates[0u64].deltas[0u64].entity_id == 11i64
+    assert e220h_t_beq(qn.1.updates[0u64].deltas[0u64].delta.clone(), e220h_t_bytes("w:11:4:R"))
+    assert qn.1.updates[0u64].deltas[1u64].entity_id == 13i64
+    assert e220h_t_beq(qn.1.updates[0u64].deltas[1u64].delta.clone(), e220h_t_bytes("w:13:1:R"))
+    assert qn.0.events.len() == 5u64
+    assert qn.0.events[3u64] == "write:11:4:R->5:8"
+    assert qn.0.events[4u64] == "write:13:1:R->2:8"
+    assert qn.0.clients[0u64].slaves_net_version[0u64].1 == 5u64
+    assert qn.0.clients[0u64].slaves_net_version[1u64].1 == 2u64
+}
+
+test "bloodbound.E220h server net state cache and pending forward" {
+    // same rules/version within one tick: one write, second client hits cache
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "R".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "R".clone())
+    let s3 = wsv_add_local(s2, e220h_t_spec(7i64), 0u64, 7i64).0
+    let s4 = e220h_t_track(s3, 1u64, 7i64, 0u64)
+    let sA = e220h_t_clear(e220h_t_track(s4, 2u64, 7i64, 0u64))
+    let m7 = Vec.new<i64>()
+    m7.push(7i64)
+    let q1 = wsv_queue_update_packets(sA.clone(), 1u64, true, m7.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(q1.2) && q1.1.updates.len() == 1u64 && q1.1.updates[0u64].deltas.len() == 1u64
+    assert e220h_t_beq(q1.1.updates[0u64].deltas[0u64].delta.clone(), e220h_t_bytes("w:7:0:R"))
+    assert q1.0.events.len() == 1u64 && q1.0.events[0u64] == "write:7:0:R->1:7"
+    assert q1.0.net_cache.len() == 1u64
+    assert q1.0.clients[0u64].slaves_net_version[0u64].1 == 1u64
+    let q2 = wsv_queue_update_packets(q1.0.clone(), 2u64, true, m7.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(q2.2) && q2.1.updates.len() == 1u64 && q2.1.updates[0u64].deltas.len() == 1u64
+    assert e220h_t_beq(q2.1.updates[0u64].deltas[0u64].delta.clone(), e220h_t_bytes("w:7:0:R"))
+    assert q2.0.events.len() == 2u64 && q2.0.events[0u64] == "write:7:0:R->1:7" && q2.0.events[1u64] == "cache:7:0:R"
+    assert q2.0.clients[0u64].slaves_net_version[0u64].1 == 1u64
+    assert q2.0.clients[1u64].slaves_net_version[0u64].1 == 1u64
+    assert q2.0.net_cache.len() == 1u64
+    // different rules: separate cache entries and writes
+    let sb0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sb1 = e220h_t_addc(sb0, 1u64, "R".clone())
+    let sb2 = e220h_t_addc(sb1, 2u64, "S".clone())
+    let sb3 = wsv_add_local(sb2, e220h_t_spec(7i64), 0u64, 7i64).0
+    let sb4 = e220h_t_track(sb3, 1u64, 7i64, 0u64)
+    let sB = e220h_t_clear(e220h_t_track(sb4, 2u64, 7i64, 0u64))
+    let qb1 = wsv_queue_update_packets(sB.clone(), 1u64, true, m7.clone(), e220h_t_write, e220h_t_store)
+    assert qb1.0.events.len() == 1u64 && qb1.0.events[0u64] == "write:7:0:R->1:7"
+    let qb2 = wsv_queue_update_packets(qb1.0.clone(), 2u64, true, m7.clone(), e220h_t_write, e220h_t_store)
+    assert qb2.0.events.len() == 2u64 && qb2.0.events[1u64] == "write:7:0:S->1:7"
+    assert qb2.0.net_cache.len() == 2u64
+    assert qb2.1.updates[0u64].deltas.len() == 1u64
+    assert e220h_t_beq(qb2.1.updates[0u64].deltas[0u64].delta.clone(), e220h_t_bytes("w:7:0:S"))
+    // end tick clears cache and pendingForward; next tick writes again
+    let sB2 = qb2.0.clone()
+    let cl1 = sB2.clients[0u64].clone()
+    cl1.pending_forward = true
+    sB2.clients[0u64] = cl1.clone()
+    let sEnd = wsv_end_tick(sB2.clone())
+    assert sEnd.net_cache.len() == 0u64
+    assert sEnd.clients[0u64].pending_forward == false && sEnd.clients[1u64].pending_forward == false
+    let qb3 = wsv_queue_update_packets(sEnd.clone(), 2u64, true, m7.clone(), e220h_t_write, e220h_t_store)
+    assert qb3.0.events.len() == 3u64 && qb3.0.events[2u64] == "write:7:1:S->2:7"
+    assert qb3.0.clients[1u64].slaves_net_version[0u64].1 == 2u64
+    assert qb3.0.net_cache.len() == 1u64
+    // pendingForward forwards client 2's entity deltas to client 1 only while latched
+    let sc0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sc1 = e220h_t_addc(sc0, 1u64, "R".clone())
+    let sc2 = e220h_t_addc(sc1, 2u64, "R".clone())
+    let sc3 = e220h_t_create(sc2, 2u64, e220h_t_spec(8i64), 8i64, [1u8, 2u8].to_vec(), [3u8, 4u8].to_vec(), -70000i64).0
+    let sc4 = e220h_t_track(sc3, 1u64, -70000i64, 0u64)
+    let sC = e220h_t_clear(sc4)
+    let mc = Vec.new<i64>()
+    mc.push(-70000i64)
+    let qc1 = wsv_queue_update_packets(sC.clone(), 1u64, false, mc.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(qc1.2) && qc1.1.updates.len() == 0u64 && qc1.1.creates.len() == 0u64
+    assert qc1.0.events.len() == 0u64 && qc1.0.clients[0u64].slaves_net_version[0u64].1 == 0u64
+    let sC1 = qc1.0.clone()
+    let ci2 = wsv_client_index(sC1.clients.clone(), 2u64).to_u64()
+    let cl2 = sC1.clients[ci2].clone()
+    cl2.pending_forward = true
+    sC1.clients[ci2] = cl2.clone()
+    let qc2 = wsv_queue_update_packets(sC1.clone(), 1u64, false, mc.clone(), e220h_t_write, e220h_t_store)
+    assert !wsv_err_nonempty(qc2.2) && qc2.1.updates.len() == 1u64
+    assert qc2.1.updates[0u64].for_connection == 2u64 && qc2.1.updates[0u64].deltas.len() == 1u64
+    assert qc2.1.updates[0u64].deltas[0u64].entity_id == -70000i64
+    assert e220h_t_beq(qc2.1.updates[0u64].deltas[0u64].delta.clone(), e220h_t_bytes("w:-70000:0:R"))
+    assert qc2.0.events.len() == 1u64 && qc2.0.events[0u64] == "write:-70000:0:R->1:12"
+    assert qc2.0.clients[0u64].slaves_net_version[0u64].1 == 1u64
+    let sEndC = wsv_end_tick(qc2.0.clone())
+    assert sEndC.clients[1u64].pending_forward == false && sEndC.net_cache.len() == 0u64
+}
+
+test "bloodbound.E220h server world step master destroy queue" {
+    let s0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0, 1u64, "R".clone())
+    let s2 = e220h_t_addc(s1, 2u64, "S".clone())
+    let s3 = wsv_add_local(s2, e220h_t_spec(0i64), 0u64, 3i64).0
+    let s4 = wsv_add_local(s3, e220h_t_spec(1i64), 0u64, 6i64).0
+    let s5 = wsv_add_local(s4, e220h_t_spec(7i64), 0u64, 5i64).0
+    let i5 = em_index(s5.map.clone(), 5i64).to_u64()
+    s5.map.entries[i5].mode = .Some(WSV_MODE_SLAVE)
+    let s6 = wsv_add_local(s5, e220h_t_spec(8i64), 0u64, 4i64).0
+    let s7 = e220h_t_track(s6, 1u64, 3i64, 0u64)
+    let s8 = e220h_t_clear(e220h_t_track(s7, 2u64, 4i64, 0u64))
+    let r = wsv_world_step(s8.clone(), 0.5, 1u64, true, e220h_t_write, e220h_t_destroy, e220h_t_uninit, e220h_t_update, e220h_t_tile)
+    assert r.1.ok == true && !wsv_err_nonempty(r.1.err)
+    let sr = r.0.clone()
+    assert r.1.visited.len() == 4u64
+    assert r.1.visited[0u64] == 3i64 && r.1.visited[1u64] == 6i64 && r.1.visited[2u64] == 5i64 && r.1.visited[3u64] == 4i64
+    assert r.1.removed.len() == 2u64 && r.1.removed[0u64] == 3i64 && r.1.removed[1u64] == 4i64
+    assert sr.events.len() == 15u64
+    assert sr.events[0u64] == "update:3:true"
+    assert sr.events[1u64] == "tile:3"
+    assert sr.events[2u64] == "update:6:false"
+    assert sr.events[3u64] == "tile:6"
+    assert sr.events[4u64] == "update:5:true"
+    assert sr.events[5u64] == "update:4:true"
+    assert sr.events[6u64] == "tile:3:remove"
+    assert sr.events[7u64] == "destroy:3:false:3:4"
+    assert sr.events[8u64] == "write:3:0:R->1:7"
+    assert sr.events[9u64] == "map.remove:3"
+    assert sr.events[10u64] == "uninit:3"
+    assert sr.events[11u64] == "destroy:4:false:4:5"
+    assert sr.events[12u64] == "write:4:0:S->1:7"
+    assert sr.events[13u64] == "map.remove:4"
+    assert sr.events[14u64] == "uninit:4"
+    assert r.1.out.destroys.len() == 2u64
+    let d3 = r.1.out.destroys[0u64].clone()
+    let d4 = r.1.out.destroys[1u64].clone()
+    assert d3.client == 1u64 && d3.entity_id == 3i64 && d3.death == true
+    assert e220h_t_beq(d3.final_state.clone(), e220h_t_bytes("w:3:0:R"))
+    assert d4.client == 2u64 && d4.entity_id == 4i64 && d4.death == true
+    assert e220h_t_beq(d4.final_state.clone(), e220h_t_bytes("w:4:0:S"))
+    assert r.1.out.creates.len() == 0u64 && r.1.out.updates.len() == 0u64 && r.1.out.spawns.len() == 0u64
+    assert em_size(sr.map.clone()) == 2i64
+    assert em_contains(sr.map.clone(), 6i64) == true && em_contains(sr.map.clone(), 5i64) == true
+    assert em_contains(sr.map.clone(), 3i64) == false && em_contains(sr.map.clone(), 4i64) == false
+    let e5 = em_entity(sr.map.clone(), 5i64).unwrap_or(e220h_t_dummy())
+    assert e5.destroy == true && wsv_ent_is_slave(e5.clone())
+    assert sr.clients[0u64].slaves_net_version.len() == 0u64 && sr.clients[1u64].slaves_net_version.len() == 0u64
+    // update error on 5 (step 99): pass stops, nothing removed, visited includes 5
+    let se0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let se1 = e220h_t_addc(se0, 1u64, "R".clone())
+    let se2 = e220h_t_addc(se1, 2u64, "S".clone())
+    let se3 = wsv_add_local(se2, e220h_t_spec(0i64), 0u64, 3i64).0
+    let se4 = wsv_add_local(se3, e220h_t_spec(1i64), 0u64, 6i64).0
+    let se5 = wsv_add_local(se4, e220h_t_spec(7i64), 0u64, 5i64).0
+    let ie5 = em_index(se5.map.clone(), 5i64).to_u64()
+    se5.map.entries[ie5].mode = .Some(WSV_MODE_SLAVE)
+    let se6 = wsv_add_local(se5, e220h_t_spec(8i64), 0u64, 4i64).0
+    let se = e220h_t_clear(se6)
+    let re = wsv_world_step(se.clone(), 0.5, 99u64, true, e220h_t_write, e220h_t_destroy, e220h_t_uninit, e220h_t_update, e220h_t_tile)
+    assert re.1.ok == false && re.1.err.etype == "StarException" && re.1.err.text == "update boom"
+    assert re.1.visited.len() == 3u64 && re.1.visited[0u64] == 3i64 && re.1.visited[1u64] == 6i64 && re.1.visited[2u64] == 5i64
+    assert re.1.removed.len() == 0u64 && re.1.out.destroys.len() == 0u64
+    assert re.0.events.len() == 4u64
+    assert re.0.events[0u64] == "update:3:true"
+    assert re.0.events[1u64] == "tile:3"
+    assert re.0.events[2u64] == "update:6:false"
+    assert re.0.events[3u64] == "tile:6"
+    assert em_size(re.0.map.clone()) == 4i64
+    // em_set_entity_info duplicate unique error: pass stops, nothing removed
+    let sd0 = wsv_new(100.0, 100.0, 1i64, 64i64)
+    let sd1 = wsv_add_local(sd0, e220h_t_spec(0i64), 0u64, 1i64).0
+    let sd2 = wsv_add_local(sd1, e220h_t_spec(1i64), 0u64, 2i64).0
+    let i1 = em_index(sd2.map.clone(), 1i64).to_u64()
+    let i2 = em_index(sd2.map.clone(), 2i64).to_u64()
+    sd2.map.entries[i1].unique_id = .Some("u".clone())
+    sd2.map.entries[i1].bound_unique_id = .Some("u".clone())
+    sd2.map.entries[i2].unique_id = .Some("u".clone())
+    let sd = e220h_t_clear(sd2.clone())
+    let rdu = wsv_world_step(sd.clone(), 0.5, 1u64, true, e220h_t_write, e220h_t_destroy, e220h_t_uninit, e220h_t_update, e220h_t_tile)
+    assert rdu.1.ok == false && rdu.1.err.etype == "EntityMapException"
+    assert rdu.1.err.text == "Duplicate entity unique id on entity ids (1) and (2)"
+    assert rdu.1.visited.len() == 2u64 && rdu.1.visited[0u64] == 1i64 && rdu.1.visited[1u64] == 2i64
+    assert rdu.1.removed.len() == 0u64 && rdu.1.out.destroys.len() == 0u64
+    assert rdu.0.events.len() == 4u64
+    assert rdu.0.events[0u64] == "update:1:false"
+    assert rdu.0.events[1u64] == "tile:1"
+    assert rdu.0.events[2u64] == "update:2:false"
+    assert rdu.0.events[3u64] == "tile:2"
+    assert em_size(rdu.0.map.clone()) == 2i64
+}
+
+// ----- E220h / M15h: WorldClient value facade (client side) -----
+// Original: StarWorldClient.cpp:223-233,235-268,958-1009,1354-1368,1370-1395,
+// 1520-1534,1619-1635,1755-1788,2244-2253; StarEntity.cpp:29-47,170-180.
+// Uses the E220h shared model above (WclClient/WclTimer/WsvOut/WsvErr and wsv_*
+// helpers) and the E220a/b EntityMap. Seam callbacks are plain function parameters
+// (Blood refuses fn-typed struct fields):
+//   write:   fn(entity_id, fromVersion, rules) -> WsvWriteOut
+//   read:    fn(handle_or_entity_id, bytes, interpolationTime, rules) -> WsvErr
+//   store:   fn(entity_id, rules) -> WsvStoreOut
+//   load:    fn(entityType, storeData, rules) -> WsvLoadOut
+//   destroy: fn(entity_id, renderCallbackFlag) -> WsvDestroyOut
+//   uninit:  fn(entity_id) -> WsvErr
+//   update:  fn(entity_id, dt, step) -> WsvUpdateOut
+// Events are model instrumentation (E220h recon section 4.7), not C++ output.
+
+priv fn wcl_new(client_id: u64, rules: str, interp_enabled: bool, extrap_hint: f64, lead_time: f64, world_w: f64, world_h: f64, begin_id: i64, end_id: i64) -> WclClient {
+    WclClient {
+        client_id: client_id,
+        in_world: true,
+        rules: rules.clone(),
+        interp_enabled: interp_enabled,
+        interp_extrapolation_hint: extrap_hint,
+        interp_lead_time: lead_time,
+        map: em_new_world(world_w, world_h, begin_id, end_id),
+        roles: Vec.new<WsvRole>(),
+        master_net_version: Vec.new<(i64, u64)>(),
+        startup_hidden: Vec.new<i64>(),
+        timers: Vec.new<WclTimer>(),
+        seen_errors: Vec.new<str>(),
+        events: Vec.new<str>(),
+    }
+}
+priv fn wcl_set_in_world(c0: WclClient, in_world: bool) -> WclClient {
+    let c = c0.clone()
+    c.in_world = in_world
+    c
+}
+priv fn wcl_err_present(e: WsvErr) -> bool { e.etype != "" || e.text != "" }
+priv fn wcl_entity_is_master(e: EmEntity) -> bool {
+    if e.mode is .Some(m) { return m == WSV_MODE_MASTER }
+    false
+}
+priv fn wcl_entity_is_slave(e: EmEntity) -> bool {
+    if e.mode is .Some(m) { return m == WSV_MODE_SLAVE }
+    false
+}
+// StarEntity.cpp:29-41: null world -> null world pointer; id 0 -> null entity id;
+// already initialized (mode engaged) -> already initialized. Client world pointer is
+// always present (the WorldClient), kept as a parameter for the generic contract.
+priv fn wcl_ent_init(e0: EmEntity, world_present: bool, entity_id: i64, mode: i64) -> (EmEntity, WsvErr) {
+    let e = e0.clone()
+    if world_present == false { return (e.clone(), wsv_err("EntityException", "Entity::init called with null world pointer")) }
+    if entity_id == 0i64 { return (e.clone(), wsv_err("EntityException", "Entity::init called with null entity id")) }
+    if e.mode is .Some(_) { return (e.clone(), wsv_err("EntityException", "Entity::init called when already initialized")) }
+    e.id = entity_id.clone()
+    e.mode = .Some(mode.clone())
+    (e.clone(), wsv_ok())
+}
+priv fn wcl_has_i64(v: Vec<i64>, x: i64) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == x { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn wcl_remove_i64(v0: Vec<i64>, x: i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < v0.len() {
+        if v0[i] != x { out.push(v0[i]) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn wcl_has_str(v: Vec<str>, x: str) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == x { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn wcl_ver_index(v: Vec<(i64, u64)>, id: i64) -> i64 {
+    let i = 0u64
+    while i < v.len() {
+        let p = v[i].clone()
+        if p.0 == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+// StarMap.hpp:168-178 maybeTake: erase before the caller writes the final delta.
+priv fn wcl_ver_take(v0: Vec<(i64, u64)>, id: i64) -> (Vec<(i64, u64)>, Option<u64>) {
+    let idx = wcl_ver_index(v0.clone(), id)
+    if idx < 0i64 { return (v0.clone(), Option<u64>.None) }
+    let iu = idx.to_u64()
+    let ver = v0[iu].clone().1
+    let out = Vec.new<(i64, u64)>()
+    let i = 0u64
+    while i < v0.len() {
+        if i != iu { out.push(v0[i].clone()) }
+        i = i + 1u64
+    }
+    (out, .Some(ver))
+}
+priv fn wcl_ver_set(v0: Vec<(i64, u64)>, id: i64, ver: u64) -> Vec<(i64, u64)> {
+    let out = v0.clone()
+    let idx = wcl_ver_index(out.clone(), id)
+    if idx >= 0i64 { out[idx.to_u64()] = (id, ver) } else { out.push((id, ver)) }
+    out
+}
+priv fn wcl_role_index(roles: Vec<WsvRole>, id: i64) -> i64 {
+    let i = 0u64
+    while i < roles.len() {
+        if roles[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn wcl_remove_role(roles0: Vec<WsvRole>, id: i64) -> Vec<WsvRole> {
+    let out = Vec.new<WsvRole>()
+    let i = 0u64
+    while i < roles0.len() {
+        if roles0[i].id != id { out.push(roles0[i].clone()) }
+        i = i + 1u64
+    }
+    out
+}
+// StarMap.hpp:197-204 Map::value default: a missing entity key reads an empty delta.
+priv fn wcl_delta_lookup(deltas: Vec<EntDelta>, id: i64) -> Vec<u8> {
+    let i = 0u64
+    while i < deltas.len() {
+        if deltas[i].entity_id == id { return deltas[i].delta.clone() }
+        i = i + 1u64
+    }
+    Vec.new<u8>()
+}
+
+// StarWorldClient.cpp:2244-2253: master without a tracked version -> write from 0,
+// store version, netStoreEntity, EntityCreatePacket. The version entry is stored before
+// netStoreEntity (so a store error leaves the version tracked, as in C++).
+priv fn wcl_notify_entity_create(c0: WclClient, id: i64, write: fn(i64, u64, str) -> WsvWriteOut, store: fn(i64, str) -> WsvStoreOut) -> (WclClient, WsvOut, WsvErr) {
+    let c = c0.clone()
+    let out = wsv_out_new()
+    let eo = em_entity(c.map.clone(), id)
+    if eo is .Some(e) {
+        if wcl_entity_is_master(e.clone()) == false { return (c, out, wsv_ok()) }
+        if wcl_ver_index(c.master_net_version.clone(), id) >= 0i64 { return (c, out, wsv_ok()) }
+        let rules = c.rules.clone()
+        let w = write(id, 0u64, rules.clone())
+        if wcl_err_present(w.err.clone()) { return (c, out, w.err.clone()) }
+        c.events.push("write:${id}:0:${rules}->${w.version}:${w.delta.len()}".clone())
+        c.master_net_version = wcl_ver_set(c.master_net_version.clone(), id, w.version.clone())
+        let st = store(id, rules.clone())
+        if wcl_err_present(st.err.clone()) { return (c, out, st.err.clone()) }
+        c.events.push("store:${id}:${rules}:${st.bytes.len()}".clone())
+        out.creates.push(WsvCreatePkt { client: c.client_id.clone(), entity_type: e.ent_type.clone(), store: st.bytes.clone(), first_state: w.delta.clone(), entity_id: id })
+        return (c, out, wsv_ok())
+    }
+    (c, out, wsv_ok())
+}
+
+// StarWorldClient.cpp:1619-1635. ConnectionId overload ignores the connection.
+// ClientSlaveOnly: entity is not initialized/added and gets no version; SpawnEntityPacket
+// is built from netStoreEntity + writeNetState(0) (Blood evaluates write then store;
+// C++ constructor argument order is unspecified).
+priv fn wcl_add_entity(c0: WclClient, spec: WsvEntSpec, requested_id: i64, write: fn(i64, u64, str) -> WsvWriteOut, store: fn(i64, str) -> WsvStoreOut) -> (WclClient, i64, WsvOut, WsvErr) {
+    let c = c0.clone()
+    let out = wsv_out_new()
+    if c.in_world == false { return (c, 0i64, out, wsv_ok()) }
+    if spec.client_entity_mode != WSV_CEM_SLAVE_ONLY {
+        let r = em_reserve_specific(c.map.clone(), requested_id)
+        if r.2 != "" { return (c, 0i64, out, wsv_err("EntityMapException", r.2.clone())) }
+        c.map = r.0.clone()
+        let id = r.1.clone()
+        let e0 = wsv_spec_entity(id.clone(), spec.clone())
+        e0.destroy = spec.should_destroy.clone()
+        let ir = wcl_ent_init(e0.clone(), true, id.clone(), WSV_MODE_MASTER)
+        if wcl_err_present(ir.1.clone()) { return (c, 0i64, out, ir.1.clone()) }
+        let ar = em_add(c.map.clone(), ir.0.clone())
+        if ar.1 != "" { return (c, 0i64, out, wsv_err("EntityMapException", ar.1.clone())) }
+        c.map = ar.0.clone()
+        c.roles.push(WsvRole { id: id.clone(), origin_connection: 0u64, client_entity_mode: spec.client_entity_mode.clone(), master_only: spec.master_only.clone(), should_destroy: spec.should_destroy.clone() })
+        c.events.push("init:${id}:Master:0".clone())
+        c.events.push("add:${id}".clone())
+        let n = wcl_notify_entity_create(c.clone(), id.clone(), write, store)
+        c = n.0.clone()
+        out.creates = n.1.creates.clone()
+        return (c, id.clone(), out, n.2.clone())
+    }
+    let rules = c.rules.clone()
+    let w = write(0i64, 0u64, rules.clone())
+    if wcl_err_present(w.err.clone()) { return (c, 0i64, out, w.err.clone()) }
+    c.events.push("write:0:0:${rules}->${w.version}:${w.delta.len()}".clone())
+    let st = store(0i64, rules.clone())
+    if wcl_err_present(st.err.clone()) { return (c, 0i64, out, st.err.clone()) }
+    c.events.push("store:0:${rules}:${st.bytes.len()}".clone())
+    out.spawns.push(WsvSpawnPkt { client: c.client_id.clone(), entity_type: spec.ent_type.clone(), store: st.bytes.clone(), first_state: w.delta.clone() })
+    (c, 0i64, out, wsv_ok())
+}
+
+// StarWorldClient.cpp:235-268: destroy(&renderCallback) when andDie -> final delta for
+// tracked masters (version taken first, packet sent even when delta is empty) ->
+// map remove -> uninit.
+priv fn wcl_remove_entity(c0: WclClient, id: i64, and_die: bool, write: fn(i64, u64, str) -> WsvWriteOut, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr) -> (WclClient, WsvOut, WsvErr) {
+    let c = c0.clone()
+    let out = wsv_out_new()
+    if em_contains(c.map.clone(), id) == false { return (c, out, wsv_ok()) }
+    if and_die {
+        let d = destroy(id, true)
+        if wcl_err_present(d.err.clone()) { return (c, out, d.err.clone()) }
+        c.events.push("destroy:${id}:true:${d.particles}:${d.audios}".clone())
+    }
+    let vt = wcl_ver_take(c.master_net_version.clone(), id)
+    c.master_net_version = vt.0.clone()
+    if vt.1 is .Some(version) {
+        let rules = c.rules.clone()
+        let w = write(id, version.clone(), rules.clone())
+        if wcl_err_present(w.err.clone()) { return (c, out, w.err.clone()) }
+        c.events.push("write:${id}:${version}:${rules}->${w.version}:${w.delta.len()}".clone())
+        out.destroys.push(WsvDestroyPkt { client: c.client_id.clone(), entity_id: id, final_state: w.delta.clone(), death: and_die.clone() })
+    }
+    let rr = em_remove(c.map.clone(), id)
+    c.map = rr.0.clone()
+    c.roles = wcl_remove_role(c.roles.clone(), id)
+    c.events.push("map.remove:${id}".clone())
+    let u = uninit(id)
+    if wcl_err_present(u.clone()) { return (c, out, u.clone()) }
+    c.events.push("uninit:${id}".clone())
+    (c, out, wsv_ok())
+}
+
+// StarWorldClient.cpp:958-979. No try/catch: load/read/init/add failures propagate.
+// Duplicate id: error log (trailing period), removeEntity(old, false), then create.
+// readNetState is called before init with interpolation time 0.0; init omits originConnection.
+priv fn wcl_handle_entity_create(c0: WclClient, spec: WsvEntSpec, entity_type: i64, store_data: Vec<u8>, first_state: Vec<u8>, entity_id: i64, write: fn(i64, u64, str) -> WsvWriteOut, read: fn(i64, Vec<u8>, f64, str) -> WsvErr, load: fn(i64, Vec<u8>, str) -> WsvLoadOut, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr) -> (WclClient, WsvRecvRes) {
+    let c = c0.clone()
+    let res = wsv_recv_ok()
+    if em_contains(c.map.clone(), entity_id) {
+        c.events.push("error:WorldClient received entity create packet with duplicate entity id ${entity_id}, deleting old entity.".clone())
+        let rm = wcl_remove_entity(c.clone(), entity_id.clone(), false, write, destroy, uninit)
+        c = rm.0.clone()
+        let i = 0u64
+        while i < rm.1.destroys.len() { res.out.destroys.push(rm.1.destroys[i].clone()); i = i + 1u64 }
+        if wcl_err_present(rm.2.clone()) {
+            res.ok = false
+            res.err = rm.2.clone()
+            return (c, res)
+        }
+    }
+    let rules = c.rules.clone()
+    let ld = load(entity_type, store_data.clone(), rules.clone())
+    if ld.ok == false {
+        res.ok = false
+        res.err = ld.err.clone()
+        return (c, res)
+    }
+    c.events.push("load:${entity_type}:${store_data.len()}:${rules}->${ld.handle}".clone())
+    let rd = read(ld.handle.clone(), first_state.clone(), 0.0, rules.clone())
+    if wcl_err_present(rd.clone()) {
+        res.ok = false
+        res.err = rd.clone()
+        return (c, res)
+    }
+    c.events.push("read:${ld.handle}:${first_state.len()}:0:${rules}".clone())
+    let e0 = wsv_spec_entity(entity_id.clone(), spec.clone())
+    e0.destroy = spec.should_destroy.clone()
+    let ir = wcl_ent_init(e0.clone(), true, entity_id.clone(), WSV_MODE_SLAVE)
+    if wcl_err_present(ir.1.clone()) {
+        res.ok = false
+        res.err = ir.1.clone()
+        return (c, res)
+    }
+    let ar = em_add(c.map.clone(), ir.0.clone())
+    if ar.1 != "" {
+        res.ok = false
+        res.err = wsv_err("EntityMapException", ar.1.clone())
+        return (c, res)
+    }
+    c.map = ar.0.clone()
+    c.roles.push(WsvRole { id: entity_id.clone(), origin_connection: 0u64, client_entity_mode: spec.client_entity_mode.clone(), master_only: spec.master_only.clone(), should_destroy: spec.should_destroy.clone() })
+    c.events.push("init:${entity_id}:Slave:0".clone())
+    c.events.push("add:${entity_id}".clone())
+    if c.interp_enabled {
+        c.events.push("enableInterp:${entity_id}:${mo_fmt_f64(c.interp_extrapolation_hint.clone())}".clone())
+        c.startup_hidden.push(entity_id.clone())
+        if c.in_world {
+            c.timers.push(WclTimer { delay: c.interp_lead_time.clone(), kind: 0i64, entity_id: entity_id.clone() })
+        }
+    }
+    (c, res)
+}
+
+// StarWorldClient.cpp:981-989: filter by connectionForEntity(id) == forConnection.
+// Missing delta key reads empty bytes; release starAssert logs and still reads.
+priv fn wcl_handle_entity_update_set(c0: WclClient, for_connection: u64, deltas: Vec<EntDelta>, lead_time: f64, read: fn(i64, Vec<u8>, f64, str) -> WsvErr) -> (WclClient, WsvRecvRes) {
+    let c = c0.clone()
+    let res = wsv_recv_ok()
+    let n = c.map.entries.len()
+    let i = 0u64
+    while i < n {
+        let e = c.map.entries[i].clone()
+        if wsv_connection_for_entity(e.id.clone()) == for_connection {
+            if wcl_entity_is_slave(e.clone()) == false {
+                c.events.push("assert:not-slave:${e.id}".clone())
+            }
+            let delta = wcl_delta_lookup(deltas.clone(), e.id.clone())
+            let rules = c.rules.clone()
+            let r = read(e.id.clone(), delta.clone(), lead_time.clone(), rules.clone())
+            if wcl_err_present(r.clone()) {
+                res.ok = false
+                res.err = r.clone()
+                return (c, res)
+            }
+            c.events.push("read:${e.id}:${delta.len()}:${mo_fmt_f64(lead_time.clone())}:${rules}".clone())
+        }
+        i = i + 1u64
+    }
+    (c, res)
+}
+
+// StarWorldClient.cpp:991-1009. Unknown id is silently ignored. Interpolation enabled
+// and death: removal is delayed by interpolationLeadTime; otherwise disableInterpolation
+// and removeEntity run immediately.
+priv fn wcl_handle_entity_destroy(c0: WclClient, entity_id: i64, final_state: Vec<u8>, death: bool, lead_time: f64, write: fn(i64, u64, str) -> WsvWriteOut, read: fn(i64, Vec<u8>, f64, str) -> WsvErr, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr) -> (WclClient, WsvRecvRes) {
+    let c = c0.clone()
+    let res = wsv_recv_ok()
+    if em_contains(c.map.clone(), entity_id) == false { return (c, res) }
+    let rules = c.rules.clone()
+    let r = read(entity_id.clone(), final_state.clone(), lead_time.clone(), rules.clone())
+    if wcl_err_present(r.clone()) {
+        res.ok = false
+        res.err = r.clone()
+        return (c, res)
+    }
+    c.events.push("read:${entity_id}:${final_state.len()}:${mo_fmt_f64(lead_time.clone())}:${rules}".clone())
+    if c.interp_enabled && death {
+        if c.in_world {
+            c.timers.push(WclTimer { delay: lead_time.clone(), kind: 1i64, entity_id: entity_id.clone() })
+        }
+        return (c, res)
+    }
+    c.events.push("disableInterp:${entity_id}".clone())
+    let rm = wcl_remove_entity(c.clone(), entity_id.clone(), death.clone(), write, destroy, uninit)
+    c = rm.0.clone()
+    let i = 0u64
+    while i < rm.1.destroys.len() { res.out.destroys.push(rm.1.destroys[i].clone()); i = i + 1u64 }
+    if wcl_err_present(rm.2.clone()) {
+        res.ok = false
+        res.err = rm.2.clone()
+        return (c, res)
+    }
+    (c, res)
+}
+
+// StarWorldClient.cpp:1354-1368: subtract dt from every timer, erase delay <= 0, run the
+// triggered actions in collection order. kind 0 removes from startup_hidden; kind 1
+// disables interpolation and removes the entity with andDie=true (death captured by the
+// delayed EntityDestroy lambda).
+priv fn wcl_advance_timers(c0: WclClient, dt: f64, write: fn(i64, u64, str) -> WsvWriteOut, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr) -> (WclClient, WsvOut, WsvErr) {
+    let c = c0.clone()
+    let out = wsv_out_new()
+    let remaining = Vec.new<WclTimer>()
+    let triggered = Vec.new<WclTimer>()
+    let i = 0u64
+    while i < c.timers.len() {
+        let t = c.timers[i].clone()
+        t.delay = t.delay - dt
+        if t.delay <= 0.0 { triggered.push(t) } else { remaining.push(t) }
+        i = i + 1u64
+    }
+    c.timers = remaining.clone()
+    let k = 0u64
+    while k < triggered.len() {
+        let t = triggered[k].clone()
+        if t.kind == 0i64 {
+            c.startup_hidden = wcl_remove_i64(c.startup_hidden.clone(), t.entity_id.clone())
+            c.events.push("startupHidden.remove:${t.entity_id}".clone())
+        } else {
+            c.events.push("disableInterp:${t.entity_id}".clone())
+            let rm = wcl_remove_entity(c.clone(), t.entity_id.clone(), true, write, destroy, uninit)
+            c = rm.0.clone()
+            let j = 0u64
+            while j < rm.1.destroys.len() { out.destroys.push(rm.1.destroys[j].clone()); j = j + 1u64 }
+            if wcl_err_present(rm.2.clone()) {
+                return (c, out, rm.2.clone())
+            }
+        }
+        k = k + 1u64
+    }
+    (c, out, wsv_ok())
+}
+
+// StarWorldClient.cpp:1755-1788 (entity packets only; StepUpdatePacket,
+// WorldClientStateUpdatePacket and damage packets are deferred). notifyEntityCreate runs
+// for all entities first; then, when sendEntityUpdates, every tracked master is written
+// in entity insertion order and the update-set packet is appended even when empty.
+priv fn wcl_queue_update_packets(c0: WclClient, send_entity_updates: bool, write: fn(i64, u64, str) -> WsvWriteOut, store: fn(i64, str) -> WsvStoreOut) -> (WclClient, WsvOut, WsvErr) {
+    let c = c0.clone()
+    let out = wsv_out_new()
+    let ids = em_ids(c.map.clone())
+    let i = 0u64
+    while i < ids.len() {
+        let n = wcl_notify_entity_create(c.clone(), ids[i].clone(), write, store)
+        c = n.0.clone()
+        let j = 0u64
+        while j < n.1.creates.len() { out.creates.push(n.1.creates[j].clone()); j = j + 1u64 }
+        if wcl_err_present(n.2.clone()) { return (c, out, n.2.clone()) }
+        i = i + 1u64
+    }
+    if send_entity_updates {
+        let pkt = WsvUpdateSetPkt { for_connection: c.client_id.clone(), deltas: Vec.new<EntDelta>() }
+        let n = c.map.entries.len()
+        let k = 0u64
+        while k < n {
+            let e = c.map.entries[k].clone()
+            let vi = wcl_ver_index(c.master_net_version.clone(), e.id.clone())
+            if vi >= 0i64 {
+                let version = c.master_net_version[vi.to_u64()].clone().1
+                let rules = c.rules.clone()
+                let w = write(e.id.clone(), version.clone(), rules.clone())
+                if wcl_err_present(w.err.clone()) { return (c, out, w.err.clone()) }
+                c.events.push("write:${e.id}:${version}:${rules}->${w.version}:${w.delta.len()}".clone())
+                if w.delta.len() > 0u64 {
+                    pkt.deltas.push(EntDelta { entity_id: e.id.clone(), delta: w.delta.clone() })
+                }
+                c.master_net_version = wcl_ver_set(c.master_net_version.clone(), e.id.clone(), w.version.clone())
+            }
+            k = k + 1u64
+        }
+        out.updates.push(pkt)
+    }
+    (c, out, wsv_ok())
+}
+
+// StarWorldClient.cpp:223-233: master with a tracked version -> take version, write final
+// delta, EntityDestroyPacket(death=false), then notifyEntityCreate (write from 0, store,
+// EntityCreatePacket, new version stored).
+priv fn wcl_resend_entity(c0: WclClient, id: i64, write: fn(i64, u64, str) -> WsvWriteOut, store: fn(i64, str) -> WsvStoreOut) -> (WclClient, WsvOut, WsvErr) {
+    let c = c0.clone()
+    let out = wsv_out_new()
+    let eo = em_entity(c.map.clone(), id)
+    if eo is .Some(e) {
+        if wcl_entity_is_master(e.clone()) == false { return (c, out, wsv_ok()) }
+        if wcl_ver_index(c.master_net_version.clone(), id) < 0i64 { return (c, out, wsv_ok()) }
+        let vt = wcl_ver_take(c.master_net_version.clone(), id)
+        c.master_net_version = vt.0.clone()
+        let version = vt.1.clone().unwrap_or(0u64)
+        let rules = c.rules.clone()
+        let w = write(id, version.clone(), rules.clone())
+        if wcl_err_present(w.err.clone()) { return (c, out, w.err.clone()) }
+        c.events.push("write:${id}:${version}:${rules}->${w.version}:${w.delta.len()}".clone())
+        out.destroys.push(WsvDestroyPkt { client: c.client_id.clone(), entity_id: id, final_state: w.delta.clone(), death: false })
+        let n = wcl_notify_entity_create(c.clone(), id, write, store)
+        c = n.0.clone()
+        let j = 0u64
+        while j < n.1.creates.len() { out.creates.push(n.1.creates[j].clone()); j = j + 1u64 }
+        if wcl_err_present(n.2.clone()) { return (c, out, n.2.clone()) }
+        return (c, out, wsv_ok())
+    }
+    (c, out, wsv_ok())
+}
+
+// StarWorldClient.cpp:1370-1395,1520-1521,1534. Entities are visited in stable
+// entityType ascending order. Master update error is rethrown (ok=false, nothing
+// removed, no queue packets); slave errors are logged with printException dedup (full
+// text first, what() on repeats). shouldDestroy && Master is queued for removeEntity(id,
+// true); isMaster && ClientPresenceMaster is collected even when queued. No TileEntity
+// seam call on the client. queueUpdatePackets runs after removals.
+priv fn wcl_world_step(c0: WclClient, dt: f64, step: u64, send_entity_updates: bool, write: fn(i64, u64, str) -> WsvWriteOut, store: fn(i64, str) -> WsvStoreOut, destroy: fn(i64, bool) -> WsvDestroyOut, uninit: fn(i64) -> WsvErr, update: fn(i64, f64, u64) -> WsvUpdateOut) -> (WclClient, WclStepRes) {
+    let c = c0.clone()
+    let res = wcl_step_ok()
+    let ids = em_ids(c.map.clone())
+    let types = Vec.new<i64>()
+    let ti = 0u64
+    while ti < c.map.entries.len() { types.push(c.map.entries[ti].ent_type.clone()); ti = ti + 1u64 }
+    let order = em_sort_ids_by_type(ids.clone(), types.clone())
+    let to_remove = Vec.new<i64>()
+    let oi = 0u64
+    while oi < order.len() {
+        let id = order[oi].clone()
+        res.visited.push(id.clone())
+        let u = update(id.clone(), dt.clone(), step.clone())
+        let idx = em_index(c.map.clone(), id.clone())
+        if idx >= 0i64 {
+            let e_cur = c.map.entries[idx.to_u64()].clone()
+            let role_idx = wcl_role_index(c.roles.clone(), id.clone())
+            if wcl_err_present(u.err.clone()) {
+                if wcl_entity_is_master(e_cur.clone()) {
+                    res.ok = false
+                    res.err = u.err.clone()
+                    return (c, res)
+                }
+                let what = wsv_what(u.err.clone())
+                let key = if u.full != "" { u.full.clone() } else { what.clone() }
+                let seen = wcl_has_str(c.seen_errors.clone(), key.clone())
+                let issue = if seen { what.clone() } else { c.seen_errors.push(key.clone()); if u.full != "" { u.full.clone() } else { what.clone() } }
+                let tn = ef_type_name(e_cur.ent_type.clone())
+                let tn_s = if tn is .Some(x) { x.clone() } else { "<unknown>".clone() }
+                c.events.push("error:WorldClient: Exception caught in ${tn_s}::update (${id}): ${issue}".clone())
+            } else {
+                c.map.entries[idx.to_u64()].destroy = u.should_destroy.clone()
+                if role_idx >= 0i64 {
+                    c.roles[role_idx.to_u64()].should_destroy = u.should_destroy.clone()
+                }
+                c.events.push("update:${id}:${u.should_destroy}".clone())
+                let ir = em_set_entity_info(c.map.clone(), idx.clone())
+                c.map = ir.0.clone()
+                if ir.1 != "" {
+                    res.ok = false
+                    res.err = wsv_err("EntityMapException", ir.1.clone())
+                    return (c, res)
+                }
+                let e_after = c.map.entries[idx.to_u64()].clone()
+                if e_after.destroy && wcl_entity_is_master(e_after.clone()) {
+                    to_remove.push(id.clone())
+                }
+                if wcl_entity_is_master(e_after.clone()) && role_idx >= 0i64 && c.roles[role_idx.to_u64()].client_entity_mode == WSV_CEM_PRESENCE_MASTER {
+                    res.presence.push(id.clone())
+                }
+            }
+        }
+        oi = oi + 1u64
+    }
+    let ri = 0u64
+    while ri < to_remove.len() {
+        let id = to_remove[ri].clone()
+        let rm = wcl_remove_entity(c.clone(), id.clone(), true, write, destroy, uninit)
+        c = rm.0.clone()
+        let j = 0u64
+        while j < rm.1.destroys.len() { res.out.destroys.push(rm.1.destroys[j].clone()); j = j + 1u64 }
+        if wcl_err_present(rm.2.clone()) {
+            res.ok = false
+            res.err = rm.2.clone()
+            return (c, res)
+        }
+        res.removed.push(id.clone())
+        ri = ri + 1u64
+    }
+    let q = wcl_queue_update_packets(c.clone(), send_entity_updates, write, store)
+    c = q.0.clone()
+    let qi = 0u64
+    while qi < q.1.creates.len() { res.out.creates.push(q.1.creates[qi].clone()); qi = qi + 1u64 }
+    let qu = 0u64
+    while qu < q.1.updates.len() { res.out.updates.push(q.1.updates[qu].clone()); qu = qu + 1u64 }
+    let qd = 0u64
+    while qd < q.1.destroys.len() { res.out.destroys.push(q.1.destroys[qd].clone()); qd = qd + 1u64 }
+    let qs = 0u64
+    while qs < q.1.spawns.len() { res.out.spawns.push(q.1.spawns[qs].clone()); qs = qs + 1u64 }
+    if wcl_err_present(q.2.clone()) {
+        res.ok = false
+        res.err = q.2.clone()
+        return (c, res)
+    }
+    (c, res)
+}
+
+// ----- E220h client tests: seams and helpers -----
+// Pure test callbacks (Blood has no closures/globals): variants are keyed by rules token
+// and entity id, and verified through the model's events log and returned packets.
+priv fn e220h_c_write(id: i64, from_version: u64, rules: str) -> WsvWriteOut {
+    if rules == "WERR" {
+        return WsvWriteOut { delta: Vec.new<u8>(), version: 0u64, err: wsv_err("IOException", "write failed") }
+    }
+    if rules == "EMPTY" {
+        return WsvWriteOut { delta: Vec.new<u8>(), version: from_version + 1u64, err: wsv_ok() }
+    }
+    if rules == "SAME" {
+        return WsvWriteOut { delta: Vec.new<u8>(), version: from_version, err: wsv_ok() }
+    }
+    let d = Vec.new<u8>()
+    d.push(10u8 + (from_version % 200u64).to_u8())
+    let aid = if id < 0i64 { -id } else { id }
+    d.push((aid % 200i64).to_u64().to_u8())
+    let nv = if from_version == 0u64 { 3u64 } else { from_version + 1u64 }
+    WsvWriteOut { delta: d.clone(), version: nv, err: wsv_ok() }
+}
+priv fn e220h_c_read(id: i64, data: Vec<u8>, lead: f64, rules: str) -> WsvErr {
+    if rules == "RERR" { return wsv_err("IOException", "read failed") }
+    if id == 555i64 { return wsv_err("IOException", "bad read") }
+    wsv_ok()
+}
+priv fn e220h_c_read_err(id: i64, data: Vec<u8>, lead: f64, rules: str) -> WsvErr {
+    wsv_err("IOException", "read failed")
+}
+priv fn e220h_c_store(id: i64, rules: str) -> WsvStoreOut {
+    if rules == "SERR" { return WsvStoreOut { bytes: Vec.new<u8>(), err: wsv_err("IOException", "store failed") } }
+    let d = Vec.new<u8>()
+    d.push(1u8)
+    d.push(2u8)
+    WsvStoreOut { bytes: d.clone(), err: wsv_ok() }
+}
+priv fn e220h_c_load(entity_type: i64, data: Vec<u8>, rules: str) -> WsvLoadOut {
+    if rules == "LERR" { return WsvLoadOut { ok: false, handle: 0i64, err: wsv_err("EntityException", "bad store") } }
+    if entity_type == 8i64 { return wsv_load_ok(900i64) }
+    if entity_type == 7i64 { return wsv_load_ok(907i64) }
+    wsv_load_ok(999i64)
+}
+priv fn e220h_c_destroy(id: i64, flag: bool) -> WsvDestroyOut {
+    if id == -77i64 { return WsvDestroyOut { particles: 0i64, audios: 0i64, err: wsv_err("IOException", "destroy failed") } }
+    wsv_destroy_ok(2i64, 1i64)
+}
+priv fn e220h_c_uninit(id: i64) -> WsvErr {
+    if id == -88i64 { return wsv_err("IOException", "uninit failed") }
+    wsv_ok()
+}
+priv fn e220h_c_update_ok(id: i64, dt: f64, step: u64) -> WsvUpdateOut {
+    if id == 4i64 { return WsvUpdateOut { should_destroy: true, err: wsv_ok(), full: "" } }
+    if id == 5i64 || id == 6i64 { return WsvUpdateOut { should_destroy: false, err: wsv_err("IOException", "boom"), full: "full: (IOException) boom" } }
+    if id == 7i64 { return WsvUpdateOut { should_destroy: true, err: wsv_ok(), full: "" } }
+    wsv_update_ok(false)
+}
+priv fn e220h_c_update_master_err(id: i64, dt: f64, step: u64) -> WsvUpdateOut {
+    if id == 8i64 { return WsvUpdateOut { should_destroy: false, err: wsv_err("EntityException", "master boom"), full: "full: (EntityException) master boom" } }
+    e220h_c_update_ok(id, dt, step)
+}
+priv fn e220h_c_spec(ent_type: i64, cem: i64) -> WsvEntSpec {
+    WsvEntSpec {
+        ent_type: ent_type,
+        pos_x: 0.0, pos_y: 0.0,
+        box_mn_x: 0.0, box_mn_y: 0.0,
+        box_mx_x: 1.0, box_mx_y: 1.0,
+        unique_id: Option<str>.None,
+        client_entity_mode: cem,
+        master_only: false,
+        should_destroy: false,
+    }
+}
+priv fn e220h_c_has_sub(v: Vec<str>, needle: str) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if contains_str(v[i].clone(), needle.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn e220h_c_events_from(v: Vec<str>, start: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = start
+    while i < v.len() { out.push(v[i].clone()); i = i + 1u64 }
+    out
+}
+
+// V17: client EntityCreate Slave + duplicate + interpolation + errors.
+test "bloodbound.E220h client entity create slave and duplicate" {
+    let spec = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_SLAVE_ONLY)
+    let store_data = [1u8, 2u8].to_vec()
+    let first_state = [3u8, 4u8].to_vec()
+    // success, interp disabled: load -> read (lead 0) -> init Slave -> add
+    let c0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let r1 = wcl_handle_entity_create(c0.clone(), spec.clone(), EF_TYPE_NPC, store_data.clone(), first_state.clone(), -5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert r1.1.ok == true && r1.1.err.etype == "" && r1.1.err.text == ""
+    let c1 = r1.0.clone()
+    assert c1.events.len() == 4u64
+    assert c1.events[0u64] == "load:8:2:R->900".clone()
+    assert c1.events[1u64] == "read:900:2:0:R".clone()
+    assert c1.events[2u64] == "init:-5:Slave:0".clone()
+    assert c1.events[3u64] == "add:-5".clone()
+    assert r1.1.out.creates.len() == 0u64 && r1.1.out.updates.len() == 0u64 && r1.1.out.destroys.len() == 0u64 && r1.1.out.spawns.len() == 0u64
+    let e1 = em_entity(c1.map.clone(), -5i64)
+    assert e1 is .Some(x1) && x1.id == -5i64 && x1.ent_type == EF_TYPE_NPC && x1.mode is .Some(md1) && md1 == WSV_MODE_SLAVE
+    assert c1.roles.len() == 1u64 && c1.roles[0u64].id == -5i64 && c1.roles[0u64].origin_connection == 0u64
+    assert c1.master_net_version.len() == 0u64
+    assert c1.startup_hidden.len() == 0u64 && c1.timers.len() == 0u64
+
+    // interp enabled hint 1.5 lead 0.25: enableInterp after add, startup hidden + timer
+    let c0i = wcl_new(1u64, "R".clone(), true, 1.5, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let r2 = wcl_handle_entity_create(c0i.clone(), spec.clone(), EF_TYPE_NPC, store_data.clone(), first_state.clone(), -5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert r2.1.ok == true
+    let c2 = r2.0.clone()
+    assert c2.events.len() == 5u64 && c2.events[4u64] == "enableInterp:-5:1.5".clone()
+    assert c2.startup_hidden.len() == 1u64 && c2.startup_hidden[0u64] == -5i64
+    assert c2.timers.len() == 1u64 && c2.timers[0u64].delay == 0.25 && c2.timers[0u64].kind == 0i64 && c2.timers[0u64].entity_id == -5i64
+    let t1 = wcl_advance_timers(c2.clone(), 0.2, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert t1.2.etype == "" && t1.1.destroys.len() == 0u64
+    assert wcl_has_i64(t1.0.startup_hidden.clone(), -5i64) && t1.0.timers.len() == 1u64
+    assert t1.0.events.len() == 5u64
+    let t2 = wcl_advance_timers(t1.0.clone(), 0.05, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert t2.2.etype == "" && t2.0.startup_hidden.len() == 0u64 && t2.0.timers.len() == 0u64
+    assert t2.0.events.len() == 6u64 && t2.0.events[5u64] == "startupHidden.remove:-5".clone()
+    assert em_contains(t2.0.map.clone(), -5i64) == true
+
+    // duplicate: existing -5 Master tracked v3 -> error, remove death=false, then replace
+    let cm0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let add = wcl_add_entity(cm0.clone(), e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED), -5i64, e220h_c_write, e220h_c_store)
+    assert add.3.etype == "" && add.1 == -5i64
+    let cm1 = add.0.clone()
+    assert cm1.master_net_version.len() == 1u64 && cm1.master_net_version[0u64].0 == -5i64 && cm1.master_net_version[0u64].1 == 3u64
+    let ev0 = cm1.events.len()
+    let r3 = wcl_handle_entity_create(cm1.clone(), spec.clone(), EF_TYPE_NPC, store_data.clone(), first_state.clone(), -5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert r3.1.ok == true
+    let c3 = r3.0.clone()
+    let ev = e220h_c_events_from(c3.events.clone(), ev0)
+    assert ev.len() == 8u64
+    assert ev[0u64] == "error:WorldClient received entity create packet with duplicate entity id -5, deleting old entity.".clone()
+    assert ev[1u64] == "write:-5:3:R->4:2".clone()
+    assert ev[2u64] == "map.remove:-5".clone()
+    assert ev[3u64] == "uninit:-5".clone()
+    assert ev[4u64] == "load:8:2:R->900".clone()
+    assert ev[5u64] == "read:900:2:0:R".clone()
+    assert ev[6u64] == "init:-5:Slave:0".clone()
+    assert ev[7u64] == "add:-5".clone()
+    assert r3.1.out.destroys.len() == 1u64
+    let dp = r3.1.out.destroys[0u64].clone()
+    assert dp.client == 1u64 && dp.entity_id == -5i64 && dp.death == false && dp.final_state.len() == 2u64
+    assert dp.final_state[0u64] == 13u8 && dp.final_state[1u64] == 5u8
+    assert c3.master_net_version.len() == 0u64
+    let e3 = em_entity(c3.map.clone(), -5i64)
+    assert e3 is .Some(x3) && x3.mode is .Some(md3) && md3 == WSV_MODE_SLAVE
+
+    // load error: ok=false, raw error, no read/init/add (no catch on the client)
+    let ce0 = wcl_new(1u64, "LERR".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let r4 = wcl_handle_entity_create(ce0.clone(), spec.clone(), EF_TYPE_NPC, store_data.clone(), first_state.clone(), -5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert r4.1.ok == false && r4.1.err.etype == "EntityException".clone() && r4.1.err.text == "bad store".clone()
+    assert r4.0.events.len() == 0u64 && em_contains(r4.0.map.clone(), -5i64) == false
+    // read error: load succeeded, read fails, no init/add
+    let cr0 = wcl_new(1u64, "RERR".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let r5 = wcl_handle_entity_create(cr0.clone(), spec.clone(), EF_TYPE_NPC, store_data.clone(), first_state.clone(), -5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert r5.1.ok == false && r5.1.err.etype == "IOException".clone() && r5.1.err.text == "read failed".clone()
+    assert r5.0.events.len() == 1u64 && r5.0.events[0u64] == "load:8:2:RERR->900".clone()
+    assert em_contains(r5.0.map.clone(), -5i64) == false
+    // entity id 0: init error after load/read
+    let rz0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let r6 = wcl_handle_entity_create(rz0.clone(), spec.clone(), EF_TYPE_NPC, store_data.clone(), first_state.clone(), 0i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert r6.1.ok == false && r6.1.err.etype == "EntityException".clone() && r6.1.err.text == "Entity::init called with null entity id".clone()
+    assert r6.0.events.len() == 2u64 && r6.0.events[0u64] == "load:8:2:R->900".clone() && r6.0.events[1u64] == "read:900:2:0:R".clone()
+    assert em_contains(r6.0.map.clone(), 0i64) == false
+}
+
+// V18: update-set filter, blank delta, destroy with interpolation delay.
+test "bloodbound.E220h client update set and destroy interpolation timer" {
+    let spec = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_SLAVE_ONLY)
+    let c0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let a1 = wcl_handle_entity_create(c0.clone(), spec.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), -5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert a1.1.ok == true
+    let a2 = wcl_handle_entity_create(a1.0.clone(), spec.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 7i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert a2.1.ok == true
+    let a3 = wcl_handle_entity_create(a2.0.clone(), spec.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), -70000i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert a3.1.ok == true
+    let cu = a3.0.clone()
+    let ev0 = cu.events.len()
+    let ds = Vec.new<EntDelta>()
+    ds.push(EntDelta { entity_id: -5i64, delta: [7u8, 8u8].to_vec() })
+    let u1 = wcl_handle_entity_update_set(cu.clone(), 1u64, ds.clone(), 0.5, e220h_c_read)
+    assert u1.1.ok == true
+    let evu1 = e220h_c_events_from(u1.0.events.clone(), ev0)
+    assert evu1.len() == 1u64 && evu1[0u64] == "read:-5:2:0.5:R".clone()
+    let u2 = wcl_handle_entity_update_set(u1.0.clone(), 0u64, Vec.new<EntDelta>(), 0.5, e220h_c_read)
+    assert u2.1.ok == true
+    let evu2 = e220h_c_events_from(u2.0.events.clone(), ev0 + 1u64)
+    assert evu2.len() == 1u64 && evu2[0u64] == "read:7:0:0.5:R".clone()
+    let u3 = wcl_handle_entity_update_set(u2.0.clone(), 2u64, Vec.new<EntDelta>(), 0.5, e220h_c_read)
+    assert u3.1.ok == true
+    let evu3 = e220h_c_events_from(u3.0.events.clone(), ev0 + 2u64)
+    assert evu3.len() == 1u64 && evu3[0u64] == "read:-70000:0:0.5:R".clone()
+    // read error stops the loop and returns ok=false
+    let ce = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let ce1 = wcl_handle_entity_create(ce.clone(), spec.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), -5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert ce1.1.ok == true
+    let ce2 = wcl_handle_entity_create(ce1.0.clone(), spec.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 7i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert ce2.1.ok == true
+    let ue = wcl_handle_entity_update_set(ce2.0.clone(), 0u64, Vec.new<EntDelta>(), 0.5, e220h_c_read_err)
+    assert ue.1.ok == false && ue.1.err.etype == "IOException".clone() && ue.1.err.text == "read failed".clone()
+
+    // destroy missing id: no-op
+    let dmiss = wcl_handle_entity_destroy(u3.0.clone(), 12345i64, [1u8].to_vec(), true, 0.0, e220h_c_write, e220h_c_read, e220h_c_destroy, e220h_c_uninit)
+    assert dmiss.1.ok == true && dmiss.1.out.destroys.len() == 0u64 && dmiss.0.events.len() == u3.0.events.len()
+
+    // interp disabled + death=true on tracked master -5
+    let cm0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let add = wcl_add_entity(cm0.clone(), e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED), -5i64, e220h_c_write, e220h_c_store)
+    assert add.3.etype == "" && add.1 == -5i64
+    let cm = add.0.clone()
+    let evd0 = cm.events.len()
+    let d1 = wcl_handle_entity_destroy(cm.clone(), -5i64, [4u8, 5u8].to_vec(), true, 0.5, e220h_c_write, e220h_c_read, e220h_c_destroy, e220h_c_uninit)
+    assert d1.1.ok == true
+    let evd1 = e220h_c_events_from(d1.0.events.clone(), evd0)
+    assert evd1.len() == 6u64
+    assert evd1[0u64] == "read:-5:2:0.5:R".clone()
+    assert evd1[1u64] == "disableInterp:-5".clone()
+    assert evd1[2u64] == "destroy:-5:true:2:1".clone()
+    assert evd1[3u64] == "write:-5:3:R->4:2".clone()
+    assert evd1[4u64] == "map.remove:-5".clone()
+    assert evd1[5u64] == "uninit:-5".clone()
+    assert d1.1.out.destroys.len() == 1u64
+    let dp1 = d1.1.out.destroys[0u64].clone()
+    assert dp1.entity_id == -5i64 && dp1.death == true && dp1.final_state.len() == 2u64 && dp1.final_state[0u64] == 13u8 && dp1.final_state[1u64] == 5u8
+    assert em_contains(d1.0.map.clone(), -5i64) == false && d1.0.master_net_version.len() == 0u64
+    // starAssert release no-op: master -5 in connection 1 gets read with assert event
+    let cmb0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let addb = wcl_add_entity(cmb0.clone(), e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED), -5i64, e220h_c_write, e220h_c_store)
+    let cmb1 = addb.0.clone()
+    let evb0 = cmb1.events.len()
+    let ub = wcl_handle_entity_update_set(cmb1.clone(), 1u64, Vec.new<EntDelta>(), 0.5, e220h_c_read)
+    assert ub.1.ok == true
+    let evb = e220h_c_events_from(ub.0.events.clone(), evb0)
+    assert evb.len() == 2u64 && evb[0u64] == "assert:not-slave:-5".clone() && evb[1u64] == "read:-5:0:0.5:R".clone()
+
+    // interp enabled lead 0.25 death=true: read + timer only; advance 0.24 nothing;
+    // 0.02 fires (0.25-0.24-0.01 is +8.67e-18 in IEEE double, so 0.02 crosses zero)
+    let ci0 = wcl_new(1u64, "R".clone(), true, 1.5, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let addi = wcl_add_entity(ci0.clone(), e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED), -5i64, e220h_c_write, e220h_c_store)
+    let ci = addi.0.clone()
+    let evi0 = ci.events.len()
+    let di = wcl_handle_entity_destroy(ci.clone(), -5i64, [4u8, 5u8].to_vec(), true, 0.25, e220h_c_write, e220h_c_read, e220h_c_destroy, e220h_c_uninit)
+    assert di.1.ok == true && di.1.out.destroys.len() == 0u64
+    let evi = e220h_c_events_from(di.0.events.clone(), evi0)
+    assert evi.len() == 1u64 && evi[0u64] == "read:-5:2:0.25:R".clone()
+    assert di.0.timers.len() == 1u64 && di.0.timers[0u64].delay == 0.25 && di.0.timers[0u64].kind == 1i64 && di.0.timers[0u64].entity_id == -5i64
+    assert em_contains(di.0.map.clone(), -5i64) == true
+    let ti1 = wcl_advance_timers(di.0.clone(), 0.24, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert ti1.2.etype == "" && ti1.1.destroys.len() == 0u64 && ti1.0.timers.len() == 1u64 && em_contains(ti1.0.map.clone(), -5i64) == true
+    assert ti1.0.events.len() == di.0.events.len()
+    let ti2 = wcl_advance_timers(ti1.0.clone(), 0.02, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert ti2.2.etype == ""
+    let evi2 = e220h_c_events_from(ti2.0.events.clone(), evi0 + 1u64)
+    assert evi2.len() == 5u64
+    assert evi2[0u64] == "disableInterp:-5".clone()
+    assert evi2[1u64] == "destroy:-5:true:2:1".clone()
+    assert evi2[2u64] == "write:-5:3:R->4:2".clone()
+    assert evi2[3u64] == "map.remove:-5".clone()
+    assert evi2[4u64] == "uninit:-5".clone()
+    assert ti2.1.destroys.len() == 1u64 && ti2.1.destroys[0u64].death == true && ti2.0.timers.len() == 0u64 && em_contains(ti2.0.map.clone(), -5i64) == false
+
+    // interp enabled death=false: immediate branch, no destroy event, packet death=false
+    let cf0 = wcl_new(1u64, "R".clone(), true, 1.5, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let addf = wcl_add_entity(cf0.clone(), e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED), -5i64, e220h_c_write, e220h_c_store)
+    let cf = addf.0.clone()
+    let evf0 = cf.events.len()
+    let df = wcl_handle_entity_destroy(cf.clone(), -5i64, [4u8, 5u8].to_vec(), false, 0.25, e220h_c_write, e220h_c_read, e220h_c_destroy, e220h_c_uninit)
+    assert df.1.ok == true && df.1.out.destroys.len() == 1u64
+    let evf = e220h_c_events_from(df.0.events.clone(), evf0)
+    assert evf.len() == 5u64
+    assert evf[0u64] == "read:-5:2:0.25:R".clone()
+    assert evf[1u64] == "disableInterp:-5".clone()
+    assert evf[2u64] == "write:-5:3:R->4:2".clone()
+    assert evf[3u64] == "map.remove:-5".clone()
+    assert evf[4u64] == "uninit:-5".clone()
+    assert df.1.out.destroys[0u64].death == false && df.0.timers.len() == 0u64
+}
+
+// V19 part 1: WorldClient::removeEntity ordering and errors.
+test "bloodbound.E220h client remove entity final delta and destroy" {
+    let spec_m = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED)
+    let spec_s = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_SLAVE_ONLY)
+    // tracked master -5, andDie=true: destroy -> write final delta -> map.remove -> uninit
+    let c0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let add5 = wcl_add_entity(c0.clone(), spec_m.clone(), -5i64, e220h_c_write, e220h_c_store)
+    let c1 = add5.0.clone()
+    let ev0 = c1.events.len()
+    let rm1 = wcl_remove_entity(c1.clone(), -5i64, true, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rm1.2.etype == "" && rm1.1.destroys.len() == 1u64
+    let ev1 = e220h_c_events_from(rm1.0.events.clone(), ev0)
+    assert ev1.len() == 4u64
+    assert ev1[0u64] == "destroy:-5:true:2:1".clone()
+    assert ev1[1u64] == "write:-5:3:R->4:2".clone()
+    assert ev1[2u64] == "map.remove:-5".clone()
+    assert ev1[3u64] == "uninit:-5".clone()
+    let dp1 = rm1.1.destroys[0u64].clone()
+    assert dp1.client == 1u64 && dp1.entity_id == -5i64 && dp1.death == true && dp1.final_state[0u64] == 13u8 && dp1.final_state[1u64] == 5u8
+    assert em_contains(rm1.0.map.clone(), -5i64) == false && rm1.0.roles.len() == 0u64 && rm1.0.master_net_version.len() == 0u64
+
+    // tracked master -6, andDie=false: no destroy, packet death=false
+    let add6 = wcl_add_entity(rm1.0.clone(), spec_m.clone(), -6i64, e220h_c_write, e220h_c_store)
+    let c2 = add6.0.clone()
+    let ev2a = c2.events.len()
+    let rm2 = wcl_remove_entity(c2.clone(), -6i64, false, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rm2.2.etype == "" && rm2.1.destroys.len() == 1u64
+    let ev2 = e220h_c_events_from(rm2.0.events.clone(), ev2a)
+    assert ev2.len() == 3u64
+    assert ev2[0u64] == "write:-6:3:R->4:2".clone()
+    assert ev2[1u64] == "map.remove:-6".clone()
+    assert ev2[2u64] == "uninit:-6".clone()
+    let dp2 = rm2.1.destroys[0u64].clone()
+    assert dp2.entity_id == -6i64 && dp2.death == false && dp2.final_state[0u64] == 13u8 && dp2.final_state[1u64] == 6u8
+
+    // slave 7 (no version): destroy if andDie, no write, no packet
+    let cr7 = wcl_handle_entity_create(rm2.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 7i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let c3 = cr7.0.clone()
+    let ev3a = c3.events.len()
+    let rm3 = wcl_remove_entity(c3.clone(), 7i64, true, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rm3.2.etype == "" && rm3.1.destroys.len() == 0u64
+    let ev3 = e220h_c_events_from(rm3.0.events.clone(), ev3a)
+    assert ev3.len() == 3u64
+    assert ev3[0u64] == "destroy:7:true:2:1".clone()
+    assert ev3[1u64] == "map.remove:7".clone()
+    assert ev3[2u64] == "uninit:7".clone()
+    // slave 8, andDie=false: no destroy, no write, no packet
+    let cr8 = wcl_handle_entity_create(rm3.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 8i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let c4 = cr8.0.clone()
+    let ev4a = c4.events.len()
+    let rm4 = wcl_remove_entity(c4.clone(), 8i64, false, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rm4.2.etype == "" && rm4.1.destroys.len() == 0u64
+    let ev4 = e220h_c_events_from(rm4.0.events.clone(), ev4a)
+    assert ev4.len() == 2u64 && ev4[0u64] == "map.remove:8".clone() && ev4[1u64] == "uninit:8".clone()
+    // missing id: no-op
+    let ev5a = rm4.0.events.len()
+    let rm5 = wcl_remove_entity(rm4.0.clone(), 999i64, true, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rm5.2.etype == "" && rm5.1.destroys.len() == 0u64 && rm5.0.events.len() == ev5a
+
+    // destroy seam error aborts before versions/map
+    let add77 = wcl_add_entity(rm5.0.clone(), spec_m.clone(), -77i64, e220h_c_write, e220h_c_store)
+    let c77 = add77.0.clone()
+    let ev77a = c77.events.len()
+    let rm77 = wcl_remove_entity(c77.clone(), -77i64, true, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rm77.2.etype == "IOException".clone() && rm77.2.text == "destroy failed".clone()
+    assert rm77.0.events.len() == ev77a && em_contains(rm77.0.map.clone(), -77i64) == true && rm77.0.master_net_version.len() == 1u64 && rm77.1.destroys.len() == 0u64
+
+    // write seam error: version taken, no packet, map/role untouched
+    let cw0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let addw = wcl_add_entity(cw0.clone(), spec_m.clone(), -5i64, e220h_c_write, e220h_c_store)
+    let cw = addw.0.clone()
+    cw.rules = "WERR".clone()
+    let evwa = cw.events.len()
+    let rmw = wcl_remove_entity(cw.clone(), -5i64, true, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rmw.2.etype == "IOException".clone() && rmw.2.text == "write failed".clone()
+    let evw = e220h_c_events_from(rmw.0.events.clone(), evwa)
+    assert evw.len() == 1u64 && evw[0u64] == "destroy:-5:true:2:1".clone()
+    assert rmw.1.destroys.len() == 0u64 && rmw.0.master_net_version.len() == 0u64 && em_contains(rmw.0.map.clone(), -5i64) == true && rmw.0.roles.len() == 1u64
+
+    // uninit seam error: map/role removed, packet kept, error returned
+    let cu0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let addu = wcl_add_entity(cu0.clone(), spec_m.clone(), -88i64, e220h_c_write, e220h_c_store)
+    let cu = addu.0.clone()
+    let evua = cu.events.len()
+    let rmu = wcl_remove_entity(cu.clone(), -88i64, true, e220h_c_write, e220h_c_destroy, e220h_c_uninit)
+    assert rmu.2.etype == "IOException".clone() && rmu.2.text == "uninit failed".clone()
+    let evu = e220h_c_events_from(rmu.0.events.clone(), evua)
+    assert evu.len() == 3u64
+    assert evu[0u64] == "destroy:-88:true:2:1".clone()
+    assert evu[1u64] == "write:-88:3:R->4:2".clone()
+    assert evu[2u64] == "map.remove:-88".clone()
+    assert rmu.1.destroys.len() == 1u64 && em_contains(rmu.0.map.clone(), -88i64) == false && rmu.0.roles.len() == 0u64
+}
+
+// V19 part 2: addEntity roles, notifyEntityCreate, queueUpdatePackets, resendEntity.
+test "bloodbound.E220h client add notify queue resend" {
+    let spec_s = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_SLAVE_ONLY)
+    let spec_m = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED)
+    // addEntity while not in world: no-op
+    let cn0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let cn = wcl_set_in_world(cn0.clone(), false)
+    let an1 = wcl_add_entity(cn.clone(), spec_m.clone(), -5i64, e220h_c_write, e220h_c_store)
+    assert an1.1 == 0i64 && an1.2.creates.len() == 0u64 && an1.2.spawns.len() == 0u64 && an1.3.etype == "" && an1.0.events.len() == 0u64 && em_size(an1.0.map.clone()) == 0i64
+    let an2 = wcl_add_entity(cn.clone(), spec_s.clone(), 0i64, e220h_c_write, e220h_c_store)
+    assert an2.1 == 0i64 && an2.2.spawns.len() == 0u64 && an2.3.etype == "" && an2.0.events.len() == 0u64
+
+    // ClientSlaveOnly: not added, write(0) then store, SpawnEntity, no version
+    let cs0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let as1 = wcl_add_entity(cs0.clone(), spec_s.clone(), 0i64, e220h_c_write, e220h_c_store)
+    assert as1.1 == 0i64 && as1.3.etype == "" && as1.2.spawns.len() == 1u64
+    let sp = as1.2.spawns[0u64].clone()
+    assert sp.client == 1u64 && sp.entity_type == EF_TYPE_NPC && sp.store.len() == 2u64 && sp.store[0u64] == 1u8 && sp.store[1u64] == 2u8
+    assert sp.first_state.len() == 2u64 && sp.first_state[0u64] == 10u8 && sp.first_state[1u64] == 0u8
+    assert as1.0.events.len() == 2u64 && as1.0.events[0u64] == "write:0:0:R->3:2".clone() && as1.0.events[1u64] == "store:0:R:2".clone()
+    assert em_size(as1.0.map.clone()) == 0i64 && as1.0.master_net_version.len() == 0u64 && as1.0.roles.len() == 0u64
+
+    // ClientMasterAllowed: reserved id, Master, create after write(0)+store, version tracked
+    let cm0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let am1 = wcl_add_entity(cm0.clone(), spec_m.clone(), -7i64, e220h_c_write, e220h_c_store)
+    assert am1.1 == -7i64 && am1.3.etype == "" && am1.2.creates.len() == 1u64
+    let cp = am1.2.creates[0u64].clone()
+    assert cp.client == 1u64 && cp.entity_type == EF_TYPE_NPC && cp.store.len() == 2u64 && cp.store[0u64] == 1u8 && cp.store[1u64] == 2u8
+    assert cp.first_state.len() == 2u64 && cp.first_state[0u64] == 10u8 && cp.first_state[1u64] == 7u8 && cp.entity_id == -7i64
+    assert am1.0.events.len() == 4u64
+    assert am1.0.events[0u64] == "init:-7:Master:0".clone()
+    assert am1.0.events[1u64] == "add:-7".clone()
+    assert am1.0.events[2u64] == "write:-7:0:R->3:2".clone()
+    assert am1.0.events[3u64] == "store:-7:R:2".clone()
+    let em7 = em_entity(am1.0.map.clone(), -7i64)
+    assert em7 is .Some(x7) && x7.mode is .Some(md7) && md7 == WSV_MODE_MASTER
+    assert am1.0.roles.len() == 1u64 && am1.0.roles[0u64].origin_connection == 0u64 && am1.0.roles[0u64].client_entity_mode == WSV_CEM_MASTER_ALLOWED
+    assert am1.0.master_net_version.len() == 1u64 && am1.0.master_net_version[0u64].0 == -7i64 && am1.0.master_net_version[0u64].1 == 3u64
+    // requested_id 0 auto-reserves begin_id
+    let am2 = wcl_add_entity(cm0.clone(), spec_m.clone(), 0i64, e220h_c_write, e220h_c_store)
+    assert am2.1 == -65536i64 && am2.0.map.next_id == -65535i64
+    // duplicate unique id add error is wrapped as EntityMapException
+    let su = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED)
+    su.unique_id = .Some("u".clone())
+    let au1 = wcl_add_entity(cm0.clone(), su.clone(), -7i64, e220h_c_write, e220h_c_store)
+    assert au1.3.etype == "" && au1.1 == -7i64
+    let au2 = wcl_add_entity(au1.0.clone(), su.clone(), -8i64, e220h_c_write, e220h_c_store)
+    assert au2.3.etype == "EntityMapException".clone() && au2.3.text == "Duplicate entity unique id (u) on entity id (-8) in EntityMap::addEntity".clone()
+    assert em_size(au2.0.map.clone()) == 1i64
+
+    // notifyEntityCreate guards: missing, slave, already tracked -> no-op
+    let cq0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let crs = wcl_handle_entity_create(cq0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 7i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let cq1 = crs.0.clone()
+    let evn0 = cq1.events.len()
+    let n1 = wcl_notify_entity_create(cq1.clone(), 7i64, e220h_c_write, e220h_c_store)
+    assert n1.2.etype == "" && n1.1.creates.len() == 0u64 && n1.0.events.len() == evn0
+    let n2 = wcl_notify_entity_create(cq1.clone(), 123i64, e220h_c_write, e220h_c_store)
+    assert n2.2.etype == "" && n2.1.creates.len() == 0u64 && n2.0.events.len() == evn0
+    let am3 = wcl_add_entity(cq1.clone(), spec_m.clone(), -7i64, e220h_c_write, e220h_c_store)
+    let cq2 = am3.0.clone()
+    let evn1 = cq2.events.len()
+    let n3 = wcl_notify_entity_create(cq2.clone(), -7i64, e220h_c_write, e220h_c_store)
+    assert n3.2.etype == "" && n3.1.creates.len() == 0u64 && n3.0.events.len() == evn1
+
+    // queueUpdatePackets send=false: create only for unversioned master, no update-set
+    let am4 = wcl_add_entity(cq0.clone(), spec_m.clone(), -7i64, e220h_c_write, e220h_c_store)
+    let cq3 = am4.0.clone()
+    cq3.master_net_version = Vec.new<(i64, u64)>()
+    let evq0 = cq3.events.len()
+    let q1 = wcl_queue_update_packets(cq3.clone(), false, e220h_c_write, e220h_c_store)
+    assert q1.2.etype == "" && q1.1.creates.len() == 1u64 && q1.1.updates.len() == 0u64
+    assert q1.1.creates[0u64].entity_id == -7i64 && q1.1.creates[0u64].first_state[0u64] == 10u8 && q1.1.creates[0u64].first_state[1u64] == 7u8
+    let evq1 = e220h_c_events_from(q1.0.events.clone(), evq0)
+    assert evq1.len() == 2u64 && evq1[0u64] == "write:-7:0:R->3:2".clone() && evq1[1u64] == "store:-7:R:2".clone()
+    assert q1.0.master_net_version.len() == 1u64 && q1.0.master_net_version[0u64].1 == 3u64
+    // send=true: update-set {for_connection=1, deltas=[-7]} and version advanced
+    let evq2a = q1.0.events.len()
+    let q2 = wcl_queue_update_packets(q1.0.clone(), true, e220h_c_write, e220h_c_store)
+    assert q2.2.etype == "" && q2.1.creates.len() == 0u64 && q2.1.updates.len() == 1u64
+    let up2 = q2.1.updates[0u64].clone()
+    assert up2.for_connection == 1u64 && up2.deltas.len() == 1u64 && up2.deltas[0u64].entity_id == -7i64 && up2.deltas[0u64].delta[0u64] == 13u8 && up2.deltas[0u64].delta[1u64] == 7u8
+    let evq2 = e220h_c_events_from(q2.0.events.clone(), evq2a)
+    assert evq2.len() == 1u64 && evq2[0u64] == "write:-7:3:R->4:2".clone()
+    assert q2.0.master_net_version[0u64].1 == 4u64
+    // empty delta: no EntDelta but version updated, empty update-set still appended
+    let cqe = q2.0.clone()
+    cqe.rules = "EMPTY".clone()
+    let evq3a = cqe.events.len()
+    let q3 = wcl_queue_update_packets(cqe.clone(), true, e220h_c_write, e220h_c_store)
+    assert q3.2.etype == "" && q3.1.creates.len() == 0u64 && q3.1.updates.len() == 1u64 && q3.1.updates[0u64].for_connection == 1u64 && q3.1.updates[0u64].deltas.len() == 0u64
+    let evq3 = e220h_c_events_from(q3.0.events.clone(), evq3a)
+    assert evq3.len() == 1u64 && evq3[0u64] == "write:-7:4:EMPTY->5:0".clone()
+    assert q3.0.master_net_version[0u64].1 == 5u64
+    // send=false on already tracked master: nothing happens
+    let evq4a = q3.0.events.len()
+    let q4 = wcl_queue_update_packets(q3.0.clone(), false, e220h_c_write, e220h_c_store)
+    assert q4.2.etype == "" && q4.1.creates.len() == 0u64 && q4.1.updates.len() == 0u64 && q4.0.events.len() == evq4a
+    // write error in update-set propagates
+    let cqw = q2.0.clone()
+    cqw.rules = "WERR".clone()
+    let qw = wcl_queue_update_packets(cqw.clone(), true, e220h_c_write, e220h_c_store)
+    assert qw.2.etype == "IOException".clone() && qw.2.text == "write failed".clone() && qw.1.updates.len() == 0u64
+
+    // resendEntity: guards then tracked v3 -> destroy(false), write 0, store, create
+    let ar0 = wcl_add_entity(cq0.clone(), spec_m.clone(), -7i64, e220h_c_write, e220h_c_store)
+    let car = ar0.0.clone()
+    let evr0 = car.events.len()
+    let rs_miss = wcl_resend_entity(car.clone(), 123i64, e220h_c_write, e220h_c_store)
+    assert rs_miss.2.etype == "" && rs_miss.1.destroys.len() == 0u64 && rs_miss.1.creates.len() == 0u64 && rs_miss.0.events.len() == evr0
+    let crsl = wcl_handle_entity_create(car.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 7i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let car2 = crsl.0.clone()
+    let evr1 = car2.events.len()
+    let rs_slave = wcl_resend_entity(car2.clone(), 7i64, e220h_c_write, e220h_c_store)
+    assert rs_slave.2.etype == "" && rs_slave.1.destroys.len() == 0u64 && rs_slave.1.creates.len() == 0u64 && rs_slave.0.events.len() == evr1
+    let car3 = car2.clone()
+    car3.master_net_version = Vec.new<(i64, u64)>()
+    let evr2 = car3.events.len()
+    let rs_untracked = wcl_resend_entity(car3.clone(), -7i64, e220h_c_write, e220h_c_store)
+    assert rs_untracked.2.etype == "" && rs_untracked.1.destroys.len() == 0u64 && rs_untracked.1.creates.len() == 0u64 && rs_untracked.0.events.len() == evr2
+    let rs = wcl_resend_entity(car2.clone(), -7i64, e220h_c_write, e220h_c_store)
+    assert rs.2.etype == "" && rs.1.destroys.len() == 1u64 && rs.1.creates.len() == 1u64
+    let evr3 = e220h_c_events_from(rs.0.events.clone(), evr1)
+    assert evr3.len() == 3u64
+    assert evr3[0u64] == "write:-7:3:R->4:2".clone()
+    assert evr3[1u64] == "write:-7:0:R->3:2".clone()
+    assert evr3[2u64] == "store:-7:R:2".clone()
+    let rdp = rs.1.destroys[0u64].clone()
+    assert rdp.entity_id == -7i64 && rdp.death == false && rdp.final_state[0u64] == 13u8 && rdp.final_state[1u64] == 7u8
+    let rcp = rs.1.creates[0u64].clone()
+    assert rcp.entity_id == -7i64 && rcp.first_state[0u64] == 10u8 && rcp.first_state[1u64] == 7u8 && rcp.store[0u64] == 1u8
+    assert rs.0.master_net_version.len() == 1u64 && rs.0.master_net_version[0u64].1 == 3u64
+    assert em_contains(rs.0.map.clone(), -7i64) == true
+}
+
+// V20 part 1: world step visit order, slave error dedup, master error abort,
+// presence list and Master destroy queue.
+test "bloodbound.E220h client world step errors presence removal" {
+    let spec_m = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_MASTER_ALLOWED)
+    let spec_s = e220h_c_spec(EF_TYPE_NPC, WSV_CEM_SLAVE_ONLY)
+    let spec_p = e220h_c_spec(EF_TYPE_MONSTER, WSV_CEM_PRESENCE_MASTER)
+    // scenario A: Master 8 update error -> ok=false, pass stops, nothing removed/queued
+    let ca0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let aa4 = wcl_add_entity(ca0.clone(), spec_p.clone(), 4i64, e220h_c_write, e220h_c_store)
+    let aa5 = wcl_handle_entity_create(aa4.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let aa6 = wcl_handle_entity_create(aa5.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 6i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let aa7 = wcl_handle_entity_create(aa6.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 7i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let aa8 = wcl_add_entity(aa7.0.clone(), spec_m.clone(), 8i64, e220h_c_write, e220h_c_store)
+    let ca = aa8.0.clone()
+    let eva0 = ca.events.len()
+    let sa = wcl_world_step(ca.clone(), 0.016, 1u64, true, e220h_c_write, e220h_c_store, e220h_c_destroy, e220h_c_uninit, e220h_c_update_master_err)
+    assert sa.1.ok == false && sa.1.err.etype == "EntityException".clone() && sa.1.err.text == "master boom".clone()
+    assert sa.1.visited.len() == 5u64 && sa.1.visited[0u64] == 4i64 && sa.1.visited[1u64] == 5i64 && sa.1.visited[2u64] == 6i64 && sa.1.visited[3u64] == 7i64 && sa.1.visited[4u64] == 8i64
+    assert sa.1.removed.len() == 0u64
+    assert sa.1.out.creates.len() == 0u64 && sa.1.out.updates.len() == 0u64 && sa.1.out.destroys.len() == 0u64 && sa.1.out.spawns.len() == 0u64
+    assert sa.1.presence.len() == 1u64 && sa.1.presence[0u64] == 4i64
+    let eva = e220h_c_events_from(sa.0.events.clone(), eva0)
+    assert eva.len() == 4u64
+    assert eva[0u64] == "update:4:true".clone()
+    assert eva[1u64] == "error:WorldClient: Exception caught in npc::update (5): full: (IOException) boom".clone()
+    assert eva[2u64] == "error:WorldClient: Exception caught in npc::update (6): (IOException) boom".clone()
+    assert eva[3u64] == "update:7:true".clone()
+    assert em_contains(sa.0.map.clone(), 4i64) == true && em_contains(sa.0.map.clone(), 8i64) == true
+
+    // scenario B: no master error; 4 removed (Master destroy), 7 not queued (Slave),
+    // 8 unversioned -> create + update set; tracked 4 gets final delta
+    let cb0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 100.0, 100.0, -65536i64, -1i64)
+    let ab4 = wcl_add_entity(cb0.clone(), spec_p.clone(), 4i64, e220h_c_write, e220h_c_store)
+    let ab5 = wcl_handle_entity_create(ab4.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 5i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let ab6 = wcl_handle_entity_create(ab5.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 6i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let ab7 = wcl_handle_entity_create(ab6.0.clone(), spec_s.clone(), EF_TYPE_NPC, [1u8].to_vec(), [2u8].to_vec(), 7i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    let ab8 = wcl_add_entity(ab7.0.clone(), spec_m.clone(), 8i64, e220h_c_write, e220h_c_store)
+    let cb = ab8.0.clone()
+    cb.master_net_version = Vec.new<(i64, u64)>()
+    cb.master_net_version.push((4i64, 3u64))
+    let evb0 = cb.events.len()
+    let sb = wcl_world_step(cb.clone(), 0.016, 1u64, true, e220h_c_write, e220h_c_store, e220h_c_destroy, e220h_c_uninit, e220h_c_update_ok)
+    assert sb.1.ok == true && sb.1.err.etype == ""
+    assert sb.1.visited.len() == 5u64 && sb.1.visited[0u64] == 4i64 && sb.1.visited[1u64] == 5i64 && sb.1.visited[2u64] == 6i64 && sb.1.visited[3u64] == 7i64 && sb.1.visited[4u64] == 8i64
+    assert sb.1.removed.len() == 1u64 && sb.1.removed[0u64] == 4i64
+    assert sb.1.presence.len() == 1u64 && sb.1.presence[0u64] == 4i64
+    assert sb.1.out.destroys.len() == 1u64 && sb.1.out.destroys[0u64].entity_id == 4i64 && sb.1.out.destroys[0u64].death == true && sb.1.out.destroys[0u64].final_state[0u64] == 13u8 && sb.1.out.destroys[0u64].final_state[1u64] == 4u8
+    assert sb.1.out.creates.len() == 1u64 && sb.1.out.creates[0u64].entity_id == 8i64 && sb.1.out.creates[0u64].entity_type == EF_TYPE_NPC && sb.1.out.creates[0u64].first_state[0u64] == 10u8 && sb.1.out.creates[0u64].first_state[1u64] == 8u8
+    assert sb.1.out.updates.len() == 1u64 && sb.1.out.updates[0u64].for_connection == 1u64 && sb.1.out.updates[0u64].deltas.len() == 1u64
+    assert sb.1.out.updates[0u64].deltas[0u64].entity_id == 8i64 && sb.1.out.updates[0u64].deltas[0u64].delta[0u64] == 13u8 && sb.1.out.updates[0u64].deltas[0u64].delta[1u64] == 8u8
+    assert sb.1.out.spawns.len() == 0u64
+    let evb = e220h_c_events_from(sb.0.events.clone(), evb0)
+    assert evb.len() == 12u64
+    assert evb[0u64] == "update:4:true".clone()
+    assert evb[1u64] == "error:WorldClient: Exception caught in npc::update (5): full: (IOException) boom".clone()
+    assert evb[2u64] == "error:WorldClient: Exception caught in npc::update (6): (IOException) boom".clone()
+    assert evb[3u64] == "update:7:true".clone()
+    assert evb[4u64] == "update:8:false".clone()
+    assert evb[5u64] == "destroy:4:true:2:1".clone()
+    assert evb[6u64] == "write:4:3:R->4:2".clone()
+    assert evb[7u64] == "map.remove:4".clone()
+    assert evb[8u64] == "uninit:4".clone()
+    assert evb[9u64] == "write:8:0:R->3:2".clone()
+    assert evb[10u64] == "store:8:R:2".clone()
+    assert evb[11u64] == "write:8:3:R->4:2".clone()
+    assert em_contains(sb.0.map.clone(), 4i64) == false && em_contains(sb.0.map.clone(), 7i64) == true && em_contains(sb.0.map.clone(), 8i64) == true
+    assert sb.0.master_net_version.len() == 1u64 && sb.0.master_net_version[0u64].0 == 8i64 && sb.0.master_net_version[0u64].1 == 4u64
+    assert e220h_c_has_sub(sb.0.events.clone(), "Exception caught in npc::update (5)") == true
+}
+
+// V20 part 2: cross-check existing Npc/Monster role transitions and net state helpers.
+test "bloodbound.E220h npc monster role and net state cross-check" {
+    let a = npct_assets()
+    let items = npc_item_seam_default()
+    let seam = npc_script_seam_default()
+    let ns = npc_net_states_default()
+    let st0 = npct_make_state(npct_variant())
+    let ri = npc_init(st0.clone(), npct_world(), 5i64, NPC_MODE_MASTER, 0u64, items.clone(), seam.clone())
+    assert ri.ok == true
+    assert ri.state.entity_mode == .Some(NPC_MODE_MASTER)
+    assert npc_is_master(ri.state.clone()) == true && npc_is_slave(ri.state.clone()) == false
+    assert ri.state.entity_id == 5i64 && ri.state.origin_connection == 0u64 && ri.state.in_world == true
+    let w0 = npc_write_net_state(ri.state.clone(), 0u64, ns.clone(), 0u64, 0u64)
+    assert w0.2 == false
+    assert star_json_opt_key_uint(w0.1.clone(), "fromVersion".clone()) == .Some(0u64)
+    let states = star_json_opt_key_object(w0.1.clone(), "states".clone()) ?? std.json.Value.Null
+    assert star_json_size(states.clone()) == .Some(32u64)
+    let s11 = npc_net_store(ri.state.clone(), 11u64)
+    assert s11.version == 11u64
+    assert npct_has_stream_key(s11.clone(), "humanoidParameters".clone()) && npct_has_stream_key(s11.clone(), "description".clone())
+    let ru = npc_uninit(ri.state.clone(), seam.clone())
+    assert ru.ok == true
+    assert ru.state.entity_mode is .None
+    assert npc_is_master(ru.state.clone()) == false && npc_is_slave(ru.state.clone()) == false
+    assert ru.state.entity_id == 0i64 && ru.state.origin_connection == 0u64 && ru.state.in_world == false
+
+    let m0 = t4_state()
+    let mr = mon_init(m0.clone(), .Some(t4_world_master()), 4i64, 0i64, 0u64, t4_ctx())
+    assert mr.1 == "" && mr.0.entity_mode == .Some(0i64)
+    assert mon_is_master(mr.0.clone()) == true && mon_is_slave(mr.0.clone()) == false
+    assert mr.0.entity_id == 4i64 && mr.0.origin_connection == 0u64 && mr.0.in_world == true
+    let mu = mon_uninit(mr.0.clone())
+    assert mu.1 == "" && mu.0.entity_mode is .None
+    assert mon_is_master(mu.0.clone()) == false && mon_is_slave(mu.0.clone()) == false
+    assert mu.0.entity_id == 0i64 && mu.0.in_world == false
+}

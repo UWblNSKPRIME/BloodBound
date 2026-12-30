@@ -122,6 +122,16 @@ header.top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-
 .nextlist{margin:0;padding-left:20px;font-size:13px;color:#dbe7f3}
 .nextlist li{margin:3px 0;overflow-wrap:anywhere}
 .nextlist li:first-child{font-weight:600;color:#eef5fc}
+.panel.orcnotes{border-color:rgba(188,140,255,.35)}
+.panel.orcnotes h2{color:#d9c2ff}
+.plan-group{margin:0 0 12px}
+.plan-group:last-child{margin-bottom:0}
+.plan-group .pg-title{font-size:11.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);margin-bottom:4px}
+.plan-list{display:flex;flex-direction:column}
+.plan-item{padding:6px 0;border-bottom:1px solid var(--line)}
+.plan-item:last-child{border-bottom:none}
+.plan-item .pi-head{display:flex;gap:6px 8px;align-items:baseline;flex-wrap:wrap;font-size:13px}
+.plan-item .pi-note{color:#b6c3d0;font-size:12px;margin-top:2px;overflow-wrap:anywhere}
 .agent.stale-item{border-color:rgba(248,81,73,.55);background:linear-gradient(180deg,rgba(248,81,73,.08),var(--panel2))}
 .commit{background:#16222f;border:1px solid #24354a;border-radius:5px;padding:0 5px;color:#9ecbff;font-size:11.5px}
 .t-detail{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line2);font-size:12.5px;color:#c4d0dc;cursor:default}
@@ -177,8 +187,12 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
 <main>
   <section class="tiles" id="tiles"></section>
   <section class="alerts" id="alerts"></section>
-  <section class="panel next" id="nextpanel" hidden>
-    <h2>Следующий шаг <span class="muted small">из status-board.md</span></h2>
+  <section class="panel next" id="planpanel" hidden>
+    <h2>Текущий шаг <span class="muted small">из coord/tasks.json</span></h2>
+    <div id="planbody"></div>
+  </section>
+  <section class="panel orcnotes" id="nextpanel" hidden>
+    <h2>Заметки ORC <span class="muted small">coord/status-board.md · «Следующие шаги» — ведёт ORC, может отставать от coord/tasks.json</span></h2>
     <ol class="nextlist" id="nextsteps"></ol>
   </section>
   <section class="panel">
@@ -352,6 +366,8 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     tiles.push(tile("Вики", c.wiki, "страниц · растёт с каждым модулем", null, "accent"));
     tiles.push(tile("Отчёты агентов", c.reports, "recon · verify · imp", null));
     tiles.push(tile("Агенты", (c.activeAgents || 0) + '<small>/' + (c.totalAgents || 0) + '</small>', "активны сейчас" + (staleAg ? " · heartbeat устарел: " + staleAg : ""), c.totalAgents ? c.activeAgents / c.totalAgents * 100 : 0, staleAg ? "amber" : null));
+    var pv = (DATA.derivedPlan || {}).pendingVerification || [];
+    if(pv.length) tiles.push(tile("Ждут верификации", String(pv.length), pv.map(function(p){ return p.wave; }).join(", "), null, "amber"));
     if(h) tiles.push(tile("HEAD", '<span class="mono" style="font-size:19px">' + esc(h.short) + '</span>', esc(tr(h.subject, 42)), null));
     $("tiles").innerHTML = tiles.join("");
   }
@@ -365,6 +381,25 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     if(!steps.length){ panel.hidden = true; $("nextsteps").innerHTML = ""; return; }
     panel.hidden = false;
     $("nextsteps").innerHTML = steps.map(function(s){ return "<li>" + inlineMd(s.text) + "</li>"; }).join("");
+  }
+  function renderPlan(){
+    var plan = DATA.derivedPlan || {}, panel = $("planpanel");
+    var act = plan.inProgress || [], pv = plan.pendingVerification || [], ready = plan.ready || [], waiting = plan.waiting || [];
+    if(!act.length && !pv.length && !ready.length && !waiting.length){ panel.hidden = true; $("planbody").innerHTML = ""; return; }
+    panel.hidden = false;
+    var html = "";
+    if(pv.length){
+      html += '<div class="plan-group"><div class="pg-title">Ждут независимой проверки (' + pv.length + ')</div><div class="plan-list">' + pv.map(function(p){
+        return '<div class="plan-item"><div class="pi-head"><span class="tid">' + esc(p.wave) + '</span><span class="muted small">задача ' + esc(p.task) + '</span>' + (p.commit ? '<code class="commit">' + esc(p.commit) + '</code>' : '') + '<span class="pill p-review">ждёт верификации</span></div><div class="pi-note">' + inlineMd(p.note) + '</div></div>';
+      }).join("") + '</div></div>';
+    }
+    function taskRow(t){
+      return '<div class="plan-item"><div class="pi-head"><span class="tid">' + esc(t.id) + '</span><span>' + esc(t.title || "") + '</span><span class="pill p-' + esc(t.status || "todo") + '">' + statusLabel(t.status || "todo") + '</span><span class="muted small">' + esc(t.owner || "—") + (t.commit ? ' · <span class="mono">' + esc(t.commit) + '</span>' : '') + '</span></div>' + (t.module ? '<div class="pi-note">' + inlineMd(t.module) + '</div>' : '') + '</div>';
+    }
+    if(act.length) html += '<div class="plan-group"><div class="pg-title">В работе (' + act.length + ')</div><div class="plan-list">' + act.map(taskRow).join("") + '</div></div>';
+    if(ready.length) html += '<div class="plan-group"><div class="pg-title">Готовы к старту — todo без ожидающих deps (' + ready.length + ')</div><div class="plan-list">' + ready.map(function(t){ return '<div class="plan-item"><div class="pi-head"><span class="tid">' + esc(t.id) + '</span><span>' + esc(t.title || "") + '</span><span class="muted small">' + esc(t.module || "") + '</span></div></div>'; }).join("") + '</div></div>';
+    if(waiting.length) html += '<div class="plan-group"><div class="pg-title">Ждут deps (' + waiting.length + ')</div><div class="plan-list">' + waiting.map(function(t){ return '<div class="plan-item"><div class="pi-head"><span class="tid">' + esc(t.id) + '</span><span>' + esc(t.title || "") + '</span></div>' + (t.module ? '<div class="pi-note">' + inlineMd(t.module) + '</div>' : '') + '</div>'; }).join("") + '</div></div>';
+    $("planbody").innerHTML = html;
   }
   function renderStages(){
     var c = DATA.counters || {};
@@ -464,8 +499,12 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
   }
   function renderCapyAgents(){
     var capy = DATA.capyAgents || {}, th = capy.threads || [];
-    $("capyagentsub").textContent = "(" + (capy.active || 0) + " активны, " + (capy.queued || 0) + " в очереди" + (capy.total ? " · " + capy.total + " субагентов" : "") + ")";
-    $("capyagents").innerHTML = th.map(function(t){
+    var upd = capy.updatedAt || null, age = sinceMin(upd), lim = Number(DATA.capyAgentsStaleMin) > 0 ? Number(DATA.capyAgentsStaleMin) : 30;
+    var stale = age == null || age > lim;
+    var updTxt = upd ? "обновлён " + ago(upd) + " (" + full(upd) + ")" : "updated_at не указан";
+    $("capyagentsub").innerHTML = "(" + (capy.active || 0) + " активны, " + (capy.queued || 0) + " в очереди" + (capy.total ? " · " + capy.total + " субагентов" : "") + ' · <span class="' + (stale ? "stale" : "okchip") + '" title="coord/capy-agents.json updated_at">' + esc(updTxt) + '</span>' + (stale ? ' · <span class="pill p-stale">устарел</span>' : '') + ")";
+    var notice = stale ? '<div class="empty stale">coord/capy-agents.json устарел: ' + esc(upd ? "обновлён " + ago(upd) + " (" + full(upd) + ")" : "updated_at отсутствует") + ', порог ' + lim + ' мин. Состав потоков на панели может не совпадать с текущей командой.</div>' : "";
+    $("capyagents").innerHTML = notice + (th.map(function(t){
       var subs = t.subagents || [];
       var rows = subs.length ? subs.map(function(s){
         var st = s.status || "idle";
@@ -474,7 +513,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
         return '<div class="agent"><div class="an"><span class="tid">' + esc(t.code + " · Subagent " + s.path) + '</span><span>' + esc(s.title || "") + '</span><span class="pill p-' + esc(st) + '">' + capyStatusLabel(st) + '</span></div><div class="a-meta">' + meta + '</div></div>';
       }).join("") : '<div class="empty">субагентов нет</div>';
       return '<div class="agent"><div class="an"><span class="tid">' + esc(t.code) + '</span><span>' + esc(t.title || "") + '</span><span class="pill p-' + esc(t.status || "idle") + '">' + capyStatusLabel(t.status) + '</span><span class="muted small">' + subs.length + ' субагентов</span></div><div class="a-meta">активность ' + esc(ago(t.last_activity_at)) + '</div></div>' + rows;
-    }).join("") || '<div class="empty">данных Capy-агентов нет</div>';
+    }).join("") || '<div class="empty">данных Capy-агентов нет</div>');
   }
   function renderLog(){
     var log = DATA.log || [];
@@ -514,7 +553,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     $("footleft").textContent = "снимок собран: " + full(DATA.generatedAt) + " · этапы " + ((DATA.counters || {}).stagesDone || 0) + "/" + ((DATA.counters || {}).stages || 0) + " · Wiki: wiki/00-plan-modules.md";
   }
   function renderAll(){
-    renderHead(); renderTiles(); renderAlerts(); renderNext(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderCapyAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
+    renderHead(); renderTiles(); renderAlerts(); renderPlan(); renderNext(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderCapyAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
     var d = $("livedot"); if(d) d.className = "dot" + (activeAlerts().length ? " red" : ((DATA.counters || {}).activeAgents ? " amber" : ""));
   }
   document.addEventListener("click", function(e){
