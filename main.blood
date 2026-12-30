@@ -123589,3 +123589,2855 @@ test "bloodbound.E221a iteration summary cleanup and links" {
     let bfe = pinv_for_every_item(bi.clone())
     assert bfe.1.len() == 2u64 && bfe.1[0u64].0.bag_location.clone() == 0i64 && bfe.1[1u64].0.bag_location.clone() == 0i64
 }
+
+// E222a — Projectile value core.
+// Originals: game/StarProjectileDatabase.hpp/.cpp (ProjectileConfig,
+// ProjectileDatabase), game/StarProjectile.hpp/.cpp (Projectile state,
+// setup, init/uninit, update/tickShared, damageSources, hitOther,
+// shouldDestroy, destroy action plan, getFrame/drawableFrame).
+// Prefix: prj_ / Prj / PRJ_.
+// Deferred: processAction command dispatch (E222b), netStore/netLoad binary
+// (E222b), Lua VM (script callbacks logged, replies injected), assets
+// (/projectiles/physics.config table and /default_movement.config are
+// explicit seam arguments), world collision/gravity/liquid/timer callbacks
+// (seam fn arguments to prj_update), rendering/audio/particles.
+priv const PRJ_TILE_PIXELS: f64 = 8.0
+priv const PRJ_GLOBAL_TIMESTEP: f32 = 0.016666668f32
+priv const PRJ_DIR_LEFT: i64 = 0i64
+priv const PRJ_DIR_RIGHT: i64 = 1i64
+priv const PRJ_NULL_ENTITY_ID: i64 = 0i64
+priv const PRJ_EMPTY_MATERIAL: i64 = 65535i64
+priv const PRJ_EMPTY_LIQUID: i64 = 0i64
+priv const PRJ_LAYER_FG: i64 = 0i64
+priv const PRJ_LAYER_BG: i64 = 1i64
+priv const PRJ_CK_NULL: i64 = 0i64
+priv const PRJ_CK_NONE: i64 = 1i64
+priv const PRJ_CK_PLATFORM: i64 = 2i64
+priv const PRJ_CK_DYNAMIC: i64 = 3i64
+priv const PRJ_CK_SLIPPERY: i64 = 4i64
+priv const PRJ_CK_BLOCK: i64 = 5i64
+
+priv struct PrjPeriodic { time: f32, timer: f32, repeat: bool, action: std.json.Value }
+priv struct PrjForce { name: str, force: PfrVar, enabled: bool }
+priv struct PrjMoveColl { name: str, collision: MvcMovingCollision, enabled: bool }
+priv struct PrjCall { name: str, args: std.json.Value }
+priv struct PrjPending { source: str, action: std.json.Value }
+priv struct PrjEffect {
+    base_velocity: V2,
+    sources: Vec<str>,
+    source_position: V2,
+    direction: i64,
+    tick_count: u64,
+    last_tick_dt: f32,
+    last_mode: i64
+}
+priv struct PrjEnt {
+    id: i64,
+    x: f64,
+    y: f64,
+    team: MonDamageTeam,
+    has_hit_poly: bool,
+    hit_poly: PolyD
+}
+priv struct PrjTileM { x: i64, y: i64, layer: i64, material: i64 }
+priv struct PrjLiquidM { x: i64, y: i64, liquid: i64, level: f32 }
+priv struct PrjWorld {
+    width: i64,
+    height: f64,
+    is_client: bool,
+    entities: Vec<PrjEnt>,
+    tiles: Vec<PrjTileM>,
+    liquids: Vec<PrjLiquidM>
+}
+
+priv struct PrjCfg {
+    config: std.json.Value,
+    type_name: str,
+    directory: str,
+    description: str,
+    bound_box: RectD,
+    movement_settings: std.json.Value,
+    time_to_live: f32,
+    initial_speed: f32,
+    acceleration: f32,
+    power: f32,
+    damage_poly: PolyD,
+    piercing: bool,
+    falldown: bool,
+    ray_check_to_source: bool,
+    knockback: f32,
+    knockback_directional: bool,
+    bounces: i64,
+    action_on_collide: Vec<std.json.Value>,
+    action_on_reap: Vec<std.json.Value>,
+    action_on_hit: Vec<std.json.Value>,
+    action_on_timeout: Vec<std.json.Value>,
+    periodic_actions: Vec<PrjPeriodic>,
+    image: str,
+    frame_number: u64,
+    animation_cycle: f32,
+    animation_loops: bool,
+    windup_frames: u64,
+    intangible_windup: bool,
+    winddown_frames: u64,
+    intangible_winddown: bool,
+    flippable: bool,
+    orientation_locked: bool,
+    fullbright: bool,
+    render_layer: u64,
+    light_color: StarColor,
+    light_position: V2,
+    light_type: i64,
+    persistent_audio: str,
+    damage_kind_image: str,
+    damage_kind: str,
+    damage_type: str,
+    damage_team: std.json.Value,
+    has_repeat_group: bool,
+    repeat_group: str,
+    has_repeat_timeout: bool,
+    repeat_timeout: f32,
+    status_effects: Vec<MoEph>,
+    emitters: Vec<str>,
+    hydrophobic: bool,
+    only_hit_terrain: bool,
+    client_entity_mode: i64,
+    master_only: bool,
+    scripts: Vec<str>,
+    persistent_status_effects: Vec<MoPersistEffect>,
+    status_effect_area: PolyD,
+    physics_forces: std.json.Value,
+    physics_collisions: std.json.Value
+}
+
+priv struct PrjState {
+    cfg: PrjCfg,
+    params: std.json.Value,
+    reference_velocity: Option<V2>,
+    acceleration: f32,
+    initial_speed: f32,
+    power: f32,
+    power_multiplier: f32,
+    image_directives: str,
+    image_suffix: str,
+    damage_team: std.json.Value,
+    damage_kind: str,
+    damage_type_id: i64,
+    has_repeat_group: bool,
+    repeat_group: str,
+    has_repeat_timeout: bool,
+    repeat_timeout: f32,
+    ray_check_to_source: bool,
+    falldown: bool,
+    hydrophobic: bool,
+    only_hit_terrain: bool,
+    persistent_audio_file: str,
+    periodic_actions: Vec<PrjPeriodic>,
+    mc: MvcMovementController,
+    effect: PrjEffect,
+    time_to_live: f32,
+    travel_min: V2,
+    travel_max: V2,
+    source_entity: i64,
+    track_source_entity: bool,
+    last_entity_position: V2,
+    bounces: i64,
+    frame: i64,
+    animation_timer: f32,
+    animation_cycle: f32,
+    was_colliding: bool,
+    collision_event: bool,
+    collision: bool,
+    collision_tile_x: i64,
+    collision_tile_y: i64,
+    last_non_colliding_tile_x: i64,
+    last_non_colliding_tile_y: i64,
+    unique_id: Option<str>,
+    team: MonDamageTeam,
+    is_master: bool,
+    is_client: bool,
+    in_world: bool,
+    entity_id: i64,
+    scripts: Vec<str>,
+    script_delta: u64,
+    script_counter: u64,
+    script_initialized: bool,
+    script_log: Vec<PrjCall>,
+    physics_forces: Vec<PrjForce>,
+    physics_collisions: Vec<PrjMoveColl>,
+    pending_actions: Vec<PrjPending>,
+    pending_renderables: Vec<str>
+}
+
+priv struct PrjDb { configs: Vec<PrjCfg>, logs: Vec<str> }
+priv struct PrjCfgRes { ok: bool, etype: str, text: str, cfg: PrjCfg }
+priv struct PrjStateRes { ok: bool, etype: str, text: str, st: PrjState }
+priv struct PrjJRes { ok: bool, etype: str, text: str, value: std.json.Value }
+priv struct PrjDmgRes { ok: bool, etype: str, text: str, sources: Vec<MonDamageSource> }
+priv struct PrjStrRes { ok: bool, etype: str, text: str, value: str }
+priv struct PrjF64Res { ok: bool, etype: str, text: str, value: f64 }
+priv struct PrjSeg { is_index: bool, key: str, index: u64 }
+
+priv fn prj_effect_default() -> PrjEffect {
+    PrjEffect {
+        base_velocity: V2 { x: 0.0, y: 0.0 },
+        sources: Vec.new<str>(),
+        source_position: V2 { x: 0.0, y: 0.0 },
+        direction: PRJ_DIR_RIGHT,
+        tick_count: 0u64,
+        last_tick_dt: 0.0f32,
+        last_mode: 0i64
+    }
+}
+priv fn prj_cfg_default() -> PrjCfg {
+    PrjCfg {
+        config: std.json.Value.Null,
+        type_name: "".clone(),
+        directory: "".clone(),
+        description: "".clone(),
+        bound_box: RectD { mn: V2 { x: -5.0, y: -5.0 }, mx: V2 { x: 5.0, y: 5.0 } },
+        movement_settings: oj_obj_empty(),
+        time_to_live: 0.0f32,
+        initial_speed: 0.0f32,
+        acceleration: 0.0f32,
+        power: 0.0f32,
+        damage_poly: PolyD { verts: Vec.new<V2>() },
+        piercing: false,
+        falldown: false,
+        ray_check_to_source: false,
+        knockback: 0.0f32,
+        knockback_directional: false,
+        bounces: 0i64,
+        action_on_collide: Vec.new<std.json.Value>(),
+        action_on_reap: Vec.new<std.json.Value>(),
+        action_on_hit: Vec.new<std.json.Value>(),
+        action_on_timeout: Vec.new<std.json.Value>(),
+        periodic_actions: Vec.new<PrjPeriodic>(),
+        image: "".clone(),
+        frame_number: 0u64,
+        animation_cycle: 0.0f32,
+        animation_loops: false,
+        windup_frames: 0u64,
+        intangible_windup: false,
+        winddown_frames: 0u64,
+        intangible_winddown: false,
+        flippable: false,
+        orientation_locked: false,
+        fullbright: false,
+        render_layer: 0u64,
+        light_color: color_default(),
+        light_position: V2 { x: 0.0, y: 0.0 },
+        light_type: 0i64,
+        persistent_audio: "".clone(),
+        damage_kind_image: "".clone(),
+        damage_kind: "".clone(),
+        damage_type: "damage".clone(),
+        damage_team: std.json.Value.Null,
+        has_repeat_group: false,
+        repeat_group: "".clone(),
+        has_repeat_timeout: false,
+        repeat_timeout: 0.0f32,
+        status_effects: Vec.new<MoEph>(),
+        emitters: Vec.new<str>(),
+        hydrophobic: false,
+        only_hit_terrain: false,
+        client_entity_mode: 0i64,
+        master_only: false,
+        scripts: Vec.new<str>(),
+        persistent_status_effects: Vec.new<MoPersistEffect>(),
+        status_effect_area: PolyD { verts: Vec.new<V2>() },
+        physics_forces: oj_obj_empty(),
+        physics_collisions: oj_obj_empty()
+    }
+}
+priv fn prj_state_blank(cfg: PrjCfg, params: std.json.Value) -> PrjState {
+    PrjState {
+        cfg: cfg.clone(),
+        params: params.clone(),
+        reference_velocity: .None,
+        acceleration: 0.0f32,
+        initial_speed: 0.0f32,
+        power: 0.0f32,
+        power_multiplier: 1.0f32,
+        image_directives: "".clone(),
+        image_suffix: "".clone(),
+        damage_team: std.json.Value.Null,
+        damage_kind: "".clone(),
+        damage_type_id: STCV_DAMAGE,
+        has_repeat_group: false,
+        repeat_group: "".clone(),
+        has_repeat_timeout: false,
+        repeat_timeout: 0.0f32,
+        ray_check_to_source: false,
+        falldown: false,
+        hydrophobic: false,
+        only_hit_terrain: false,
+        persistent_audio_file: "".clone(),
+        periodic_actions: Vec.new<PrjPeriodic>(),
+        mc: mvc_controller_blank(),
+        effect: prj_effect_default(),
+        time_to_live: 0.0f32,
+        travel_min: V2 { x: 0.0, y: 0.0 },
+        travel_max: V2 { x: 0.0, y: 0.0 },
+        source_entity: PRJ_NULL_ENTITY_ID,
+        track_source_entity: false,
+        last_entity_position: V2 { x: 0.0, y: 0.0 },
+        bounces: 0i64,
+        frame: 0i64,
+        animation_timer: 0.0f32,
+        animation_cycle: 0.0f32,
+        was_colliding: false,
+        collision_event: false,
+        collision: false,
+        collision_tile_x: 0i64,
+        collision_tile_y: 0i64,
+        last_non_colliding_tile_x: 0i64,
+        last_non_colliding_tile_y: 0i64,
+        unique_id: .None,
+        team: mon_damage_team_default(),
+        is_master: false,
+        is_client: false,
+        in_world: false,
+        entity_id: PRJ_NULL_ENTITY_ID,
+        scripts: Vec.new<str>(),
+        script_delta: 1u64,
+        script_counter: 0u64,
+        script_initialized: false,
+        script_log: Vec.new<PrjCall>(),
+        physics_forces: Vec.new<PrjForce>(),
+        physics_collisions: Vec.new<PrjMoveColl>(),
+        pending_actions: Vec.new<PrjPending>(),
+        pending_renderables: Vec.new<str>()
+    }
+}
+priv fn prj_cfg_fail(etype: str, text: str) -> PrjCfgRes {
+    PrjCfgRes { ok: false, etype: etype.clone(), text: text.clone(), cfg: prj_cfg_default() }
+}
+priv fn prj_state_fail(etype: str, text: str, st: PrjState) -> PrjStateRes {
+    PrjStateRes { ok: false, etype: etype.clone(), text: text.clone(), st: st.clone() }
+}
+priv fn prj_state_ok(st: PrjState) -> PrjStateRes {
+    PrjStateRes { ok: true, etype: "".clone(), text: "".clone(), st: st.clone() }
+}
+priv fn prj_find_byte(s: str, b: u8) -> i64 {
+    let bs = bytes_of_str(s.clone())
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i] == b { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+// ----- Json query path (StarJsonPath.hpp:37-63,134-190) -----
+priv fn prj_parse_query(path: str) -> (bool, str, Vec<PrjSeg>) {
+    let out = Vec.new<PrjSeg>()
+    let bs = bytes_of_str(path.clone())
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        if bs[i] == 46u8 {
+            return (false, "Entry starts with '.' in query path \"${path}\"".clone(), out.clone())
+        } else if bs[i] == 91u8 {
+            i = i + 1u64
+            let start = i
+            while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 { i = i + 1u64 }
+            if i >= n || bs[i] != 93u8 {
+                return (false, "Array has no trailing ']' or has invalid character in query path \"${path}\"".clone(), out.clone())
+            }
+            let digits = slice_str(path.clone(), start, i)
+            let acc = 0u64
+            let db = bytes_of_str(digits.clone())
+            let j = 0u64
+            while j < db.len() { acc = acc * 10u64 + (db[j] - 48u8).to_u64(); j = j + 1u64 }
+            out.push(PrjSeg { is_index: true, key: "".clone(), index: acc })
+            i = i + 1u64
+            if i < n && bs[i] == 46u8 { i = i + 1u64 }
+        } else {
+            let start = i
+            while i < n && bs[i] != 46u8 && bs[i] != 91u8 { i = i + 1u64 }
+            let key = slice_str(path.clone(), start, i)
+            out.push(PrjSeg { is_index: false, key: key.clone(), index: 0u64 })
+            if i < n && bs[i] == 46u8 { i = i + 1u64 }
+        }
+    }
+    (true, "".clone(), out.clone())
+}
+priv fn prj_obj_lookup(v: std.json.Value, key: str) -> (bool, std.json.Value) {
+    if v is .Object { keys, values } {
+        let j = 0u64
+        while j < keys.len() {
+            if keys.get(j) == key { return (true, values.get(j).clone()) }
+            j = j + 1u64
+        }
+    }
+    (false, std.json.Value.Null)
+}
+priv fn prj_path_get(base: std.json.Value, path: str) -> (bool, str, str, std.json.Value) {
+    let p = prj_parse_query(path.clone())
+    if p.0 == false { return (false, "ParsingException".clone(), p.1.clone(), std.json.Value.Null) }
+    let cur = base.clone()
+    let segs = p.2.clone()
+    let k = 0u64
+    while k < segs.len() {
+        let s = segs[k].clone()
+        let buf = if s.is_index { "${s.index}" } else { s.key.clone() }
+        if cur is .List { items } {
+            if s.is_index == false {
+                return (false, "TraversalException".clone(), "Tried to get key '${buf}' in non-object type in pathGet(\"${path}\")".clone(), std.json.Value.Null)
+            }
+            if s.index >= items.len() {
+                return (false, "TraversalException".clone(), "Index ${s.index} out of range in pathGet(\"${path}\")".clone(), std.json.Value.Null)
+            }
+            cur = items.get(s.index).clone()
+        } else if cur is .Object { .. } {
+            let f = prj_obj_lookup(cur.clone(), buf.clone())
+            if f.0 { cur = f.1.clone() } else {
+                return (false, "TraversalException".clone(), "No such key '${buf}' in pathGet(\"${path}\")".clone(), std.json.Value.Null)
+            }
+        } else {
+            return (false, "TraversalException".clone(), "Tried to get key '${buf}' in non-object type in pathGet(\"${path}\")".clone(), std.json.Value.Null)
+        }
+        k = k + 1u64
+    }
+    (true, "".clone(), "".clone(), cur.clone())
+}
+priv fn prj_path_find(base: std.json.Value, path: str) -> (bool, str, Option<std.json.Value>) {
+    let p = prj_parse_query(path.clone())
+    if p.0 == false { return (false, p.1.clone(), .None) }
+    let cur = base.clone()
+    let segs = p.2.clone()
+    let k = 0u64
+    while k < segs.len() {
+        let s = segs[k].clone()
+        let buf = if s.is_index { "${s.index}" } else { s.key.clone() }
+        if cur is .List { items } {
+            if s.is_index == false { return (true, "".clone(), .None) }
+            if s.index >= items.len() { return (true, "".clone(), .None) }
+            cur = items.get(s.index).clone()
+        } else if cur is .Object { .. } {
+            let f = prj_obj_lookup(cur.clone(), buf.clone())
+            if f.0 { cur = f.1.clone() } else { return (true, "".clone(), .None) }
+        } else {
+            return (true, "".clone(), .None)
+        }
+        k = k + 1u64
+    }
+    (true, "".clone(), .Some(cur.clone()))
+}
+
+priv fn prj_empty_arr() -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    oj_jv_list(b)
+}
+priv fn prj_int_arr3(a: i64, b: i64, c: i64) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.push(oj_jv_int(a))
+    out.push(oj_jv_int(b))
+    out.push(oj_jv_int(c))
+    oj_jv_list(out)
+}
+priv fn prj_num_arr2(a: f64, b: f64) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.push(oj_jv_f64(a))
+    out.push(oj_jv_f64(b))
+    oj_jv_list(out)
+}
+// jsonToColor (StarJsonExtra.cpp:212-226) -> StarColor (f32 channels).
+priv fn prj_json_to_color(v: std.json.Value) -> (bool, str, str, StarColor) {
+    if v is .List { items } {
+        let n = items.len()
+        if n != 3u64 && n != 4u64 {
+            return (false, "JsonException".clone(), "Json not an array of size 3 or 4 in jsonToColor".clone(), color_default())
+        }
+        let c0 = stcv_to_double(items[0u64].clone())
+        if c0.0 == false { return (false, "JsonException".clone(), c0.1.clone(), color_default()) }
+        let c1 = stcv_to_double(items[1u64].clone())
+        if c1.0 == false { return (false, "JsonException".clone(), c1.1.clone(), color_default()) }
+        let c2 = stcv_to_double(items[2u64].clone())
+        if c2.0 == false { return (false, "JsonException".clone(), c2.1.clone(), color_default()) }
+        let a: f32 = 1.0f32
+        if n == 4u64 {
+            let c3 = stcv_to_double(items[3u64].clone())
+            if c3.0 == false { return (false, "JsonException".clone(), c3.1.clone(), color_default()) }
+            a = c3.2.to_f32() / 255.0f32
+        }
+        let col = color_rgbaf(c0.2.to_f32() / 255.0f32, c1.2.to_f32() / 255.0f32, c2.2.to_f32() / 255.0f32, a)
+        return (true, "".clone(), "".clone(), col)
+    }
+    if v is .Str { value } {
+        if starts_with_str(value.clone(), "#".clone()) {
+            let rest = slice_str(value.clone(), 1u64, value.clone().len())
+            let c = color_from_hex(rest.clone())
+            if c is .Some(col) { return (true, "".clone(), "".clone(), col.clone()) }
+            return (false, "ColorException".clone(), "Improper size ${rest.len()} for hex string '${rest}' in Color::hexToVec4B".clone(), color_default())
+        }
+        let c = color_from_name(value.clone())
+        if c is .Some(col) { return (true, "".clone(), "".clone(), col.clone()) }
+        return (false, "ColorException".clone(), "Named color ${value} not found".clone(), color_default())
+    }
+    (false, "JsonException".clone(), "Json of type ${star_json_type_name(v.clone())} cannot be converted to color".clone(), color_default())
+}
+// LightTypeNames (StarLightSource.cpp:6-10): Spread=0, Point=1, PointAsSpread=2.
+priv fn prj_light_type_from_name(s: str) -> (bool, str, i64) {
+    if ef_ci_eq(s.clone(), "spread".clone()) { return (true, "".clone(), 0i64) }
+    if ef_ci_eq(s.clone(), "point".clone()) { return (true, "".clone(), 1i64) }
+    if ef_ci_eq(s.clone(), "pointasspread".clone()) { return (true, "".clone(), 2i64) }
+    (false, "Key '${s}' not found in Map::get()".clone(), 0i64)
+}
+// CollisionKindNames (StarCollisionBlock.cpp:15-22): Null, None, Platform, Dynamic, Slippery, Block.
+priv fn prj_collision_kind_from_name(s: str) -> (bool, str, i64) {
+    if ef_ci_eq(s.clone(), "null".clone()) { return (true, "".clone(), PRJ_CK_NULL) }
+    if ef_ci_eq(s.clone(), "none".clone()) { return (true, "".clone(), PRJ_CK_NONE) }
+    if ef_ci_eq(s.clone(), "platform".clone()) { return (true, "".clone(), PRJ_CK_PLATFORM) }
+    if ef_ci_eq(s.clone(), "dynamic".clone()) { return (true, "".clone(), PRJ_CK_DYNAMIC) }
+    if ef_ci_eq(s.clone(), "slippery".clone()) { return (true, "".clone(), PRJ_CK_SLIPPERY) }
+    if ef_ci_eq(s.clone(), "block".clone()) { return (true, "".clone(), PRJ_CK_BLOCK) }
+    (false, "Key '${s}' not found in Map::get()".clone(), PRJ_CK_NULL)
+}
+// Polygon::scale(s, c=(0,0)) in f32 (StarPoly.hpp:386-389).
+priv fn prj_poly_scale(p: PolyD, s: f32) -> PolyD {
+    let out = Vec.new<V2>()
+    let i = 0u64
+    while i < p.verts.len() {
+        let v = p.verts[i].clone()
+        out.push(V2 { x: (v.x.to_f32() * s).to_f64(), y: (v.y.to_f32() * s).to_f64() })
+        i = i + 1u64
+    }
+    PolyD { verts: out.clone() }
+}
+// parseRenderLayer (StarEntityRenderingTypes.cpp:7-45) via mon_parse_render_layer;
+// error type: MapException for unknown base name, BadLexicalCast for bad offset.
+priv fn prj_parse_render_layer(s: str) -> (bool, str, str, u64) {
+    let r = mon_parse_render_layer(s.clone())
+    if r.ok { return (true, "".clone(), "".clone(), r.value.clone()) }
+    if contains_str(r.text.clone(), "not found in Map::get()".clone()) {
+        return (false, "MapException".clone(), r.text.clone(), 0u64)
+    }
+    (false, "BadLexicalCast".clone(), r.text.clone(), 0u64)
+}
+
+// ----- ProjectileDatabase::readConfig (StarProjectileDatabase.cpp:75-175) -----
+// physics_table is the injected `/projectiles/physics.config` JSON root;
+// the physics entry is resolved with query-path semantics (Assets::json
+// subPath -> Json::query(String) -> pathGet, StarAssets.cpp:1496-1505).
+priv fn prj_read_config(config: std.json.Value, path: str, physics_table: std.json.Value) -> PrjCfgRes {
+    let cfg = prj_cfg_default()
+    cfg.config = config.clone()
+    let tn = mon_j_get_str(config.clone(), "projectileName".clone())
+    if tn.ok == false { return prj_cfg_fail("JsonException".clone(), tn.text.clone()) }
+    cfg.type_name = tn.value.clone()
+    cfg.directory = mon_asset_directory(path.clone())
+    let desc = mon_j_get_str_def(config.clone(), "description".clone(), "".clone())
+    if desc.ok == false { return prj_cfg_fail("JsonException".clone(), desc.text.clone()) }
+    cfg.description = desc.value.clone()
+    let bb = mon_j_opt(config.clone(), "boundBox".clone())
+    if bb.ok == false { return prj_cfg_fail("JsonException".clone(), bb.text.clone()) }
+    if bb.has {
+        let r = pfr_rectd(bb.val.clone())
+        if r.1 != "" { return prj_cfg_fail("JsonException".clone(), r.1.clone()) }
+        cfg.bound_box = r.0.clone()
+    }
+    let phys = mon_j_get_str_def(config.clone(), "physics".clone(), "default".clone())
+    if phys.ok == false { return prj_cfg_fail("JsonException".clone(), phys.text.clone()) }
+    let ms = mon_j_get_object_def(config.clone(), "movementSettings".clone(), oj_obj_empty())
+    if ms.ok == false { return prj_cfg_fail("JsonException".clone(), ms.text.clone()) }
+    let base = prj_path_get(physics_table.clone(), phys.value.clone())
+    if base.0 == false { return prj_cfg_fail(base.1.clone(), base.2.clone()) }
+    cfg.movement_settings = star_json_merge(base.3.clone(), ms.val.clone())
+
+    let sp = mon_j_get_f64_def(config.clone(), "speed".clone(), 50.0)
+    if sp.ok == false { return prj_cfg_fail("JsonException".clone(), sp.text.clone()) }
+    cfg.initial_speed = sp.value.to_f32()
+    let ac = mon_j_get_f64_def(config.clone(), "acceleration".clone(), 0.0)
+    if ac.ok == false { return prj_cfg_fail("JsonException".clone(), ac.text.clone()) }
+    cfg.acceleration = ac.value.to_f32()
+    let pw = mon_j_get_f64_def(config.clone(), "power".clone(), 1.0)
+    if pw.ok == false { return prj_cfg_fail("JsonException".clone(), pw.text.clone()) }
+    cfg.power = pw.value.to_f32()
+    if oj_contains(config.clone(), "damagePoly".clone()) {
+        let dpv = mon_j_get(config.clone(), "damagePoly".clone())
+        if dpv.ok == false { return prj_cfg_fail("JsonException".clone(), dpv.text.clone()) }
+        let dp = pfr_poly_from_json(dpv.val.clone())
+        if dp.1 != "" { return prj_cfg_fail("JsonException".clone(), dp.1.clone()) }
+        cfg.damage_poly = prj_poly_scale(dp.0.clone(), 1.0f32 / PRJ_TILE_PIXELS.to_f32())
+    }
+    let prc = mon_j_get_bool_def(config.clone(), "piercing".clone(), false)
+    if prc.ok == false { return prj_cfg_fail("JsonException".clone(), prc.text.clone()) }
+    cfg.piercing = prc.value.clone()
+    let fd = mon_j_get_bool_def(config.clone(), "falldown".clone(), false)
+    if fd.ok == false { return prj_cfg_fail("JsonException".clone(), fd.text.clone()) }
+    cfg.falldown = fd.value.clone()
+    let bnc = mon_j_get_i64_def(config.clone(), "bounces".clone(), 0i64)
+    if bnc.ok == false { return prj_cfg_fail("JsonException".clone(), bnc.text.clone()) }
+    cfg.bounces = bnc.value.clone()
+
+    let aoc = mon_j_get_array_def(config.clone(), "actionOnCollide".clone(), prj_empty_arr())
+    if aoc.ok == false { return prj_cfg_fail("JsonException".clone(), aoc.text.clone()) }
+    if aoc.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() { cfg.action_on_collide.push(items.get(i).clone()); i = i + 1u64 }
+    }
+    let aor = mon_j_get_array_def(config.clone(), "actionOnReap".clone(), prj_empty_arr())
+    if aor.ok == false { return prj_cfg_fail("JsonException".clone(), aor.text.clone()) }
+    if aor.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() { cfg.action_on_reap.push(items.get(i).clone()); i = i + 1u64 }
+    }
+    let aoh = mon_j_get_array_def(config.clone(), "actionOnHit".clone(), prj_empty_arr())
+    if aoh.ok == false { return prj_cfg_fail("JsonException".clone(), aoh.text.clone()) }
+    if aoh.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() { cfg.action_on_hit.push(items.get(i).clone()); i = i + 1u64 }
+    }
+    let aot = mon_j_get_array_def(config.clone(), "actionOnTimeout".clone(), prj_empty_arr())
+    if aot.ok == false { return prj_cfg_fail("JsonException".clone(), aot.text.clone()) }
+    if aot.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() { cfg.action_on_timeout.push(items.get(i).clone()); i = i + 1u64 }
+    }
+    let pas = mon_j_get_array_def(config.clone(), "periodicActions".clone(), prj_empty_arr())
+    if pas.ok == false { return prj_cfg_fail("JsonException".clone(), pas.text.clone()) }
+    if pas.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let c = items.get(i).clone()
+            let t = mon_j_get_f64(c.clone(), "time".clone())
+            if t.ok == false { return prj_cfg_fail("JsonException".clone(), t.text.clone()) }
+            let rep = mon_j_get_bool_def(c.clone(), "repeat".clone(), true)
+            if rep.ok == false { return prj_cfg_fail("JsonException".clone(), rep.text.clone()) }
+            let tf = t.value.to_f32()
+            cfg.periodic_actions.push(PrjPeriodic { time: tf.clone(), timer: tf.clone(), repeat: rep.value.clone(), action: c.clone() })
+            i = i + 1u64
+        }
+    }
+
+    let img = mon_j_get_str(config.clone(), "image".clone())
+    if img.ok == false { return prj_cfg_fail("JsonException".clone(), img.text.clone()) }
+    cfg.image = oj_asset_relative(path.clone(), img.value.clone())
+    let fnum = mon_j_get_u64_def(config.clone(), "frameNumber".clone(), 1u64)
+    if fnum.ok == false { return prj_cfg_fail("JsonException".clone(), fnum.text.clone()) }
+    cfg.frame_number = fnum.value.clone()
+    let acy = mon_j_get_f64_def(config.clone(), "animationCycle".clone(), 1.0)
+    if acy.ok == false { return prj_cfg_fail("JsonException".clone(), acy.text.clone()) }
+    cfg.animation_cycle = acy.value.to_f32()
+    let al = mon_j_get_bool_def(config.clone(), "animationLoops".clone(), true)
+    if al.ok == false { return prj_cfg_fail("JsonException".clone(), al.text.clone()) }
+    cfg.animation_loops = al.value.clone()
+    let wuf = mon_j_get_u64_def(config.clone(), "windupFrames".clone(), 0u64)
+    if wuf.ok == false { return prj_cfg_fail("JsonException".clone(), wuf.text.clone()) }
+    cfg.windup_frames = wuf.value.clone()
+    let iw = mon_j_get_bool_def(config.clone(), "intangibleWindup".clone(), false)
+    if iw.ok == false { return prj_cfg_fail("JsonException".clone(), iw.text.clone()) }
+    cfg.intangible_windup = iw.value.clone()
+    let wdf = mon_j_get_u64_def(config.clone(), "winddownFrames".clone(), 0u64)
+    if wdf.ok == false { return prj_cfg_fail("JsonException".clone(), wdf.text.clone()) }
+    cfg.winddown_frames = wdf.value.clone()
+    let iwd = mon_j_get_bool_def(config.clone(), "intangibleWinddown".clone(), false)
+    if iwd.ok == false { return prj_cfg_fail("JsonException".clone(), iwd.text.clone()) }
+    cfg.intangible_winddown = iwd.value.clone()
+    let fl = mon_j_get_bool_def(config.clone(), "flippable".clone(), false)
+    if fl.ok == false { return prj_cfg_fail("JsonException".clone(), fl.text.clone()) }
+    cfg.flippable = fl.value.clone()
+    let ol = mon_j_get_bool_def(config.clone(), "orientationLocked".clone(), false)
+    if ol.ok == false { return prj_cfg_fail("JsonException".clone(), ol.text.clone()) }
+    cfg.orientation_locked = ol.value.clone()
+    let fb = mon_j_get_bool_def(config.clone(), "fullbright".clone(), false)
+    if fb.ok == false { return prj_cfg_fail("JsonException".clone(), fb.text.clone()) }
+    cfg.fullbright = fb.value.clone()
+    let rls = mon_j_get_str_def(config.clone(), "renderLayer".clone(), "Projectile".clone())
+    if rls.ok == false { return prj_cfg_fail("JsonException".clone(), rls.text.clone()) }
+    let rl = prj_parse_render_layer(rls.value.clone())
+    if rl.0 == false { return prj_cfg_fail(rl.1.clone(), rl.2.clone()) }
+    cfg.render_layer = rl.3.clone()
+    let lc = mon_j_get_def(config.clone(), "lightColor".clone(), prj_int_arr3(0i64, 0i64, 0i64))
+    if lc.ok == false { return prj_cfg_fail("JsonException".clone(), lc.text.clone()) }
+    let col = prj_json_to_color(lc.val.clone())
+    if col.0 == false { return prj_cfg_fail(col.1.clone(), col.2.clone()) }
+    cfg.light_color = col.3.clone()
+    let lp = mon_j_get_def(config.clone(), "lightPosition".clone(), prj_num_arr2(0.0, 0.0))
+    if lp.ok == false { return prj_cfg_fail("JsonException".clone(), lp.text.clone()) }
+    let lpv = stcv_vec2_from_json(lp.val.clone())
+    if lpv.0 == false { return prj_cfg_fail("JsonException".clone(), lpv.1.clone()) }
+    cfg.light_position = V2 { x: lpv.2.to_f32().to_f64(), y: lpv.3.to_f32().to_f64() }
+    let lt = mon_j_opt_str(config.clone(), "lightType".clone())
+    if lt.ok == false { return prj_cfg_fail("JsonException".clone(), lt.text.clone()) }
+    if lt.value is .Some(s) {
+        let ltid = prj_light_type_from_name(s.clone())
+        if ltid.0 == false { return prj_cfg_fail("MapException".clone(), ltid.1.clone()) }
+        cfg.light_type = ltid.2.clone()
+    } else {
+        let pl = mon_j_get_bool_def(config.clone(), "pointLight".clone(), false)
+        if pl.ok == false { return prj_cfg_fail("JsonException".clone(), pl.text.clone()) }
+        cfg.light_type = if pl.value { 1i64 } else { 0i64 }
+    }
+    let pa = mon_j_get_str_def(config.clone(), "persistentAudio".clone(), "".clone())
+    if pa.ok == false { return prj_cfg_fail("JsonException".clone(), pa.text.clone()) }
+    cfg.persistent_audio = pa.value.clone()
+    if cfg.animation_loops == false {
+        let ttl = mon_j_get_f64_def(config.clone(), "timeToLive".clone(), cfg.animation_cycle.to_f64())
+        if ttl.ok == false { return prj_cfg_fail("JsonException".clone(), ttl.text.clone()) }
+        cfg.time_to_live = ttl.value.to_f32()
+    } else {
+        let ttl = mon_j_get_f64_def(config.clone(), "timeToLive".clone(), 5.0)
+        if ttl.ok == false { return prj_cfg_fail("JsonException".clone(), ttl.text.clone()) }
+        cfg.time_to_live = ttl.value.to_f32()
+    }
+    let dki = mon_j_get_str_def(config.clone(), "damageKindImage".clone(), "".clone())
+    if dki.ok == false { return prj_cfg_fail("JsonException".clone(), dki.text.clone()) }
+    cfg.damage_kind_image = dki.value.clone()
+    if cfg.damage_kind_image.len() > 0u64 {
+        cfg.damage_kind_image = oj_asset_relative(cfg.directory.clone(), cfg.damage_kind_image.clone())
+    }
+    let dk = mon_j_get_str_def(config.clone(), "damageKind".clone(), "".clone())
+    if dk.ok == false { return prj_cfg_fail("JsonException".clone(), dk.text.clone()) }
+    cfg.damage_kind = dk.value.clone()
+    let dt = mon_j_get_str_def(config.clone(), "damageType".clone(), "damage".clone())
+    if dt.ok == false { return prj_cfg_fail("JsonException".clone(), dt.text.clone()) }
+    cfg.damage_type = dt.value.clone()
+    let dtm = mon_j_get_def(config.clone(), "damageTeam".clone(), std.json.Value.Null)
+    if dtm.ok == false { return prj_cfg_fail("JsonException".clone(), dtm.text.clone()) }
+    cfg.damage_team = dtm.val.clone()
+    let rg = mon_j_opt_str(config.clone(), "damageRepeatGroup".clone())
+    if rg.ok == false { return prj_cfg_fail("JsonException".clone(), rg.text.clone()) }
+    if rg.value is .Some(s) { cfg.has_repeat_group = true; cfg.repeat_group = s.clone() }
+    let rt = mon_j_opt_f64(config.clone(), "damageRepeatTimeout".clone())
+    if rt.ok == false { return prj_cfg_fail("JsonException".clone(), rt.text.clone()) }
+    if rt.value is .Some(x) { cfg.has_repeat_timeout = true; cfg.repeat_timeout = x.to_f32() }
+    let se = mon_j_get_array_def(config.clone(), "statusEffects".clone(), prj_empty_arr())
+    if se.ok == false { return prj_cfg_fail("JsonException".clone(), se.text.clone()) }
+    if se.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let er = stcv_json_to_ephemeral(items.get(i).clone())
+            if er.ok == false { return prj_cfg_fail("JsonException".clone(), er.text.clone()) }
+            cfg.status_effects.push(er.eff.clone())
+            i = i + 1u64
+        }
+    }
+    let em = mon_j_get_array_def(config.clone(), "emitters".clone(), prj_empty_arr())
+    if em.ok == false { return prj_cfg_fail("JsonException".clone(), em.text.clone()) }
+    let ems = mon_j_to_string_set(em.val.clone())
+    if ems.0 == false { return prj_cfg_fail("JsonException".clone(), ems.1.clone()) }
+    cfg.emitters = ems.2.clone()
+    let hy = mon_j_get_bool_def(config.clone(), "hydrophobic".clone(), false)
+    if hy.ok == false { return prj_cfg_fail("JsonException".clone(), hy.text.clone()) }
+    cfg.hydrophobic = hy.value.clone()
+    let rc = mon_j_get_bool_def(config.clone(), "rayCheckToSource".clone(), false)
+    if rc.ok == false { return prj_cfg_fail("JsonException".clone(), rc.text.clone()) }
+    cfg.ray_check_to_source = rc.value.clone()
+    let kb = mon_j_get_f64_def(config.clone(), "knockback".clone(), 0.0)
+    if kb.ok == false { return prj_cfg_fail("JsonException".clone(), kb.text.clone()) }
+    cfg.knockback = kb.value.to_f32()
+    let kbd = mon_j_get_bool_def(config.clone(), "knockbackDirectional".clone(), false)
+    if kbd.ok == false { return prj_cfg_fail("JsonException".clone(), kbd.text.clone()) }
+    cfg.knockback_directional = kbd.value.clone()
+    let oht = mon_j_get_bool_def(config.clone(), "onlyHitTerrain".clone(), false)
+    if oht.ok == false { return prj_cfg_fail("JsonException".clone(), oht.text.clone()) }
+    cfg.only_hit_terrain = oht.value.clone()
+    let cem_s = mon_j_get_str_def(config.clone(), "clientEntityMode".clone(), "ClientMasterAllowed".clone())
+    if cem_s.ok == false { return prj_cfg_fail("JsonException".clone(), cem_s.text.clone()) }
+    let cem = mon_client_entity_mode_from_name(cem_s.value.clone())
+    if cem.ok == false { return prj_cfg_fail("MapException".clone(), cem.text.clone()) }
+    cfg.client_entity_mode = cem.value.clone()
+    let mo = mon_j_get_bool_def(config.clone(), "masterOnly".clone(), false)
+    if mo.ok == false { return prj_cfg_fail("JsonException".clone(), mo.text.clone()) }
+    cfg.master_only = mo.value.clone()
+    let scr = mon_j_get_def(config.clone(), "scripts".clone(), prj_empty_arr())
+    if scr.ok == false { return prj_cfg_fail("JsonException".clone(), scr.text.clone()) }
+    let sl = mon_j_to_string_list(scr.val.clone())
+    if sl.0 == false { return prj_cfg_fail("JsonException".clone(), sl.1.clone()) }
+    let si = 0u64
+    while si < sl.2.len() { cfg.scripts.push(oj_asset_relative(path.clone(), sl.2[si].clone())); si = si + 1u64 }
+    let pf = mon_j_get_def(config.clone(), "physicsForces".clone(), oj_obj_empty())
+    if pf.ok == false { return prj_cfg_fail("JsonException".clone(), pf.text.clone()) }
+    cfg.physics_forces = pf.val.clone()
+    let pc = mon_j_get_def(config.clone(), "physicsCollisions".clone(), oj_obj_empty())
+    if pc.ok == false { return prj_cfg_fail("JsonException".clone(), pc.text.clone()) }
+    cfg.physics_collisions = pc.val.clone()
+    let pse = mon_j_get_array_def(config.clone(), "persistentStatusEffects".clone(), prj_empty_arr())
+    if pse.ok == false { return prj_cfg_fail("JsonException".clone(), pse.text.clone()) }
+    if pse.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let er = stcv_json_to_persistent(items.get(i).clone())
+            if er.ok == false { return prj_cfg_fail("JsonException".clone(), er.text.clone()) }
+            cfg.persistent_status_effects.push(er.eff.clone())
+            i = i + 1u64
+        }
+    }
+    let sea = mon_j_get_def(config.clone(), "statusEffectArea".clone(), prj_empty_arr())
+    if sea.ok == false { return prj_cfg_fail("JsonException".clone(), sea.text.clone()) }
+    let spoly = pfr_poly_from_json(sea.val.clone())
+    if spoly.1 != "" { return prj_cfg_fail("JsonException".clone(), spoly.1.clone()) }
+    cfg.status_effect_area = spoly.0.clone()
+    PrjCfgRes { ok: true, etype: "".clone(), text: "".clone(), cfg: cfg.clone() }
+}
+
+// ----- ProjectileDatabase (StarProjectileDatabase.cpp:9-74) -----
+priv fn prj_db_new() -> PrjDb { PrjDb { configs: Vec.new<PrjCfg>(), logs: Vec.new<str>() } }
+priv fn prj_db_find(db: PrjDb, name: str) -> i64 {
+    let i = 0u64
+    while i < db.configs.len() {
+        if db.configs[i].type_name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+// StringMap is Map = std::map (StarMap.hpp:98): keys() is sorted.
+priv fn prj_db_all_types(db: PrjDb) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < db.configs.len() { out.push(db.configs[i].type_name.clone()); i = i + 1u64 }
+    let n = out.len()
+    let a = 1u64
+    while a < n {
+        let key = out[a].clone()
+        let j = a
+        while j > 0u64 && out[j - 1u64] > key { out[j] = out[j - 1u64].clone(); j = j - 1u64 }
+        out[j] = key.clone()
+        a = a + 1u64
+    }
+    out.clone()
+}
+priv fn prj_db_is_projectile(db: PrjDb, name: str) -> bool { prj_db_find(db.clone(), name.clone()) >= 0i64 }
+priv fn prj_db_add_file(db0: PrjDb, config: std.json.Value, path: str, physics_table: std.json.Value) -> PrjDb {
+    let db = db0.clone()
+    let r = prj_read_config(config, path.clone(), physics_table.clone())
+    if r.ok == false {
+        db.logs.push("Could not read projectile '${path}', error: (${r.etype}) ${r.text}".clone())
+        return db.clone()
+    }
+    if prj_db_find(db.clone(), r.cfg.type_name.clone()) >= 0i64 {
+        db.logs.push("Duplicate projectile asset typeName ${r.cfg.type_name}. configfile ${path}".clone())
+        return db.clone()
+    }
+    db.configs.push(r.cfg.clone())
+    db.clone()
+}
+priv fn prj_db_unknown(typ: str) -> str { "Unknown projectile with typeName ${typ}.".clone() }
+priv fn prj_db_config(db: PrjDb, typ: str) -> PrjJRes {
+    let i = prj_db_find(db.clone(), typ.clone())
+    if i < 0i64 { return PrjJRes { ok: false, etype: "ProjectileDatabaseException".clone(), text: prj_db_unknown(typ.clone()), value: std.json.Value.Null } }
+    PrjJRes { ok: true, etype: "".clone(), text: "".clone(), value: db.configs[i.to_u64()].config.clone() }
+}
+priv fn prj_db_damage_kind_image(db: PrjDb, typ: str) -> PrjStrRes {
+    let i = prj_db_find(db.clone(), typ.clone())
+    if i < 0i64 { return PrjStrRes { ok: false, etype: "ProjectileDatabaseException".clone(), text: prj_db_unknown(typ.clone()), value: "".clone() } }
+    PrjStrRes { ok: true, etype: "".clone(), text: "".clone(), value: db.configs[i.to_u64()].damage_kind_image.clone() }
+}
+priv fn prj_db_gravity_multiplier(db: PrjDb, typ: str) -> PrjF64Res {
+    let i = prj_db_find(db.clone(), typ.clone())
+    if i < 0i64 { return PrjF64Res { ok: false, etype: "ProjectileDatabaseException".clone(), text: prj_db_unknown(typ.clone()), value: 0.0 } }
+    let cfg = db.configs[i.to_u64()].clone()
+    let g = mon_j_get_f64_def(cfg.movement_settings.clone(), "gravityMultiplier".clone(), 1.0)
+    if g.ok == false { return PrjF64Res { ok: false, etype: "JsonException".clone(), text: g.text.clone(), value: 0.0 } }
+    PrjF64Res { ok: true, etype: "".clone(), text: "".clone(), value: g.value.clone() }
+}
+
+priv fn prj_world_new(width: i64, height: f64, is_client: bool) -> PrjWorld {
+    PrjWorld { width: width, height: height, is_client: is_client, entities: Vec.new<PrjEnt>(), tiles: Vec.new<PrjTileM>(), liquids: Vec.new<PrjLiquidM>() }
+}
+priv fn prj_world_entity(world: PrjWorld, id: i64) -> Option<PrjEnt> {
+    let i = 0u64
+    while i < world.entities.len() {
+        if world.entities[i].id == id { return .Some(world.entities[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn prj_world_material(world: PrjWorld, x: i64, y: i64, layer: i64) -> i64 {
+    let wx = te_xwrap(world.width, x)
+    let i = 0u64
+    while i < world.tiles.len() {
+        let t = world.tiles[i].clone()
+        if t.layer == layer && te_xwrap(world.width, t.x) == wx && t.y == y { return t.material.clone() }
+        i = i + 1u64
+    }
+    PRJ_EMPTY_MATERIAL
+}
+priv fn prj_world_liquid(world: PrjWorld, x: i64, y: i64) -> (i64, f32) {
+    let wx = te_xwrap(world.width, x)
+    let i = 0u64
+    while i < world.liquids.len() {
+        let l = world.liquids[i].clone()
+        if te_xwrap(world.width, l.x) == wx && l.y == y { return (l.liquid.clone(), l.level.clone()) }
+        i = i + 1u64
+    }
+    (PRJ_EMPTY_LIQUID, 0.0f32)
+}
+priv fn prj_vec2i_floor(v: V2) -> (i64, i64) {
+    (std.f64.floor(v.x).to_i64(), std.f64.floor(v.y).to_i64())
+}
+// WorldGeometry::nearestTo(Vec2F source, Vec2F target) (StarWorldGeometry.hpp:245-258):
+// threshold uses integer division m_size[0] / 2.
+priv fn prj_geom_nearest_to(world: PrjWorld, source: V2, target: V2) -> V2 {
+    if world.width == 0i64 { return V2 { x: target.x, y: target.y } }
+    let half = (world.width / 2i64).to_f64()
+    if (target.x - source.x).abs() < half { return V2 { x: target.x, y: target.y } }
+    let d = wg_diff(WorldGeom { w: world.width.to_f64(), h: world.height }, target.x, source.x)
+    V2 { x: d + source.x, y: target.y }
+}
+// getAngleSide (StarGameTypes.cpp:90-105).
+priv fn prj_angle_side(angle: f64, cc_rotation: bool) -> (f64, i64) {
+    let a = constrain_angle_f64(angle.clone())
+    let dir = PRJ_DIR_RIGHT
+    if a > PI / 2.0 {
+        dir = PRJ_DIR_LEFT
+        a = PI - a
+    } else if a < -PI / 2.0 {
+        dir = PRJ_DIR_LEFT
+        a = -PI - a
+    }
+    if dir == PRJ_DIR_LEFT && cc_rotation { a = -a }
+    (a, dir)
+}
+priv fn prj_fmod_f32(a: f32, m: f32) -> f32 {
+    if m == 0.0f32 { return a }
+    let q: f32 = if a / m >= 0.0f32 { std.f32.floor(a / m) } else { std.f32.ceil(a / m) }
+    a - m * q
+}
+// Line2F::direction() (StarLine.hpp): normalized(max - min).
+priv fn prj_line_dir(mn: V2, mx: V2) -> V2 { v2_normalized(v2_sub(mx.clone(), mn.clone())) }
+priv fn prj_action_list(v: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < v.len() { b.push(v[i].clone()); i = i + 1u64 }
+    oj_jv_list(b)
+}
+priv fn prj_sort_forces(xs: Vec<PrjForce>) -> Vec<PrjForce> {
+    let out = Vec.new<PrjForce>()
+    let i = 0u64
+    while i < xs.len() { out.push(xs[i].clone()); i = i + 1u64 }
+    let n = out.len()
+    let a = 1u64
+    while a < n {
+        let key = out[a].clone()
+        let j = a
+        while j > 0u64 && out[j - 1u64].name > key.name { out[j] = out[j - 1u64].clone(); j = j - 1u64 }
+        out[j] = key.clone()
+        a = a + 1u64
+    }
+    out.clone()
+}
+priv fn prj_sort_colls(xs: Vec<PrjMoveColl>) -> Vec<PrjMoveColl> {
+    let out = Vec.new<PrjMoveColl>()
+    let i = 0u64
+    while i < xs.len() { out.push(xs[i].clone()); i = i + 1u64 }
+    let n = out.len()
+    let a = 1u64
+    while a < n {
+        let key = out[a].clone()
+        let j = a
+        while j > 0u64 && out[j - 1u64].name > key.name { out[j] = out[j - 1u64].clone(); j = j - 1u64 }
+        out[j] = key.clone()
+        a = a + 1u64
+    }
+    out.clone()
+}
+// PhysicsMovingCollision::fromJson (interfaces/StarPhysicsEntity.cpp:7-15).
+priv fn prj_moving_collision_from_json(val: std.json.Value) -> (bool, str, str, MvcMovingCollision) {
+    let zero = MvcMovingCollision { position: V2 { x: 0.0, y: 0.0 }, collision: PolyD { verts: Vec.new<V2>() }, collision_kind: PRJ_CK_NULL, category_type: 1i64, categories: Vec.new<str>() }
+    let pos = mon_j_opt(val.clone(), "position".clone())
+    if pos.ok == false { return (false, "JsonException".clone(), pos.text.clone(), zero.clone()) }
+    let p = V2 { x: 0.0, y: 0.0 }
+    if pos.has {
+        let pv = stcv_vec2_from_json(pos.val.clone())
+        if pv.0 == false { return (false, "JsonException".clone(), pv.1.clone(), zero.clone()) }
+        p = V2 { x: pv.2.to_f32().to_f64(), y: pv.3.to_f32().to_f64() }
+    }
+    let col = mon_j_get(val.clone(), "collision".clone())
+    if col.ok == false { return (false, "JsonException".clone(), col.text.clone(), zero.clone()) }
+    let poly = pfr_poly_from_json(col.val.clone())
+    if poly.1 != "" { return (false, "JsonException".clone(), poly.1.clone(), zero.clone()) }
+    let cks = mon_j_get_str_def(val.clone(), "collisionKind".clone(), "block".clone())
+    if cks.ok == false { return (false, "JsonException".clone(), cks.text.clone(), zero.clone()) }
+    let ck = prj_collision_kind_from_name(cks.value.clone())
+    if ck.0 == false { return (false, "MapException".clone(), ck.1.clone(), zero.clone()) }
+    let pcf = pfr_pcf_from_json(val.clone())
+    if pcf.1 != "" { return (false, "JsonException".clone(), pcf.1.clone(), zero.clone()) }
+    let mc = MvcMovingCollision { position: p.clone(), collision: poly.0.clone(), collision_kind: ck.2.clone(), category_type: pcf.0.kind.to_i64(), categories: pcf.0.categories.items.clone() }
+    (true, "".clone(), "".clone(), mc.clone())
+}
+
+// ----- Projectile::Projectile(config, parameters) / setup (StarProjectile.cpp:26-33,917-967) -----
+priv fn prj_new(cfg: PrjCfg, params: std.json.Value, movement_defaults: std.json.Value) -> PrjStateRes {
+    let st = prj_state_blank(cfg.clone(), params.clone())
+    let uid = mon_j_opt_str(params.clone(), "uniqueId".clone())
+    if uid.ok == false { return prj_state_fail("JsonException".clone(), uid.text.clone(), st.clone()) }
+    if uid.value is .Some(s) { st.unique_id = .Some(s.clone()) }
+    let acc = mon_j_get_f64_def(params.clone(), "acceleration".clone(), cfg.acceleration.to_f64())
+    if acc.ok == false { return prj_state_fail("JsonException".clone(), acc.text.clone(), st.clone()) }
+    st.acceleration = acc.value.to_f32()
+    let pw = mon_j_get_f64_def(params.clone(), "power".clone(), cfg.power.to_f64())
+    if pw.ok == false { return prj_state_fail("JsonException".clone(), pw.text.clone(), st.clone()) }
+    st.power = pw.value.to_f32()
+    let pm = mon_j_get_f64_def(params.clone(), "powerMultiplier".clone(), 1.0)
+    if pm.ok == false { return prj_state_fail("JsonException".clone(), pm.text.clone(), st.clone()) }
+    st.power_multiplier = pm.value.to_f32()
+    let proc = mon_j_get_str_def(params.clone(), "processing".clone(), "".clone())
+    if proc.ok == false { return prj_state_fail("JsonException".clone(), proc.text.clone(), st.clone()) }
+    let q = prj_find_byte(proc.value.clone(), 63u8)
+    if q < 0i64 {
+        st.image_directives = "".clone()
+        st.image_suffix = proc.value.clone()
+    } else if q == 0i64 {
+        st.image_directives = proc.value.clone()
+        st.image_suffix = "".clone()
+    } else {
+        st.image_directives = slice_str(proc.value.clone(), q.to_u64(), proc.value.clone().len())
+        st.image_suffix = slice_str(proc.value.clone(), 0u64, q.to_u64())
+    }
+    let pa0 = mon_j_get_str_def(params.clone(), "persistentAudio".clone(), cfg.persistent_audio.clone())
+    if pa0.ok == false { return prj_state_fail("JsonException".clone(), pa0.text.clone(), st.clone()) }
+    st.persistent_audio_file = pa0.value.clone()
+    let dk = mon_j_get_str_def(params.clone(), "damageKind".clone(), cfg.damage_kind.clone())
+    if dk.ok == false { return prj_state_fail("JsonException".clone(), dk.text.clone(), st.clone()) }
+    st.damage_kind = dk.value.clone()
+    let dts = mon_j_get_str_def(params.clone(), "damageType".clone(), cfg.damage_type.clone())
+    if dts.ok == false { return prj_state_fail("JsonException".clone(), dts.text.clone(), st.clone()) }
+    let dt = stcv_damage_type_from_name(dts.value.clone())
+    if dt.0 == false { return prj_state_fail("MapException".clone(), dt.1.clone(), st.clone()) }
+    st.damage_type_id = dt.2.clone()
+    let rcs = mon_j_get_bool_def(params.clone(), "rayCheckToSource".clone(), cfg.ray_check_to_source)
+    if rcs.ok == false { return prj_state_fail("JsonException".clone(), rcs.text.clone(), st.clone()) }
+    st.ray_check_to_source = rcs.value.clone()
+    let dtm = mon_j_get_def(params.clone(), "damageTeam".clone(), cfg.damage_team.clone())
+    if dtm.ok == false { return prj_state_fail("JsonException".clone(), dtm.text.clone(), st.clone()) }
+    if dtm.val.clone() is .Null {
+    } else {
+        st.damage_team = dtm.val.clone()
+        let tm = mon_damage_team_from_json(dtm.val.clone())
+        if tm.ok == false {
+            let et = if contains_str(tm.text.clone(), "not found in Map::get()".clone()) { "MapException".clone() } else { "JsonException".clone() }
+            return prj_state_fail(et, tm.text.clone(), st.clone())
+        }
+        st.team = tm.team.clone()
+    }
+    let rg = mon_j_opt_str(params.clone(), "damageRepeatGroup".clone())
+    if rg.ok == false { return prj_state_fail("JsonException".clone(), rg.text.clone(), st.clone()) }
+    if rg.value is .Some(s) {
+        st.has_repeat_group = true
+        st.repeat_group = s.clone()
+    } else if cfg.has_repeat_group {
+        st.has_repeat_group = true
+        st.repeat_group = cfg.repeat_group.clone()
+    }
+    let rt = mon_j_opt_f64(params.clone(), "damageRepeatTimeout".clone())
+    if rt.ok == false { return prj_state_fail("JsonException".clone(), rt.text.clone(), st.clone()) }
+    if rt.value is .Some(x) {
+        st.has_repeat_timeout = true
+        st.repeat_timeout = x.to_f32()
+    } else if cfg.has_repeat_timeout {
+        st.has_repeat_timeout = true
+        st.repeat_timeout = cfg.repeat_timeout.clone()
+    }
+    let fd = mon_j_get_bool_def(params.clone(), "falldown".clone(), cfg.falldown)
+    if fd.ok == false { return prj_state_fail("JsonException".clone(), fd.text.clone(), st.clone()) }
+    st.falldown = fd.value.clone()
+    let hy = mon_j_get_bool_def(params.clone(), "hydrophobic".clone(), cfg.hydrophobic)
+    if hy.ok == false { return prj_state_fail("JsonException".clone(), hy.text.clone(), st.clone()) }
+    st.hydrophobic = hy.value.clone()
+    let oht = mon_j_get_bool_def(params.clone(), "onlyHitTerrain".clone(), cfg.only_hit_terrain)
+    if oht.ok == false { return prj_state_fail("JsonException".clone(), oht.text.clone(), st.clone()) }
+    st.only_hit_terrain = oht.value.clone()
+    let pms = mon_j_get_def(params.clone(), "movementSettings".clone(), std.json.Value.Null)
+    if pms.ok == false { return prj_state_fail("JsonException".clone(), pms.text.clone(), st.clone()) }
+    let merged = star_json_merge(cfg.movement_settings.clone(), pms.val.clone())
+    if (merged.clone() is .Object { .. }) == false {
+        return prj_state_fail("JsonException".clone(), "contains() called on improper json type".clone(), st.clone())
+    }
+    if oj_contains(merged.clone(), "physicsEffectCategories".clone()) == false {
+        let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        b.push(oj_jv_str("projectile".clone()))
+        merged = jp_obj_set(merged.clone(), "physicsEffectCategories".clone(), oj_jv_list(b))
+    }
+    st.mc = mvc_controller_new_json(movement_defaults.clone(), merged.clone())
+    let isp = mon_j_get_f64_def(params.clone(), "speed".clone(), cfg.initial_speed.to_f64())
+    if isp.ok == false { return prj_state_fail("JsonException".clone(), isp.text.clone(), st.clone()) }
+    st.initial_speed = isp.value.to_f32()
+    st.source_entity = PRJ_NULL_ENTITY_ID
+    st.track_source_entity = false
+    let bnc = mon_j_get_i64_def(params.clone(), "bounces".clone(), cfg.bounces)
+    if bnc.ok == false { return prj_state_fail("JsonException".clone(), bnc.text.clone(), st.clone()) }
+    st.bounces = bnc.value.clone()
+    st.frame = 0i64
+    st.animation_timer = 0.0f32
+    let acy = mon_j_get_f64_def(params.clone(), "animationCycle".clone(), cfg.animation_cycle.to_f64())
+    if acy.ok == false { return prj_state_fail("JsonException".clone(), acy.text.clone(), st.clone()) }
+    st.animation_cycle = acy.value.to_f32()
+    st.collision = false
+    if (cfg.physics_forces.clone() is .Object { .. }) == false {
+        return prj_state_fail("JsonException".clone(), "Improper conversion to JsonObject from ${star_json_type_name(cfg.physics_forces.clone())}".clone(), st.clone())
+    }
+    let fes = vj_obj_entries(cfg.physics_forces.clone())
+    let fi = 0u64
+    while fi < fes.len() {
+        let name = fes[fi].0.clone()
+        let val = fes[fi].1.clone()
+        let fr = pfr_from_json(val.clone())
+        if fr.1 != "" { return prj_state_fail("JsonException".clone(), fr.1.clone(), st.clone()) }
+        let en = mon_j_get_bool_def(val.clone(), "enabled".clone(), true)
+        if en.ok == false { return prj_state_fail("JsonException".clone(), en.text.clone(), st.clone()) }
+        st.physics_forces.push(PrjForce { name: name.clone(), force: fr.0.clone(), enabled: en.value.clone() })
+        fi = fi + 1u64
+    }
+    st.physics_forces = prj_sort_forces(st.physics_forces.clone())
+    if (cfg.physics_collisions.clone() is .Object { .. }) == false {
+        return prj_state_fail("JsonException".clone(), "Improper conversion to JsonObject from ${star_json_type_name(cfg.physics_collisions.clone())}".clone(), st.clone())
+    }
+    let ces = vj_obj_entries(cfg.physics_collisions.clone())
+    let ci = 0u64
+    while ci < ces.len() {
+        let name = ces[ci].0.clone()
+        let val = ces[ci].1.clone()
+        let mc0 = prj_moving_collision_from_json(val.clone())
+        if mc0.0 == false { return prj_state_fail(mc0.1.clone(), mc0.2.clone(), st.clone()) }
+        let en = mon_j_get_bool_def(val.clone(), "enabled".clone(), true)
+        if en.ok == false { return prj_state_fail("JsonException".clone(), en.text.clone(), st.clone()) }
+        st.physics_collisions.push(PrjMoveColl { name: name.clone(), collision: mc0.3.clone(), enabled: en.value.clone() })
+        ci = ci + 1u64
+    }
+    st.physics_collisions = prj_sort_colls(st.physics_collisions.clone())
+    prj_state_ok(st)
+}
+priv fn prj_db_create(db: PrjDb, typ: str, params: std.json.Value, movement_defaults: std.json.Value) -> PrjStateRes {
+    let i = prj_db_find(db.clone(), typ.clone())
+    if i < 0i64 {
+        return prj_state_fail("ProjectileDatabaseException".clone(), prj_db_unknown(typ.clone()), prj_state_blank(prj_cfg_default(), params.clone()))
+    }
+    prj_new(db.configs[i.to_u64()].clone(), params.clone(), movement_defaults.clone())
+}
+
+// Projectile::configValue (StarProjectile.cpp:70-72): query on parameters, fallback config.query(name, def).
+priv fn prj_config_value(st: PrjState, name: str, def: std.json.Value) -> PrjJRes {
+    let inner = prj_path_find(st.cfg.config.clone(), name.clone())
+    if inner.0 == false { return PrjJRes { ok: false, etype: "ParsingException".clone(), text: inner.1.clone(), value: std.json.Value.Null } }
+    let cfgv = if inner.2 is .Some(x) { x.clone() } else { def.clone() }
+    let outer = prj_path_find(st.params.clone(), name.clone())
+    if outer.0 == false { return PrjJRes { ok: false, etype: "ParsingException".clone(), text: outer.1.clone(), value: std.json.Value.Null } }
+    if outer.2 is .Some(x) { return PrjJRes { ok: true, etype: "".clone(), text: "".clone(), value: x.clone() } }
+    PrjJRes { ok: true, etype: "".clone(), text: "".clone(), value: cfgv.clone() }
+}
+
+priv fn prj_type_name(st: PrjState) -> str { st.cfg.type_name.clone() }
+priv fn prj_name(st: PrjState) -> str { st.cfg.type_name.clone() }
+priv fn prj_description(st: PrjState) -> str { st.cfg.description.clone() }
+priv fn prj_position(st: PrjState) -> V2 { mvc_position(st.mc.clone()) }
+priv fn prj_velocity(st: PrjState) -> V2 { mvc_velocity(st.mc.clone()) }
+priv fn prj_meta_bound_box(st: PrjState) -> RectD { st.cfg.bound_box.clone() }
+priv fn prj_initial_speed(st: PrjState) -> f32 { st.initial_speed.clone() }
+priv fn prj_set_initial_speed(st0: PrjState, speed: f32) -> PrjState {
+    let st = st0.clone()
+    st.initial_speed = speed.clone()
+    st
+}
+priv fn prj_power_multiplier(st: PrjState) -> f32 { st.power_multiplier.clone() }
+priv fn prj_set_power_multiplier(st0: PrjState, m: f32) -> PrjState {
+    let st = st0.clone()
+    st.power_multiplier = m.clone()
+    st
+}
+priv fn prj_source_entity(st: PrjState) -> i64 { st.source_entity.clone() }
+priv fn prj_ephemeral(st: PrjState) -> bool { true }
+priv fn prj_client_entity_mode(st: PrjState) -> i64 { st.cfg.client_entity_mode.clone() }
+priv fn prj_master_only(st: PrjState) -> bool { st.cfg.master_only.clone() }
+priv fn prj_status_effects(st: PrjState) -> Vec<MoPersistEffect> { st.cfg.persistent_status_effects.clone() }
+priv fn prj_status_effect_area(st: PrjState) -> PolyD { st.cfg.status_effect_area.clone() }
+priv fn prj_team(st: PrjState) -> MonDamageTeam { st.team.clone() }
+priv fn prj_set_team(st0: PrjState, team: MonDamageTeam) -> PrjState {
+    let st = st0.clone()
+    st.team = team.clone()
+    st
+}
+
+// Projectile::setReferenceVelocity (StarProjectile.cpp:413-420). Maybe::value()
+// returns T() on Nothing (StarMaybe.hpp:290-297), so absent ref is (0,0).
+priv fn prj_set_reference_velocity(st0: PrjState, vel: Option<V2>) -> PrjState {
+    let st = st0.clone()
+    let old = if st.reference_velocity is .Some(v) { v.clone() } else { V2 { x: 0.0, y: 0.0 } }
+    st.mc = mvc_set_velocity(st.mc.clone(), v2_sub(mvc_velocity(st.mc.clone()), old.clone()))
+    st.reference_velocity = vel.clone()
+    let nv = if vel is .Some(v) { v.clone() } else { V2 { x: 0.0, y: 0.0 } }
+    st.mc = mvc_set_velocity(st.mc.clone(), v2_add(mvc_velocity(st.mc.clone()), nv.clone()))
+    st.effect.base_velocity = nv.clone()
+    st
+}
+priv fn prj_set_initial_position(st0: PrjState, pos: V2) -> PrjState {
+    let st = st0.clone()
+    st.mc = mvc_set_position(st.mc.clone(), pos.clone())
+    st
+}
+priv fn prj_set_initial_direction(st0: PrjState, direction: V2) -> PrjState {
+    let st = st0.clone()
+    let refv = if st.reference_velocity is .Some(v) { v.clone() } else { V2 { x: 0.0, y: 0.0 } }
+    let vel = v2_add(v2_scale(v2_normalized(direction.clone()), st.initial_speed.to_f64()), refv.clone())
+    st.mc = mvc_set_velocity(st.mc.clone(), vel)
+    st.mc = mvc_set_rotation(st.mc.clone(), v2_angle(direction.clone()))
+    st
+}
+priv fn prj_set_initial_velocity(st0: PrjState, velocity: V2) -> PrjState {
+    let st = st0.clone()
+    let refv = if st.reference_velocity is .Some(v) { v.clone() } else { V2 { x: 0.0, y: 0.0 } }
+    st.mc = mvc_set_velocity(st.mc.clone(), v2_add(velocity.clone(), refv.clone()))
+    st.mc = mvc_set_rotation(st.mc.clone(), v2_angle(velocity.clone()))
+    st
+}
+// Projectile::setSourceEntity (StarProjectile.cpp:464-480).
+priv fn prj_set_source_entity(st0: PrjState, source: i64, track: bool, world: PrjWorld) -> PrjState {
+    let st = st0.clone()
+    st.source_entity = source.clone()
+    st.track_source_entity = track.clone()
+    if st.in_world {
+        let src = prj_world_entity(world.clone(), source.clone())
+        if src is .Some(ent) {
+            st.last_entity_position = V2 { x: ent.x, y: ent.y }
+            if st.damage_team.clone() is .Null { st.team = ent.team.clone() }
+        } else {
+            st.source_entity = PRJ_NULL_ENTITY_ID
+            st.track_source_entity = false
+        }
+    }
+    st
+}
+
+// Projectile::init (StarProjectile.cpp:79-125).
+priv fn prj_init(st0: PrjState, world: PrjWorld, entity_id: i64, is_master: bool) -> PrjStateRes {
+    let st = st0.clone()
+    st.is_master = is_master
+    st.is_client = world.is_client
+    st.in_world = true
+    st.entity_id = entity_id
+    st.mc = mvc_init(st.mc.clone(), world.width, world.height)
+    let ign = Vec.new<i64>()
+    ign.push(entity_id)
+    st.mc = mvc_set_ignore_physics_entities(st.mc.clone(), ign)
+    let ttl = mon_j_get_f64_def(st.params.clone(), "timeToLive".clone(), st.cfg.time_to_live.to_f64())
+    if ttl.ok == false { return prj_state_fail("JsonException".clone(), ttl.text.clone(), st.clone()) }
+    st.time_to_live = ttl.value.to_f32()
+    st = prj_set_source_entity(st.clone(), st.source_entity.clone(), st.track_source_entity.clone(), world.clone())
+    st.periodic_actions = Vec.new<PrjPeriodic>()
+    let has_pa = (st.params.clone() is .Object { .. }) && oj_contains(st.params.clone(), "periodicActions".clone())
+    if has_pa {
+        let arr = mon_j_get_array_def(st.params.clone(), "periodicActions".clone(), prj_empty_arr())
+        if arr.ok == false { return prj_state_fail("JsonException".clone(), arr.text.clone(), st.clone()) }
+        if arr.val.clone() is .List { items } {
+            let i = 0u64
+            while i < items.len() {
+                let c = items.get(i).clone()
+                let t = mon_j_get_f64(c.clone(), "time".clone())
+                if t.ok == false { return prj_state_fail("JsonException".clone(), t.text.clone(), st.clone()) }
+                let rep = mon_j_get_bool_def(c.clone(), "repeat".clone(), true)
+                if rep.ok == false { return prj_state_fail("JsonException".clone(), rep.text.clone(), st.clone()) }
+                let tf = t.value.to_f32()
+                st.periodic_actions.push(PrjPeriodic { time: tf.clone(), timer: tf.clone(), repeat: rep.value.clone(), action: c.clone() })
+                i = i + 1u64
+            }
+        }
+    } else {
+        let i = 0u64
+        while i < st.cfg.periodic_actions.len() {
+            let pa = st.cfg.periodic_actions[i].clone()
+            st.periodic_actions.push(PrjPeriodic { time: pa.time.clone(), timer: pa.time.clone(), repeat: pa.repeat.clone(), action: pa.action.clone() })
+            i = i + 1u64
+        }
+    }
+    if st.is_master {
+        let ps = mon_j_opt_array(st.params.clone(), "scripts".clone())
+        if ps.ok == false { return prj_state_fail("JsonException".clone(), ps.text.clone(), st.clone()) }
+        let scripts = Vec.new<str>()
+        if ps.has {
+            let sl = mon_j_to_string_list(ps.val.clone())
+            if sl.0 == false { return prj_state_fail("JsonException".clone(), sl.1.clone(), st.clone()) }
+            scripts = sl.2.clone()
+        } else {
+            scripts = st.cfg.scripts.clone()
+        }
+        if scripts.len() > 0u64 {
+            st.scripts = scripts.clone()
+            let cdef = mon_j_get_u64_def(st.cfg.config.clone(), "scriptDelta".clone(), 1u64)
+            if cdef.ok == false { return prj_state_fail("JsonException".clone(), cdef.text.clone(), st.clone()) }
+            let sdelta = mon_j_get_u64_def(st.params.clone(), "scriptDelta".clone(), cdef.value.clone())
+            if sdelta.ok == false { return prj_state_fail("JsonException".clone(), sdelta.text.clone(), st.clone()) }
+            st.script_delta = sdelta.value.clone()
+            if st.script_delta != 0u64 {
+                let hi = st.script_delta - 1u64
+                if st.script_counter > hi { st.script_counter = hi }
+            } else {
+                st.script_counter = 0u64
+            }
+            st.script_initialized = true
+            st.script_log.push(PrjCall { name: "init".clone(), args: std.json.Value.Null })
+        }
+    }
+    let pos = mvc_position(st.mc.clone())
+    st.travel_min = pos.clone()
+    st.travel_max = pos.clone()
+    let rv = mon_j_opt(st.params.clone(), "referenceVelocity".clone())
+    if rv.ok == false { return prj_state_fail("JsonException".clone(), rv.text.clone(), st.clone()) }
+    if rv.has {
+        let v2r = stcv_vec2_from_json(rv.val.clone())
+        if v2r.0 == false { return prj_state_fail("JsonException".clone(), v2r.1.clone(), st.clone()) }
+        st = prj_set_reference_velocity(st.clone(), .Some(V2 { x: v2r.2.to_f32().to_f64(), y: v2r.3.to_f32().to_f64() }))
+    }
+    if world.is_client && st.persistent_audio_file.len() > 0u64 {
+        st.pending_renderables.push("audio:${st.persistent_audio_file}".clone())
+    }
+    prj_state_ok(st)
+}
+
+// Projectile::uninit (StarProjectile.cpp:127-140).
+priv fn prj_uninit(st0: PrjState) -> PrjStateRes {
+    let st = st0.clone()
+    st.mc = mvc_uninit(st.mc.clone())
+    if st.is_master {
+        let cv = prj_config_value(st.clone(), "scripts".clone(), std.json.Value.Null)
+        if cv.ok == false { return prj_state_fail(cv.etype.clone(), cv.text.clone(), st.clone()) }
+        if cv.value.clone() is .List { .. } {
+            let sl = mon_j_to_string_list(cv.value.clone())
+            if sl.0 == false { return prj_state_fail("JsonException".clone(), sl.1.clone(), st.clone()) }
+            if sl.2.len() > 0u64 {
+                if st.script_initialized { st.script_log.push(PrjCall { name: "uninit".clone(), args: std.json.Value.Null }) }
+                st.script_initialized = false
+            }
+        } else if cv.value.clone() is .Null {
+        } else {
+            return prj_state_fail("JsonException".clone(), "Improper conversion to JsonArray from ${star_json_type_name(cv.value.clone())}".clone(), st.clone())
+        }
+    }
+    st.in_world = false
+    prj_state_ok(st)
+}
+
+// Projectile::shouldDestroy (StarProjectile.cpp:168-174).
+priv fn prj_should_destroy(st: PrjState, script_reply: Option<bool>) -> bool {
+    if script_reply is .Some(b) { return b.clone() }
+    st.time_to_live <= 0.0f32
+}
+
+// Projectile::destroy (StarProjectile.cpp:175-190): actions are queued in
+// order (actionOnReap, then actionOnHit when m_collision else actionOnTimeout);
+// dispatch is E222b.
+priv fn prj_destroy(st0: PrjState) -> PrjStateRes {
+    let st = st0.clone()
+    let reap = mon_j_get_array_def(st.params.clone(), "actionOnReap".clone(), prj_action_list(st.cfg.action_on_reap.clone()))
+    if reap.ok == false { return prj_state_fail("JsonException".clone(), reap.text.clone(), st.clone()) }
+    if reap.val.clone() is .List { items } {
+        let i = 0u64
+        while i < items.len() { st.pending_actions.push(PrjPending { source: "reap".clone(), action: items.get(i).clone() }); i = i + 1u64 }
+    }
+    if st.collision {
+        let hit = mon_j_get_array_def(st.params.clone(), "actionOnHit".clone(), prj_action_list(st.cfg.action_on_hit.clone()))
+        if hit.ok == false { return prj_state_fail("JsonException".clone(), hit.text.clone(), st.clone()) }
+        if hit.val.clone() is .List { items } {
+            let i = 0u64
+            while i < items.len() { st.pending_actions.push(PrjPending { source: "hit".clone(), action: items.get(i).clone() }); i = i + 1u64 }
+        }
+    } else {
+        let to = mon_j_get_array_def(st.params.clone(), "actionOnTimeout".clone(), prj_action_list(st.cfg.action_on_timeout.clone()))
+        if to.ok == false { return prj_state_fail("JsonException".clone(), to.text.clone(), st.clone()) }
+        if to.val.clone() is .List { items } {
+            let i = 0u64
+            while i < items.len() { st.pending_actions.push(PrjPending { source: "timeout".clone(), action: items.get(i).clone() }); i = i + 1u64 }
+        }
+    }
+    st.pending_renderables = Vec.new<str>()
+    if st.script_initialized && st.scripts.len() > 0u64 {
+        st.script_log.push(PrjCall { name: "destroy".clone(), args: std.json.Value.Null })
+    }
+    prj_state_ok(st)
+}
+
+// Projectile::damageSources (StarProjectile.cpp:192-241).
+priv fn prj_damage_sources(st: PrjState, world: PrjWorld) -> PrjDmgRes {
+    let out = Vec.new<MonDamageSource>()
+    if st.only_hit_terrain { return PrjDmgRes { ok: true, etype: "".clone(), text: "".clone(), sources: out.clone() } }
+    let cfg = st.cfg.clone()
+    let tpf: f32 = st.animation_cycle / cfg.frame_number.to_f32()
+    if cfg.intangible_windup && st.animation_timer < tpf * cfg.windup_frames.to_f32() {
+        return PrjDmgRes { ok: true, etype: "".clone(), text: "".clone(), sources: out.clone() }
+    }
+    if cfg.intangible_winddown && st.time_to_live < tpf * cfg.winddown_frames.to_f32() {
+        return PrjDmgRes { ok: true, etype: "".clone(), text: "".clone(), sources: out.clone() }
+    }
+    let source_team = st.team.clone()
+    let ses = Vec.new<MoEph>()
+    let i = 0u64
+    while i < cfg.status_effects.len() { ses.push(cfg.status_effects[i].clone()); i = i + 1u64 }
+    let pse = mon_j_get_array_def(st.params.clone(), "statusEffects".clone(), prj_empty_arr())
+    if pse.ok == false { return PrjDmgRes { ok: false, etype: "JsonException".clone(), text: pse.text.clone(), sources: out.clone() } }
+    if pse.val.clone() is .List { items } {
+        let j = 0u64
+        while j < items.len() {
+            let er = stcv_json_to_ephemeral(items.get(j).clone())
+            if er.ok == false { return PrjDmgRes { ok: false, etype: "JsonException".clone(), text: er.text.clone(), sources: out.clone() } }
+            ses.push(er.eff.clone())
+            j = j + 1u64
+        }
+    }
+    let kbm = mon_j_get_f64_def(st.params.clone(), "knockback".clone(), cfg.knockback.to_f64())
+    if kbm.ok == false { return PrjDmgRes { ok: false, etype: "JsonException".clone(), text: kbm.text.clone(), sources: out.clone() } }
+    let kbd = mon_j_get_bool_def(st.params.clone(), "knockbackDirectional".clone(), cfg.knockback_directional)
+    if kbd.ok == false { return PrjDmgRes { ok: false, etype: "JsonException".clone(), text: kbd.text.clone(), sources: out.clone() } }
+    let has_vec_kb = kbd.value.clone()
+    let kb_vec = if has_vec_kb { v2_with_angle(mvc_rotation(st.mc.clone()), kbm.value.clone()) } else { V2 { x: 0.0, y: 0.0 } }
+    let kb_float = if has_vec_kb { 0.0 } else { kbm.value.clone() }
+    let dx32: f32 = wg_diff(WorldGeom { w: world.width.to_f64(), h: world.height }, st.travel_min.x, st.travel_max.x).to_f32()
+    let dy32: f32 = (st.travel_min.y - st.travel_max.y).to_f32()
+    let mag2: f32 = (dx32 * dx32) + (dy32 * dy32)
+    let min_delta: f32 = 0.1f32
+    let use_line = mag2 >= min_delta * min_delta
+    let dmg: f64 = (st.power * st.power_multiplier).to_f64()
+    let base_poly = PolyD { verts: Vec.new<V2>() }
+    let base_line = Line2 { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } }
+    if use_line {
+        out.push(MonDamageSource { damage_type: st.damage_type_id, has_poly: false, poly: base_poly.clone(), line: Line2 { mn: V2 { x: dx32.to_f64(), y: dy32.to_f64() }, mx: V2 { x: 0.0, y: 0.0 } }, damage: dmg, track_source_entity: true, source_entity_id: st.source_entity, team: source_team.clone(), has_repeat_group: st.has_repeat_group, repeat_group: st.repeat_group.clone(), has_repeat_timeout: st.has_repeat_timeout, repeat_timeout: st.repeat_timeout.to_f64(), damage_source_kind: st.damage_kind.clone(), status_effects: ses.clone(), has_vec_knockback: has_vec_kb, knockback_vec: kb_vec.clone(), knockback_float: kb_float.clone(), ray_check: st.ray_check_to_source })
+    }
+    if mvc_poly_is_null(cfg.damage_poly.clone()) == false {
+        let dp = cfg.damage_poly.clone()
+        let dp2 = if cfg.flippable {
+            let asd = prj_angle_side(mvc_rotation(st.mc.clone()), true)
+            let p0 = if asd.1 == PRJ_DIR_LEFT { mon_poly_flip_horizontal(dp.clone(), 0.0) } else { dp.clone() }
+            mvc_poly_rotate(p0.clone(), asd.0.clone())
+        } else {
+            mvc_poly_rotate(dp.clone(), mvc_rotation(st.mc.clone()))
+        }
+        out.push(MonDamageSource { damage_type: st.damage_type_id, has_poly: true, poly: dp2.clone(), line: base_line.clone(), damage: dmg, track_source_entity: true, source_entity_id: st.source_entity, team: source_team.clone(), has_repeat_group: st.has_repeat_group, repeat_group: st.repeat_group.clone(), has_repeat_timeout: st.has_repeat_timeout, repeat_timeout: st.repeat_timeout.to_f64(), damage_source_kind: st.damage_kind.clone(), status_effects: ses.clone(), has_vec_knockback: has_vec_kb, knockback_vec: kb_vec.clone(), knockback_float: kb_float.clone(), ray_check: st.ray_check_to_source })
+    } else if use_line == false {
+        let half: f32 = min_delta * 0.5f32
+        let r = RectD { mn: V2 { x: (-half).to_f64(), y: (-half).to_f64() }, mx: V2 { x: half.to_f64(), y: half.to_f64() } }
+        let sq = pfr_poly_from_rect(r.clone())
+        out.push(MonDamageSource { damage_type: st.damage_type_id, has_poly: true, poly: sq.clone(), line: base_line.clone(), damage: dmg, track_source_entity: true, source_entity_id: st.source_entity, team: source_team.clone(), has_repeat_group: st.has_repeat_group, repeat_group: st.repeat_group.clone(), has_repeat_timeout: st.has_repeat_timeout, repeat_timeout: st.repeat_timeout.to_f64(), damage_source_kind: st.damage_kind.clone(), status_effects: ses.clone(), has_vec_knockback: has_vec_kb, knockback_vec: kb_vec.clone(), knockback_float: kb_float.clone(), ray_check: st.ray_check_to_source })
+    }
+    PrjDmgRes { ok: true, etype: "".clone(), text: "".clone(), sources: out.clone() }
+}
+
+// Projectile::hitOther (StarProjectile.cpp:244-263).
+priv fn prj_hit_other(st0: PrjState, target_id: i64, world: PrjWorld) -> PrjStateRes {
+    let st = st0.clone()
+    let prc = mon_j_get_bool_def(st.params.clone(), "piercing".clone(), st.cfg.piercing)
+    if prc.ok == false { return prj_state_fail("JsonException".clone(), prc.text.clone(), st.clone()) }
+    if prc.value == false {
+        let victim = prj_world_entity(world.clone(), target_id)
+        let do_collide = false
+        if victim is .Some(ve) {
+            let vt = ve.team.type.clone()
+            if vt != MON_TEAM_PASSIVE && vt != MON_TEAM_ENVIRONMENT { do_collide = true }
+        } else {
+            do_collide = true
+        }
+        if do_collide {
+            if victim is .Some(ve) {
+                if ve.has_hit_poly {
+                    let check_vec = v2_scale(v2_normalized(mvc_velocity(st.mc.clone())), 5.0)
+                    let pos = mvc_position(st.mc.clone())
+                    let center = poly_center(ve.hit_poly.clone())
+                    let target = v2_sub(pos.clone(), check_vec.clone())
+                    let near_min = prj_geom_nearest_to(world.clone(), center.clone(), target.clone())
+                    let l = Line2 { mn: near_min.clone(), mx: v2_add(near_min.clone(), v2_scale(check_vec.clone(), 2.0)) }
+                    let hit = poly_line_hit(ve.hit_poly.clone(), l.clone())
+                    if hit.hit { st.mc = mvc_set_position(st.mc.clone(), hit.point.clone()) }
+                }
+            }
+            st.mc = mvc_set_velocity(st.mc.clone(), V2 { x: 0.0, y: 0.0 })
+            st.collision = true
+            st.time_to_live = 0.0f32
+        }
+    }
+    if st.script_initialized && st.scripts.len() > 0u64 {
+        let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        b.push(oj_jv_int(target_id))
+        st.script_log.push(PrjCall { name: "hit".clone(), args: oj_jv_list(b) })
+    }
+    prj_state_ok(st)
+}
+
+// ----- getFrame / drawableFrame (StarProjectile.cpp:555-577) -----
+priv fn prj_get_frame(st: PrjState) -> i64 {
+    let cfg = st.cfg.clone()
+    let tpf: f32 = st.animation_cycle / cfg.frame_number.to_f32()
+    if cfg.animation_loops {
+        if st.animation_timer < tpf * cfg.windup_frames.to_f32() {
+            return std.f32.floor(st.animation_timer / tpf).to_i64()
+        } else if st.time_to_live < tpf * cfg.winddown_frames.to_f32() {
+            let hi: i64 = if cfg.winddown_frames == 0u64 { -1i64 } else { (cfg.winddown_frames - 1u64).to_i64() }
+            let v: f32 = (tpf * cfg.winddown_frames.to_f32() - st.time_to_live) / tpf
+            let cl = clamp_i64(v.to_i64(), 0i64, hi)
+            return cfg.windup_frames.to_i64() + cfg.frame_number.to_i64() + cl
+        } else {
+            let twc = prj_fmod_f32(st.animation_timer, st.animation_cycle)
+            return cfg.windup_frames.to_i64() + std.f32.floor(twc / tpf).to_i64()
+        }
+    }
+    let hi: i64 = if cfg.frame_number == 0u64 { -1i64 } else { (cfg.frame_number - 1u64).to_i64() }
+    clamp_i64((st.animation_timer / tpf).to_i64(), 0i64, hi)
+}
+// Directives::addToString (StarDirectives.cpp:219-224): non-empty directives
+// string is appended verbatim.
+priv fn prj_drawable_frame(st: PrjState) -> str {
+    let s = "${st.cfg.image}:${st.frame}${st.image_suffix}".clone()
+    if st.image_directives.len() > 0u64 { return "${s}${st.image_directives}".clone() }
+    s
+}
+
+// Projectile::tickShared (StarProjectile.cpp:878-913).
+priv fn prj_script_tick(st0: PrjState, dt: f64) -> PrjState {
+    let s = st0.clone()
+    if s.script_initialized == false || s.scripts.len() == 0u64 { return s.clone() }
+    let delta = s.script_delta
+    if delta == 0u64 { return s.clone() }
+    if s.script_counter == 0u64 {
+        s.script_counter = delta - 1u64
+        let l: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let adv: f32 = delta.to_f32() * dt.to_f32()
+        l.push(oj_jv_f64(adv.to_f64()))
+        s.script_log.push(PrjCall { name: "update".clone(), args: oj_jv_list(l) })
+    } else {
+        s.script_counter = s.script_counter - 1u64
+    }
+    s
+}
+priv fn prj_tick_shared(st0: PrjState, dt: f64) -> PrjStateRes {
+    let st = st0.clone()
+    let dt32 = dt.to_f32()
+    if st.cfg.orientation_locked == false && (mvc_sticking_direction(st.mc.clone()) is .None) {
+        let refv = if st.reference_velocity is .Some(rv) { rv.clone() } else { V2 { x: 0.0, y: 0.0 } }
+        let apparent = v2_sub(mvc_velocity(st.mc.clone()), refv.clone())
+        if apparent.x != 0.0 || apparent.y != 0.0 {
+            st.mc = mvc_set_rotation(st.mc.clone(), v2_angle(apparent.clone()))
+        }
+    }
+    st.animation_timer = st.animation_timer + dt32
+    st.frame = prj_get_frame(st.clone())
+    st.effect.source_position = mvc_position(st.mc.clone())
+    let asd = prj_angle_side(mvc_rotation(st.mc.clone()), true)
+    st.effect.direction = asd.1.clone()
+    st.effect.tick_count = st.effect.tick_count + 1u64
+    st.effect.last_tick_dt = dt32
+    st.effect.last_mode = if st.is_master { 0i64 } else { 1i64 }
+    if st.collision_event {
+        st.collision_event = false
+        let acts = mon_j_get_array_def(st.params.clone(), "actionOnCollide".clone(), prj_action_list(st.cfg.action_on_collide.clone()))
+        if acts.ok == false { return prj_state_fail("JsonException".clone(), acts.text.clone(), st.clone()) }
+        if acts.val.clone() is .List { items } {
+            let i = 0u64
+            while i < items.len() {
+                st.pending_actions.push(PrjPending { source: "collide".clone(), action: items.get(i).clone() })
+                i = i + 1u64
+            }
+        }
+    }
+    let next = Vec.new<PrjPeriodic>()
+    let i = 0u64
+    while i < st.periodic_actions.len() {
+        let pa = st.periodic_actions[i].clone()
+        if pa.repeat {
+            let gt = gtimer_wrap_tick(GameTimer { time: pa.time.clone(), timer: pa.timer.clone() }, PRJ_GLOBAL_TIMESTEP)
+            pa.timer = gt.0.timer.clone()
+            if gt.1 { st.pending_actions.push(PrjPending { source: "periodic".clone(), action: pa.action.clone() }) }
+            next.push(pa.clone())
+        } else {
+            let gt = gtimer_tick(GameTimer { time: pa.time.clone(), timer: pa.timer.clone() }, dt32)
+            pa.timer = gt.0.timer.clone()
+            if gt.1 {
+                st.pending_actions.push(PrjPending { source: "periodic".clone(), action: pa.action.clone() })
+            } else {
+                next.push(pa.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    st.periodic_actions = next.clone()
+    prj_state_ok(st)
+}
+
+// Projectile::update (StarProjectile.cpp:265-359).
+priv fn prj_update(st0: PrjState, dt: f64, world: PrjWorld,
+    gravity_at: fn(V2) -> f64,
+    liquid_at: fn(RectD, V2, bool) -> MvcLiquidLevel,
+    moving_collision_at: fn(MvcMovingCollisionId) -> Option<MvcMovingCollision>,
+    collide: fn(MvcCollisionQuery) -> MvcCollisionResult,
+    force_regions: Vec<MvcForceRegion>) -> PrjStateRes {
+    let st = st0.clone()
+    let dt32 = dt.to_f32()
+    let dtv = dt32.to_f64()
+    st.mc = mvc_set_timestep(st.mc.clone(), dtv)
+    if st.is_master {
+        st.time_to_live = st.time_to_live - dt32
+        if st.time_to_live < 0.0f32 { st.time_to_live = 0.0f32 }
+        st.effect.sources = st.cfg.emitters.clone()
+        let refv = if st.reference_velocity is .Some(rv) { rv.clone() } else { V2 { x: 0.0, y: 0.0 } }
+        if st.reference_velocity is .Some(_) {
+            st.mc = mvc_set_velocity(st.mc.clone(), v2_sub(mvc_velocity(st.mc.clone()), refv.clone()))
+        }
+        st = prj_script_tick(st.clone(), dt)
+        st.mc = mvc_accelerate(st.mc.clone(), v2_scale(v2_normalized(mvc_velocity(st.mc.clone())), st.acceleration.to_f64()))
+        if st.reference_velocity is .Some(_) {
+            st.mc = mvc_set_velocity(st.mc.clone(), v2_add(mvc_velocity(st.mc.clone()), refv.clone()))
+        }
+        st.mc = mvc_tick_master(st.mc.clone(), dtv, gravity_at, liquid_at, moving_collision_at, collide, force_regions.clone())
+        st.travel_min = st.travel_max.clone()
+        st.travel_max = mvc_position(st.mc.clone())
+        let ts = prj_tick_shared(st.clone(), dt)
+        if ts.ok == false { return ts.clone() }
+        st = ts.st.clone()
+        if st.track_source_entity {
+            let src = prj_world_entity(world.clone(), st.source_entity)
+            if src is .Some(ent) {
+                let new_pos = V2 { x: ent.x, y: ent.y }
+                st.mc = mvc_translate(st.mc.clone(), v2_sub(new_pos.clone(), st.last_entity_position.clone()))
+                st.last_entity_position = new_pos.clone()
+            } else {
+                st.track_source_entity = false
+            }
+        }
+        if mvc_at_world_limit(st.mc.clone(), false) { st.time_to_live = 0.0f32 }
+        if (mvc_is_colliding(st.mc.clone()) || (mvc_sticking_direction(st.mc.clone()) is .Some(_))) && mvc_is_null_colliding(st.mc.clone()) == false {
+            if st.was_colliding == false { st.collision_event = true }
+            st.was_colliding = true
+        } else {
+            st.was_colliding = false
+        }
+        if mvc_is_colliding(st.mc.clone()) {
+            if mvc_is_null_colliding(st.mc.clone()) {
+                st.time_to_live = 0.0f32
+            } else if st.bounces != 0i64 {
+                if st.script_initialized && st.scripts.len() > 0u64 {
+                    st.script_log.push(PrjCall { name: "bounce".clone(), args: std.json.Value.Null })
+                }
+                if st.bounces > 0i64 { st.bounces = st.bounces - 1i64 }
+            } else if st.falldown && (mvc_on_ground(st.mc.clone()) == false && mvc_is_collision_stuck(st.mc.clone()) == false && (mvc_sticking_direction(st.mc.clone()) is .None)) {
+            } else if mvc_sticking_direction(st.mc.clone()) is .None {
+                st.collision = true
+                st.time_to_live = 0.0f32
+                let dir = prj_line_dir(st.travel_min.clone(), st.travel_max.clone())
+                let pos = mvc_position(st.mc.clone())
+                let ct = prj_vec2i_floor(V2 { x: pos.x + dir.x * 0.9, y: pos.y + dir.y * 0.9 })
+                st.collision_tile_x = ct.0
+                st.collision_tile_y = ct.1
+                let lnc = prj_vec2i_floor(pos.clone())
+                st.last_non_colliding_tile_x = lnc.0
+                st.last_non_colliding_tile_y = lnc.1
+                let fi: f32 = 0.0f32
+                let found = false
+                while fi < 1.51f32 && found == false {
+                    let p = prj_vec2i_floor(V2 { x: pos.x + dir.x * (-fi.to_f64()), y: pos.y + dir.y * (-fi.to_f64()) })
+                    if prj_world_material(world.clone(), p.0, p.1, PRJ_LAYER_FG) == PRJ_EMPTY_MATERIAL {
+                        st.last_non_colliding_tile_x = p.0
+                        st.last_non_colliding_tile_y = p.1
+                        found = true
+                    }
+                    fi = fi + 0.5f32
+                }
+            }
+        }
+        if st.collision == false && st.hydrophobic {
+            let pos = mvc_position(st.mc.clone())
+            let tile = prj_vec2i_floor(pos.clone())
+            let liq = prj_world_liquid(world.clone(), tile.0, tile.1)
+            if liq.1 > 0.5f32 {
+                st.collision = true
+                st.time_to_live = 0.0f32
+                st.collision_tile_x = tile.0
+                st.collision_tile_y = tile.1
+                st.last_non_colliding_tile_x = tile.0
+                st.last_non_colliding_tile_y = tile.1
+            }
+        }
+    } else {
+        st.mc = mvc_tick_slave(st.mc.clone(), dtv, liquid_at, moving_collision_at)
+        st.travel_min = st.travel_max.clone()
+        st.travel_max = mvc_position(st.mc.clone())
+        st.time_to_live = st.time_to_live - dt32
+        let ts = prj_tick_shared(st.clone(), dt)
+        if ts.ok == false { return ts.clone() }
+        st = ts.st.clone()
+    }
+    prj_state_ok(st)
+}
+
+// ----- PhysicsEntity overrides (StarProjectile.cpp:497-514) -----
+priv fn prj_force_regions(st: PrjState) -> Vec<PfrVar> {
+    let out = Vec.new<PfrVar>()
+    let pos = mvc_position(st.mc.clone())
+    let i = 0u64
+    while i < st.physics_forces.len() {
+        let f = st.physics_forces[i].clone()
+        if f.enabled {
+            out.push(pfr_translate(f.force.clone(), pos.x.to_f32(), pos.y.to_f32()))
+        }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn prj_moving_collision_count(st: PrjState) -> u64 { st.physics_collisions.len() }
+priv fn prj_moving_collision(st: PrjState, index: u64) -> Option<MvcMovingCollision> {
+    if index >= st.physics_collisions.len() { return .None }
+    let mc = st.physics_collisions[index].clone()
+    if mc.enabled == false { return .None }
+    let pos = mvc_position(st.mc.clone())
+    let px = pos.x.to_f32()
+    let py = pos.y.to_f32()
+    let c = mc.collision.clone()
+    let verts = Vec.new<V2>()
+    let i = 0u64
+    while i < c.collision.verts.len() {
+        let v = c.collision.verts[i].clone()
+        verts.push(V2 { x: (v.x.to_f32() + px).to_f64(), y: (v.y.to_f32() + py).to_f64() })
+        i = i + 1u64
+    }
+    .Some(MvcMovingCollision { position: V2 { x: (c.position.x.to_f32() + px).to_f64(), y: (c.position.y.to_f32() + py).to_f64() }, collision: PolyD { verts: verts.clone() }, collision_kind: c.collision_kind.clone(), category_type: c.category_type.clone(), categories: c.categories.clone() })
+}
+
+// E222a — Projectile value core tests (prefix e222a_ helpers, bloodbound.E222a).
+// Every vector is derived from the original C++ at the cited file:line; the
+// seam JSON (physics table, movement defaults) mirrors /projectiles/physics.config
+// and /default_movement.config shape.
+
+priv fn e222a_near(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000001 }
+priv fn e222a_near9(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000000001 }
+priv fn e222a_near32(a: f32, b: f32) -> bool { ((a - b).to_f64()).abs() <= 0.000001 }
+
+priv fn e222a_physics_table() -> std.json.Value {
+    oj_t_parse("{\"default\":{\"mass\":1.0,\"gravityMultiplier\":2.0,\"airFriction\":0.25},\"floating\":{\"mass\":0.5,\"gravityMultiplier\":0.0},\"nocollide\":{\"mass\":1.0,\"gravityMultiplier\":0.0,\"gravityEnabled\":false,\"collisionEnabled\":false,\"frictionEnabled\":false,\"collisionPoly\":[[-0.1,-0.1],[0.1,-0.1],[0.1,0.1],[-0.1,0.1]],\"restDuration\":3},\"solid\":{\"mass\":1.0,\"gravityMultiplier\":1.0,\"gravityEnabled\":true,\"collisionEnabled\":true,\"frictionEnabled\":false,\"collisionPoly\":[[-0.1,-0.1],[0.1,-0.1],[0.1,0.1],[-0.1,0.1]],\"restDuration\":3},\"floatg\":{\"mass\":1.0,\"gravityMultiplier\":2.0,\"gravityEnabled\":true,\"collisionEnabled\":false,\"frictionEnabled\":false,\"collisionPoly\":[[-0.1,-0.1],[0.1,-0.1],[0.1,0.1],[-0.1,0.1]],\"restDuration\":3},\"a\":{\"b\":{\"mass\":9.0}}}")
+}
+
+priv fn e222a_defaults() -> std.json.Value {
+    oj_t_parse("{\"mass\":1.0,\"gravityMultiplier\":1.0,\"liquidBuoyancy\":0.0,\"airBuoyancy\":0.0,\"bounceFactor\":0.0,\"stopOnFirstBounce\":false,\"enableSurfaceSlopeCorrection\":false,\"slopeSlidingFactor\":0.0,\"maxMovementPerStep\":10.0,\"maximumCorrection\":1.0,\"speedLimit\":1000.0,\"discontinuityThreshold\":100.0,\"collisionPoly\":[[-0.1,-0.1],[0.1,-0.1],[0.1,0.1],[-0.1,0.1]],\"stickyCollision\":false,\"stickyForce\":0.0,\"airFriction\":0.0,\"liquidFriction\":0.0,\"groundFriction\":0.0,\"collisionEnabled\":true,\"frictionEnabled\":false,\"gravityEnabled\":true,\"ignorePlatformCollision\":false,\"maximumPlatformCorrection\":1.0,\"maximumPlatformCorrectionVelocityFactor\":0.0,\"physicsEffectCategories\":[\"projectile\"],\"restDuration\":3}")
+}
+
+priv fn e222a_cfg(json_text: str, path: str) -> PrjCfgRes {
+    prj_read_config(oj_t_parse(json_text.clone()), path.clone(), e222a_physics_table())
+}
+
+priv fn e222a_state(cfg_json: str, path: str, params_json: str) -> PrjStateRes {
+    let c = e222a_cfg(cfg_json.clone(), path.clone())
+    if c.ok == false {
+        return prj_state_fail(c.etype.clone(), c.text.clone(), prj_state_blank(prj_cfg_default(), std.json.Value.Null))
+    }
+    prj_new(c.cfg.clone(), oj_t_parse(params_json.clone()), e222a_defaults())
+}
+
+priv fn e222a_world() -> PrjWorld { prj_world_new(100i64, 50.0, false) }
+
+priv fn e222a_ent(id: i64, x: f64, y: f64, team_type: i64, team_num: u64, has_poly: bool, poly: PolyD) -> PrjEnt {
+    PrjEnt { id: id, x: x, y: y, team: MonDamageTeam { type: team_type, team: team_num }, has_hit_poly: has_poly, hit_poly: poly.clone() }
+}
+
+priv fn e222a_empty_poly() -> PolyD { PolyD { verts: Vec.new<V2>() } }
+
+// update seams (collision/gravity/liquid/moving collision/world timer callbacks)
+priv fn e222a_g0(p: V2) -> f64 { 0.0 }
+priv fn e222a_g10(p: V2) -> f64 { 10.0 }
+priv fn e222a_liquid_none(r: RectD, p: V2, empty: bool) -> MvcLiquidLevel { MvcLiquidLevel { liquid: 0i64, level: 0.0 } }
+priv fn e222a_moving_none(id: MvcMovingCollisionId) -> Option<MvcMovingCollision> { .None }
+priv fn e222a_collide_pass(q: MvcCollisionQuery) -> MvcCollisionResult {
+    MvcCollisionResult { movement: q.movement.clone(), correction: V2 { x: 0.0, y: 0.0 }, surface_moving_collision_id: .None, is_stuck: false, on_ground: false, ground_slope: V2 { x: 1.0, y: 0.0 }, collision_kind: 5i64 }
+}
+priv fn e222a_collide_partial(q: MvcCollisionQuery) -> MvcCollisionResult {
+    let mv = q.movement.clone()
+    let hy = mv.y * 0.5
+    MvcCollisionResult { movement: V2 { x: mv.x, y: hy }, correction: V2 { x: 0.0, y: -hy }, surface_moving_collision_id: .None, is_stuck: false, on_ground: false, ground_slope: V2 { x: 1.0, y: 0.0 }, collision_kind: 5i64 }
+}
+priv fn e222a_collide_floor(q: MvcCollisionQuery) -> MvcCollisionResult {
+    let mv = q.movement.clone()
+    MvcCollisionResult { movement: V2 { x: 0.0, y: 0.0 }, correction: V2 { x: 0.0, y: -mv.y }, surface_moving_collision_id: .None, is_stuck: false, on_ground: true, ground_slope: V2 { x: 1.0, y: 0.0 }, collision_kind: 5i64 }
+}
+priv fn e222a_collide_null(q: MvcCollisionQuery) -> MvcCollisionResult {
+    MvcCollisionResult { movement: q.movement.clone(), correction: V2 { x: 0.0, y: 0.0 }, surface_moving_collision_id: .None, is_stuck: false, on_ground: false, ground_slope: V2 { x: 1.0, y: 0.0 }, collision_kind: 0i64 }
+}
+priv fn e222a_upd(st: PrjState, dt: f64, world: PrjWorld, gravity_at: fn(V2) -> f64, collide: fn(MvcCollisionQuery) -> MvcCollisionResult) -> PrjStateRes {
+    prj_update(st, dt, world, gravity_at, e222a_liquid_none, e222a_moving_none, collide, Vec.new<MvcForceRegion>())
+}
+
+priv fn e222a_opt_f32_some(o: Option<f32>) -> bool { if o is .Some(x) { true } else { false } }
+priv fn e222a_opt_f32_val(o: Option<f32>) -> f32 { if o is .Some(x) { x } else { 0.0f32 } }
+priv fn e222a_opt_v2_some(o: Option<V2>) -> bool { if o is .Some(x) { true } else { false } }
+priv fn e222a_opt_v2_x(o: Option<V2>) -> f64 { if o is .Some(v) { v.x } else { 0.0 } }
+priv fn e222a_opt_v2_y(o: Option<V2>) -> f64 { if o is .Some(v) { v.y } else { 0.0 } }
+priv fn e222a_opt_str_some(o: Option<str>) -> bool { if o is .Some(x) { true } else { false } }
+priv fn e222a_opt_str_val(o: Option<str>) -> str { if o is .Some(x) { x.clone() } else { "".clone() } }
+priv fn e222a_mc_some(o: Option<MvcMovingCollision>) -> bool { if o is .Some(c) { true } else { false } }
+priv fn e222a_mc_get(o: Option<MvcMovingCollision>) -> MvcMovingCollision {
+    if o is .Some(c) { return c.clone() }
+    MvcMovingCollision { position: V2 { x: 0.0, y: 0.0 }, collision: PolyD { verts: Vec.new<V2>() }, collision_kind: 0i64, category_type: 1i64, categories: Vec.new<str>() }
+}
+priv fn e222a_action_str(v: std.json.Value) -> str { oj_val_str(v.clone(), "") }
+priv fn e222a_arg_i64(v: std.json.Value) -> i64 {
+    if v is .List { items } {
+        if items.len() > 0u64 { return oj_val_i64(items.get(0u64).clone(), 0i64) }
+    }
+    0i64
+}
+priv fn e222a_arg_f64(v: std.json.Value) -> f64 {
+    if v is .List { items } {
+        if items.len() > 0u64 { return oj_val_f64(items.get(0u64).clone(), 0.0) }
+    }
+    0.0
+}
+
+// Config parsing (StarProjectileDatabase.cpp:75-175)
+
+test "bloodbound.E222a config defaults" {
+    let r = e222a_cfg("{\"projectileName\":\"testproj\",\"image\":\"img.png\"}", "/projectiles/e222a/test.projectile")
+    assert r.ok == true
+    let c = r.cfg
+    assert c.type_name == "testproj" && c.directory == "/projectiles/e222a/" && c.description == ""
+    assert c.bound_box.mn.x == -5.0 && c.bound_box.mn.y == -5.0 && c.bound_box.mx.x == 5.0 && c.bound_box.mx.y == 5.0
+    assert oj_contains(c.movement_settings.clone(), "mass") && oj_get_f64(c.movement_settings.clone(), "mass", 0.0) == 1.0
+    assert oj_get_f64(c.movement_settings.clone(), "gravityMultiplier", 0.0) == 2.0
+    assert oj_get_f64(c.movement_settings.clone(), "airFriction", 0.0) == 0.25
+    assert oj_contains(c.movement_settings.clone(), "collisionEnabled") == false
+    assert c.time_to_live == 5.0f32
+    assert c.initial_speed == 50.0f32 && c.acceleration == 0.0f32 && c.power == 1.0f32
+    assert mvc_poly_is_null(c.damage_poly.clone()) == true
+    assert c.piercing == false && c.falldown == false && c.ray_check_to_source == false
+    assert c.knockback == 0.0f32 && c.knockback_directional == false && c.bounces == 0i64
+    assert c.action_on_collide.len() == 0u64 && c.action_on_reap.len() == 0u64 && c.action_on_hit.len() == 0u64 && c.action_on_timeout.len() == 0u64
+    assert c.periodic_actions.len() == 0u64
+    assert c.image == "/projectiles/e222a/img.png"
+    assert c.frame_number == 1u64 && c.animation_cycle == 1.0f32 && c.animation_loops == true
+    assert c.windup_frames == 0u64 && c.intangible_windup == false && c.winddown_frames == 0u64 && c.intangible_winddown == false
+    assert c.flippable == false && c.orientation_locked == false && c.fullbright == false
+    assert c.render_layer == 1476395008u64
+    assert c.light_color.r == 0.0f32 && c.light_color.g == 0.0f32 && c.light_color.b == 0.0f32 && c.light_color.a == 1.0f32
+    assert c.light_position.x == 0.0 && c.light_position.y == 0.0 && c.light_type == 0i64
+    assert c.persistent_audio == "" && c.damage_kind_image == "" && c.damage_kind == "" && c.damage_type == "damage"
+    assert c.damage_team is .Null && c.has_repeat_group == false && c.has_repeat_timeout == false
+    assert c.status_effects.len() == 0u64 && c.emitters.len() == 0u64
+    assert c.hydrophobic == false && c.only_hit_terrain == false
+    assert c.client_entity_mode == 1i64 && c.master_only == false
+    assert c.scripts.len() == 0u64 && c.persistent_status_effects.len() == 0u64
+    assert c.status_effect_area.verts.len() == 0u64
+    assert (c.physics_forces is .Object { .. }) == true && (c.physics_collisions is .Object { .. }) == true
+}
+
+test "bloodbound.E222a config overrides" {
+    let full = "{\"projectileName\":\"fullproj\",\"description\":\"desc\",\"image\":\"/abs.png\",\"physics\":\"floating\",\"movementSettings\":{\"mass\":3.5,\"airFriction\":0.5},\"boundBox\":[1,2,3,4],\"speed\":12,\"acceleration\":3,\"power\":7,\"damagePoly\":[[0,0],[8,0],[0,8]],\"piercing\":true,\"falldown\":true,\"bounces\":-1,\"actionOnCollide\":[\"c\"],\"actionOnReap\":[\"r1\",\"r2\"],\"actionOnHit\":[\"h\"],\"actionOnTimeout\":[\"t\"],\"periodicActions\":[{\"time\":0.5,\"action\":\"pa1\"},{\"time\":1.25,\"repeat\":false,\"action\":\"pa2\"}],\"frameNumber\":4,\"animationCycle\":2.0,\"animationLoops\":false,\"windupFrames\":2,\"intangibleWindup\":true,\"winddownFrames\":1,\"intangibleWinddown\":true,\"flippable\":true,\"orientationLocked\":true,\"fullbright\":true,\"renderLayer\":\"Monster-2\",\"lightColor\":[255,0,128],\"lightPosition\":[1.5,2.5],\"lightType\":\"Point\",\"persistentAudio\":\"/audio/x.wav\",\"damageKindImage\":\"dmg.png\",\"damageKind\":\"fire\",\"damageType\":\"environment\",\"damageTeam\":{\"type\":\"enemy\",\"team\":2},\"damageRepeatGroup\":\"grp\",\"damageRepeatTimeout\":0.25,\"statusEffects\":[{\"effect\":\"burn\",\"duration\":2}],\"emitters\":[\"a\",\"b\",\"a\"],\"hydrophobic\":true,\"rayCheckToSource\":true,\"knockback\":5.5,\"knockbackDirectional\":true,\"onlyHitTerrain\":true,\"clientEntityMode\":\"ClientSlaveOnly\",\"masterOnly\":true,\"scripts\":[\"s.lua\",\"/abs.lua\"],\"physicsForces\":{\"b\":{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[-1,-1,1,1],\"controlForce\":10,\"enabled\":false},\"a\":{\"type\":\"RadialForceRegion\",\"center\":[0,0],\"outerRadius\":5,\"innerRadius\":1,\"targetRadialVelocity\":1,\"controlForce\":5}},\"physicsCollisions\":{\"c2\":{\"position\":[2,0],\"collision\":[[0,0],[1,0],[1,1],[0,1]],\"collisionKind\":\"platform\",\"enabled\":false},\"c1\":{\"collision\":[[0,0],[2,0],[2,2],[0,2]]}},\"persistentStatusEffects\":[{\"stat\":\"power\",\"amount\":5}],\"statusEffectArea\":[[0,0],[4,0],[0,4]]}"
+    let r = e222a_cfg(full, "/projectiles/e222a/sub/full.projectile")
+    assert r.ok == true
+    let c = r.cfg
+    assert c.type_name == "fullproj" && c.directory == "/projectiles/e222a/sub/" && c.description == "desc"
+    assert c.bound_box.mn.x == 1.0 && c.bound_box.mn.y == 2.0 && c.bound_box.mx.x == 3.0 && c.bound_box.mx.y == 4.0
+    assert oj_get_f64(c.movement_settings.clone(), "mass", 0.0) == 3.5
+    assert oj_get_f64(c.movement_settings.clone(), "gravityMultiplier", -1.0) == 0.0
+    assert oj_get_f64(c.movement_settings.clone(), "airFriction", 0.0) == 0.5
+    assert c.initial_speed == 12.0f32 && c.acceleration == 3.0f32 && c.power == 7.0f32
+    assert c.damage_poly.verts.len() == 3u64
+    assert c.damage_poly.verts[0].x == 0.0 && c.damage_poly.verts[0].y == 0.0
+    assert c.damage_poly.verts[1].x == 1.0 && c.damage_poly.verts[1].y == 0.0
+    assert c.damage_poly.verts[2].x == 0.0 && c.damage_poly.verts[2].y == 1.0
+    assert c.piercing == true && c.falldown == true && c.bounces == -1i64
+    assert c.action_on_collide.len() == 1u64 && e222a_action_str(c.action_on_collide[0].clone()) == "c"
+    assert c.action_on_reap.len() == 2u64 && e222a_action_str(c.action_on_reap[0].clone()) == "r1" && e222a_action_str(c.action_on_reap[1].clone()) == "r2"
+    assert c.action_on_hit.len() == 1u64 && e222a_action_str(c.action_on_hit[0].clone()) == "h"
+    assert c.action_on_timeout.len() == 1u64 && e222a_action_str(c.action_on_timeout[0].clone()) == "t"
+    assert c.periodic_actions.len() == 2u64
+    assert c.periodic_actions[0].time == 0.5f32 && c.periodic_actions[0].timer == 0.5f32 && c.periodic_actions[0].repeat == true
+    assert c.periodic_actions[1].time == 1.25f32 && c.periodic_actions[1].repeat == false
+    assert oj_get_str(c.periodic_actions[0].action.clone(), "action", "") == "pa1"
+    assert oj_get_str(c.periodic_actions[1].action.clone(), "action", "") == "pa2"
+    assert c.image == "/abs.png"
+    assert c.frame_number == 4u64 && c.animation_cycle == 2.0f32 && c.animation_loops == false
+    assert c.time_to_live == 2.0f32
+    assert c.windup_frames == 2u64 && c.intangible_windup == true && c.winddown_frames == 1u64 && c.intangible_winddown == true
+    assert c.flippable == true && c.orientation_locked == true && c.fullbright == true
+    assert c.render_layer == 1610612734u64
+    assert c.light_color.r == 1.0f32 && c.light_color.g == 0.0f32 && c.light_color.b == (128.0f32 / 255.0f32) && c.light_color.a == 1.0f32
+    assert c.light_position.x == 1.5 && c.light_position.y == 2.5 && c.light_type == 1i64
+    assert c.persistent_audio == "/audio/x.wav"
+    assert c.damage_kind_image == "/projectiles/e222a/sub/dmg.png"
+    assert c.damage_kind == "fire" && c.damage_type == "environment"
+    assert oj_get_str(c.damage_team.clone(), "type", "") == "enemy" && oj_get_i64(c.damage_team.clone(), "team", 0i64) == 2i64
+    assert c.has_repeat_group == true && c.repeat_group == "grp" && c.has_repeat_timeout == true && c.repeat_timeout == 0.25f32
+    assert c.status_effects.len() == 1u64 && c.status_effects[0].name == "burn" && c.status_effects[0].has_duration == true && c.status_effects[0].duration == 2.0
+    assert c.emitters.len() == 2u64 && c.emitters[0] == "a" && c.emitters[1] == "b"
+    assert c.hydrophobic == true && c.ray_check_to_source == true && c.knockback == 5.5f32 && c.knockback_directional == true
+    assert c.only_hit_terrain == true && c.client_entity_mode == 0i64 && c.master_only == true
+    assert c.scripts.len() == 2u64 && c.scripts[0] == "/projectiles/e222a/sub/s.lua" && c.scripts[1] == "/abs.lua"
+    assert oj_contains(c.physics_forces.clone(), "a") && oj_contains(c.physics_forces.clone(), "b")
+    assert oj_contains(c.physics_collisions.clone(), "c1") && oj_contains(c.physics_collisions.clone(), "c2")
+    assert c.persistent_status_effects.len() == 1u64
+    assert c.persistent_status_effects[0].kind == MO_EFF_MOD && c.persistent_status_effects[0].mod.kind == MO_MOD_VALUE
+    assert c.persistent_status_effects[0].mod.stat == "power" && c.persistent_status_effects[0].mod.value == 5.0
+    assert c.status_effect_area.verts.len() == 3u64
+    assert c.status_effect_area.verts[1].x == 4.0 && c.status_effect_area.verts[2].y == 4.0
+}
+
+test "bloodbound.E222a config variants and errors" {
+    // animationLoops false: timeToLive defaults to animationCycle
+    let a = e222a_cfg("{\"projectileName\":\"a\",\"image\":\"/i.png\",\"animationLoops\":false,\"animationCycle\":2.0}", "/p/a.projectile")
+    assert a.ok && a.cfg.time_to_live == 2.0f32
+    let b = e222a_cfg("{\"projectileName\":\"b\",\"image\":\"/i.png\",\"animationLoops\":false,\"animationCycle\":2.0,\"timeToLive\":7.5}", "/p/b.projectile")
+    assert b.ok && b.cfg.time_to_live == 7.5f32
+    let b2 = e222a_cfg("{\"projectileName\":\"b\",\"image\":\"/i.png\",\"animationLoops\":true,\"timeToLive\":7.5}", "/p/b.projectile")
+    assert b2.ok && b2.cfg.time_to_live == 7.5f32
+    let l1 = e222a_cfg("{\"projectileName\":\"l\",\"image\":\"/i.png\",\"pointLight\":true}", "/p/l.projectile")
+    assert l1.ok && l1.cfg.light_type == 1i64
+    let l2 = e222a_cfg("{\"projectileName\":\"l\",\"image\":\"/i.png\",\"lightType\":\"PointAsSpread\"}", "/p/l.projectile")
+    assert l2.ok && l2.cfg.light_type == 2i64
+    let l3 = e222a_cfg("{\"projectileName\":\"l\",\"image\":\"/i.png\",\"pointLight\":true,\"lightType\":\"Spread\"}", "/p/l.projectile")
+    assert l3.ok && l3.cfg.light_type == 0i64
+    let r1 = e222a_cfg("{\"projectileName\":\"r\",\"image\":\"/i.png\",\"renderLayer\":\"Projectile+3\"}", "/p/r.projectile")
+    assert r1.ok && r1.cfg.render_layer == 1476395011u64
+    let r2 = e222a_cfg("{\"projectileName\":\"r\",\"image\":\"/i.png\",\"renderLayer\":\"projectile\"}", "/p/r.projectile")
+    assert r2.ok && r2.cfg.render_layer == 1476395008u64
+    let r3 = e222a_cfg("{\"projectileName\":\"r\",\"image\":\"/i.png\",\"renderLayer\":\"Object\"}", "/p/r.projectile")
+    assert r3.ok && r3.cfg.render_layer == 805306368u64
+    let p1 = e222a_cfg("{\"projectileName\":\"p\",\"image\":\"/i.png\",\"physics\":\"a.b\"}", "/p/p.projectile")
+    assert p1.ok && oj_get_f64(p1.cfg.movement_settings.clone(), "mass", 0.0) == 9.0 && oj_contains(p1.cfg.movement_settings.clone(), "gravityMultiplier") == false
+    let p2 = e222a_cfg("{\"projectileName\":\"p\",\"image\":\"/i.png\",\"movementSettings\":{\"mass\":5.0,\"gravityMultiplier\":0.0}}", "/p/p.projectile")
+    assert p2.ok && oj_get_f64(p2.cfg.movement_settings.clone(), "mass", 0.0) == 5.0 && oj_get_f64(p2.cfg.movement_settings.clone(), "gravityMultiplier", -1.0) == 0.0 && oj_get_f64(p2.cfg.movement_settings.clone(), "airFriction", 0.0) == 0.25
+    let e1 = e222a_cfg("{\"image\":\"/i.png\"}", "/p/e.projectile")
+    assert e1.ok == false && e1.etype == "JsonException" && e1.text == "No such key in Json::get(\"projectileName\")"
+    let e2 = e222a_cfg("{\"projectileName\":\"e\"}", "/p/e.projectile")
+    assert e2.ok == false && e2.etype == "JsonException" && e2.text == "No such key in Json::get(\"image\")"
+    let e3 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"physics\":\"nope\"}", "/p/e.projectile")
+    assert e3.ok == false && e3.etype == "TraversalException" && e3.text == "No such key 'nope' in pathGet(\"nope\")"
+    let e4 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"physics\":\".x\"}", "/p/e.projectile")
+    assert e4.ok == false && e4.etype == "ParsingException" && e4.text == "Entry starts with '.' in query path \".x\""
+    let e5 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"renderLayer\":\"Bogus\"}", "/p/e.projectile")
+    assert e5.ok == false && e5.etype == "MapException" && e5.text == "Key 'Bogus' not found in Map::get()"
+    let e6 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"renderLayer\":\"Projectile+x\"}", "/p/e.projectile")
+    assert e6.ok == false && e6.etype == "BadLexicalCast" && e6.text == "Lexical cast failed on 'x' (invalid argument)"
+    let e7 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"lightType\":\"Bogus\"}", "/p/e.projectile")
+    assert e7.ok == false && e7.etype == "MapException" && e7.text == "Key 'Bogus' not found in Map::get()"
+    let e8 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"clientEntityMode\":\"Bogus\"}", "/p/e.projectile")
+    assert e8.ok == false && e8.etype == "MapException" && e8.text == "Key 'Bogus' not found in Map::get()"
+    let e9 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"lightColor\":[1,2]}", "/p/e.projectile")
+    assert e9.ok == false && e9.etype == "JsonException" && e9.text == "Json not an array of size 3 or 4 in jsonToColor"
+    let e10 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"lightColor\":\"notacolor\"}", "/p/e.projectile")
+    assert e10.ok == false && e10.etype == "ColorException" && e10.text == "Named color notacolor not found"
+    let e11 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"lightColor\":\"#12\"}", "/p/e.projectile")
+    assert e11.ok == false && e11.etype == "ColorException" && e11.text == "Improper size 2 for hex string '12' in Color::hexToVec4B"
+    let e12 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"statusEffects\":[{\"nope\":1}]}", "/p/e.projectile")
+    assert e12.ok == false && e12.etype == "JsonException" && e12.text == "No such key in Json::get(\"effect\")"
+    let e13 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"scripts\":[5]}", "/p/e.projectile")
+    assert e13.ok == false && e13.etype == "JsonException" && e13.text == "Cannot convert from int to string"
+    let e14 = e222a_cfg("{\"projectileName\":\"e\",\"image\":\"/i.png\",\"movementSettings\":5}", "/p/e.projectile")
+    assert e14.ok == false && e14.etype == "JsonException" && e14.text == "Improper conversion to JsonObject from int"
+}
+
+// ProjectileDatabase (StarProjectileDatabase.cpp:9-74)
+
+test "bloodbound.E222a database" {
+    let phys = e222a_physics_table()
+    let db0 = prj_db_new()
+    let db1 = prj_db_add_file(db0, oj_t_parse("{\"projectileName\":\"zeta\",\"image\":\"a.png\",\"damageKindImage\":\"d.png\"}"), "/proj/zeta.projectile", phys.clone())
+    assert db1.logs.len() == 0u64 && db1.configs.len() == 1u64
+    assert prj_db_is_projectile(db1.clone(), "zeta") == true && prj_db_is_projectile(db1.clone(), "nope") == false
+    let db2 = prj_db_add_file(db1, oj_t_parse("{\"projectileName\":\"alpha\",\"image\":\"b.png\",\"physics\":\"floating\"}"), "/proj/alpha.projectile", phys.clone())
+    assert db2.logs.len() == 0u64 && db2.configs.len() == 2u64
+    let ts = prj_db_all_types(db2.clone())
+    assert ts.len() == 2u64 && ts[0] == "alpha" && ts[1] == "zeta"
+    // duplicate typeName keeps the first config and logs
+    let db3 = prj_db_add_file(db2, oj_t_parse("{\"projectileName\":\"zeta\",\"image\":\"other.png\"}"), "/proj/zeta2.projectile", phys.clone())
+    assert db3.configs.len() == 2u64 && db3.logs.len() == 1u64
+    assert db3.logs[0] == "Duplicate projectile asset typeName zeta. configfile /proj/zeta2.projectile"
+    // unreadable config logs and is skipped
+    let db4 = prj_db_add_file(db3, oj_t_parse("{\"image\":\"x.png\"}"), "/proj/bad.projectile", phys.clone())
+    assert db4.configs.len() == 2u64 && db4.logs.len() == 2u64
+    assert db4.logs[1] == "Could not read projectile '/proj/bad.projectile', error: (JsonException) No such key in Json::get(\"projectileName\")"
+    let cfgz = prj_db_config(db4.clone(), "zeta")
+    assert cfgz.ok == true && oj_get_str(cfgz.value.clone(), "image", "") == "a.png"
+    let cfga = prj_db_config(db4.clone(), "alpha")
+    assert cfga.ok == true && oj_get_str(cfga.value.clone(), "image", "") == "b.png"
+    let miss = prj_db_config(db4.clone(), "missing")
+    assert miss.ok == false && miss.etype == "ProjectileDatabaseException" && miss.text == "Unknown projectile with typeName missing."
+    let dkz = prj_db_damage_kind_image(db4.clone(), "zeta")
+    assert dkz.ok == true && dkz.value == "/proj/d.png"
+    let dka = prj_db_damage_kind_image(db4.clone(), "alpha")
+    assert dka.ok == true && dka.value == ""
+    let dkm = prj_db_damage_kind_image(db4.clone(), "missing")
+    assert dkm.ok == false && dkm.etype == "ProjectileDatabaseException" && dkm.text == "Unknown projectile with typeName missing."
+    let gz = prj_db_gravity_multiplier(db4.clone(), "zeta")
+    assert gz.ok == true && gz.value == 2.0
+    let ga = prj_db_gravity_multiplier(db4.clone(), "alpha")
+    assert ga.ok == true && ga.value == 0.0
+    let gm = prj_db_gravity_multiplier(db4.clone(), "missing")
+    assert gm.ok == false && gm.etype == "ProjectileDatabaseException" && gm.text == "Unknown projectile with typeName missing."
+    let cr = prj_db_create(db4.clone(), "zeta", oj_t_parse("{\"speed\":25}"), e222a_defaults())
+    assert cr.ok == true && cr.st.initial_speed == 25.0f32 && prj_type_name(cr.st.clone()) == "zeta"
+    let cr2 = prj_db_create(db4.clone(), "nope", oj_t_parse("{}"), e222a_defaults())
+    assert cr2.ok == false && cr2.etype == "ProjectileDatabaseException" && cr2.text == "Unknown projectile with typeName nope."
+}
+
+// Projectile::Projectile setup (StarProjectile.cpp:917-967)
+
+test "bloodbound.E222a setup defaults and overrides" {
+    let cfg = "{\"projectileName\":\"p\",\"image\":\"/i.png\",\"speed\":10,\"power\":2,\"acceleration\":1,\"damageKind\":\"kind\",\"damageType\":\"knockback\",\"damageTeam\":{\"type\":\"passive\",\"team\":3},\"damageRepeatGroup\":\"cfg\",\"damageRepeatTimeout\":0.5,\"animationCycle\":3,\"scripts\":[\"/cfg.lua\"],\"scriptDelta\":2,\"physicsForces\":{\"f\":{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[0,0,2,2],\"controlForce\":1,\"xTargetVelocity\":1}},\"physicsCollisions\":{\"m\":{\"position\":[1,1],\"collision\":[[0,0],[1,0],[1,1],[0,1]],\"collisionKind\":\"slippery\",\"categoryWhitelist\":[\"a\",\"b\"]}}}"
+    let path = "/projectiles/e222a/p.projectile"
+    let r = e222a_state(cfg, path, "{}")
+    assert r.ok == true
+    let s = r.st
+    assert s.acceleration == 1.0f32 && s.power == 2.0f32 && s.power_multiplier == 1.0f32 && s.initial_speed == 10.0f32
+    assert s.bounces == 0i64 && s.animation_cycle == 3.0f32
+    assert s.damage_kind == "kind" && s.damage_type_id == STCV_KNOCKBACK
+    assert s.ray_check_to_source == false && s.falldown == false && s.hydrophobic == false && s.only_hit_terrain == false
+    assert s.team.type == MON_TEAM_PASSIVE && s.team.team == 3u64 && (s.damage_team is .Object { .. }) == true
+    assert s.has_repeat_group == true && s.repeat_group == "cfg" && s.has_repeat_timeout == true && s.repeat_timeout == 0.5f32
+    assert s.image_directives == "" && s.image_suffix == "" && s.persistent_audio_file == ""
+    assert e222a_opt_str_some(s.unique_id.clone()) == false
+    assert s.frame == 0i64 && s.animation_timer == 0.0f32 && s.collision == false && s.in_world == false && s.is_master == false
+    assert s.source_entity == 0i64 && s.track_source_entity == false
+    assert s.periodic_actions.len() == 0u64 && s.scripts.len() == 0u64 && s.script_initialized == false
+    assert mvc_mass(s.mc.clone()) == 1.0
+    let mp = mvc_parameters(s.mc.clone())
+    assert (mp.gravity_multiplier ?? 0.0) == 2.0 && (mp.air_friction ?? 0.0) == 0.25
+    assert (mp.collision_enabled ?? false) == true && (mp.gravity_enabled ?? false) == true
+    let cats = mp.physics_effect_categories ?? Vec.new<str>()
+    assert cats.len() == 1u64 && cats[0] == "projectile"
+    assert mvc_collision_poly(s.mc.clone()).verts.len() == 4u64
+    assert s.physics_forces.len() == 1u64 && s.physics_forces[0].name == "f" && s.physics_forces[0].enabled == true
+    assert s.physics_forces[0].force.kind == 0i64 && s.physics_forces[0].force.dir.control_force == 1.0f32
+    assert e222a_opt_f32_some(s.physics_forces[0].force.dir.x_target_velocity.clone()) == true
+    assert e222a_opt_f32_val(s.physics_forces[0].force.dir.x_target_velocity.clone()) == 1.0f32
+    assert s.physics_forces[0].force.dir.shape.verts.len() == 4u64
+    assert s.physics_collisions.len() == 1u64 && s.physics_collisions[0].name == "m" && s.physics_collisions[0].enabled == true
+    assert s.physics_collisions[0].collision.position.x == 1.0 && s.physics_collisions[0].collision.position.y == 1.0
+    assert s.physics_collisions[0].collision.collision_kind == PRJ_CK_SLIPPERY && s.physics_collisions[0].collision.category_type == 0i64
+    assert s.physics_collisions[0].collision.categories.len() == 2u64 && s.physics_collisions[0].collision.categories[0] == "a" && s.physics_collisions[0].collision.categories[1] == "b"
+    assert s.physics_collisions[0].collision.collision.verts.len() == 4u64
+
+    let params = "{\"uniqueId\":\"u1\",\"acceleration\":2.5,\"power\":9,\"powerMultiplier\":3,\"speed\":20,\"bounces\":2,\"animationCycle\":1.5,\"processing\":\"suf?color=red\",\"persistentAudio\":\"/p.wav\",\"damageKind\":\"other\",\"damageType\":\"ignoresDef\",\"rayCheckToSource\":true,\"damageTeam\":{\"type\":\"friendly\",\"team\":4},\"damageRepeatGroup\":\"param\",\"damageRepeatTimeout\":0.125,\"falldown\":true,\"hydrophobic\":true,\"onlyHitTerrain\":true,\"movementSettings\":{\"mass\":4.0}}"
+    let r2 = e222a_state(cfg, path, params)
+    assert r2.ok == true
+    let s2 = r2.st
+    assert e222a_opt_str_some(s2.unique_id.clone()) == true && e222a_opt_str_val(s2.unique_id.clone()) == "u1"
+    assert s2.acceleration == 2.5f32 && s2.power == 9.0f32 && s2.power_multiplier == 3.0f32 && s2.initial_speed == 20.0f32
+    assert s2.bounces == 2i64 && s2.animation_cycle == 1.5f32
+    assert s2.image_directives == "?color=red" && s2.image_suffix == "suf"
+    assert s2.persistent_audio_file == "/p.wav"
+    assert s2.damage_kind == "other" && s2.damage_type_id == STCV_IGNORES_DEF && s2.ray_check_to_source == true
+    assert s2.team.type == MON_TEAM_FRIENDLY && s2.team.team == 4u64
+    assert oj_get_str(s2.damage_team.clone(), "type", "") == "friendly" && oj_get_i64(s2.damage_team.clone(), "team", 0i64) == 4i64
+    assert s2.has_repeat_group == true && s2.repeat_group == "param" && s2.has_repeat_timeout == true && s2.repeat_timeout == 0.125f32
+    assert s2.falldown == true && s2.hydrophobic == true && s2.only_hit_terrain == true
+    assert mvc_mass(s2.mc.clone()) == 4.0
+    let mp2 = mvc_parameters(s2.mc.clone())
+    assert (mp2.gravity_multiplier ?? 0.0) == 2.0 && (mp2.air_friction ?? 0.0) == 0.25
+
+    // processing split at the first '?'
+    let q1 = e222a_state(cfg, path, "{\"processing\":\"?only\"}")
+    assert q1.ok && q1.st.image_directives == "?only" && q1.st.image_suffix == ""
+    let q2 = e222a_state(cfg, path, "{\"processing\":\"plain\"}")
+    assert q2.ok && q2.st.image_directives == "" && q2.st.image_suffix == "plain"
+    let q3 = e222a_state(cfg, path, "{\"processing\":\"a?b?c\"}")
+    assert q3.ok && q3.st.image_directives == "?b?c" && q3.st.image_suffix == "a"
+
+    // damageTeam: explicit null does NOT fall back to config
+    let t1 = e222a_state(cfg, path, "{\"damageTeam\":null}")
+    assert t1.ok == true && t1.st.damage_team is .Null && t1.st.team.type == MON_TEAM_NULL && t1.st.team.team == 0u64
+    let t2 = e222a_state(cfg, path, "{\"damageTeam\":{\"type\":\"enemy\",\"team\":7}}")
+    assert t2.ok == true && t2.st.team.type == MON_TEAM_ENEMY && t2.st.team.team == 7u64
+    // movementSettings physicsEffectCategories not defaulted when provided
+    let e7 = e222a_state(cfg, path, "{\"movementSettings\":{\"physicsEffectCategories\":[\"x\"]}}")
+    assert e7.ok == true
+    let cats7 = mvc_parameters(e7.st.mc.clone()).physics_effect_categories ?? Vec.new<str>()
+    assert cats7.len() == 1u64 && cats7[0] == "x"
+
+    let e1 = e222a_state(cfg, path, "{\"damageTeam\":{\"type\":\"bogus\"}}")
+    assert e1.ok == false && e1.etype == "MapException" && e1.text == "Key 'bogus' not found in Map::get()"
+    let e2 = e222a_state(cfg, path, "{\"damageTeam\":{\"type\":\"enemy\",\"team\":\"x\"}}")
+    assert e2.ok == false && e2.etype == "JsonException" && e2.text == "Improper conversion to unsigned int from string"
+    let e3 = e222a_state(cfg, path, "{\"damageTeam\":5}")
+    assert e3.ok == false && e3.etype == "JsonException" && e3.text == "Cannot call get with key on Json type int, must be Object type"
+    let e4 = e222a_state(cfg, path, "{\"damageType\":\"bogus\"}")
+    assert e4.ok == false && e4.etype == "MapException" && e4.text == "Key 'bogus' not found in Map::get()"
+    let e5 = e222a_state(cfg, path, "{\"acceleration\":\"x\"}")
+    assert e5.ok == false && e5.etype == "JsonException" && e5.text == "Improper conversion to double from string"
+    let e6 = e222a_state(cfg, path, "{\"movementSettings\":5}")
+    assert e6.ok == false && e6.etype == "JsonException" && e6.text == "contains() called on improper json type"
+    let e8 = prj_new(prj_cfg_default(), std.json.Value.Null, e222a_defaults())
+    assert e8.ok == false && e8.etype == "JsonException" && e8.text == "Cannot call get with key on Json type null, must be Object type"
+    let f1 = e222a_state("{\"projectileName\":\"f\",\"image\":\"/i.png\",\"physicsForces\":{\"f\":{\"type\":\"Bogus\"}}}", path, "{}")
+    assert f1.ok == false && f1.etype == "JsonException" && f1.text == "No such physics force region type 'Bogus'"
+    let f2 = e222a_state("{\"projectileName\":\"f\",\"image\":\"/i.png\",\"physicsForces\":[]}", path, "{}")
+    assert f2.ok == false && f2.etype == "JsonException" && f2.text == "Improper conversion to JsonObject from array"
+    let c1 = e222a_state("{\"projectileName\":\"c\",\"image\":\"/i.png\",\"physicsCollisions\":{\"m\":{\"collision\":[[0,0],[1,0],[1,1]],\"collisionKind\":\"bogus\"}}}", path, "{}")
+    assert c1.ok == false && c1.etype == "MapException" && c1.text == "Key 'bogus' not found in Map::get()"
+    let c2 = e222a_state("{\"projectileName\":\"c\",\"image\":\"/i.png\",\"physicsCollisions\":{\"m\":{}}}", path, "{}")
+    assert c2.ok == false && c2.etype == "JsonException" && c2.text == "No such key in Json::get(\"collision\")"
+    let c3 = e222a_state("{\"projectileName\":\"c\",\"image\":\"/i.png\",\"physicsCollisions\":{\"m\":{\"collision\":[[0,0],[1,0],[1,1]],\"categoryWhitelist\":[\"a\"],\"categoryBlacklist\":[\"b\"]}}}", path, "{}")
+    assert c3.ok == false && c3.etype == "JsonException" && c3.text == "Cannot specify both a physics category whitelist and blacklist"
+}
+
+// init / uninit / shouldDestroy / destroy / configValue (StarProjectile.cpp:79-190)
+
+test "bloodbound.E222a init setters and uninit" {
+    let cfg = "{\"projectileName\":\"p\",\"image\":\"/i.png\",\"speed\":10,\"physics\":\"nocollide\",\"scripts\":[\"/cfg.lua\"],\"scriptDelta\":2,\"actionOnCollide\":[\"ca\"]}"
+    let path = "/projectiles/e222a/p.projectile"
+    let w = e222a_world()
+    let r0 = e222a_state(cfg, path, "{\"timeToLive\":2.5}")
+    assert r0.ok == true
+    assert r0.st.in_world == false
+    let st1 = prj_set_initial_position(r0.st.clone(), V2 { x: 10.0, y: 20.0 })
+    assert prj_position(st1.clone()).x == 10.0 && prj_position(st1.clone()).y == 20.0
+    let st2 = prj_set_initial_direction(st1.clone(), V2 { x: 3.0, y: 4.0 })
+    assert e222a_near(prj_velocity(st2.clone()).x, 6.0) && e222a_near(prj_velocity(st2.clone()).y, 8.0)
+    assert e222a_near(mvc_rotation(st2.mc.clone()), std.f64.atan2(4.0, 3.0))
+    let i1 = prj_init(st2.clone(), w.clone(), 42i64, true)
+    assert i1.ok == true
+    let s = i1.st.clone()
+    assert s.in_world == true && s.is_master == true && s.entity_id == 42i64 && s.is_client == false
+    assert s.mc.world_init == true && s.mc.world_width == 100i64 && s.mc.world_height == 50.0
+    assert s.mc.ignore_physics_entities.len() == 1u64 && s.mc.ignore_physics_entities[0] == 42i64
+    assert s.time_to_live == 2.5f32
+    assert s.travel_min.x == 10.0 && s.travel_min.y == 20.0 && s.travel_max.x == 10.0 && s.travel_max.y == 20.0
+    assert s.source_entity == 0i64 && s.track_source_entity == false
+    assert s.scripts.len() == 1u64 && s.scripts[0] == "/cfg.lua" && s.script_delta == 2u64 && s.script_initialized == true
+    assert s.script_log.len() == 1u64 && s.script_log[0].name == "init"
+    assert s.reference_velocity is .None && s.effect.base_velocity.x == 0.0 && s.effect.base_velocity.y == 0.0
+    assert e222a_near(prj_velocity(s.clone()).x, 6.0) && e222a_near(prj_velocity(s.clone()).y, 8.0)
+
+    // slave init: scripts are master-only
+    let i2 = prj_init(st2.clone(), w.clone(), 43i64, false)
+    assert i2.ok == true && i2.st.is_master == false && i2.st.in_world == true
+    assert i2.st.script_initialized == false && i2.st.script_log.len() == 0u64 && i2.st.scripts.len() == 0u64
+    assert i2.st.time_to_live == 2.5f32
+
+    // referenceVelocity applied in init after travelLine
+    let rv0 = e222a_state(cfg, path, "{\"referenceVelocity\":[1,0]}")
+    assert rv0.ok == true
+    let rv1 = prj_set_initial_direction(rv0.st.clone(), V2 { x: 1.0, y: 0.0 })
+    let rvi = prj_init(rv1.clone(), w.clone(), 44i64, true)
+    assert rvi.ok == true
+    assert e222a_near(prj_velocity(rvi.st.clone()).x, 11.0) && rvi.st.effect.base_velocity.x == 1.0
+    assert e222a_opt_v2_some(rvi.st.reference_velocity.clone()) == true && e222a_opt_v2_x(rvi.st.reference_velocity.clone()) == 1.0
+
+    let ie1 = prj_init(e222a_state(cfg, path, "{\"timeToLive\":\"x\"}").st.clone(), w.clone(), 42i64, true)
+    assert ie1.ok == false && ie1.etype == "JsonException" && ie1.text == "Improper conversion to double from string"
+    let ie2 = prj_init(e222a_state(cfg, path, "{\"referenceVelocity\":[1]}").st.clone(), w.clone(), 42i64, true)
+    assert ie2.ok == false && ie2.etype == "JsonException" && ie2.text == "Json not an array of size 2 in jsonToVec2F"
+    let ie3 = prj_init(e222a_state(cfg, path, "{\"scripts\":\"x\"}").st.clone(), w.clone(), 42i64, true)
+    assert ie3.ok == false && ie3.etype == "JsonException" && ie3.text == "Improper conversion to JsonArray from string"
+    let ie4 = prj_init(e222a_state(cfg, path, "{\"scripts\":[\"/p.lua\"],\"scriptDelta\":\"x\"}").st.clone(), w.clone(), 42i64, true)
+    assert ie4.ok == false && ie4.etype == "JsonException" && ie4.text == "Improper conversion to unsigned int from string"
+
+    // scripts overrides: [] suppresses, null falls back to config
+    let sc1 = prj_init(e222a_state(cfg, path, "{\"scripts\":[]}").st.clone(), w.clone(), 42i64, true)
+    assert sc1.ok == true && sc1.st.script_initialized == false && sc1.st.script_log.len() == 0u64
+    let sc2 = prj_init(e222a_state(cfg, path, "{\"scripts\":null}").st.clone(), w.clone(), 42i64, true)
+    assert sc2.ok == true && sc2.st.script_initialized == true && sc2.st.scripts.len() == 1u64 && sc2.st.scripts[0] == "/cfg.lua"
+    let sc3 = prj_init(e222a_state(cfg, path, "{\"scripts\":[\"/p.lua\"],\"scriptDelta\":3}").st.clone(), w.clone(), 42i64, true)
+    assert sc3.ok == true && sc3.st.script_delta == 3u64 && sc3.st.scripts[0] == "/p.lua" && sc3.st.script_initialized == true
+
+    // periodicActions from config and parameter override
+    let pcfg = "{\"projectileName\":\"p\",\"image\":\"/i.png\",\"periodicActions\":[{\"time\":0.5,\"action\":\"a\"}]}"
+    let pa1 = prj_init(e222a_state(pcfg, path, "{}").st.clone(), w.clone(), 42i64, true)
+    assert pa1.ok == true && pa1.st.periodic_actions.len() == 1u64
+    assert pa1.st.periodic_actions[0].time == 0.5f32 && pa1.st.periodic_actions[0].timer == 0.5f32 && pa1.st.periodic_actions[0].repeat == true
+    let pa2 = prj_init(e222a_state(pcfg, path, "{\"periodicActions\":[{\"time\":1.0,\"action\":\"b\"}]}").st.clone(), w.clone(), 42i64, true)
+    assert pa2.ok == true && pa2.st.periodic_actions.len() == 1u64 && pa2.st.periodic_actions[0].time == 1.0f32 && pa2.st.periodic_actions[0].repeat == true
+    assert oj_get_str(pa2.st.periodic_actions[0].action.clone(), "action", "") == "b"
+    let pa3 = prj_init(e222a_state(pcfg, path, "{\"periodicActions\":[]}").st.clone(), w.clone(), 42i64, true)
+    assert pa3.ok == true && pa3.st.periodic_actions.len() == 0u64
+
+    // source entity lookup after init
+    let w2 = e222a_world()
+    w2.entities.push(e222a_ent(7i64, 5.0, 6.0, MON_TEAM_ENEMY, 2u64, false, e222a_empty_poly()))
+    let se0 = prj_init(e222a_state(cfg, path, "{}").st.clone(), w2.clone(), 42i64, true).st.clone()
+    let se1 = prj_set_source_entity(se0.clone(), 7i64, true, w2.clone())
+    assert se1.source_entity == 7i64 && se1.track_source_entity == true
+    assert se1.last_entity_position.x == 5.0 && se1.last_entity_position.y == 6.0
+    assert se1.team.type == MON_TEAM_ENEMY && se1.team.team == 2u64 && se1.damage_team is .Null
+    let se2 = prj_set_source_entity(se0.clone(), 99i64, true, w2.clone())
+    assert se2.source_entity == 0i64 && se2.track_source_entity == false
+    let se3 = prj_set_source_entity(e222a_state(cfg, path, "{\"damageTeam\":{\"type\":\"friendly\",\"team\":4}}").st.clone(), 7i64, true, w2.clone())
+    assert se3.source_entity == 7i64 && se3.track_source_entity == true && se3.last_entity_position.x == 0.0
+    assert se3.team.type == MON_TEAM_FRIENDLY && se3.team.team == 4u64
+    let se4 = prj_init(e222a_state(cfg, path, "{\"damageTeam\":{\"type\":\"friendly\",\"team\":4}}").st.clone(), w2.clone(), 42i64, true).st.clone()
+    let se5 = prj_set_source_entity(se4.clone(), 7i64, true, w2.clone())
+    assert se5.team.type == MON_TEAM_FRIENDLY && se5.team.team == 4u64 && se5.last_entity_position.x == 5.0
+
+    // setReferenceVelocity bookkeeping
+    let q0 = rvi.st.clone()
+    let q1 = prj_set_reference_velocity(q0.clone(), .Some(V2 { x: 2.0, y: 0.0 }))
+    assert e222a_near(prj_velocity(q1.clone()).x, 12.0) && q1.effect.base_velocity.x == 2.0
+    let q2 = prj_set_reference_velocity(q1.clone(), .None)
+    assert e222a_near(prj_velocity(q2.clone()).x, 10.0) && q2.effect.base_velocity.x == 0.0 && q2.reference_velocity is .None
+    let q3 = prj_set_reference_velocity(q2.clone(), .None)
+    assert e222a_near(prj_velocity(q3.clone()).x, 10.0)
+
+    // setInitialDirection / setInitialVelocity with reference velocity
+    let d0 = prj_set_reference_velocity(e222a_state(cfg, path, "{}").st.clone(), .Some(V2 { x: 1.0, y: 0.0 }))
+    let d1 = prj_set_initial_direction(d0.clone(), V2 { x: 3.0, y: 4.0 })
+    assert e222a_near(prj_velocity(d1.clone()).x, 7.0) && e222a_near(prj_velocity(d1.clone()).y, 8.0)
+    let d2 = prj_set_initial_velocity(d0.clone(), V2 { x: 2.0, y: 0.0 })
+    assert e222a_near(prj_velocity(d2.clone()).x, 3.0) && e222a_near(mvc_rotation(d2.mc.clone()), 0.0)
+    let d3 = prj_set_initial_velocity(e222a_state(cfg, path, "{}").st.clone(), V2 { x: 2.0, y: 0.0 })
+    assert e222a_near(prj_velocity(d3.clone()).x, 2.0)
+    let d4 = prj_set_initial_speed(d0.clone(), 5.0f32)
+    assert prj_initial_speed(d4.clone()) == 5.0f32
+    let d5 = prj_set_power_multiplier(d0.clone(), 2.5f32)
+    assert prj_power_multiplier(d5.clone()) == 2.5f32
+
+    // client world queues persistent audio renderable
+    let wc = prj_world_new(100i64, 50.0, true)
+    let ca = prj_init(e222a_state(cfg, path, "{\"persistentAudio\":\"/p.wav\"}").st.clone(), wc.clone(), 42i64, true)
+    assert ca.ok == true && ca.st.is_client == true && ca.st.pending_renderables.len() == 1u64 && ca.st.pending_renderables[0] == "audio:/p.wav"
+
+    let u0 = prj_init(e222a_state(cfg, path, "{}").st.clone(), w.clone(), 42i64, true).st.clone()
+    let u1 = prj_uninit(u0.clone())
+    assert u1.ok == true && u1.st.in_world == false && u1.st.script_initialized == false && u1.st.mc.world_init == false
+    assert u1.st.script_log.len() == 2u64 && u1.st.script_log[1].name == "uninit"
+    let u2 = prj_uninit(e222a_state(cfg, path, "{\"scripts\":[]}").st.clone())
+    assert u2.ok == true && u2.st.script_log.len() == 0u64
+    let u3 = prj_init(e222a_state(cfg, path, "{}").st.clone(), w.clone(), 42i64, false).st.clone()
+    let u4 = prj_uninit(u3.clone())
+    assert u4.ok == true && u4.st.in_world == false && u4.st.script_log.len() == 0u64
+    // uninit checks configValue("scripts") on the config, not state scripts
+    let ncfg = "{\"projectileName\":\"p\",\"image\":\"/i.png\"}"
+    let n0 = prj_init(e222a_state(ncfg, path, "{\"scripts\":[\"/p.lua\"]}").st.clone(), w.clone(), 42i64, true).st.clone()
+    assert n0.script_initialized == true && n0.script_log.len() == 1u64
+    let n1 = prj_uninit(n0.clone())
+    assert n1.ok == true && n1.st.script_initialized == false && n1.st.script_log.len() == 2u64 && n1.st.script_log[1].name == "uninit"
+
+    let sd0 = prj_init(e222a_state(cfg, path, "{\"timeToLive\":2.5}").st.clone(), w.clone(), 42i64, true).st.clone()
+    assert prj_should_destroy(sd0.clone(), .None) == false
+    let sd1 = sd0.clone()
+    sd1.time_to_live = 0.0f32
+    assert prj_should_destroy(sd1.clone(), .None) == true
+    let sd2 = sd0.clone()
+    sd2.time_to_live = -1.0f32
+    assert prj_should_destroy(sd2.clone(), .None) == true
+    assert prj_should_destroy(sd1.clone(), .Some(false)) == false
+    assert prj_should_destroy(sd0.clone(), .Some(true)) == true
+
+    // destroy action queue
+    let dcfg = "{\"projectileName\":\"p\",\"image\":\"/i.png\",\"actionOnReap\":[\"r1\",\"r2\"],\"actionOnTimeout\":[\"t1\"],\"actionOnHit\":[\"h1\"],\"scripts\":[\"/s.lua\"]}"
+    let d0 = prj_init(e222a_state(dcfg, path, "{}").st.clone(), w.clone(), 42i64, true).st.clone()
+    let dr = prj_destroy(d0.clone())
+    assert dr.ok == true && dr.st.pending_actions.len() == 3u64
+    assert dr.st.pending_actions[0].source == "reap" && e222a_action_str(dr.st.pending_actions[0].action.clone()) == "r1"
+    assert dr.st.pending_actions[1].source == "reap" && e222a_action_str(dr.st.pending_actions[1].action.clone()) == "r2"
+    assert dr.st.pending_actions[2].source == "timeout" && e222a_action_str(dr.st.pending_actions[2].action.clone()) == "t1"
+    assert dr.st.script_log.len() == 2u64 && dr.st.script_log[1].name == "destroy"
+    let d1 = d0.clone()
+    d1.collision = true
+    let dr1 = prj_destroy(d1.clone())
+    assert dr1.ok == true && dr1.st.pending_actions.len() == 3u64
+    assert dr1.st.pending_actions[2].source == "hit" && e222a_action_str(dr1.st.pending_actions[2].action.clone()) == "h1"
+    let d2 = prj_init(e222a_state(dcfg, path, "{\"actionOnReap\":[\"pr\"],\"actionOnHit\":[\"ph\"],\"actionOnTimeout\":[]}").st.clone(), w.clone(), 42i64, true).st.clone()
+    d2.collision = true
+    let dr2 = prj_destroy(d2.clone())
+    assert dr2.ok == true && dr2.st.pending_actions.len() == 2u64
+    assert dr2.st.pending_actions[0].source == "reap" && e222a_action_str(dr2.st.pending_actions[0].action.clone()) == "pr"
+    assert dr2.st.pending_actions[1].source == "hit" && e222a_action_str(dr2.st.pending_actions[1].action.clone()) == "ph"
+    let d3 = prj_init(e222a_state(dcfg, path, "{\"actionOnHit\":\"x\"}").st.clone(), w.clone(), 42i64, true).st.clone()
+    d3.collision = true
+    let dr3 = prj_destroy(d3.clone())
+    assert dr3.ok == false && dr3.etype == "JsonException" && dr3.text == "Improper conversion to JsonArray from string"
+
+    // configValue: parameters override, config fallback, def only when both missing
+    let ccfg = "{\"projectileName\":\"p\",\"image\":\"/i.png\",\"a\":0,\"b\":3,\"nested\":{\"x\":9,\"y\":8},\"arr\":[1,2,3]}"
+    let cv0 = e222a_state(ccfg, path, "{\"a\":1,\"nested\":{\"x\":2},\"z\":null,\"arr\":[10,20]}").st.clone()
+    let c1 = prj_config_value(cv0.clone(), "a", std.json.Value.Null)
+    assert c1.ok == true && oj_val_i64(c1.value.clone(), 0i64) == 1i64
+    let c2 = prj_config_value(cv0.clone(), "b", std.json.Value.Null)
+    assert c2.ok == true && oj_val_i64(c2.value.clone(), 0i64) == 3i64
+    let c3 = prj_config_value(cv0.clone(), "nested.x", std.json.Value.Null)
+    assert c3.ok == true && oj_val_i64(c3.value.clone(), 0i64) == 2i64
+    let c4 = prj_config_value(cv0.clone(), "nested.y", std.json.Value.Null)
+    assert c4.ok == true && oj_val_i64(c4.value.clone(), 0i64) == 8i64
+    let c5 = prj_config_value(cv0.clone(), "missing", oj_jv_int(7i64))
+    assert c5.ok == true && oj_val_i64(c5.value.clone(), 0i64) == 7i64
+    let c6 = prj_config_value(cv0.clone(), "z", oj_jv_int(7i64))
+    assert c6.ok == true && c6.value is .Null
+    let c7 = prj_config_value(cv0.clone(), ".bad", std.json.Value.Null)
+    assert c7.ok == false && c7.etype == "ParsingException" && c7.text == "Entry starts with '.' in query path \".bad\""
+    let c8 = prj_config_value(cv0.clone(), "arr[1]", std.json.Value.Null)
+    assert c8.ok == true && oj_val_i64(c8.value.clone(), 0i64) == 20i64
+    let c9 = prj_config_value(cv0.clone(), "arr[2]", std.json.Value.Null)
+    assert c9.ok == true && oj_val_i64(c9.value.clone(), 0i64) == 3i64
+    let c10 = prj_config_value(cv0.clone(), "arr[5]", oj_jv_int(99i64))
+    assert c10.ok == true && oj_val_i64(c10.value.clone(), 0i64) == 99i64
+}
+
+// damageSources (StarProjectile.cpp:192-241)
+
+test "bloodbound.E222a damageSources core" {
+    let base = "{\"projectileName\":\"p\",\"image\":\"/i.png\",\"speed\":50,\"physics\":\"nocollide\"}"
+    let path = "/projectiles/e222a/p.projectile"
+    let w = e222a_world()
+    // onlyHitTerrain -> no sources
+    let oht = prj_init(e222a_state(base, path, "{\"onlyHitTerrain\":true}").st.clone(), w.clone(), 42i64, true).st.clone()
+    let ds0 = prj_damage_sources(oht.clone(), w.clone())
+    assert ds0.ok == true && ds0.sources.len() == 0u64
+    // default square source when no damage line and no damage poly
+    let s0 = prj_init(prj_set_initial_position(e222a_state(base, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w.clone(), 42i64, true).st.clone()
+    let ds1 = prj_damage_sources(s0.clone(), w.clone())
+    assert ds1.ok == true && ds1.sources.len() == 1u64
+    let src = ds1.sources[0].clone()
+    assert src.has_poly == true && src.damage_type == STCV_DAMAGE && src.damage == 1.0
+    assert src.track_source_entity == true && src.source_entity_id == 0i64
+    assert src.team.type == MON_TEAM_NULL && src.team.team == 0u64
+    assert src.ray_check == false && src.has_vec_knockback == false && src.knockback_float == 0.0 && src.knockback_vec.x == 0.0 && src.knockback_vec.y == 0.0
+    assert src.damage_source_kind == "" && src.status_effects.len() == 0u64
+    assert src.has_repeat_group == false && src.has_repeat_timeout == false
+    assert src.poly.verts.len() == 4u64
+    let half: f32 = 0.1f32 * 0.5f32
+    let hh = half.to_f64()
+    assert src.poly.verts[0].x == -hh && src.poly.verts[0].y == -hh
+    assert src.poly.verts[1].x == hh && src.poly.verts[1].y == -hh
+    assert src.poly.verts[2].x == hh && src.poly.verts[2].y == hh
+    assert src.poly.verts[3].x == -hh && src.poly.verts[3].y == hh
+    // damage line exactly at the 0.1f threshold (>=)
+    let l0 = s0.clone()
+    l0.travel_min = V2 { x: 0.0, y: 0.0 }
+    l0.travel_max = V2 { x: 0.1f32.to_f64(), y: 0.0 }
+    let ds2 = prj_damage_sources(l0.clone(), w.clone())
+    assert ds2.ok == true && ds2.sources.len() == 1u64
+    let lsrc = ds2.sources[0].clone()
+    assert lsrc.has_poly == false && lsrc.line.mn.x == (-0.1f32).to_f64() && lsrc.line.mn.y == 0.0 && lsrc.line.mx.x == 0.0 && lsrc.line.mx.y == 0.0
+    // just below the threshold -> square
+    let l1 = s0.clone()
+    l1.travel_min = V2 { x: 0.0, y: 0.0 }
+    l1.travel_max = V2 { x: 0.09f32.to_f64(), y: 0.0 }
+    let ds3 = prj_damage_sources(l1.clone(), w.clone())
+    assert ds3.ok == true && ds3.sources.len() == 1u64 && ds3.sources[0].has_poly == true && ds3.sources[0].poly.verts.len() == 4u64
+    let l2 = s0.clone()
+    l2.travel_min = V2 { x: 5.0, y: 3.0 }
+    l2.travel_max = V2 { x: 5.0, y: 2.5 }
+    let ds4 = prj_damage_sources(l2.clone(), w.clone())
+    assert ds4.ok == true && ds4.sources.len() == 1u64 && ds4.sources[0].has_poly == false
+    assert ds4.sources[0].line.mn.x == 0.0 && ds4.sources[0].line.mn.y == 0.5f32.to_f64()
+
+    // damagePoly scaled by 1/8, power * powerMultiplier
+    let polycfg = "{\"projectileName\":\"pp\",\"image\":\"/i.png\",\"speed\":50,\"physics\":\"nocollide\",\"damagePoly\":[[-8,-8],[8,-8],[8,8],[-8,8]],\"power\":2}"
+    let pp0 = prj_set_initial_position(e222a_state(polycfg, path, "{\"powerMultiplier\":3}").st.clone(), V2 { x: 10.0, y: 20.0 })
+    let pp1 = prj_set_initial_direction(pp0.clone(), V2 { x: 1.0, y: 0.0 })
+    let ppi = prj_init(pp1.clone(), w.clone(), 42i64, true).st.clone()
+    let ds5 = prj_damage_sources(ppi.clone(), w.clone())
+    assert ds5.ok == true && ds5.sources.len() == 1u64
+    let ps = ds5.sources[0].clone()
+    assert ps.has_poly == true && ps.damage == 6.0 && ps.poly.verts.len() == 4u64
+    assert ps.poly.verts[0].x == -1.0 && ps.poly.verts[0].y == -1.0 && ps.poly.verts[1].x == 1.0 && ps.poly.verts[1].y == -1.0
+    assert ps.poly.verts[2].x == 1.0 && ps.poly.verts[2].y == 1.0 && ps.poly.verts[3].x == -1.0 && ps.poly.verts[3].y == 1.0
+    // rotation pi/2 rotates the damage poly
+    let rp0 = prj_set_initial_direction(pp0.clone(), V2 { x: 0.0, y: 1.0 })
+    let rpi = prj_init(rp0.clone(), w.clone(), 42i64, true).st.clone()
+    let ds6 = prj_damage_sources(rpi.clone(), w.clone())
+    assert ds6.ok == true && ds6.sources.len() == 1u64
+    let rp = ds6.sources[0].poly.clone()
+    assert e222a_near9(rp.verts[0].x, 1.0) && e222a_near9(rp.verts[0].y, -1.0)
+    assert e222a_near9(rp.verts[1].x, 1.0) && e222a_near9(rp.verts[1].y, 1.0)
+    assert e222a_near9(rp.verts[2].x, -1.0) && e222a_near9(rp.verts[2].y, 1.0)
+    assert e222a_near9(rp.verts[3].x, -1.0) && e222a_near9(rp.verts[3].y, -1.0)
+    // flippable at rotation pi: constrainAngle(pi) = -pi -> Left -> flipHorizontal(0), rotate(-0)
+    let fcfg = "{\"projectileName\":\"fp\",\"image\":\"/i.png\",\"speed\":50,\"physics\":\"nocollide\",\"damagePoly\":[[-8,-8],[8,-8],[8,8],[-8,8]],\"flippable\":true}"
+    let f0 = prj_set_initial_direction(prj_set_initial_position(e222a_state(fcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: -1.0, y: 0.0 })
+    let fi = prj_init(f0.clone(), w.clone(), 42i64, true).st.clone()
+    assert e222a_near(fi.mc.rotation, PI)
+    let ds7 = prj_damage_sources(fi.clone(), w.clone())
+    assert ds7.ok == true && ds7.sources.len() == 1u64
+    let fp = ds7.sources[0].poly.clone()
+    assert fp.verts.len() == 4u64
+    assert e222a_near9(fp.verts[0].x, 1.0) && e222a_near9(fp.verts[0].y, 1.0)
+    assert e222a_near9(fp.verts[1].x, -1.0) && e222a_near9(fp.verts[1].y, 1.0)
+    assert e222a_near9(fp.verts[2].x, -1.0) && e222a_near9(fp.verts[2].y, -1.0)
+    assert e222a_near9(fp.verts[3].x, 1.0) && e222a_near9(fp.verts[3].y, -1.0)
+    // damage poly + damage line -> two sources (line first)
+    let pl0 = ppi.clone()
+    pl0.travel_min = V2 { x: 10.0, y: 20.0 }
+    pl0.travel_max = V2 { x: 10.2, y: 20.0 }
+    let ds8 = prj_damage_sources(pl0.clone(), w.clone())
+    assert ds8.ok == true && ds8.sources.len() == 2u64 && ds8.sources[0].has_poly == false && ds8.sources[1].has_poly == true
+    let pl1 = ppi.clone()
+    pl1.travel_min = V2 { x: 10.0, y: 20.0 }
+    pl1.travel_max = V2 { x: 10.05, y: 20.0 }
+    let ds9 = prj_damage_sources(pl1.clone(), w.clone())
+    assert ds9.ok == true && ds9.sources.len() == 1u64 && ds9.sources[0].has_poly == true
+
+    // intangibleWindup: tpf = 2.0 / 4 = 0.5, threshold 0.5 * 2 = 1.0
+    let icfg = "{\"projectileName\":\"ip\",\"image\":\"/i.png\",\"speed\":50,\"physics\":\"nocollide\",\"frameNumber\":4,\"animationCycle\":2.0,\"windupFrames\":2,\"intangibleWindup\":true}"
+    let i0 = prj_init(prj_set_initial_position(e222a_state(icfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w.clone(), 42i64, true).st.clone()
+    let i1 = i0.clone()
+    i1.animation_timer = 0.5f32
+    assert prj_damage_sources(i1.clone(), w.clone()).sources.len() == 0u64
+    let i2 = i0.clone()
+    i2.animation_timer = 1.0f32
+    assert prj_damage_sources(i2.clone(), w.clone()).sources.len() == 1u64
+    // intangibleWinddown: threshold 0.5 * 2 = 1.0
+    let wcfg = "{\"projectileName\":\"wp\",\"image\":\"/i.png\",\"speed\":50,\"physics\":\"nocollide\",\"frameNumber\":4,\"animationCycle\":2.0,\"winddownFrames\":2,\"intangibleWinddown\":true}"
+    let w0 = prj_init(prj_set_initial_position(e222a_state(wcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w.clone(), 42i64, true).st.clone()
+    let w1 = w0.clone()
+    w1.time_to_live = 0.75f32
+    assert prj_damage_sources(w1.clone(), w.clone()).sources.len() == 0u64
+    let w2 = w0.clone()
+    w2.time_to_live = 1.0f32
+    assert prj_damage_sources(w2.clone(), w.clone()).sources.len() == 1u64
+
+    // knockback scalar, status effects, damage fields
+    let kcfg = "{\"projectileName\":\"kp\",\"image\":\"/i.png\",\"speed\":50,\"physics\":\"nocollide\",\"knockback\":5.0,\"statusEffects\":[{\"effect\":\"burn\",\"duration\":2}],\"damageType\":\"ignoresDef\",\"damageKind\":\"k\",\"damageRepeatGroup\":\"g\",\"damageRepeatTimeout\":0.5,\"rayCheckToSource\":true}"
+    let k0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(kcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 }), w.clone(), 42i64, true).st.clone()
+    let ds10 = prj_damage_sources(k0.clone(), w.clone())
+    assert ds10.ok == true && ds10.sources.len() == 1u64
+    let ks = ds10.sources[0].clone()
+    assert ks.has_vec_knockback == false && ks.knockback_float == 5.0 && ks.knockback_vec.x == 0.0
+    assert ks.damage_type == STCV_IGNORES_DEF && ks.damage_source_kind == "k"
+    assert ks.has_repeat_group == true && ks.repeat_group == "g" && ks.has_repeat_timeout == true && ks.repeat_timeout == 0.5
+    assert ks.ray_check == true && ks.track_source_entity == true
+    assert ks.status_effects.len() == 1u64 && ks.status_effects[0].name == "burn" && ks.status_effects[0].has_duration == true && ks.status_effects[0].duration == 2.0
+    // directional knockback along rotation (pi/2)
+    let kd0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(kcfg, path, "{\"knockbackDirectional\":true}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 0.0, y: 1.0 }), w.clone(), 42i64, true).st.clone()
+    let ds11 = prj_damage_sources(kd0.clone(), w.clone())
+    assert ds11.ok == true && ds11.sources[0].has_vec_knockback == true && ds11.sources[0].knockback_float == 0.0
+    assert e222a_near9(ds11.sources[0].knockback_vec.x, 0.0) && e222a_near9(ds11.sources[0].knockback_vec.y, 5.0)
+    // parameter knockback + appended status effects
+    let kp0 = prj_init(e222a_state(kcfg, path, "{\"knockback\":2.5,\"statusEffects\":[{\"effect\":\"poison\"},{\"effect\":\"slow\",\"duration\":1.5}]}").st.clone(), w.clone(), 42i64, true).st.clone()
+    let ds12 = prj_damage_sources(kp0.clone(), w.clone())
+    assert ds12.ok == true && ds12.sources[0].knockback_float == 2.5 && ds12.sources[0].status_effects.len() == 3u64
+    assert ds12.sources[0].status_effects[0].name == "burn" && ds12.sources[0].status_effects[1].name == "poison" && ds12.sources[0].status_effects[1].has_duration == false
+    assert ds12.sources[0].status_effects[2].name == "slow" && ds12.sources[0].status_effects[2].duration == 1.5
+    // source team from damageTeam
+    let dt0 = prj_init(e222a_state(kcfg, path, "{\"damageTeam\":{\"type\":\"enemy\",\"team\":1}}").st.clone(), w.clone(), 42i64, true).st.clone()
+    let ds13 = prj_damage_sources(dt0.clone(), w.clone())
+    assert ds13.sources[0].team.type == MON_TEAM_ENEMY && ds13.sources[0].team.team == 1u64
+    let de1 = prj_damage_sources(e222a_state(kcfg, path, "{\"statusEffects\":\"x\"}").st.clone(), w.clone())
+    assert de1.ok == false && de1.etype == "JsonException" && de1.text == "Improper conversion to JsonArray from string"
+    let de2 = prj_damage_sources(e222a_state(kcfg, path, "{\"knockback\":\"x\"}").st.clone(), w.clone())
+    assert de2.ok == false && de2.etype == "JsonException" && de2.text == "Improper conversion to double from string"
+    let de3 = prj_damage_sources(e222a_state(kcfg, path, "{\"statusEffects\":[{\"nope\":1}]}").st.clone(), w.clone())
+    assert de3.ok == false && de3.etype == "JsonException" && de3.text == "No such key in Json::get(\"effect\")"
+    let de4 = prj_damage_sources(e222a_state(kcfg, path, "{\"knockbackDirectional\":\"x\"}").st.clone(), w.clone())
+    assert de4.ok == false && de4.etype == "JsonException" && de4.text == "Improper conversion to bool from string"
+}
+
+// hitOther (StarProjectile.cpp:244-263)
+
+test "bloodbound.E222a hitOther" {
+    let path = "/projectiles/e222a/h.projectile"
+    let hcfg = "{\"projectileName\":\"h\",\"image\":\"/i.png\",\"speed\":60,\"physics\":\"nocollide\",\"scripts\":[\"/h.lua\"]}"
+    let w = e222a_world()
+    let hitpoly = pfr_poly_from_json(oj_t_parse("[[12,20],[14,20],[14,22],[12,22]]")).0
+    w.entities.push(e222a_ent(7i64, 13.0, 21.0, MON_TEAM_ENEMY, 2u64, true, hitpoly.clone()))
+    w.entities.push(e222a_ent(8i64, 30.0, 21.0, MON_TEAM_PASSIVE, 0u64, true, hitpoly.clone()))
+    w.entities.push(e222a_ent(9i64, 35.0, 21.0, MON_TEAM_ENVIRONMENT, 0u64, false, e222a_empty_poly()))
+    w.entities.push(e222a_ent(10i64, 40.0, 21.0, MON_TEAM_ENEMY, 2u64, false, e222a_empty_poly()))
+    let h0 = prj_set_initial_direction(prj_set_initial_position(e222a_state(hcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 21.0 }), V2 { x: 1.0, y: 0.0 })
+    let hs = prj_init(h0.clone(), w.clone(), 42i64, true).st.clone()
+    assert hs.script_log.len() == 1u64 && hs.time_to_live == 5.0f32
+    // enemy victim with hit poly: snapped to the poly line intersection, stops
+    let hr = prj_hit_other(hs.clone(), 7i64, w.clone())
+    assert hr.ok == true
+    let h1 = hr.st.clone()
+    assert e222a_near(h1.mc.x_position, 12.0) && e222a_near(h1.mc.y_position, 21.0)
+    assert h1.mc.x_velocity == 0.0 && h1.mc.y_velocity == 0.0
+    assert h1.collision == true && h1.time_to_live == 0.0f32
+    assert h1.script_log.len() == 2u64 && h1.script_log[1].name == "hit" && e222a_arg_i64(h1.script_log[1].args.clone()) == 7i64
+    // piercing parameter: nothing happens, hit still invoked
+    let hp = prj_hit_other(prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(hcfg, path, "{\"piercing\":true}").st.clone(), V2 { x: 10.0, y: 21.0 }), V2 { x: 1.0, y: 0.0 }), w.clone(), 42i64, true).st.clone(), 7i64, w.clone())
+    assert hp.ok == true && hp.st.mc.x_position == 10.0 && hp.st.mc.x_velocity == 60.0 && hp.st.collision == false && hp.st.time_to_live == 5.0f32
+    assert hp.st.script_log.len() == 2u64 && hp.st.script_log[1].name == "hit"
+    // passive and environment victims are ignored
+    let hpas = prj_hit_other(hs.clone(), 8i64, w.clone())
+    assert hpas.ok == true && hpas.st.mc.x_position == 10.0 && hpas.st.mc.x_velocity == 60.0 && hpas.st.collision == false && hpas.st.time_to_live == 5.0f32
+    assert hpas.st.script_log.len() == 2u64
+    let henv = prj_hit_other(hs.clone(), 9i64, w.clone())
+    assert henv.ok == true && henv.st.mc.x_position == 10.0 && henv.st.collision == false && henv.st.time_to_live == 5.0f32
+    // missing victim still collides
+    let hmiss = prj_hit_other(hs.clone(), 99i64, w.clone())
+    assert hmiss.ok == true && hmiss.st.mc.x_position == 10.0 && hmiss.st.mc.x_velocity == 0.0 && hmiss.st.collision == true && hmiss.st.time_to_live == 0.0f32
+    assert hmiss.st.script_log.len() == 2u64
+    // enemy victim without hit poly
+    let hnp = prj_hit_other(hs.clone(), 10i64, w.clone())
+    assert hnp.ok == true && hnp.st.mc.x_position == 10.0 && hnp.st.mc.x_velocity == 0.0 && hnp.st.collision == true && hnp.st.time_to_live == 0.0f32
+    // no scripts configured: hit is not logged
+    let ncfg = "{\"projectileName\":\"h2\",\"image\":\"/i.png\",\"speed\":60,\"physics\":\"nocollide\"}"
+    let ns = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(ncfg, path, "{}").st.clone(), V2 { x: 10.0, y: 21.0 }), V2 { x: 1.0, y: 0.0 }), w.clone(), 42i64, true).st.clone()
+    let hns = prj_hit_other(ns.clone(), 7i64, w.clone())
+    assert hns.ok == true && hns.st.script_log.len() == 0u64 && hns.st.collision == true
+    let he = prj_hit_other(prj_init(e222a_state(hcfg, path, "{\"piercing\":\"x\"}").st.clone(), w.clone(), 42i64, true).st.clone(), 7i64, w.clone())
+    assert he.ok == false && he.etype == "JsonException" && he.text == "Improper conversion to bool from string"
+}
+
+// update / tickShared (StarProjectile.cpp:265-359, 878-913)
+
+test "bloodbound.E222a update master basic" {
+    let path = "/projectiles/e222a/n.projectile"
+    let ncfg = "{\"projectileName\":\"n\",\"image\":\"/i.png\",\"speed\":60,\"physics\":\"nocollide\"}"
+    let w = e222a_world()
+    let n0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(ncfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 }), w.clone(), 42i64, true).st.clone()
+    let dt: f64 = 1.0 / 60.0
+    let dt32: f32 = 0.016666668f32
+    let u0 = e222a_upd(n0.clone(), dt, w.clone(), e222a_g10, e222a_collide_pass)
+    assert u0.ok == true
+    let s = u0.st.clone()
+    assert e222a_near(s.mc.x_position, 11.0) && e222a_near(s.mc.y_position, 20.0)
+    assert e222a_near(s.mc.x_velocity, 60.0) && s.mc.y_velocity == 0.0
+    assert s.travel_min.x == 10.0 && s.travel_min.y == 20.0 && e222a_near(s.travel_max.x, 11.0) && s.travel_max.y == 20.0
+    assert s.time_to_live == (5.0f32 - dt32) && s.time_to_live < 5.0f32 && s.time_to_live > 4.98f32
+    assert s.animation_timer == dt32
+    assert s.frame == 0i64 && s.collision == false && s.was_colliding == false && s.collision_event == false
+    assert e222a_near(s.effect.source_position.x, 11.000000052154064) && s.effect.source_position.y == 20.0
+    assert s.effect.direction == PRJ_DIR_RIGHT && s.effect.tick_count == 1u64 && s.effect.last_tick_dt == dt32
+    assert s.effect.last_mode == 0i64 && s.effect.sources.len() == 0u64 && s.pending_actions.len() == 0u64
+    assert e222a_near(mvc_rotation(s.mc.clone()), 0.0)
+    // emitters are copied to the effect sources on master update
+    let ecfg = "{\"projectileName\":\"e\",\"image\":\"/i.png\",\"speed\":60,\"physics\":\"nocollide\",\"emitters\":[\"e1\",\"e2\"]}"
+    let es = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(ecfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 }), w.clone(), 42i64, true).st.clone()
+    let eu = e222a_upd(es.clone(), 1.0 / 60.0, w.clone(), e222a_g10, e222a_collide_pass)
+    assert eu.ok == true && eu.st.effect.sources.len() == 2u64 && eu.st.effect.sources[0] == "e1" && eu.st.effect.sources[1] == "e2"
+    // orientationLocked keeps rotation; otherwise rotation follows apparent velocity
+    let lcfg = "{\"projectileName\":\"l\",\"image\":\"/i.png\",\"speed\":60,\"physics\":\"nocollide\",\"orientationLocked\":true}"
+    let l0 = prj_set_initial_direction(prj_set_initial_position(e222a_state(lcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 0.0, y: 1.0 })
+    let li = prj_init(l0.clone(), w.clone(), 42i64, true).st.clone()
+    let lv = mvc_set_velocity(li.mc.clone(), V2 { x: 10.0, y: 0.0 })
+    let ls = li.clone()
+    ls.mc = lv
+    let lu = e222a_upd(ls.clone(), 1.0 / 60.0, w.clone(), e222a_g10, e222a_collide_pass)
+    assert lu.ok == true && e222a_near(lu.st.mc.rotation, std.f64.atan2(1.0, 0.0))
+    let fcfg = "{\"projectileName\":\"f\",\"image\":\"/i.png\",\"speed\":60,\"physics\":\"nocollide\"}"
+    let f0 = prj_set_initial_direction(prj_set_initial_position(e222a_state(fcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 0.0, y: 1.0 })
+    let fi = prj_init(f0.clone(), w.clone(), 42i64, true).st.clone()
+    let fv = mvc_set_velocity(fi.mc.clone(), V2 { x: 10.0, y: 0.0 })
+    let fs = fi.clone()
+    fs.mc = fv
+    let fu = e222a_upd(fs.clone(), 1.0 / 60.0, w.clone(), e222a_g10, e222a_collide_pass)
+    assert fu.ok == true && e222a_near(fu.st.mc.rotation, 0.0)
+}
+
+test "bloodbound.E222a update gravity acceleration reference" {
+    let path = "/projectiles/e222a/g.projectile"
+    let gcfg = "{\"projectileName\":\"g\",\"image\":\"/i.png\",\"speed\":60,\"acceleration\":60,\"physics\":\"floatg\"}"
+    let w = e222a_world()
+    let g0 = prj_set_initial_direction(prj_set_initial_position(e222a_state(gcfg, path, "{\"referenceVelocity\":[10,0]}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 })
+    let gi = prj_init(g0.clone(), w.clone(), 42i64, true).st.clone()
+    assert e222a_near(gi.mc.x_velocity, 70.0) && gi.effect.base_velocity.x == 10.0
+    let u = e222a_upd(gi.clone(), 1.0 / 60.0, w.clone(), e222a_g10, e222a_collide_pass)
+    assert u.ok == true
+    let s = u.st.clone()
+    // reference removed (60), accelerate (+60*dt = 61), reference added (71); move 71*dt; gravity 10*2*dt
+    assert e222a_near(s.mc.x_position, 11.183333395918211) && s.mc.y_position == 20.0
+    assert e222a_near(s.mc.x_velocity, 71.00000005215406) && e222a_near(s.mc.y_velocity, -0.3333333507180214)
+    assert e222a_near(mvc_rotation(s.mc.clone()), std.f64.atan2(-0.3333333507180214, 61.000000052154064))
+    assert s.effect.base_velocity.x == 10.0 && s.effect.base_velocity.y == 0.0
+    assert s.effect.direction == PRJ_DIR_RIGHT
+    assert s.travel_min.x == 10.0 && s.travel_min.y == 20.0 && e222a_near(s.travel_max.x, 11.183333395918211) && s.travel_max.y == 20.0
+    // reference velocity only: velocity stays 70 (reference is re-added before tickMaster), movement is 70*dt
+    let rcfg = "{\"projectileName\":\"r\",\"image\":\"/i.png\",\"speed\":60,\"physics\":\"nocollide\"}"
+    let r0 = prj_set_initial_direction(prj_set_initial_position(e222a_state(rcfg, path, "{\"referenceVelocity\":[10,0]}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 })
+    let ri = prj_init(r0.clone(), w.clone(), 42i64, true).st.clone()
+    let ru = e222a_upd(ri.clone(), 1.0 / 60.0, w.clone(), e222a_g10, e222a_collide_pass)
+    assert ru.ok == true && e222a_near(ru.st.mc.x_position, 11.166666727513075) && ru.st.mc.y_position == 20.0
+    assert e222a_near(ru.st.mc.x_velocity, 70.0) && e222a_near(ru.st.mc.rotation, 0.0)
+}
+
+test "bloodbound.E222a update collisions bounce falldown null" {
+    let path = "/projectiles/e222a/c.projectile"
+    let w = e222a_world()
+    w.tiles.push(PrjTileM { x: 10i64, y: 1i64, layer: PRJ_LAYER_FG, material: 1i64 })
+    let ccfg = "{\"projectileName\":\"c\",\"image\":\"/i.png\",\"speed\":10,\"physics\":\"solid\",\"actionOnCollide\":[\"ca\"]}"
+    let dt = 1.0 / 60.0
+    // partial collision: half movement kept, velocity response then gravity
+    let c0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(ccfg, path, "{}").st.clone(), V2 { x: 10.0, y: 2.0 }), V2 { x: 0.0, y: -1.0 }), w.clone(), 42i64, true).st.clone()
+    let u1 = e222a_upd(c0.clone(), dt, w.clone(), e222a_g10, e222a_collide_partial)
+    assert u1.ok == true
+    let s1 = u1.st.clone()
+    assert e222a_near(s1.mc.x_position, 10.0) && e222a_near(s1.mc.y_position, 1.9166666623204947)
+    assert e222a_near(s1.mc.x_velocity, 0.0) && e222a_near(s1.mc.y_velocity, -5.166666675359011)
+    assert s1.collision == true && s1.time_to_live == 0.0f32
+    assert s1.collision_tile_x == 10i64 && s1.collision_tile_y == 1i64
+    assert s1.last_non_colliding_tile_x == 10i64 && s1.last_non_colliding_tile_y == 2i64
+    assert s1.collision_event == true && s1.was_colliding == true && s1.pending_actions.len() == 0u64
+    assert e222a_near(mvc_rotation(s1.mc.clone()), std.f64.atan2(-1.0, 0.0))
+    assert s1.effect.direction == PRJ_DIR_RIGHT
+    // collisionEvent triggers actionOnCollide on the NEXT tick's tickShared
+    let u2 = e222a_upd(s1.clone(), dt, w.clone(), e222a_g10, e222a_collide_partial)
+    assert u2.ok == true && u2.st.pending_actions.len() == 1u64
+    assert u2.st.pending_actions[0].source == "collide" && e222a_action_str(u2.st.pending_actions[0].action.clone()) == "ca"
+    assert u2.st.collision_event == false && u2.st.collision == true && u2.st.time_to_live == 0.0f32
+    // floor collision: position unchanged, travel line is zero -> collision tile = floor(pos)
+    let f0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(ccfg, path, "{}").st.clone(), V2 { x: 10.0, y: 1.0 }), V2 { x: 0.0, y: -1.0 }), w.clone(), 42i64, true).st.clone()
+    let fu = e222a_upd(f0.clone(), dt, w.clone(), e222a_g10, e222a_collide_floor)
+    assert fu.ok == true
+    assert e222a_near(fu.st.mc.x_position, 10.0) && e222a_near(fu.st.mc.y_position, 1.0)
+    assert fu.st.collision == true && fu.st.time_to_live == 0.0f32 && fu.st.mc.on_ground == true
+    assert fu.st.collision_tile_x == 10i64 && fu.st.collision_tile_y == 1i64
+    assert fu.st.last_non_colliding_tile_x == 10i64 && fu.st.last_non_colliding_tile_y == 1i64
+    // bounces: 2 -> 1 -> 0 -> death; bounce script callback each bounce
+    let bcfg = "{\"projectileName\":\"b\",\"image\":\"/i.png\",\"speed\":10,\"physics\":\"solid\",\"bounces\":2,\"actionOnCollide\":[\"ca\"],\"scripts\":[\"/s.lua\"]}"
+    let b0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(bcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 2.0 }), V2 { x: 0.0, y: -1.0 }), w.clone(), 42i64, true).st.clone()
+    let t1 = e222a_upd(b0.clone(), dt, w.clone(), e222a_g10, e222a_collide_partial)
+    assert t1.ok == true && t1.st.bounces == 1i64 && t1.st.collision == false
+    assert t1.st.time_to_live == (5.0f32 - dt.to_f32()) && t1.st.script_log.len() == 3u64
+    assert t1.st.script_log[1].name == "update" && t1.st.script_log[2].name == "bounce"
+    assert t1.st.collision_event == true && t1.st.pending_actions.len() == 0u64
+    let t2 = e222a_upd(t1.st.clone(), dt, w.clone(), e222a_g10, e222a_collide_partial)
+    assert t2.ok == true && t2.st.bounces == 0i64 && t2.st.collision == false
+    assert t2.st.script_log.len() == 5u64 && t2.st.script_log[3].name == "update" && t2.st.script_log[4].name == "bounce"
+    assert t2.st.pending_actions.len() == 1u64 && t2.st.pending_actions[0].source == "collide"
+    let t3 = e222a_upd(t2.st.clone(), dt, w.clone(), e222a_g10, e222a_collide_partial)
+    assert t3.ok == true && t3.st.collision == true && t3.st.time_to_live == 0.0f32
+    assert t3.st.script_log.len() == 6u64 && t3.st.script_log[5].name == "update" && t3.st.pending_actions.len() == 1u64
+    // falldown: waits while airborne, dies once on ground
+    let falcfg = "{\"projectileName\":\"f\",\"image\":\"/i.png\",\"speed\":10,\"physics\":\"solid\",\"falldown\":true}"
+    let fa0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(falcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 2.0 }), V2 { x: 0.0, y: -1.0 }), w.clone(), 42i64, true).st.clone()
+    let fa1 = e222a_upd(fa0.clone(), dt, w.clone(), e222a_g10, e222a_collide_partial)
+    assert fa1.ok == true && fa1.st.collision == false && fa1.st.time_to_live > 0.0f32 && fa1.st.was_colliding == true
+    let fa2 = e222a_upd(fa0.clone(), dt, w.clone(), e222a_g10, e222a_collide_floor)
+    assert fa2.ok == true && fa2.st.collision == true && fa2.st.time_to_live == 0.0f32 && fa2.st.mc.on_ground == true
+    // null collision: sets null_colliding, keeps previous colliding; ttl only zeroed if already colliding
+    let ncfg = "{\"projectileName\":\"n\",\"image\":\"/i.png\",\"speed\":10,\"physics\":\"solid\"}"
+    let n0 = prj_init(prj_set_initial_direction(prj_set_initial_position(e222a_state(ncfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 }), w.clone(), 42i64, true).st.clone()
+    let nu = e222a_upd(n0.clone(), dt, w.clone(), e222a_g10, e222a_collide_null)
+    assert nu.ok == true && nu.st.mc.null_colliding == true && nu.st.mc.colliding == false
+    assert nu.st.collision == false && nu.st.time_to_live > 0.0f32
+    assert e222a_near(nu.st.mc.x_position, 10.16666667535901)
+    let npre = n0.clone()
+    npre.mc.colliding = true
+    let nu2 = e222a_upd(npre.clone(), dt, w.clone(), e222a_g10, e222a_collide_null)
+    assert nu2.ok == true && nu2.st.mc.null_colliding == true && nu2.st.mc.colliding == true
+    assert nu2.st.collision == false && nu2.st.time_to_live == 0.0f32
+}
+
+test "bloodbound.E222a update hydrophobic tracking limit slave periodic" {
+    let path = "/projectiles/e222a/h.projectile"
+    let dt = 1.0 / 60.0
+    let w = e222a_world()
+    // hydrophobic: liquid level > 0.5 kills
+    let hcfg = "{\"projectileName\":\"h\",\"image\":\"/i.png\",\"speed\":0,\"physics\":\"nocollide\",\"hydrophobic\":true}"
+    let wl = e222a_world()
+    wl.liquids.push(PrjLiquidM { x: 10i64, y: 10i64, liquid: 3i64, level: 0.75f32 })
+    let h0 = prj_init(prj_set_initial_position(e222a_state(hcfg, path, "{}").st.clone(), V2 { x: 10.5, y: 10.5 }), wl.clone(), 42i64, true).st.clone()
+    let hu = e222a_upd(h0.clone(), dt, wl.clone(), e222a_g10, e222a_collide_pass)
+    assert hu.ok == true && e222a_near(hu.st.mc.x_position, 10.5) && e222a_near(hu.st.mc.y_position, 10.5)
+    assert hu.st.collision == true && hu.st.time_to_live == 0.0f32
+    assert hu.st.collision_tile_x == 10i64 && hu.st.collision_tile_y == 10i64
+    assert hu.st.last_non_colliding_tile_x == 10i64 && hu.st.last_non_colliding_tile_y == 10i64
+    let wl2 = e222a_world()
+    wl2.liquids.push(PrjLiquidM { x: 10i64, y: 10i64, liquid: 3i64, level: 0.5f32 })
+    let h1 = prj_init(prj_set_initial_position(e222a_state(hcfg, path, "{}").st.clone(), V2 { x: 10.5, y: 10.5 }), wl2.clone(), 42i64, true).st.clone()
+    let hu2 = e222a_upd(h1.clone(), dt, wl2.clone(), e222a_g10, e222a_collide_pass)
+    assert hu2.ok == true && hu2.st.collision == false && hu2.st.time_to_live > 0.0f32
+    let ncfg = "{\"projectileName\":\"n\",\"image\":\"/i.png\",\"speed\":0,\"physics\":\"nocollide\"}"
+    let h2 = prj_init(prj_set_initial_position(e222a_state(ncfg, path, "{}").st.clone(), V2 { x: 10.5, y: 10.5 }), wl.clone(), 42i64, true).st.clone()
+    let hu3 = e222a_upd(h2.clone(), dt, wl.clone(), e222a_g10, e222a_collide_pass)
+    assert hu3.ok == true && hu3.st.collision == false && hu3.st.time_to_live > 0.0f32
+
+    // source tracking translates by the entity delta
+    let w2 = e222a_world()
+    w2.entities.push(e222a_ent(7i64, 5.0, 6.0, MON_TEAM_ENEMY, 2u64, false, e222a_empty_poly()))
+    let t0 = prj_init(prj_set_initial_position(e222a_state(ncfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w2.clone(), 42i64, true).st.clone()
+    let t1 = prj_set_source_entity(t0.clone(), 7i64, true, w2.clone())
+    assert t1.track_source_entity == true && t1.team.type == MON_TEAM_ENEMY
+    let w3 = w2.clone()
+    w3.entities[0].x = 7.0
+    let tu = e222a_upd(t1.clone(), dt, w3.clone(), e222a_g10, e222a_collide_pass)
+    assert tu.ok == true && e222a_near(tu.st.mc.x_position, 12.0) && tu.st.mc.y_position == 20.0
+    assert tu.st.last_entity_position.x == 7.0 && tu.st.last_entity_position.y == 6.0 && tu.st.track_source_entity == true
+    let w4 = w2.clone()
+    w4.entities = Vec.new<PrjEnt>()
+    let tu2 = e222a_upd(t1.clone(), dt, w4.clone(), e222a_g10, e222a_collide_pass)
+    assert tu2.ok == true && tu2.st.track_source_entity == false && e222a_near(tu2.st.mc.x_position, 10.0)
+
+    // world limit: init clamps position, atWorldLimit zeroes ttl
+    let l0 = prj_init(prj_set_initial_position(e222a_state(ncfg, path, "{}").st.clone(), V2 { x: 105.0, y: 50.5 }), w.clone(), 42i64, true).st.clone()
+    assert e222a_near(l0.mc.x_position, 5.0) && l0.mc.y_position > 49.999999999 && l0.mc.y_position < 50.0
+    let lu = e222a_upd(l0.clone(), dt, w.clone(), e222a_g10, e222a_collide_pass)
+    assert lu.ok == true && lu.st.time_to_live == 0.0f32 && lu.st.collision == false
+
+    // slave update: ttl not clamped, no collision logic, effect last_mode 1
+    let scfg = "{\"projectileName\":\"s\",\"image\":\"/i.png\",\"speed\":0,\"physics\":\"nocollide\",\"scripts\":[\"/s.lua\"]}"
+    let s0 = prj_init(prj_set_initial_position(e222a_state(scfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w.clone(), 42i64, false).st.clone()
+    let s1 = s0.clone()
+    s1.time_to_live = 0.1f32
+    let su = e222a_upd(s1.clone(), 0.2, w.clone(), e222a_g10, e222a_collide_pass)
+    assert su.ok == true && su.st.time_to_live < 0.0f32 && e222a_near32(su.st.time_to_live, -0.10000001f32)
+    assert e222a_near(su.st.mc.x_position, 10.0) && su.st.mc.y_position == 20.0 && su.st.collision == false
+    assert su.st.effect.last_mode == 1i64 && su.st.effect.tick_count == 1u64 && su.st.effect.direction == PRJ_DIR_RIGHT
+    assert su.st.script_log.len() == 0u64
+    // master ttl clamps at 0
+    let m0 = prj_init(prj_set_initial_position(e222a_state(ncfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w.clone(), 42i64, true).st.clone()
+    let m1 = m0.clone()
+    m1.time_to_live = 0.01f32
+    let mu = e222a_upd(m1.clone(), 0.05, w.clone(), e222a_g10, e222a_collide_pass)
+    assert mu.ok == true && mu.st.time_to_live == 0.0f32
+
+    // scriptDelta: update callback every delta ticks with delta * dt
+    let sccfg = "{\"projectileName\":\"sc\",\"image\":\"/i.png\",\"speed\":0,\"physics\":\"nocollide\",\"scripts\":[\"/a.lua\"],\"scriptDelta\":2}"
+    let sc0 = prj_init(prj_set_initial_position(e222a_state(sccfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w.clone(), 42i64, true).st.clone()
+    assert sc0.script_log.len() == 1u64
+    let sc1 = e222a_upd(sc0.clone(), dt, w.clone(), e222a_g10, e222a_collide_pass)
+    assert sc1.ok == true && sc1.st.script_log.len() == 2u64 && sc1.st.script_log[1].name == "update"
+    assert e222a_near(e222a_arg_f64(sc1.st.script_log[1].args.clone()), 0.03333333507180214)
+    let sc2 = e222a_upd(sc1.st.clone(), dt, w.clone(), e222a_g10, e222a_collide_pass)
+    assert sc2.ok == true && sc2.st.script_log.len() == 2u64
+    let sc3 = e222a_upd(sc2.st.clone(), dt, w.clone(), e222a_g10, e222a_collide_pass)
+    assert sc3.ok == true && sc3.st.script_log.len() == 3u64 && sc3.st.script_log[2].name == "update"
+
+    // periodic actions: repeat uses GlobalTimestep, non-repeat uses dt and is removed
+    let pcfg = "{\"projectileName\":\"pa\",\"image\":\"/i.png\",\"speed\":0,\"physics\":\"nocollide\",\"periodicActions\":[{\"time\":0.5,\"repeat\":true,\"action\":\"ra\"},{\"time\":0.25,\"repeat\":false,\"action\":\"once\"}]}"
+    let p0 = prj_init(prj_set_initial_position(e222a_state(pcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 }), w.clone(), 42i64, true).st.clone()
+    assert p0.periodic_actions.len() == 2u64
+    let pu = e222a_upd(p0.clone(), 0.5, w.clone(), e222a_g10, e222a_collide_pass)
+    assert pu.ok == true && pu.st.pending_actions.len() == 1u64
+    assert pu.st.pending_actions[0].source == "periodic" && oj_get_str(pu.st.pending_actions[0].action.clone(), "action", "") == "once"
+    assert pu.st.periodic_actions.len() == 1u64 && pu.st.periodic_actions[0].repeat == true
+    assert e222a_near32(pu.st.periodic_actions[0].timer, 0.48333332f32)
+    let cur = pu.st.clone()
+    let i = 0u64
+    while i < 40u64 {
+        let pr = e222a_upd(cur.clone(), dt, w.clone(), e222a_g10, e222a_collide_pass)
+        cur = pr.st.clone()
+        i = i + 1u64
+    }
+    assert cur.pending_actions.len() == 2u64
+    assert cur.pending_actions[1].source == "periodic" && oj_get_str(cur.pending_actions[1].action.clone(), "action", "") == "ra"
+    assert cur.periodic_actions.len() == 1u64
+    assert cur.periodic_actions[0].timer > 0.31f32 && cur.periodic_actions[0].timer < 0.32f32
+}
+
+// getFrame / drawableFrame (StarProjectile.cpp:555-577)
+
+test "bloodbound.E222a frames" {
+    let path = "/projectiles/e222a/gf.projectile"
+    let gcfg = "{\"projectileName\":\"gf\",\"image\":\"/i.png\",\"frameNumber\":4,\"animationCycle\":2.0,\"animationLoops\":true,\"windupFrames\":1,\"winddownFrames\":2}"
+    let g0 = e222a_state(gcfg, path, "{}").st.clone()
+    let a = g0.clone()
+    a.animation_timer = 0.2f32
+    a.time_to_live = 5.0f32
+    assert prj_get_frame(a.clone()) == 0i64
+    let b = g0.clone()
+    b.animation_timer = 0.6f32
+    b.time_to_live = 5.0f32
+    assert prj_get_frame(b.clone()) == 2i64
+    let c = g0.clone()
+    c.animation_timer = 1.0f32
+    c.time_to_live = 5.0f32
+    assert prj_get_frame(c.clone()) == 3i64
+    let d = g0.clone()
+    d.animation_timer = 2.6f32
+    d.time_to_live = 5.0f32
+    assert prj_get_frame(d.clone()) == 2i64
+    let e = g0.clone()
+    e.animation_timer = 2.6f32
+    e.time_to_live = 0.75f32
+    assert prj_get_frame(e.clone()) == 5i64
+    let f = g0.clone()
+    f.animation_timer = 2.6f32
+    f.time_to_live = 0.25f32
+    assert prj_get_frame(f.clone()) == 6i64
+    let g = g0.clone()
+    g.animation_timer = 2.6f32
+    g.time_to_live = 0.0f32
+    assert prj_get_frame(g.clone()) == 6i64
+    // winddownFrames == 0: unsigned (winddownFrames - 1) wraps to -1, clamp(hi=-1) -> hi
+    let zcfg = "{\"projectileName\":\"zf\",\"image\":\"/i.png\",\"frameNumber\":4,\"animationCycle\":2.0,\"animationLoops\":true,\"windupFrames\":1,\"winddownFrames\":0}"
+    let z0 = e222a_state(zcfg, path, "{}").st.clone()
+    let z = z0.clone()
+    z.animation_timer = 1.0f32
+    z.time_to_live = -0.5f32
+    assert prj_get_frame(z.clone()) == 4i64
+    // non-looping: clamp(trunc(timer / tpf), 0, frameNumber - 1)
+    let ncfg = "{\"projectileName\":\"nf\",\"image\":\"/i.png\",\"frameNumber\":4,\"animationCycle\":2.0,\"animationLoops\":false,\"timeToLive\":5.0}"
+    let n0 = e222a_state(ncfg, path, "{}").st.clone()
+    let n1 = n0.clone()
+    n1.animation_timer = 0.2f32
+    assert prj_get_frame(n1.clone()) == 0i64
+    let n2 = n0.clone()
+    n2.animation_timer = 0.7f32
+    assert prj_get_frame(n2.clone()) == 1i64
+    let n3 = n0.clone()
+    n3.animation_timer = 1.1f32
+    assert prj_get_frame(n3.clone()) == 2i64
+    let n4 = n0.clone()
+    n4.animation_timer = 5.0f32
+    assert prj_get_frame(n4.clone()) == 3i64
+    let n5 = n0.clone()
+    n5.animation_timer = 2.0f32
+    assert prj_get_frame(n5.clone()) == 3i64
+    // drawableFrame: image:frame + suffix + directives
+    let dcfg = "{\"projectileName\":\"df\",\"image\":\"/i.png\"}"
+    let d0 = e222a_state(dcfg, path, "{\"processing\":\"suf?color=red\"}").st.clone()
+    d0.frame = 3i64
+    assert prj_drawable_frame(d0.clone()) == "/i.png:3suf?color=red"
+    let d1 = e222a_state(dcfg, path, "{\"processing\":\"?only\"}").st.clone()
+    d1.frame = 3i64
+    assert prj_drawable_frame(d1.clone()) == "/i.png:3?only"
+    let d2 = e222a_state(dcfg, path, "{\"processing\":\"plain\"}").st.clone()
+    d2.frame = 3i64
+    assert prj_drawable_frame(d2.clone()) == "/i.png:3plain"
+    let d3 = e222a_state(dcfg, path, "{}").st.clone()
+    d3.frame = 3i64
+    assert prj_drawable_frame(d3.clone()) == "/i.png:3"
+}
+
+// PhysicsEntity overrides (StarProjectile.cpp:497-514)
+
+test "bloodbound.E222a force regions and moving collisions" {
+    let path = "/projectiles/e222a/fr.projectile"
+    let fcfg = "{\"projectileName\":\"fr\",\"image\":\"/i.png\",\"physicsForces\":{\"f1\":{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[-1,-1,1,1],\"controlForce\":10,\"xTargetVelocity\":2},\"f2\":{\"type\":\"RadialForceRegion\",\"center\":[0,0],\"outerRadius\":5,\"innerRadius\":1,\"targetRadialVelocity\":1,\"controlForce\":5,\"enabled\":false}}}"
+    let fr = e222a_state(fcfg, path, "{}")
+    assert fr.ok == true
+    let fs = prj_set_initial_position(fr.st.clone(), V2 { x: 10.0, y: 20.0 })
+    assert fs.physics_forces.len() == 2u64
+    assert fs.physics_forces[0].name == "f1" && fs.physics_forces[0].enabled == true && fs.physics_forces[0].force.kind == 0i64
+    assert fs.physics_forces[0].force.dir.control_force == 10.0f32
+    assert e222a_opt_f32_some(fs.physics_forces[0].force.dir.x_target_velocity.clone()) == true
+    assert e222a_opt_f32_val(fs.physics_forces[0].force.dir.x_target_velocity.clone()) == 2.0f32
+    assert e222a_opt_f32_some(fs.physics_forces[0].force.dir.y_target_velocity.clone()) == false
+    assert fs.physics_forces[0].force.dir.category_filter.kind == 1u32
+    assert fs.physics_forces[1].name == "f2" && fs.physics_forces[1].enabled == false && fs.physics_forces[1].force.kind == 1i64
+    assert fs.physics_forces[1].force.rad.outer_radius == 5.0f32 && fs.physics_forces[1].force.rad.inner_radius == 1.0f32
+    assert fs.physics_forces[1].force.rad.target_radial_velocity == 1.0f32 && fs.physics_forces[1].force.rad.control_force == 5.0f32
+    let regs = prj_force_regions(fs.clone())
+    assert regs.len() == 1u64 && regs[0].kind == 0i64
+    assert regs[0].dir.shape.verts.len() == 4u64
+    assert regs[0].dir.shape.verts[0].x == 9.0 && regs[0].dir.shape.verts[0].y == 19.0
+    assert regs[0].dir.shape.verts[1].x == 11.0 && regs[0].dir.shape.verts[1].y == 19.0
+    assert regs[0].dir.shape.verts[2].x == 11.0 && regs[0].dir.shape.verts[2].y == 21.0
+    assert regs[0].dir.shape.verts[3].x == 9.0 && regs[0].dir.shape.verts[3].y == 21.0
+    assert e222a_opt_f32_val(regs[0].dir.x_target_velocity.clone()) == 2.0f32
+
+    let ccfg = "{\"projectileName\":\"mc\",\"image\":\"/i.png\",\"physicsCollisions\":{\"c2\":{\"position\":[2,0],\"collision\":[[0,0],[1,0],[1,1],[0,1]],\"collisionKind\":\"platform\",\"enabled\":false},\"c1\":{\"collision\":[[0,0],[2,0],[2,2],[0,2]]}}}"
+    let mc0 = e222a_state(ccfg, path, "{}")
+    assert mc0.ok == true
+    let ms = prj_set_initial_position(mc0.st.clone(), V2 { x: 10.0, y: 20.0 })
+    assert prj_moving_collision_count(ms.clone()) == 2u64
+    assert ms.physics_collisions[0].name == "c1" && ms.physics_collisions[0].enabled == true
+    assert ms.physics_collisions[1].name == "c2" && ms.physics_collisions[1].enabled == false
+    assert e222a_mc_some(prj_moving_collision(ms.clone(), 0u64)) == true
+    assert e222a_mc_some(prj_moving_collision(ms.clone(), 1u64)) == false
+    assert e222a_mc_some(prj_moving_collision(ms.clone(), 2u64)) == false
+    let m0 = e222a_mc_get(prj_moving_collision(ms.clone(), 0u64))
+    assert m0.position.x == 10.0 && m0.position.y == 20.0
+    assert m0.collision.verts.len() == 4u64
+    assert m0.collision.verts[0].x == 10.0 && m0.collision.verts[0].y == 20.0
+    assert m0.collision.verts[1].x == 12.0 && m0.collision.verts[1].y == 20.0
+    assert m0.collision.verts[2].x == 12.0 && m0.collision.verts[2].y == 22.0
+    assert m0.collision.verts[3].x == 10.0 && m0.collision.verts[3].y == 22.0
+    assert m0.collision_kind == PRJ_CK_BLOCK && m0.category_type == 1i64 && m0.categories.len() == 0u64
+
+    let wcfg = "{\"projectileName\":\"mw\",\"image\":\"/i.png\",\"physicsCollisions\":{\"c3\":{\"position\":[1,2],\"collision\":[[0,0],[1,0],[1,1],[0,1]],\"collisionKind\":\"slippery\",\"categoryWhitelist\":[\"a\",\"b\"]}}}"
+    let wm0 = prj_set_initial_position(e222a_state(wcfg, path, "{}").st.clone(), V2 { x: 10.0, y: 20.0 })
+    let m3 = e222a_mc_get(prj_moving_collision(wm0.clone(), 0u64))
+    assert m3.position.x == 11.0 && m3.position.y == 22.0
+    assert m3.collision.verts[0].x == 10.0 && m3.collision.verts[0].y == 20.0
+    assert m3.collision.verts[2].x == 11.0 && m3.collision.verts[2].y == 21.0
+    assert m3.collision_kind == PRJ_CK_SLIPPERY && m3.category_type == 0i64
+    assert m3.categories.len() == 2u64 && m3.categories[0] == "a" && m3.categories[1] == "b"
+}
+
+// Accessors (StarProjectile.cpp:140-166, 404-460)
+
+test "bloodbound.E222a accessors" {
+    let cfg = "{\"projectileName\":\"acc\",\"description\":\"d\",\"image\":\"/i.png\",\"boundBox\":[1,2,3,4],\"clientEntityMode\":\"ClientSlaveOnly\",\"masterOnly\":true,\"persistentStatusEffects\":[\"uniqueEffect\"],\"statusEffectArea\":[[0,0],[2,0],[0,2]]}"
+    let r = e222a_state(cfg, "/projectiles/e222a/acc.projectile", "{}")
+    assert r.ok == true
+    let s = r.st
+    assert prj_type_name(s.clone()) == "acc" && prj_name(s.clone()) == "acc" && prj_description(s.clone()) == "d"
+    assert prj_meta_bound_box(s.clone()).mn.x == 1.0 && prj_meta_bound_box(s.clone()).mx.y == 4.0
+    assert prj_ephemeral(s.clone()) == true
+    assert prj_client_entity_mode(s.clone()) == 0i64 && prj_master_only(s.clone()) == true
+    assert prj_initial_speed(s.clone()) == 50.0f32 && prj_power_multiplier(s.clone()) == 1.0f32
+    assert prj_source_entity(s.clone()) == 0i64
+    let pse = prj_status_effects(s.clone())
+    assert pse.len() == 1u64 && pse[0].kind == MO_EFF_UNIQUE && pse[0].name == "uniqueEffect"
+    let sea = prj_status_effect_area(s.clone())
+    assert sea.verts.len() == 3u64 && sea.verts[1].x == 2.0 && sea.verts[2].y == 2.0
+    assert prj_team(s.clone()).type == MON_TEAM_NULL
+    let st2 = prj_set_team(s.clone(), MonDamageTeam { type: MON_TEAM_ENEMY, team: 5u64 })
+    assert prj_team(st2.clone()).type == MON_TEAM_ENEMY && prj_team(st2.clone()).team == 5u64
+}
