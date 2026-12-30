@@ -126441,3 +126441,2764 @@ test "bloodbound.E222a accessors" {
     let st2 = prj_set_team(s.clone(), MonDamageTeam { type: MON_TEAM_ENEMY, team: 5u64 })
     assert prj_team(st2.clone()).type == MON_TEAM_ENEMY && prj_team(st2.clone()).team == 5u64
 }
+
+// ===== E223a/M13r: WorldLayout value core (OpenStarbound/source/game/StarWorldLayout.hpp:15-176, .cpp:12-987) =====
+// Scope: WorldRegionLiquids/WorldRegion JSON, BlockNoise (build/fromJson/toJson/apply), WorldLayout JSON
+// load/store, getWeighting, findContainingCell/leftCell/rightCell/findLayerAndCell, registry accessors,
+// expandRegionInLayer + previewAdd/previewExpand/expandBiomeRegion, setLayerEnvironmentBiome, buildRegion,
+// addLayer (single + terrestrial multi-region), finalize, buildTerrestrialLayout, buildAsteroidsLayout,
+// buildFloatingDungeonLayout.
+// Injected seams (WlyEnv):
+//  - terrain_db: E207 TlrDb/TlrTree (named selector configs + createNamedSelector/load/store). Selector types
+//    displacement/wormcave/karstcave are still Deferred markers in E207's tlr_create_type; unifying E212-E214
+//    selectors into this seam is a later E223 wave.
+//  - biome_factory: BiomeDatabase::createBiome (StarBiomeDatabase.cpp:143-192) needs MaterialDatabase,
+//    FunctionDatabase and .biome assets; E223a injects ready BiomeM recipes by name. biomeSkyColoring only
+//    validates the biome name because the layout discards the returned SkyColoring (StarWorldLayout.cpp:310-311).
+//  - use_secondary_environment_biome_index <- /terrestrial_worlds.config (StarWorldLayout.cpp:894).
+//  - player_start_search_y_range <- /world_template.config (StarWorldLayout.cpp:943).
+// Deferred: Parallax::fadeToSkyColor in finalize (BiomeM.parallax is raw Json in E194), log calls,
+// WorldLayout DataStream operator<</>> (declared only in StarWorldLayout.hpp:163-164, no definition upstream).
+// Modelled identity: WorldRegion shared_ptrs are region ids into WlyLayout.regions; layer cells are ids
+// (WLY_NULL_REGION = null shared_ptr used by previewAddBiomeRegion's dummy region). registerBiome/
+// registerTerrainSelector dedup by pointer cannot trigger from WorldLayout's own call paths (every call
+// passes a freshly constructed object) so they always append and return the new 1-based index.
+// Biome(Json)/Biome::toJson strictness is inherited from E194 BiomeM (m04bz: missing scalar keys default,
+// spawnProfile/parallax/ambientNoises/musicTrack raw Json); only the non-object Json::get error is enforced here.
+priv const WLY_NULL_BIOME_INDEX: u8 = 0u8
+priv const WLY_NULL_TERRAIN_SELECTOR_INDEX: u32 = 0u32
+priv const WLY_NULL_REGION: u64 = 18446744073709551615u64
+
+priv struct WlyRegionLiquids {
+    cave_liquid: u8,
+    cave_liquid_seed_density: f32,
+    ocean_liquid: u8,
+    ocean_liquid_level: i64,
+    enclose_liquids: bool,
+    fill_microdungeons: bool
+}
+
+priv struct WlyRegion {
+    terrain_selector_index: u32,
+    foreground_cave_selector_index: u32,
+    background_cave_selector_index: u32,
+    block_biome_index: u8,
+    environment_biome_index: u8,
+    sub_block_selector_indexes: Vec<u32>,
+    foreground_ore_selector_indexes: Vec<u32>,
+    background_ore_selector_indexes: Vec<u32>,
+    region_liquids: WlyRegionLiquids
+}
+
+priv struct WlyBlockNoise {
+    horizontal_noise: PerlinF,
+    vertical_noise: PerlinF,
+    x_noise: PerlinF,
+    y_noise: PerlinF
+}
+
+priv struct WlySel { tree: TlrTree, root: i64 }
+
+priv struct WlyLayer {
+    y_start: i64,
+    boundaries: Vec<i64>,
+    cells: Vec<u64>
+}
+
+priv struct WlyRegionWeighting {
+    weight: f32,
+    x_value: i64,
+    region_id: u64
+}
+
+priv struct WlyLayout {
+    world_w: u64,
+    world_h: u64,
+    biomes: Vec<BiomeM>,
+    selectors: Vec<WlySel>,
+    regions: Vec<WlyRegion>,
+    layers: Vec<WlyLayer>,
+    region_blending: f32,
+    block_noise: Option<WlyBlockNoise>,
+    blend_noise: Option<PerlinF>,
+    player_start_search_regions: Vec<RectI>
+}
+
+priv struct WlyRegionParams {
+    base_height: i64,
+    threat_level: f32,
+    biome_name: Option<str>,
+    terrain_selector: Option<str>,
+    fg_cave_selector: Option<str>,
+    bg_cave_selector: Option<str>,
+    fg_ore_selector: Option<str>,
+    bg_ore_selector: Option<str>,
+    sub_block_selector: Option<str>,
+    region_liquids: WlyRegionLiquids
+}
+
+priv struct WlyTerrestrialRegion {
+    biome: str,
+    block_selector: str,
+    fg_cave_selector: str,
+    bg_cave_selector: str,
+    fg_ore_selector: str,
+    bg_ore_selector: str,
+    sub_block_selector: str,
+    cave_liquid: u8,
+    cave_liquid_seed_density: f32,
+    ocean_liquid: u8,
+    ocean_liquid_level: i64,
+    enclose_liquids: bool,
+    fill_microdungeons: bool
+}
+
+priv struct WlyTerrestrialLayer {
+    layer_min_height: i64,
+    layer_base_height: i64,
+    primary_region: WlyTerrestrialRegion,
+    primary_sub_region: WlyTerrestrialRegion,
+    secondary_regions: Vec<WlyTerrestrialRegion>,
+    secondary_sub_regions: Vec<WlyTerrestrialRegion>,
+    secondary_region_size_range: (f32, f32),
+    sub_region_size_range: (f32, f32)
+}
+
+priv struct WlyTerrestrialParams {
+    world_size: (u64, u64),
+    primary_biome: str,
+    threat_level: f32,
+    blend_size: f32,
+    sky_main_color: StarColor,
+    block_noise_config: Option<std.json.Value>,
+    blend_noise_config: Option<std.json.Value>,
+    core_layer: WlyTerrestrialLayer,
+    underground_layers: Vec<WlyTerrestrialLayer>,
+    subsurface_layer: WlyTerrestrialLayer,
+    surface_layer: WlyTerrestrialLayer,
+    atmosphere_layer: WlyTerrestrialLayer,
+    space_layer: WlyTerrestrialLayer
+}
+
+priv struct WlyAsteroidsParams {
+    world_size: (u64, u64),
+    threat_level: f32,
+    blend_size: f32,
+    asteroid_biome: str,
+    asteroid_top_level: i64,
+    asteroid_bottom_level: i64,
+    asteroids_config: std.json.Value
+}
+
+priv struct WlyFloatingDungeonParams {
+    world_size: (u64, u64),
+    threat_level: f32,
+    dungeon_surface_height: i64,
+    biome: Option<str>
+}
+
+priv struct WlyBiomeRecipe { name: str, biome: BiomeM }
+priv struct WlyBiomeFactory { recipes: Vec<WlyBiomeRecipe> }
+
+priv struct WlyEnv {
+    biome_factory: WlyBiomeFactory,
+    terrain_db: TlrDb,
+    use_secondary_environment_biome_index: bool,
+    player_start_search_y_range: i64
+}
+
+priv struct WlyRegionCell { l_bound: i64, r_bound: i64, region_id: u64 }
+priv struct WlyExpandOut { layer: WlyLayer, rects: Vec<RectI>, err: str }
+priv struct WlyAddRegionOut {
+    layout: WlyLayout,
+    layer: WlyLayer,
+    relative_sizes: Vec<f32>,
+    total_relative: f32,
+    mix: i64,
+    spawn_biomes: Vec<u8>,
+    err: str
+}
+
+// --- strict Json accessors (core/StarJson.cpp:170-234, 426-503) ---
+priv fn wly_j_uint(cfg: std.json.Value, key: str) -> (u64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0u64, g.1.clone()) }
+    spt_to_uint(g.0 ?? std.json.Value.Null)
+}
+priv fn wly_j_int(cfg: std.json.Value, key: str) -> (i64, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0i64, g.1.clone()) }
+    spt_to_int(g.0 ?? std.json.Value.Null)
+}
+priv fn wly_j_f32(cfg: std.json.Value, key: str) -> (f32, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (0.0f32, g.1.clone()) }
+    let d = spt_to_double(g.0 ?? std.json.Value.Null)
+    if d.1 != "" { return (0.0f32, d.1.clone()) }
+    (d.0.to_f32(), "".clone())
+}
+priv fn wly_j_bool(cfg: std.json.Value, key: str) -> (bool, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (false, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if v is .Bool { .. } {
+        let b = v.as_bool()
+        if b is .Some(x) { return (x, "".clone()) }
+    }
+    let e = "Improper conversion to bool from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (false, e.clone())
+}
+priv fn wly_j_str(cfg: std.json.Value, key: str) -> (str, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    spt_to_string(g.0 ?? std.json.Value.Null)
+}
+priv fn wly_j_array(cfg: std.json.Value, key: str) -> (Option<std.json.Value>, str) {
+    let g = spt_key_get(cfg.clone(), key.clone())
+    if g.1 != "" { return (Option<std.json.Value>.None, g.1.clone()) }
+    spt_to_array(g.0 ?? std.json.Value.Null)
+}
+
+/// jsonToVec2I (core/StarJsonExtra.cpp:45-50).
+priv fn wly_json_to_vec2i(v: std.json.Value) -> ((i64, i64), str) {
+    let bad = (0i64, 0i64)
+    if (v is .List { .. }) == false { return (bad.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 2u64 { return (bad.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let a = spt_to_int(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    if a.1 != "" { return (bad.clone(), a.1.clone()) }
+    let b = spt_to_int(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if b.1 != "" { return (bad.clone(), b.1.clone()) }
+    ((a.0.clone(), b.0.clone()), "".clone())
+}
+/// jsonToVec2U (core/StarJsonExtra.cpp:52-57): keeps the upstream "jsonToVec2I" error text, ints -> uint32 wrap.
+priv fn wly_json_to_vec2u(v: std.json.Value) -> ((u64, u64), str) {
+    let bad = (0u64, 0u64)
+    if (v is .List { .. }) == false { return (bad.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 2u64 { return (bad.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let a = spt_to_int(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    if a.1 != "" { return (bad.clone(), a.1.clone()) }
+    let b = spt_to_int(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if b.1 != "" { return (bad.clone(), b.1.clone()) }
+    (((a.0.to_u64() & 4294967295u64), (b.0.to_u64() & 4294967295u64)), "".clone())
+}
+priv fn wly_json_from_vec2u(ww: u64, wh: u64) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(plx_ji(ww.to_i64()))
+    items.push(plx_ji(wh.to_i64()))
+    std.json.Value.List { items: move items }
+}
+/// jsonToRectI (core/StarJsonExtra.cpp:166-183).
+priv fn wly_json_to_recti(v: std.json.Value) -> (RectI, str) {
+    let bad = RectI { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }
+    if (v is .List { .. }) == false { return (bad.clone(), "Json not an array in jsonToRectI".clone()) }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 4u64 && n != 2u64 { return (bad.clone(), "Json not an array of proper size in jsonToRectI".clone()) }
+    if n == 4u64 {
+        let a = spt_to_int(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+        if a.1 != "" { return (bad.clone(), a.1.clone()) }
+        let b = spt_to_int(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+        if b.1 != "" { return (bad.clone(), b.1.clone()) }
+        let c = spt_to_int(star_json_at(v.clone(), 2u64) ?? std.json.Value.Null)
+        if c.1 != "" { return (bad.clone(), c.1.clone()) }
+        let d = spt_to_int(star_json_at(v.clone(), 3u64) ?? std.json.Value.Null)
+        if d.1 != "" { return (bad.clone(), d.1.clone()) }
+        return (RectI { x0: a.0.clone(), y0: b.0.clone(), x1: c.0.clone(), y1: d.0.clone() }, "".clone())
+    }
+    let lo = wly_json_to_vec2i(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    if lo.1 != "" { return (bad.clone(), spt_wrap("Inner position not well formed in jsonToRectI".clone(), lo.1.clone())) }
+    let hi = wly_json_to_vec2i(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if hi.1 != "" { return (bad.clone(), spt_wrap("Inner position not well formed in jsonToRectI".clone(), hi.1.clone())) }
+    (RectI { x0: lo.0.0.clone(), y0: lo.0.1.clone(), x1: hi.0.0.clone(), y1: hi.0.1.clone() }, "".clone())
+}
+priv fn wly_json_from_recti(r: RectI) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(plx_ji(r.x0.clone()))
+    items.push(plx_ji(r.y0.clone()))
+    items.push(plx_ji(r.x1.clone()))
+    items.push(plx_ji(r.y1.clone()))
+    std.json.Value.List { items: move items }
+}
+
+/// PerlinF(Json) (core/StarPerlin.hpp:187-203): E211 bps_perlinf_store reads seed, defaults, type last.
+priv fn wly_perlinf_from_json(cfg: std.json.Value) -> (PerlinF, str) {
+    bps_perlinf_store(cfg.clone())
+}
+/// PerlinF(Json config, uint64 seed) (core/StarPerlin.hpp:183-185): config.set("seed", seed), then PerlinF(Json).
+priv fn wly_perlinf_from_seed(cfg: std.json.Value, seed: u64) -> (PerlinF, str) {
+    if (cfg is .Object { .. }) == false {
+        let e = "Improper conversion to JsonObject from ".clone()
+        e.push(star_json_type_name(cfg.clone()))
+        return (perlinf_default(), e.clone())
+    }
+    bps_perlinf_store(jp_obj_set(cfg.clone(), "seed".clone(), std.json.Value.from_u64(seed)))
+}
+
+// --- StarStaticRandom / XXHash helpers (core/StarStaticRandom.hpp:19-93, core/StarXXHash.hpp:59-120) ---
+priv fn wly_bytes_u64le(v: u64, acc0: Vec<u8>) -> Vec<u8> {
+    let acc = acc0.clone()
+    let i = 0u64
+    while i < 8u64 {
+        acc.push(((v >> (i * 8u64)) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    acc
+}
+priv fn wly_bytes_i32le(v: i64, acc0: Vec<u8>) -> Vec<u8> {
+    let acc = acc0.clone()
+    let u = v.to_u64()
+    let i = 0u64
+    while i < 4u64 {
+        acc.push(((u >> (i * 8u64)) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    acc
+}
+priv fn wly_bytes_str(s: str, acc0: Vec<u8>) -> Vec<u8> {
+    ds_append(acc0.clone(), bytes_of_str(s.clone()))
+}
+/// staticRandomU64(seed, label): XXH64 seeded 1997293021376312589 over LE64(seed) ++ label bytes.
+priv fn wly_sr_u64_str(seed: u64, label: str) -> u64 {
+    let key = wly_bytes_str(label.clone(), wly_bytes_u64le(seed.clone(), Vec.new<u8>()))
+    xxh64(key, 1997293021376312589u64)
+}
+/// staticRandomU64(seed, v, label): LE64(seed) ++ LE64(v) ++ label bytes.
+priv fn wly_sr_u64_u64_str(seed: u64, v: u64, label: str) -> u64 {
+    let b1 = wly_bytes_u64le(seed.clone(), Vec.new<u8>())
+    let b2 = wly_bytes_u64le(v.clone(), b1)
+    let key = wly_bytes_str(label.clone(), b2)
+    xxh64(key, 1997293021376312589u64)
+}
+/// staticRandomU32(seed, int a, int b): XXH32 seeded 2938728349 over LE64(seed) ++ LE32(a) ++ LE32(b).
+priv fn wly_sr_hash32_3(seed: u64, a: i64, b: i64) -> u32 {
+    let b1 = wly_bytes_u64le(seed.clone(), Vec.new<u8>())
+    let b2 = wly_bytes_i32le(a.clone(), b1)
+    let key = wly_bytes_i32le(b.clone(), b2)
+    bps_xxh32_seeded(key, 2938728349u32)
+}
+/// staticRandomFloatRange(min, max, seed, int mix, int yStart) (StarStaticRandom.hpp:79-82).
+priv fn wly_sr_float_range(minv: f32, maxv: f32, seed: u64, mix: i64, y_start: i64) -> f32 {
+    let h = wly_sr_hash32_3(seed.clone(), mix.clone(), y_start.clone())
+    let v = bps_sr_float(h)
+    v * (maxv.clone() - minv.clone()) + minv.clone()
+}
+/// staticRandomI32Range(0, (int32_t)(W - 1), seed, (int32_t)yStart, "LayerOffset") (StarStaticRandom.hpp:59-62).
+priv fn wly_sr_layer_offset(seed: u64, y_start: i64, world_w: u64) -> i64 {
+    let max_v = plx_wrap_i32(world_w.to_i64() - 1i64)
+    let span = max_v.to_u64()
+    let denom = 18446744073709551615u64 / (span + 1u64)
+    let b1 = wly_bytes_u64le(seed.clone(), Vec.new<u8>())
+    let b2 = wly_bytes_i32le(y_start.clone(), b1)
+    let key = wly_bytes_str("LayerOffset".clone(), b2)
+    let h = xxh64(key, 1997293021376312589u64)
+    plx_wrap_i32((h / denom).to_i64())
+}
+
+// --- WorldRegionLiquids / WorldRegion (StarWorldLayout.cpp:12-63) ---
+priv fn wly_region_liquids_new() -> WlyRegionLiquids {
+    WlyRegionLiquids { cave_liquid: 0u8, cave_liquid_seed_density: 0.0f32, ocean_liquid: 0u8, ocean_liquid_level: 0i64, enclose_liquids: false, fill_microdungeons: false }
+}
+priv fn wly_region_new() -> WlyRegion {
+    WlyRegion { terrain_selector_index: 0u32, foreground_cave_selector_index: 0u32, background_cave_selector_index: 0u32, block_biome_index: 0u8, environment_biome_index: 0u8, sub_block_selector_indexes: Vec.new<u32>(), foreground_ore_selector_indexes: Vec.new<u32>(), background_ore_selector_indexes: Vec.new<u32>(), region_liquids: wly_region_liquids_new() }
+}
+priv fn wly_u32_list_from_json(arr: std.json.Value) -> (Vec<u32>, str) {
+    let out = Vec.new<u32>()
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let i = 0u64
+    while i < n {
+        let u = spt_to_uint(star_json_at(arr.clone(), i.clone()) ?? std.json.Value.Null)
+        if u.1 != "" { return (out.clone(), u.1.clone()) }
+        out.push((u.0.clone() & 4294967295u64).to_u32())
+        i = i + 1u64
+    }
+    (out.clone(), "".clone())
+}
+priv fn wly_u32_list_to_json(xs: Vec<u32>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < xs.len() {
+        items.push(plx_ji(xs[i.clone()].clone().to_i64()))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: move items }
+}
+/// WorldRegion(Json) (StarWorldLayout.cpp:19-39): exact read order and strict getUInt/getFloat/getInt/getBool.
+priv fn wly_region_from_json(store: std.json.Value) -> (WlyRegion, str) {
+    let bad = wly_region_new()
+    let r = wly_region_new()
+    let a = wly_j_uint(store.clone(), "terrainSelectorIndex".clone())
+    if a.1 != "" { return (bad.clone(), a.1.clone()) }
+    r.terrain_selector_index = (a.0.clone() & 4294967295u64).to_u32()
+    let b = wly_j_uint(store.clone(), "foregroundCaveSelectorIndex".clone())
+    if b.1 != "" { return (bad.clone(), b.1.clone()) }
+    r.foreground_cave_selector_index = (b.0.clone() & 4294967295u64).to_u32()
+    let c = wly_j_uint(store.clone(), "backgroundCaveSelectorIndex".clone())
+    if c.1 != "" { return (bad.clone(), c.1.clone()) }
+    r.background_cave_selector_index = (c.0.clone() & 4294967295u64).to_u32()
+    let d = wly_j_uint(store.clone(), "blockBiomeIndex".clone())
+    if d.1 != "" { return (bad.clone(), d.1.clone()) }
+    r.block_biome_index = (d.0.clone() & 255u64).to_u8()
+    let e = wly_j_uint(store.clone(), "environmentBiomeIndex".clone())
+    if e.1 != "" { return (bad.clone(), e.1.clone()) }
+    r.environment_biome_index = (e.0.clone() & 255u64).to_u8()
+    let cl = wly_j_uint(store.clone(), "caveLiquid".clone())
+    if cl.1 != "" { return (bad.clone(), cl.1.clone()) }
+    r.region_liquids.cave_liquid = (cl.0.clone() & 255u64).to_u8()
+    let cd = wly_j_f32(store.clone(), "caveLiquidSeedDensity".clone())
+    if cd.1 != "" { return (bad.clone(), cd.1.clone()) }
+    r.region_liquids.cave_liquid_seed_density = cd.0.clone()
+    let ol = wly_j_uint(store.clone(), "oceanLiquid".clone())
+    if ol.1 != "" { return (bad.clone(), ol.1.clone()) }
+    r.region_liquids.ocean_liquid = (ol.0.clone() & 255u64).to_u8()
+    let oll = wly_j_int(store.clone(), "oceanLiquidLevel".clone())
+    if oll.1 != "" { return (bad.clone(), oll.1.clone()) }
+    r.region_liquids.ocean_liquid_level = oll.0.clone()
+    let en = wly_j_bool(store.clone(), "encloseLiquids".clone())
+    if en.1 != "" { return (bad.clone(), en.1.clone()) }
+    r.region_liquids.enclose_liquids = en.0.clone()
+    let fm = wly_j_bool(store.clone(), "fillMicrodungeons".clone())
+    if fm.1 != "" { return (bad.clone(), fm.1.clone()) }
+    r.region_liquids.fill_microdungeons = fm.0.clone()
+    let sb = wly_j_array(store.clone(), "subBlockSelectorIndexes".clone())
+    if sb.1 != "" { return (bad.clone(), sb.1.clone()) }
+    let sbl = wly_u32_list_from_json(sb.0 ?? std.json.Value.Null)
+    if sbl.1 != "" { return (bad.clone(), sbl.1.clone()) }
+    r.sub_block_selector_indexes = sbl.0.clone()
+    let fo = wly_j_array(store.clone(), "foregroundOreSelectorIndexes".clone())
+    if fo.1 != "" { return (bad.clone(), fo.1.clone()) }
+    let fol = wly_u32_list_from_json(fo.0 ?? std.json.Value.Null)
+    if fol.1 != "" { return (bad.clone(), fol.1.clone()) }
+    r.foreground_ore_selector_indexes = fol.0.clone()
+    let bo = wly_j_array(store.clone(), "backgroundOreSelectorIndexes".clone())
+    if bo.1 != "" { return (bad.clone(), bo.1.clone()) }
+    let bol = wly_u32_list_from_json(bo.0 ?? std.json.Value.Null)
+    if bol.1 != "" { return (bad.clone(), bol.1.clone()) }
+    r.background_ore_selector_indexes = bol.0.clone()
+    (r.clone(), "".clone())
+}
+/// WorldRegion::toJson (StarWorldLayout.cpp:41-63): key order preserved.
+priv fn wly_region_to_json(r: WlyRegion) -> std.json.Value {
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "terrainSelectorIndex".clone(), plx_ji(r.terrain_selector_index.to_i64()))
+    o = jp_obj_set(o.clone(), "foregroundCaveSelectorIndex".clone(), plx_ji(r.foreground_cave_selector_index.to_i64()))
+    o = jp_obj_set(o.clone(), "backgroundCaveSelectorIndex".clone(), plx_ji(r.background_cave_selector_index.to_i64()))
+    o = jp_obj_set(o.clone(), "blockBiomeIndex".clone(), plx_ji(r.block_biome_index.to_i64()))
+    o = jp_obj_set(o.clone(), "environmentBiomeIndex".clone(), plx_ji(r.environment_biome_index.to_i64()))
+    o = jp_obj_set(o.clone(), "caveLiquid".clone(), plx_ji(r.region_liquids.cave_liquid.to_i64()))
+    o = jp_obj_set(o.clone(), "caveLiquidSeedDensity".clone(), plx_jf(r.region_liquids.cave_liquid_seed_density.clone()))
+    o = jp_obj_set(o.clone(), "oceanLiquid".clone(), plx_ji(r.region_liquids.ocean_liquid.to_i64()))
+    o = jp_obj_set(o.clone(), "oceanLiquidLevel".clone(), plx_ji(r.region_liquids.ocean_liquid_level.clone()))
+    o = jp_obj_set(o.clone(), "encloseLiquids".clone(), std.json.Value.Bool { value: r.region_liquids.enclose_liquids.clone() })
+    o = jp_obj_set(o.clone(), "fillMicrodungeons".clone(), std.json.Value.Bool { value: r.region_liquids.fill_microdungeons.clone() })
+    o = jp_obj_set(o.clone(), "subBlockSelectorIndexes".clone(), wly_u32_list_to_json(r.sub_block_selector_indexes.clone()))
+    o = jp_obj_set(o.clone(), "foregroundOreSelectorIndexes".clone(), wly_u32_list_to_json(r.foreground_ore_selector_indexes.clone()))
+    o = jp_obj_set(o.clone(), "backgroundOreSelectorIndexes".clone(), wly_u32_list_to_json(r.background_ore_selector_indexes.clone()))
+    o.clone()
+}
+
+// --- WorldLayout::BlockNoise (StarWorldLayout.cpp:65-104) ---
+priv fn wly_block_noise_default() -> WlyBlockNoise {
+    WlyBlockNoise { horizontal_noise: perlinf_default(), vertical_noise: perlinf_default(), x_noise: perlinf_default(), y_noise: perlinf_default() }
+}
+/// BlockNoise(Json) (StarWorldLayout.cpp:76-81): horizontalNoise, verticalNoise, xNoise, yNoise.
+priv fn wly_block_noise_from_json(store: std.json.Value) -> (WlyBlockNoise, str) {
+    let bad = wly_block_noise_default()
+    let bn = wly_block_noise_default()
+    let g1 = spt_key_get(store.clone(), "horizontalNoise".clone())
+    if g1.1 != "" { return (bad.clone(), g1.1.clone()) }
+    let p1 = wly_perlinf_from_json(g1.0 ?? std.json.Value.Null)
+    if p1.1 != "" { return (bad.clone(), p1.1.clone()) }
+    bn.horizontal_noise = p1.0.clone()
+    let g2 = spt_key_get(store.clone(), "verticalNoise".clone())
+    if g2.1 != "" { return (bad.clone(), g2.1.clone()) }
+    let p2 = wly_perlinf_from_json(g2.0 ?? std.json.Value.Null)
+    if p2.1 != "" { return (bad.clone(), p2.1.clone()) }
+    bn.vertical_noise = p2.0.clone()
+    let g3 = spt_key_get(store.clone(), "xNoise".clone())
+    if g3.1 != "" { return (bad.clone(), g3.1.clone()) }
+    let p3 = wly_perlinf_from_json(g3.0 ?? std.json.Value.Null)
+    if p3.1 != "" { return (bad.clone(), p3.1.clone()) }
+    bn.x_noise = p3.0.clone()
+    let g4 = spt_key_get(store.clone(), "yNoise".clone())
+    if g4.1 != "" { return (bad.clone(), g4.1.clone()) }
+    let p4 = wly_perlinf_from_json(g4.0 ?? std.json.Value.Null)
+    if p4.1 != "" { return (bad.clone(), p4.1.clone()) }
+    bn.y_noise = p4.0.clone()
+    (bn.clone(), "".clone())
+}
+/// BlockNoise::build(config, seed) (StarWorldLayout.cpp:65-72). Labels: HorizontalNoise, VerticalNoise,
+/// XNoise, yNoise (lowercase y upstream); xNoise/yNoise both read config.get("noise").
+priv fn wly_block_noise_build(config: std.json.Value, seed: u64) -> (WlyBlockNoise, str) {
+    let bad = wly_block_noise_default()
+    let bn = wly_block_noise_default()
+    let g1 = spt_key_get(config.clone(), "horizontalNoise".clone())
+    if g1.1 != "" { return (bad.clone(), g1.1.clone()) }
+    let p1 = wly_perlinf_from_seed(g1.0 ?? std.json.Value.Null, wly_sr_u64_str(seed.clone(), "HorizontalNoise".clone()))
+    if p1.1 != "" { return (bad.clone(), p1.1.clone()) }
+    bn.horizontal_noise = p1.0.clone()
+    let g2 = spt_key_get(config.clone(), "verticalNoise".clone())
+    if g2.1 != "" { return (bad.clone(), g2.1.clone()) }
+    let p2 = wly_perlinf_from_seed(g2.0 ?? std.json.Value.Null, wly_sr_u64_str(seed.clone(), "VerticalNoise".clone()))
+    if p2.1 != "" { return (bad.clone(), p2.1.clone()) }
+    bn.vertical_noise = p2.0.clone()
+    let g3 = spt_key_get(config.clone(), "noise".clone())
+    if g3.1 != "" { return (bad.clone(), g3.1.clone()) }
+    let p3 = wly_perlinf_from_seed(g3.0 ?? std.json.Value.Null, wly_sr_u64_str(seed.clone(), "XNoise".clone()))
+    if p3.1 != "" { return (bad.clone(), p3.1.clone()) }
+    bn.x_noise = p3.0.clone()
+    let p4 = wly_perlinf_from_seed(g3.0 ?? std.json.Value.Null, wly_sr_u64_str(seed.clone(), "yNoise".clone()))
+    if p4.1 != "" { return (bad.clone(), p4.1.clone()) }
+    bn.y_noise = p4.0.clone()
+    (bn.clone(), "".clone())
+}
+/// BlockNoise::toJson (StarWorldLayout.cpp:83-90).
+priv fn wly_block_noise_to_json(bn: WlyBlockNoise) -> std.json.Value {
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "horizontalNoise".clone(), perlinf_to_json(bn.horizontal_noise.clone()))
+    o = jp_obj_set(o.clone(), "verticalNoise".clone(), perlinf_to_json(bn.vertical_noise.clone()))
+    o = jp_obj_set(o.clone(), "xNoise".clone(), perlinf_to_json(bn.x_noise.clone()))
+    o = jp_obj_set(o.clone(), "yNoise".clone(), perlinf_to_json(bn.y_noise.clone()))
+    o.clone()
+}
+/// std::min(std::max(val, lo), hi) clamp (core/StarMathCommon.hpp:150-152): NaN propagates.
+priv fn wly_clamp_f32(val: f32, lo: f32, hi: f32) -> f32 {
+    let mx = if val < lo { lo.clone() } else { val.clone() }
+    if hi < mx { hi.clone() } else { mx.clone() }
+}
+/// BlockNoise::apply (StarWorldLayout.cpp:92-104): angle in float*double, sin/cos in float, xc/zc as double
+/// intermediate narrowed to float, floor of float sum -> Vec2I, y clamped to [0, worldSize[1]] (inclusive quirk).
+priv fn wly_block_noise_apply(bn: WlyBlockNoise, ix: i64, iy: i64, ww: u64, wh: u64) -> ((i64, i64), str) {
+    let wf = ww.to_f32()
+    let t = (ix.to_f32() / wf) * 2.0f32
+    let angle = (t.to_f64() * PI).to_f32()
+    let sinv = angle.sin()
+    let cosv = angle.cos()
+    let xc = ((sinv.to_f64() / (2.0 * PI)) * ww.to_f64()).to_f32()
+    let zc = ((cosv.to_f64() / (2.0 * PI)) * ww.to_f64()).to_f32()
+    let yf = iy.to_f32()
+    let h = perlinf_get1_err(bn.horizontal_noise.clone(), yf.clone())
+    if h.1 != "" { return ((0i64, 0i64), h.1.clone()) }
+    let xn = perlinf_get3_err(bn.x_noise.clone(), xc.clone(), yf.clone(), zc.clone())
+    if xn.1 != "" { return ((0i64, 0i64), xn.1.clone()) }
+    let nx = std.f32.floor((ix.to_f32() + h.0.clone()) + xn.0.clone()).to_i64()
+    let v = perlinf_get2_err(bn.vertical_noise.clone(), xc.clone(), zc.clone())
+    if v.1 != "" { return ((0i64, 0i64), v.1.clone()) }
+    let yn = perlinf_get3_err(bn.y_noise.clone(), xc.clone(), yf.clone(), zc.clone())
+    if yn.1 != "" { return ((0i64, 0i64), yn.1.clone()) }
+    let ny0 = std.f32.floor((yf.clone() + v.0.clone()) + yn.0.clone()).to_i64()
+    let ny = clamp_i64(ny0, 0i64, plx_wrap_i32(wh.to_i64()))
+    ((nx.clone(), ny.clone()), "".clone())
+}
+
+// --- WorldLayout state, Json load/store (StarWorldLayout.cpp:318-376) ---
+priv fn wly_layout_new() -> WlyLayout {
+    WlyLayout { world_w: 0u64, world_h: 0u64, biomes: Vec.new<BiomeM>(), selectors: Vec.new<WlySel>(), regions: Vec.new<WlyRegion>(), layers: Vec.new<WlyLayer>(), region_blending: 0.0f32, block_noise: Option<WlyBlockNoise>.None, blend_noise: Option<PerlinF>.None, player_start_search_regions: Vec.new<RectI>() }
+}
+priv fn wly_layout_new_sized(ww: u64, wh: u64) -> WlyLayout {
+    let l = wly_layout_new()
+    l.world_w = ww.clone()
+    l.world_h = wh.clone()
+    l
+}
+/// Biome(Json) boundary (StarBiome.cpp:15-31): non-object must throw Json::get's key error; the rest of the
+/// strictness is inherited from E194 biome_from_json (documented in m04bz).
+priv fn wly_biome_from_json(v: std.json.Value) -> (BiomeM, str) {
+    if (v is .Object { .. }) == false {
+        let e = "Cannot call get with key on Json type ".clone()
+        e.push(star_json_type_name(v.clone()))
+        e.push(", must be Object type".clone())
+        return (biome_new(), e.clone())
+    }
+    (biome_from_json(v.clone()), "".clone())
+}
+/// WorldLayout(Json) (StarWorldLayout.cpp:320-351): worldSize, biomes, terrainSelectors, layers, regionBlending,
+/// blockNoise, blendNoise, playerStartSearchRegions.
+priv fn wly_layout_from_json(store: std.json.Value) -> (WlyLayout, str) {
+    let bad = wly_layout_new()
+    let layout = wly_layout_new()
+    let ws = spt_key_get(store.clone(), "worldSize".clone())
+    if ws.1 != "" { return (bad.clone(), ws.1.clone()) }
+    let wv = wly_json_to_vec2u(ws.0 ?? std.json.Value.Null)
+    if wv.1 != "" { return (bad.clone(), wv.1.clone()) }
+    layout.world_w = wv.0.0.clone()
+    layout.world_h = wv.0.1.clone()
+    let bg = spt_key_get(store.clone(), "biomes".clone())
+    if bg.1 != "" { return (bad.clone(), bg.1.clone()) }
+    let ba = spt_to_array(bg.0 ?? std.json.Value.Null)
+    if ba.1 != "" { return (bad.clone(), ba.1.clone()) }
+    let bav = ba.0 ?? std.json.Value.Null
+    let bn = star_json_size(bav.clone()) ?? 0u64
+    let bi = 0u64
+    while bi < bn {
+        let e = star_json_at(bav.clone(), bi.clone()) ?? std.json.Value.Null
+        let br = wly_biome_from_json(e.clone())
+        if br.1 != "" { return (bad.clone(), br.1.clone()) }
+        layout.biomes.push(br.0.clone())
+        bi = bi + 1u64
+    }
+    let tg = spt_key_get(store.clone(), "terrainSelectors".clone())
+    if tg.1 != "" { return (bad.clone(), tg.1.clone()) }
+    let ta = spt_to_array(tg.0 ?? std.json.Value.Null)
+    if ta.1 != "" { return (bad.clone(), ta.1.clone()) }
+    let tav = ta.0 ?? std.json.Value.Null
+    let tn = star_json_size(tav.clone()) ?? 0u64
+    let ti = 0u64
+    while ti < tn {
+        let e = star_json_at(tav.clone(), ti.clone()) ?? std.json.Value.Null
+        let sr = tlr_load_selector(e.clone())
+        if sr.2 != "" { return (bad.clone(), sr.2.clone()) }
+        layout.selectors.push(WlySel { tree: sr.0.clone(), root: sr.1.clone() })
+        ti = ti + 1u64
+    }
+    let lg = spt_key_get(store.clone(), "layers".clone())
+    if lg.1 != "" { return (bad.clone(), lg.1.clone()) }
+    let la = spt_to_array(lg.0 ?? std.json.Value.Null)
+    if la.1 != "" { return (bad.clone(), la.1.clone()) }
+    let lav = la.0 ?? std.json.Value.Null
+    let ln = star_json_size(lav.clone()) ?? 0u64
+    let li = 0u64
+    while li < ln {
+        let lj = star_json_at(lav.clone(), li.clone()) ?? std.json.Value.Null
+        let layer = WlyLayer { y_start: 0i64, boundaries: Vec.new<i64>(), cells: Vec.new<u64>() }
+        let ys = wly_j_int(lj.clone(), "yStart".clone())
+        if ys.1 != "" { return (bad.clone(), ys.1.clone()) }
+        layer.y_start = ys.0.clone()
+        let bd = wly_j_array(lj.clone(), "boundaries".clone())
+        if bd.1 != "" { return (bad.clone(), bd.1.clone()) }
+        let bdv = bd.0 ?? std.json.Value.Null
+        let bdn = star_json_size(bdv.clone()) ?? 0u64
+        let bj = 0u64
+        while bj < bdn {
+            let ev = star_json_at(bdv.clone(), bj.clone()) ?? std.json.Value.Null
+            let iv = spt_to_int(ev.clone())
+            if iv.1 != "" { return (bad.clone(), iv.1.clone()) }
+            layer.boundaries.push(iv.0.clone())
+            bj = bj + 1u64
+        }
+        let cs = wly_j_array(lj.clone(), "cells".clone())
+        if cs.1 != "" { return (bad.clone(), cs.1.clone()) }
+        let csv = cs.0 ?? std.json.Value.Null
+        let csn = star_json_size(csv.clone()) ?? 0u64
+        let cj = 0u64
+        while cj < csn {
+            let ev = star_json_at(csv.clone(), cj.clone()) ?? std.json.Value.Null
+            let rr = wly_region_from_json(ev.clone())
+            if rr.1 != "" { return (bad.clone(), rr.1.clone()) }
+            layout.regions.push(rr.0.clone())
+            layer.cells.push(layout.regions.len() - 1u64)
+            cj = cj + 1u64
+        }
+        layout.layers.push(layer.clone())
+        li = li + 1u64
+    }
+    let rb = wly_j_f32(store.clone(), "regionBlending".clone())
+    if rb.1 != "" { return (bad.clone(), rb.1.clone()) }
+    layout.region_blending = rb.0.clone()
+    let bno = star_json_get_key(store.clone(), "blockNoise".clone())
+    if bno is .Some(bv) {
+        if star_json_is_null(bv.clone()) == false {
+            let bn2 = wly_block_noise_from_json(bv.clone())
+            if bn2.1 != "" { return (bad.clone(), bn2.1.clone()) }
+            layout.block_noise = .Some(bn2.0.clone())
+        }
+    }
+    let bln = star_json_get_key(store.clone(), "blendNoise".clone())
+    if bln is .Some(bv) {
+        if star_json_is_null(bv.clone()) == false {
+            let pn = wly_perlinf_from_json(bv.clone())
+            if pn.1 != "" { return (bad.clone(), pn.1.clone()) }
+            layout.blend_noise = .Some(pn.0.clone())
+        }
+    }
+    let pr = wly_j_array(store.clone(), "playerStartSearchRegions".clone())
+    if pr.1 != "" { return (bad.clone(), pr.1.clone()) }
+    let prv = pr.0 ?? std.json.Value.Null
+    let prn = star_json_size(prv.clone()) ?? 0u64
+    let pi = 0u64
+    while pi < prn {
+        let ev = star_json_at(prv.clone(), pi.clone()) ?? std.json.Value.Null
+        let rr = wly_json_to_recti(ev.clone())
+        if rr.1 != "" { return (bad.clone(), rr.1.clone()) }
+        layout.player_start_search_regions.push(rr.0.clone())
+        pi = pi + 1u64
+    }
+    (layout.clone(), "".clone())
+}
+/// WorldLayout::toJson (StarWorldLayout.cpp:353-376): key order worldSize, biomes, terrainSelectors, layers,
+/// regionBlending, blockNoise, blendNoise, playerStartSearchRegions; absent Maybe -> Json null (Maybe::value()).
+priv fn wly_layout_to_json(layout: WlyLayout) -> std.json.Value {
+    let o = gtype_empty_obj()
+    o = jp_obj_set(o.clone(), "worldSize".clone(), wly_json_from_vec2u(layout.world_w.clone(), layout.world_h.clone()))
+    let b0items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let bi = 0u64
+    while bi < layout.biomes.len() {
+        b0items.push(biome_to_json(layout.biomes[bi.clone()].clone()))
+        bi = bi + 1u64
+    }
+    o = jp_obj_set(o.clone(), "biomes".clone(), std.json.Value.List { items: move b0items })
+    let s0items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let si = 0u64
+    while si < layout.selectors.len() {
+        let s = layout.selectors[si.clone()].clone()
+        s0items.push(tlr_store_selector(s.tree.clone(), s.root.clone()))
+        si = si + 1u64
+    }
+    o = jp_obj_set(o.clone(), "terrainSelectors".clone(), std.json.Value.List { items: move s0items })
+    let l0items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let li = 0u64
+    while li < layout.layers.len() {
+        let layer = layout.layers[li.clone()].clone()
+        let lo = gtype_empty_obj()
+        lo = jp_obj_set(lo.clone(), "yStart".clone(), plx_ji(layer.y_start.clone()))
+        let lb0items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let bj = 0u64
+        while bj < layer.boundaries.len() {
+            lb0items.push(plx_ji(layer.boundaries[bj.clone()].clone()))
+            bj = bj + 1u64
+        }
+        lo = jp_obj_set(lo.clone(), "boundaries".clone(), std.json.Value.List { items: move lb0items })
+        let lc0items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let cj = 0u64
+        while cj < layer.cells.len() {
+            let cid = layer.cells[cj.clone()].clone()
+            lc0items.push(wly_region_to_json(wly_region_at(layout.clone(), cid.clone())))
+            cj = cj + 1u64
+        }
+        lo = jp_obj_set(lo.clone(), "cells".clone(), std.json.Value.List { items: move lc0items })
+        l0items.push(lo.clone())
+        li = li + 1u64
+    }
+    o = jp_obj_set(o.clone(), "layers".clone(), std.json.Value.List { items: move l0items })
+    o = jp_obj_set(o.clone(), "regionBlending".clone(), plx_jf(layout.region_blending.clone()))
+    let bnv: std.json.Value = if layout.block_noise is .Some(bn) { wly_block_noise_to_json(bn.clone()) } else { std.json.Value.Null }
+    o = jp_obj_set(o.clone(), "blockNoise".clone(), bnv.clone())
+    let blv: std.json.Value = if layout.blend_noise is .Some(p) { perlinf_to_json(p.clone()) } else { std.json.Value.Null }
+    o = jp_obj_set(o.clone(), "blendNoise".clone(), blv.clone())
+    let r0items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ri = 0u64
+    while ri < layout.player_start_search_regions.len() {
+        r0items.push(wly_json_from_recti(layout.player_start_search_regions[ri.clone()].clone()))
+        ri = ri + 1u64
+    }
+    o = jp_obj_set(o.clone(), "playerStartSearchRegions".clone(), std.json.Value.List { items: move r0items })
+    o.clone()
+}
+
+// --- accessors and registry (StarWorldLayout.hpp:166-176, StarWorldLayout.cpp:794-810) ---
+priv fn wly_region_at(layout: WlyLayout, region_id: u64) -> WlyRegion {
+    if region_id < layout.regions.len() { return layout.regions[region_id].clone() }
+    wly_region_new()
+}
+/// getBiome (hpp:166-170): the upstream copy-paste error text says "getTerrainSelector ... BiomeIndex".
+priv fn wly_get_biome(layout: WlyLayout, index: i64) -> (Option<BiomeM>, str) {
+    if index == 0i64 || index > layout.biomes.len().to_i64() {
+        return (Option<BiomeM>.None, "WorldLayout::getTerrainSelector called with null or out of range BiomeIndex".clone())
+    }
+    (.Some(layout.biomes[(index - 1i64).to_u64()].clone()), "".clone())
+}
+/// getTerrainSelector (hpp:172-176).
+priv fn wly_get_terrain_selector(layout: WlyLayout, index: i64) -> (Option<WlySel>, str) {
+    if index == 0i64 || index > layout.selectors.len().to_i64() {
+        return (Option<WlySel>.None, "WorldLayout::getTerrainSelector called with null or out of range TerrainSelectorIndex".clone())
+    }
+    (.Some(layout.selectors[(index - 1i64).to_u64()].clone()), "".clone())
+}
+priv fn wly_sel_get(sel: WlySel, x: i64, y: i64) -> (WlySel, f32, str) {
+    let r = tlr_get(sel.clone().tree, sel.clone().root, x.clone(), y.clone())
+    (WlySel { tree: r.0.clone(), root: sel.root.clone() }, r.1.clone(), r.2.clone())
+}
+priv fn wly_layout_set_selector(layout0: WlyLayout, index: i64, sel: WlySel) -> WlyLayout {
+    let layout = layout0.clone()
+    if index >= 1i64 && index <= layout.selectors.len().to_i64() {
+        layout.selectors[(index - 1i64).to_u64()] = sel.clone()
+    }
+    layout
+}
+/// registerBiome (cpp:794-801): appends; indexOf dedup is unreachable from WorldLayout (fresh objects).
+priv fn wly_register_biome(layout0: WlyLayout, biome: BiomeM) -> (WlyLayout, u32) {
+    let layout = layout0.clone()
+    layout.biomes.push(biome.clone())
+    (layout.clone(), layout.biomes.len().to_u32())
+}
+/// registerTerrainSelector (cpp:803-810).
+priv fn wly_register_selector(layout0: WlyLayout, sel: WlySel) -> (WlyLayout, u32) {
+    let layout = layout0.clone()
+    layout.selectors.push(sel.clone())
+    (layout.clone(), layout.selectors.len().to_u32())
+}
+
+// --- cell lookup and weighting (StarWorldLayout.cpp:390-488, 967-985) ---
+priv fn wly_xwrap(layout: WlyLayout, x: i64) -> i64 {
+    if layout.world_w == 0u64 { return x.clone() }
+    pmod_i64(x.clone(), layout.world_w.to_i64())
+}
+/// findContainingCell (cpp:967-971): lower_bound on boundaries (x == boundary belongs to the left cell).
+priv fn wly_find_containing_cell(layout: WlyLayout, layer: WlyLayer, x: i64) -> (u64, i64) {
+    let xw = wly_xwrap(layout.clone(), x.clone())
+    let xi = 0u64
+    while xi < layer.boundaries.len() && layer.boundaries[xi.clone()].clone() < xw.clone() { xi = xi + 1u64 }
+    (xi.clone(), xw.clone())
+}
+/// leftCell (cpp:973-978).
+priv fn wly_left_cell(layout: WlyLayout, layer: WlyLayer, cell_index: u64, x: i64) -> (u64, i64) {
+    if cell_index == 0u64 {
+        if layer.cells.len() == 0u64 { return (0u64, x.clone()) }
+        return (layer.cells.len() - 1u64, x.clone() + layout.world_w.to_i64())
+    }
+    (cell_index.clone() - 1u64, x.clone())
+}
+/// rightCell (cpp:980-985).
+priv fn wly_right_cell(layout: WlyLayout, layer: WlyLayer, cell_index: u64, x: i64) -> (u64, i64) {
+    if layer.cells.len() == 0u64 { return (0u64, x.clone() - layout.world_w.to_i64()) }
+    if cell_index >= layer.cells.len() - 1u64 { return (0u64, x.clone() - layout.world_w.to_i64()) }
+    (cell_index.clone() + 1u64, x.clone())
+}
+/// cellWeighting (cpp:394-407): xMin+xMax int sum -> float / 2.0f; clamp(0.5 - dist/regionBlending, 0, 1).
+priv fn wly_cell_weighting(layout: WlyLayout, layer: WlyLayer, cell_index: u64, x: i64) -> f32 {
+    let x_min: i64 = if cell_index > 0u64 { layer.boundaries[cell_index.clone() - 1u64].clone() } else { 0i64 }
+    let x_max: i64 = if cell_index < layer.boundaries.len() { layer.boundaries[cell_index.clone()].clone() } else { layout.world_w.to_i64() }
+    let mid = (x_min.clone() + x_max.clone()).to_f32() / 2.0f32
+    if x.to_f32() > mid {
+        wly_clamp_f32(0.5f32 - (x.clone() - x_max.clone()).to_f32() / layout.region_blending.clone(), 0.0f32, 1.0f32)
+    } else {
+        wly_clamp_f32(0.5f32 - (x_min.clone() - x.clone()).to_f32() / layout.region_blending.clone(), 0.0f32, 1.0f32)
+    }
+}
+/// addLayerWeighting (cpp:409-444): inner, left, right; total<=0 skips layer; appends positive weights in order.
+priv fn wly_add_layer_weighting(layout: WlyLayout, acc0: Vec<WlyRegionWeighting>, layer: WlyLayer, x: i64, weight_factor: f32) -> Vec<WlyRegionWeighting> {
+    let out = acc0.clone()
+    if layer.cells.len() == 0u64 { return out }
+    let ic = wly_find_containing_cell(layout.clone(), layer.clone(), x.clone())
+    let lc = wly_left_cell(layout.clone(), layer.clone(), ic.0.clone(), ic.1.clone())
+    let rc = wly_right_cell(layout.clone(), layer.clone(), ic.0.clone(), ic.1.clone())
+    let iw = wly_cell_weighting(layout.clone(), layer.clone(), ic.0.clone(), ic.1.clone())
+    let lw = wly_cell_weighting(layout.clone(), layer.clone(), lc.0.clone(), lc.1.clone())
+    let rw = wly_cell_weighting(layout.clone(), layer.clone(), rc.0.clone(), rc.1.clone())
+    let total = (iw.clone() + lw.clone()) + rw.clone()
+    if total <= 0.0f32 { return out }
+    let factor = weight_factor.clone() / total.clone()
+    let iw2 = iw.clone() * factor.clone()
+    let lw2 = lw.clone() * factor.clone()
+    let rw2 = rw.clone() * factor.clone()
+    if iw2 > 0.0f32 { out.push(WlyRegionWeighting { weight: iw2.clone(), x_value: ic.1.clone(), region_id: layer.cells[ic.0.clone()].clone() }) }
+    if lw2 > 0.0f32 { out.push(WlyRegionWeighting { weight: lw2.clone(), x_value: lc.1.clone(), region_id: layer.cells[lc.0.clone()].clone() }) }
+    if rw2 > 0.0f32 { out.push(WlyRegionWeighting { weight: rw2.clone(), x_value: rc.1.clone(), region_id: layer.cells[rc.0.clone()].clone() }) }
+    out
+}
+/// Stable descending insertion sort. Upstream std::sort (cpp:483-485) leaves equal-weight order unspecified.
+priv fn wly_sort_weighting_desc(xs0: Vec<WlyRegionWeighting>) -> Vec<WlyRegionWeighting> {
+    let out = Vec.new<WlyRegionWeighting>()
+    let i = 0u64
+    while i < xs0.len() {
+        let cur = xs0[i.clone()].clone()
+        let res = Vec.new<WlyRegionWeighting>()
+        let placed = false
+        let k = 0u64
+        while k < out.len() {
+            if placed == false && cur.weight > out[k.clone()].clone().weight { res.push(cur.clone()); placed = true }
+            res.push(out[k.clone()].clone())
+            k = k + 1u64
+        }
+        if placed == false { res.push(cur.clone()) }
+        out = res
+        i = i + 1u64
+    }
+    out.clone()
+}
+/// getWeighting (cpp:390-488): lower_bound on yStart, vertical blend inside regionBlending/2, sort desc.
+priv fn wly_get_weighting(layout: WlyLayout, x: i64, y: i64) -> Vec<WlyRegionWeighting> {
+    let weighting = Vec.new<WlyRegionWeighting>()
+    let yi = 0u64
+    while yi < layout.layers.len() && layout.layers[yi.clone()].clone().y_start < y { yi = yi + 1u64 }
+    if yi == layout.layers.len() || layout.layers[yi.clone()].clone().y_start != y {
+        if yi == 0u64 { return weighting }
+        yi = yi - 1u64
+    }
+    let layer = layout.layers[yi.clone()].clone()
+    let half = layout.region_blending.clone() / 2.0f32
+    let mut_w = weighting.clone()
+    if (y.clone() - layer.y_start.clone()).to_f32() < half {
+        if yi == 0u64 {
+            mut_w = wly_add_layer_weighting(layout.clone(), mut_w.clone(), layer.clone(), x.clone(), 1.0f32)
+        } else {
+            let prev = layout.layers[yi.clone() - 1u64].clone()
+            let y_weight = 0.5f32 + (y.clone() - layer.y_start.clone()).to_f32() / layout.region_blending.clone()
+            mut_w = wly_add_layer_weighting(layout.clone(), mut_w.clone(), layer.clone(), x.clone(), y_weight.clone())
+            mut_w = wly_add_layer_weighting(layout.clone(), mut_w.clone(), prev.clone(), x.clone(), 1.0f32 - y_weight.clone())
+        }
+    } else {
+        let yni = yi.clone() + 1u64
+        if yni == layout.layers.len() {
+            mut_w = wly_add_layer_weighting(layout.clone(), mut_w.clone(), layer.clone(), x.clone(), 1.0f32)
+        } else if y.to_f32() <= layout.layers[yni.clone()].clone().y_start.to_f32() - half {
+            mut_w = wly_add_layer_weighting(layout.clone(), mut_w.clone(), layer.clone(), x.clone(), 1.0f32)
+        } else {
+            let next_layer = layout.layers[yni.clone()].clone()
+            let y_weight = 0.5f32 - (next_layer.y_start.clone() - y.clone()).to_f32() / layout.region_blending.clone()
+            mut_w = wly_add_layer_weighting(layout.clone(), mut_w.clone(), layer.clone(), x.clone(), 1.0f32 - y_weight.clone())
+            mut_w = wly_add_layer_weighting(layout.clone(), mut_w.clone(), next_layer.clone(), x.clone(), y_weight.clone())
+        }
+    }
+    wly_sort_weighting_desc(mut_w.clone())
+}
+/// findLayerAndCell (cpp:630-645): last layer with yStart < y (targetLayerIndex starts at 0).
+priv fn wly_find_layer_and_cell(layout: WlyLayout, x: i64, y: i64) -> (u64, u64) {
+    if layout.layers.len() == 0u64 { return (0u64, 0u64) }
+    let tli = 0u64
+    let i = 0u64
+    while i < layout.layers.len() {
+        if layout.layers[i.clone()].clone().y_start < y { tli = i.clone() } else { break }
+        i = i + 1u64
+    }
+    let layer = layout.layers[tli.clone()].clone()
+    let tc = wly_find_containing_cell(layout.clone(), layer.clone(), x.clone())
+    (tli.clone(), tc.0.clone())
+}
+
+// --- expandRegionInLayer / preview / expand (StarWorldLayout.cpp:490-518, 620-628, 649-792) ---
+priv fn wly_insert_i64(v0: Vec<i64>, idx: u64, val: i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < v0.len() {
+        if i == idx { out.push(val.clone()) }
+        out.push(v0[i.clone()].clone())
+        i = i + 1u64
+    }
+    if idx >= v0.len() { out.push(val.clone()) }
+    out
+}
+priv fn wly_insert_u64(v0: Vec<u64>, idx: u64, val: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < v0.len() {
+        if i == idx { out.push(val.clone()) }
+        out.push(v0[i.clone()].clone())
+        i = i + 1u64
+    }
+    if idx >= v0.len() { out.push(val.clone()) }
+    out
+}
+priv fn wly_sort_region_cells(xs0: Vec<WlyRegionCell>) -> Vec<WlyRegionCell> {
+    let out = Vec.new<WlyRegionCell>()
+    let i = 0u64
+    while i < xs0.len() {
+        let cur = xs0[i.clone()].clone()
+        let res = Vec.new<WlyRegionCell>()
+        let placed = false
+        let k = 0u64
+        while k < out.len() {
+            if placed == false && cur.r_bound < out[k.clone()].clone().r_bound { res.push(cur.clone()); placed = true }
+            res.push(out[k.clone()].clone())
+            k = k + 1u64
+        }
+        if placed == false { res.push(cur.clone()) }
+        out = res
+        i = i + 1u64
+    }
+    out.clone()
+}
+/// expandRegionInLayer (cpp:649-792). Target layer passed by value; cell identity is region id equality
+/// (shared_ptr equality upstream, including WLY_NULL_REGION for previewAddBiomeRegion's dummy region).
+priv fn wly_expand_region_in_layer(layout: WlyLayout, target_layer: WlyLayer, cell_index: u64, new_width: i64) -> WlyExpandOut {
+    let layer = WlyLayer { y_start: target_layer.y_start.clone(), boundaries: target_layer.boundaries.clone(), cells: target_layer.cells.clone() }
+    let rects = Vec.new<RectI>()
+    if layer.cells.len() == 1u64 {
+        return WlyExpandOut { layer: layer.clone(), rects: rects.clone(), err: "".clone() }
+    }
+    let layer_top = layout.world_h.to_i64()
+    let mut_top = layer_top.clone()
+    let li = 0u64
+    while li < layout.layers.len() {
+        if layout.layers[li.clone()].clone().y_start == layer.y_start && layout.layers.len() > li.clone() + 1u64 {
+            mut_top = layout.layers[li.clone() + 1u64].clone().y_start
+            break
+        }
+        li = li + 1u64
+    }
+    if new_width == layout.world_w.to_i64() {
+        let one = Vec.new<u64>()
+        one.push(layer.cells[cell_index.clone()].clone())
+        layer.cells = one.clone()
+        layer.boundaries = Vec.new<i64>()
+        rects.push(RectI { x0: 0i64, y0: layer.y_start.clone(), x1: layout.world_w.to_i64(), y1: mut_top.clone() })
+        return WlyExpandOut { layer: layer.clone(), rects: rects.clone(), err: "".clone() }
+    }
+    let target_region = layer.cells[cell_index.clone()].clone()
+    let target_cells = Vec.new<WlyRegionCell>()
+    let other_cells = Vec.new<WlyRegionCell>()
+    let last_boundary: i64 = 0i64
+    let mut_last = last_boundary.clone()
+    let last_cell_index = layer.cells.len() - 1u64
+    let i = 0u64
+    while i <= last_cell_index {
+        let next_boundary: i64 = if i == last_cell_index { layout.world_w.to_i64() } else { layer.boundaries[i.clone()].clone() }
+        let cid = layer.cells[i.clone()].clone()
+        let is_target = i == cell_index ||
+            (i == 0u64 && cell_index == last_cell_index && cid == target_region) ||
+            (cell_index == 0u64 && i == last_cell_index && cid == target_region)
+        if is_target {
+            target_cells.push(WlyRegionCell { l_bound: mut_last.clone(), r_bound: next_boundary.clone(), region_id: cid.clone() })
+        } else {
+            other_cells.push(WlyRegionCell { l_bound: mut_last.clone(), r_bound: next_boundary.clone(), region_id: cid.clone() })
+        }
+        mut_last = next_boundary.clone()
+        i = i + 1u64
+    }
+    if target_cells.len() == 0u64 || target_cells.len() >= 3u64 {
+        return WlyExpandOut { layer: target_layer.clone(), rects: Vec.new<RectI>(), err: "WorldLayout::expandRegionInLayer target cell assert failed".clone() }
+    }
+    let current_width: i64 = 0i64
+    let mut_cw = current_width.clone()
+    let ci = 0u64
+    while ci < target_cells.len() {
+        let c = target_cells[ci.clone()].clone()
+        mut_cw = mut_cw + (c.r_bound.clone() - c.l_bound.clone())
+        ci = ci + 1u64
+    }
+    if mut_cw >= new_width {
+        return WlyExpandOut { layer: target_layer.clone(), rects: rects.clone(), err: "".clone() }
+    }
+    let diff = (new_width.clone() - mut_cw.clone()).to_f64()
+    let expand_right = std.f64.ceil(0.5 * diff.clone()).to_i64()
+    let expand_left = std.f64.floor(0.5 * diff.clone()).to_i64()
+    let first = target_cells[0u64].clone()
+    let lasti = target_cells.len() - 1u64
+    let last = target_cells[lasti.clone()].clone()
+    rects.push(RectI { x0: first.r_bound.clone(), y0: layer.y_start.clone(), x1: first.r_bound.clone() + expand_right.clone(), y1: mut_top.clone() })
+    rects.push(RectI { x0: last.l_bound.clone() - expand_left.clone(), y0: layer.y_start.clone(), x1: last.l_bound.clone(), y1: mut_top.clone() })
+    let f1 = target_cells[0u64].clone()
+    f1.r_bound = f1.r_bound.clone() + expand_right.clone()
+    target_cells[0u64] = f1.clone()
+    let l1 = target_cells[lasti.clone()].clone()
+    l1.l_bound = l1.l_bound.clone() - expand_left.clone()
+    target_cells[lasti.clone()] = l1.clone()
+    let wrapped = Vec.new<WlyRegionCell>()
+    let wi = 0u64
+    while wi < target_cells.len() {
+        let cell = target_cells[wi.clone()].clone()
+        if cell.l_bound < 0i64 {
+            wrapped.push(WlyRegionCell { l_bound: 0i64, r_bound: cell.r_bound.clone(), region_id: cell.region_id.clone() })
+            wrapped.push(WlyRegionCell { l_bound: layout.world_w.to_i64() + cell.l_bound.clone(), r_bound: layout.world_w.to_i64(), region_id: cell.region_id.clone() })
+        } else if cell.r_bound > layout.world_w.to_i64() {
+            wrapped.push(WlyRegionCell { l_bound: cell.l_bound.clone(), r_bound: layout.world_w.to_i64(), region_id: cell.region_id.clone() })
+            wrapped.push(WlyRegionCell { l_bound: 0i64, r_bound: cell.r_bound.clone() - layout.world_w.to_i64(), region_id: cell.region_id.clone() })
+        } else {
+            wrapped.push(cell.clone())
+        }
+        wi = wi + 1u64
+    }
+    let tcells = wrapped.clone()
+    let mut_other = other_cells.clone()
+    let tci = 0u64
+    while tci < tcells.len() {
+        let tc = tcells[tci.clone()].clone()
+        let new_other = Vec.new<WlyRegionCell>()
+        let oi = 0u64
+        while oi < mut_other.len() {
+            let oc = mut_other[oi.clone()].clone()
+            let r_inside = oc.r_bound <= tc.r_bound && oc.r_bound >= tc.l_bound
+            let l_inside = oc.l_bound <= tc.r_bound && oc.l_bound >= tc.l_bound
+            if r_inside && l_inside {
+            } else if r_inside {
+                new_other.push(WlyRegionCell { l_bound: oc.l_bound.clone(), r_bound: tc.l_bound.clone(), region_id: oc.region_id.clone() })
+            } else if l_inside {
+                new_other.push(WlyRegionCell { l_bound: tc.r_bound.clone(), r_bound: oc.r_bound.clone(), region_id: oc.region_id.clone() })
+            } else {
+                new_other.push(oc.clone())
+            }
+            oi = oi + 1u64
+        }
+        mut_other = new_other.clone()
+        tci = tci + 1u64
+    }
+    let all = mut_other.clone()
+    let aj = 0u64
+    while aj < tcells.len() {
+        all.push(tcells[aj.clone()].clone())
+        aj = aj + 1u64
+    }
+    let sorted = wly_sort_region_cells(all.clone())
+    let new_cells = Vec.new<u64>()
+    let new_bounds = Vec.new<i64>()
+    let si = 0u64
+    while si < sorted.len() {
+        new_cells.push(sorted[si.clone()].clone().region_id.clone())
+        if si + 1u64 < sorted.len() {
+            new_bounds.push(sorted[si.clone()].clone().r_bound.clone())
+        }
+        si = si + 1u64
+    }
+    layer.cells = new_cells.clone()
+    layer.boundaries = new_bounds.clone()
+    WlyExpandOut { layer: layer.clone(), rects: rects.clone(), err: "".clone() }
+}
+/// previewAddBiomeRegion (cpp:490-509): inserts a dummy 1-wide cell and previews expanding it.
+priv fn wly_preview_add_biome_region(layout: WlyLayout, px: i64, py: i64, width: i64) -> Vec<RectI> {
+    if layout.layers.len() == 0u64 { return Vec.new<RectI>() }
+    let lc = wly_find_layer_and_cell(layout.clone(), px.clone(), py.clone())
+    let layer0 = layout.layers[lc.0.clone()].clone()
+    let mut_layer = WlyLayer { y_start: layer0.y_start.clone(), boundaries: layer0.boundaries.clone(), cells: layer0.cells.clone() }
+    let target_region = mut_layer.cells[lc.1.clone()].clone()
+    let insert_x: i64 = if px > 0i64 { px.clone() } else { 1i64 }
+    mut_layer.boundaries = wly_insert_i64(mut_layer.boundaries.clone(), lc.1.clone(), insert_x.clone())
+    mut_layer.cells = wly_insert_u64(mut_layer.cells.clone(), lc.1.clone(), WLY_NULL_REGION)
+    mut_layer.boundaries = wly_insert_i64(mut_layer.boundaries.clone(), lc.1.clone(), insert_x.clone() - 1i64)
+    mut_layer.cells = wly_insert_u64(mut_layer.cells.clone(), lc.1.clone(), target_region.clone())
+    let res = wly_expand_region_in_layer(layout.clone(), mut_layer.clone(), lc.1.clone() + 1u64, width.clone())
+    if res.err != "" { return Vec.new<RectI>() }
+    res.rects.clone()
+}
+/// previewExpandBiomeRegion (cpp:511-518).
+priv fn wly_preview_expand_biome_region(layout: WlyLayout, px: i64, py: i64, new_width: i64) -> Vec<RectI> {
+    if layout.layers.len() == 0u64 { return Vec.new<RectI>() }
+    let lc = wly_find_layer_and_cell(layout.clone(), px.clone(), py.clone())
+    let layer = layout.layers[lc.0.clone()].clone()
+    let res = wly_expand_region_in_layer(layout.clone(), layer.clone(), lc.1.clone(), new_width.clone())
+    if res.err != "" { return Vec.new<RectI>() }
+    res.rects.clone()
+}
+/// expandBiomeRegion (cpp:620-628).
+priv fn wly_expand_biome_region(layout0: WlyLayout, px: i64, py: i64, new_width: i64) -> WlyLayout {
+    let layout = layout0.clone()
+    if layout.layers.len() == 0u64 { return layout.clone() }
+    let lc = wly_find_layer_and_cell(layout.clone(), px.clone(), py.clone())
+    let layer = layout.layers[lc.0.clone()].clone()
+    let res = wly_expand_region_in_layer(layout.clone(), layer.clone(), lc.1.clone(), new_width.clone())
+    if res.err != "" { return layout.clone() }
+    layout.layers[lc.0.clone()] = res.layer.clone()
+    layout.clone()
+}
+/// setLayerEnvironmentBiome (cpp:520-531): sets environmentBiomeIndex of every region in the layer.
+priv fn wly_set_layer_environment_biome(layout0: WlyLayout, px: i64, py: i64) -> (WlyLayout, str, str) {
+    let layout = layout0.clone()
+    if layout.layers.len() == 0u64 { return (layout.clone(), "".clone(), "WorldLayout::setLayerEnvironmentBiome called on empty layout".clone()) }
+    let lc = wly_find_layer_and_cell(layout.clone(), px.clone(), py.clone())
+    let layer = layout.layers[lc.0.clone()].clone()
+    let first_cell = layer.cells[lc.1.clone()].clone()
+    let target_biome = wly_region_at(layout.clone(), first_cell.clone()).block_biome_index.clone()
+    let i = 0u64
+    while i < layer.cells.len() {
+        let cid = layer.cells[i.clone()].clone()
+        let mut_reg = wly_region_at(layout.clone(), cid.clone())
+        mut_reg.environment_biome_index = target_biome.clone()
+        layout.regions[cid] = mut_reg.clone()
+        i = i + 1u64
+    }
+    let gb = wly_get_biome(layout.clone(), target_biome.to_i64())
+    if gb.1 != "" { return (layout.clone(), "".clone(), gb.1.clone()) }
+    let b = gb.0 ?? biome_new()
+    (layout.clone(), b.base_name.clone(), "".clone())
+}
+
+// --- injected seams: biome factory + environment ---
+priv fn wly_biome_factory_new() -> WlyBiomeFactory { WlyBiomeFactory { recipes: Vec.new<WlyBiomeRecipe>() } }
+priv fn wly_biome_factory_add(f0: WlyBiomeFactory, name: str, biome: BiomeM) -> WlyBiomeFactory {
+    let f = f0.clone()
+    f.recipes.push(WlyBiomeRecipe { name: name.clone(), biome: biome.clone() })
+    f
+}
+priv fn wly_biome_find(f: WlyBiomeFactory, name: str) -> Option<BiomeM> {
+    let i = 0u64
+    while i < f.recipes.len() {
+        if f.recipes[i.clone()].clone().name == name.clone() { return .Some(f.recipes[i.clone()].clone().biome.clone()) }
+        i = i + 1u64
+    }
+    Option<BiomeM>.None
+}
+/// BiomeDatabase::createBiome seam (StarBiomeDatabase.cpp:143-192): missing -> "No such biome '<name>'".
+priv fn wly_biome_create(f: WlyBiomeFactory, name: str, seed: u64, vertical_mid_point: f32, threat_level: f32) -> (Option<BiomeM>, str) {
+    let _ = seed.clone()
+    let _ = vertical_mid_point.clone()
+    let _ = threat_level.clone()
+    let found = wly_biome_find(f.clone(), name.clone())
+    if found is .Some(b) { return (.Some(b.clone()), "".clone()) }
+    let e = "No such biome '".clone()
+    e.push(name.clone())
+    e.push("'".clone())
+    (Option<BiomeM>.None, e.clone())
+}
+/// BiomeDatabase::biomeSkyColoring seam: result is discarded by buildFloatingDungeonLayout (cpp:310-311);
+/// SkyColoring itself is Deferred with BiomeDatabase. Unknown biome -> Map::get error text.
+priv fn wly_biome_sky_coloring(f: WlyBiomeFactory, name: str, seed: u64) -> str {
+    let _ = seed.clone()
+    let found = wly_biome_find(f.clone(), name.clone())
+    if found is .Some(_) { return "".clone() }
+    let e = "No such biome '".clone()
+    e.push(name.clone())
+    e.push("'".clone())
+    e.clone()
+}
+priv fn wly_env_new(biome_factory: WlyBiomeFactory, terrain_db: TlrDb, use_secondary_environment_biome_index: bool, player_start_search_y_range: i64) -> WlyEnv {
+    WlyEnv { biome_factory: biome_factory.clone(), terrain_db: terrain_db.clone(), use_secondary_environment_biome_index: use_secondary_environment_biome_index.clone(), player_start_search_y_range: player_start_search_y_range.clone() }
+}
+
+// --- layout builders (StarWorldLayout.cpp:106-316, 812-965) ---
+priv fn wly_region_params_new() -> WlyRegionParams {
+    WlyRegionParams { base_height: 0i64, threat_level: 0.0f32, biome_name: Option<str>.None, terrain_selector: Option<str>.None, fg_cave_selector: Option<str>.None, bg_cave_selector: Option<str>.None, fg_ore_selector: Option<str>.None, bg_ore_selector: Option<str>.None, sub_block_selector: Option<str>.None, region_liquids: wly_region_liquids_new() }
+}
+/// buildTerrestrialLayout RegionParams mapping (cpp:118-206): every String -> Maybe<String> is Some (even empty).
+priv fn wly_region_params_from_terrestrial(r: WlyTerrestrialRegion, base_height: i64, threat_level: f32) -> WlyRegionParams {
+    WlyRegionParams { base_height: base_height.clone(), threat_level: threat_level.clone(), biome_name: .Some(r.biome.clone()), terrain_selector: .Some(r.block_selector.clone()), fg_cave_selector: .Some(r.fg_cave_selector.clone()), bg_cave_selector: .Some(r.bg_cave_selector.clone()), fg_ore_selector: .Some(r.fg_ore_selector.clone()), bg_ore_selector: .Some(r.bg_ore_selector.clone()), sub_block_selector: .Some(r.sub_block_selector.clone()), region_liquids: WlyRegionLiquids { cave_liquid: r.cave_liquid.clone(), cave_liquid_seed_density: r.cave_liquid_seed_density.clone(), ocean_liquid: r.ocean_liquid.clone(), ocean_liquid_level: r.ocean_liquid_level.clone(), enclose_liquids: r.enclose_liquids.clone(), fill_microdungeons: r.fill_microdungeons.clone() } }
+}
+/// buildAsteroidsLayout RegionParams mapping (cpp:252-276): 6 required getString keys, liquids empty.
+priv fn wly_region_params_from_asteroid_cfg(cfg: std.json.Value, base_height: i64, threat_level: f32, biome_name: str) -> (WlyRegionParams, str) {
+    let bad = wly_region_params_new()
+    let p = wly_region_params_new()
+    p.base_height = base_height.clone()
+    p.threat_level = threat_level.clone()
+    p.biome_name = .Some(biome_name.clone())
+    let a = wly_j_str(cfg.clone(), "terrainSelector".clone())
+    if a.1 != "" { return (bad.clone(), a.1.clone()) }
+    p.terrain_selector = .Some(a.0.clone())
+    let b = wly_j_str(cfg.clone(), "caveSelector".clone())
+    if b.1 != "" { return (bad.clone(), b.1.clone()) }
+    p.fg_cave_selector = .Some(b.0.clone())
+    let c = wly_j_str(cfg.clone(), "bgCaveSelector".clone())
+    if c.1 != "" { return (bad.clone(), c.1.clone()) }
+    p.bg_cave_selector = .Some(c.0.clone())
+    let d = wly_j_str(cfg.clone(), "oreSelector".clone())
+    if d.1 != "" { return (bad.clone(), d.1.clone()) }
+    p.fg_ore_selector = .Some(d.0.clone())
+    let e = wly_j_str(cfg.clone(), "oreSelector".clone())
+    if e.1 != "" { return (bad.clone(), e.1.clone()) }
+    p.bg_ore_selector = .Some(e.0.clone())
+    let f = wly_j_str(cfg.clone(), "subBlockSelector".clone())
+    if f.1 != "" { return (bad.clone(), f.1.clone()) }
+    p.sub_block_selector = .Some(f.0.clone())
+    p.region_liquids = wly_region_liquids_new()
+    (p.clone(), "".clone())
+}
+/// buildRegion (StarWorldLayout.cpp:812-864): selector/biome creation order and seeds preserved.
+priv fn wly_build_region(layout0: WlyLayout, seed: u64, params: WlyRegionParams, env: WlyEnv) -> (WlyLayout, WlyRegion, str) {
+    let layout = layout0.clone()
+    let region_obj = wly_region_new()
+    let base = TlrParams { world_width: layout.world_w.to_u32(), base_height: params.base_height.to_f32(), seed: 0u64, commonality: 1.0f32 }
+    let terrain_params = tlr_params_with_seed(base.clone(), wly_sr_u64_str(seed.clone(), "Terrain".clone()))
+    let fg_params = tlr_params_with_seed(base.clone(), wly_sr_u64_str(seed.clone(), "ForegroundCaveSeed".clone()))
+    let bg_params = tlr_params_with_seed(base.clone(), wly_sr_u64_str(seed.clone(), "BackgroundCave".clone()))
+    if params.terrain_selector is .Some(nm) {
+        let r = tlr_db_create_named(env.terrain_db.clone(), nm.clone(), terrain_params.clone())
+        if r.2 != "" { return (layout.clone(), region_obj.clone(), r.2.clone()) }
+        let reg = wly_register_selector(layout.clone(), WlySel { tree: r.0.clone(), root: r.1.clone() })
+        layout = reg.0.clone()
+        region_obj.terrain_selector_index = reg.1.clone()
+    }
+    if params.fg_cave_selector is .Some(nm) {
+        let r = tlr_db_create_named(env.terrain_db.clone(), nm.clone(), fg_params.clone())
+        if r.2 != "" { return (layout.clone(), region_obj.clone(), r.2.clone()) }
+        let reg = wly_register_selector(layout.clone(), WlySel { tree: r.0.clone(), root: r.1.clone() })
+        layout = reg.0.clone()
+        region_obj.foreground_cave_selector_index = reg.1.clone()
+    }
+    if params.bg_cave_selector is .Some(nm) {
+        let r = tlr_db_create_named(env.terrain_db.clone(), nm.clone(), bg_params.clone())
+        if r.2 != "" { return (layout.clone(), region_obj.clone(), r.2.clone()) }
+        let reg = wly_register_selector(layout.clone(), WlySel { tree: r.0.clone(), root: r.1.clone() })
+        layout = reg.0.clone()
+        region_obj.background_cave_selector_index = reg.1.clone()
+    }
+    if params.biome_name is .Some(bn) {
+        let cr = wly_biome_create(env.biome_factory.clone(), bn.clone(), wly_sr_u64_str(seed.clone(), "BiomeSeed".clone()), params.base_height.to_f32(), params.threat_level.clone())
+        if cr.1 != "" { return (layout.clone(), region_obj.clone(), cr.1.clone()) }
+        let biome = cr.0 ?? biome_new()
+        if params.sub_block_selector is .Some(snm) {
+            let i = 0u64
+            while i < biome.sub_blocks.len() {
+                let sp = tlr_params_with_seed(terrain_params.clone(), wly_sr_u64_u64_str(seed.clone(), i.clone(), "subBlocks".clone()))
+                let r = tlr_db_create_named(env.terrain_db.clone(), snm.clone(), sp.clone())
+                if r.2 != "" { return (layout.clone(), region_obj.clone(), r.2.clone()) }
+                let reg = wly_register_selector(layout.clone(), WlySel { tree: r.0.clone(), root: r.1.clone() })
+                layout = reg.0.clone()
+                region_obj.sub_block_selector_indexes.push(reg.1.clone())
+                i = i + 1u64
+            }
+        }
+        let oi = 0u64
+        while oi < biome.ores.len() {
+            let ore = biome.ores[oi.clone()].clone()
+            let ore_base = tlr_params_with_commonality(terrain_params.clone(), ore.1.clone())
+            if params.fg_ore_selector is .Some(fnm) {
+                let sp = tlr_params_with_seed(ore_base.clone(), wly_sr_u64_u64_str(seed.clone(), oi.clone(), "FGOreSelector".clone()))
+                let r = tlr_db_create_named(env.terrain_db.clone(), fnm.clone(), sp.clone())
+                if r.2 != "" { return (layout.clone(), region_obj.clone(), r.2.clone()) }
+                let reg = wly_register_selector(layout.clone(), WlySel { tree: r.0.clone(), root: r.1.clone() })
+                layout = reg.0.clone()
+                region_obj.foreground_ore_selector_indexes.push(reg.1.clone())
+            }
+            if params.bg_ore_selector is .Some(bnm) {
+                let sp = tlr_params_with_seed(ore_base.clone(), wly_sr_u64_u64_str(seed.clone(), oi.clone(), "BGOreSelector".clone()))
+                let r = tlr_db_create_named(env.terrain_db.clone(), bnm.clone(), sp.clone())
+                if r.2 != "" { return (layout.clone(), region_obj.clone(), r.2.clone()) }
+                let reg = wly_register_selector(layout.clone(), WlySel { tree: r.0.clone(), root: r.1.clone() })
+                layout = reg.0.clone()
+                region_obj.background_ore_selector_indexes.push(reg.1.clone())
+            }
+            oi = oi + 1u64
+        }
+        let rb = wly_register_biome(layout.clone(), biome.clone())
+        layout = rb.0.clone()
+        region_obj.block_biome_index = (rb.1.clone() & 255u32).to_u8()
+        region_obj.environment_biome_index = region_obj.block_biome_index.clone()
+    }
+    region_obj.region_liquids = params.region_liquids.clone()
+    (layout.clone(), region_obj.clone(), "".clone())
+}
+/// addLayer(seed, yStart, RegionParams) (StarWorldLayout.cpp:866-874).
+priv fn wly_add_layer_single(layout0: WlyLayout, seed: u64, y_start: i64, params: WlyRegionParams, env: WlyEnv) -> (WlyLayout, str) {
+    let layout = layout0.clone()
+    let layer = WlyLayer { y_start: y_start.clone(), boundaries: Vec.new<i64>(), cells: Vec.new<u64>() }
+    let br = wly_build_region(layout.clone(), seed.clone(), params.clone(), env.clone())
+    if br.2 != "" { return (layout.clone(), br.2.clone()) }
+    layout = br.0.clone()
+    layout.regions.push(br.1.clone())
+    layer.cells.push(layout.regions.len() - 1u64)
+    layout.layers.push(layer.clone())
+    (layout.clone(), "".clone())
+}
+priv fn wly_biome_index_contains(xs: Vec<u8>, v: u8) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i.clone()].clone() == v.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn wly_biome_index_add(xs0: Vec<u8>, v: u8) -> Vec<u8> {
+    let out = xs0.clone()
+    if wly_biome_index_contains(out.clone(), v.clone()) { return out }
+    out.push(v.clone())
+    out
+}
+/// addRegion lambda inside addLayer (StarWorldLayout.cpp:891-920): cells [region, sub, region], RNG sizes.
+priv fn wly_add_region(layout0: WlyLayout, layer0: WlyLayer, relative0: Vec<f32>, total0: f32, mix0: i64, spawn0: Vec<u8>, seed: u64, y_start: i64, primary_biome: str, primary_env_biome: u8, region_params: WlyRegionParams, sub_region_params: WlyRegionParams, region_size_range: (f32, f32), sub_region_size: (f32, f32), env: WlyEnv) -> WlyAddRegionOut {
+    let layout = layout0.clone()
+    let layer = layer0.clone()
+    let rel = relative0.clone()
+    let total = total0.clone()
+    let spawn = spawn0.clone()
+    let rb = wly_build_region(layout.clone(), seed.clone(), region_params.clone(), env.clone())
+    if rb.2 != "" { return WlyAddRegionOut { layout: layout.clone(), layer: layer.clone(), relative_sizes: rel.clone(), total_relative: total.clone(), mix: mix0.clone(), spawn_biomes: spawn.clone(), err: rb.2.clone() } }
+    layout = rb.0.clone()
+    let region_id = layout.regions.len()
+    layout.regions.push(rb.1.clone())
+    let sb = wly_build_region(layout.clone(), seed.clone(), sub_region_params.clone(), env.clone())
+    if sb.2 != "" { return WlyAddRegionOut { layout: layout.clone(), layer: layer.clone(), relative_sizes: rel.clone(), total_relative: total.clone(), mix: mix0.clone(), spawn_biomes: spawn.clone(), err: sb.2.clone() } }
+    layout = sb.0.clone()
+    let sub_id = layout.regions.len()
+    layout.regions.push(sb.1.clone())
+    if env.use_secondary_environment_biome_index == false {
+        let mut_r = layout.regions[region_id.clone()].clone()
+        mut_r.environment_biome_index = primary_env_biome.clone()
+        layout.regions[region_id.clone()] = mut_r.clone()
+    }
+    let env_idx = layout.regions[region_id.clone()].clone().environment_biome_index
+    let mut_s = layout.regions[sub_id.clone()].clone()
+    mut_s.environment_biome_index = env_idx.clone()
+    layout.regions[sub_id.clone()] = mut_s.clone()
+    if region_params.biome_name is .Some(nm) {
+        if nm == primary_biome.clone() { spawn = wly_biome_index_add(spawn.clone(), layout.regions[region_id.clone()].clone().block_biome_index) }
+    }
+    if sub_region_params.biome_name is .Some(nm) {
+        if nm == primary_biome.clone() { spawn = wly_biome_index_add(spawn.clone(), layout.regions[sub_id.clone()].clone().block_biome_index) }
+    }
+    layer.cells.push(region_id.clone())
+    layer.cells.push(sub_id.clone())
+    layer.cells.push(region_id.clone())
+    let mix1 = mix0.clone() + 1i64
+    let region_rel = wly_sr_float_range(region_size_range.0.clone(), region_size_range.1.clone(), seed.clone(), mix1.clone(), y_start.clone())
+    let mix2 = mix1.clone() + 1i64
+    let sub_rel0 = wly_sr_float_range(sub_region_size.0.clone(), sub_region_size.1.clone(), seed.clone(), mix2.clone(), y_start.clone())
+    let total2 = total.clone() + region_rel.clone()
+    if sub_rel0 >= 1.0f32 {
+        return WlyAddRegionOut { layout: layout.clone(), layer: layer.clone(), relative_sizes: rel.clone(), total_relative: total2.clone(), mix: mix2.clone(), spawn_biomes: spawn.clone(), err: "Relative size of subRegion must be less than 1.0!".clone() }
+    }
+    let sub_rel = sub_rel0.clone() * region_rel.clone()
+    let reg_rel = region_rel.clone() - sub_rel.clone()
+    rel.push(reg_rel.clone() / 2.0f32)
+    rel.push(sub_rel.clone())
+    rel.push(reg_rel.clone() / 2.0f32)
+    WlyAddRegionOut { layout: layout.clone(), layer: layer.clone(), relative_sizes: rel.clone(), total_relative: total2.clone(), mix: mix2.clone(), spawn_biomes: spawn.clone(), err: "".clone() }
+}
+/// addLayer(seed, yStart, yBase, primaryBiome, primary..., secondary..., sizes) (StarWorldLayout.cpp:876-955).
+/// Quirk preserved: primaryRegion is built once for environmentBiomeIndex and discarded, then built again
+/// inside addRegion (biomes/selectors of the discarded build stay registered).
+priv fn wly_add_layer_terrestrial(layout0: WlyLayout, seed: u64, y_start: i64, y_base: i64, primary_biome: str, primary_region_params: WlyRegionParams, primary_sub_region_params: WlyRegionParams, secondary_regions: Vec<WlyRegionParams>, secondary_sub_regions: Vec<WlyRegionParams>, secondary_region_size: (f32, f32), sub_region_size: (f32, f32), env: WlyEnv) -> (WlyLayout, str) {
+    let layout = layout0.clone()
+    let layer = WlyLayer { y_start: y_start.clone(), boundaries: Vec.new<i64>(), cells: Vec.new<u64>() }
+    let rel = Vec.new<f32>()
+    let total: f32 = 0.0f32
+    let mix: i64 = 0i64
+    let first = wly_build_region(layout.clone(), seed.clone(), primary_region_params.clone(), env.clone())
+    if first.2 != "" { return (layout0.clone(), first.2.clone()) }
+    layout = first.0.clone()
+    let primary_env_biome = first.1.clone().environment_biome_index
+    let spawn = Vec.new<u8>()
+    let o1 = wly_add_region(layout.clone(), layer.clone(), rel.clone(), total.clone(), mix.clone(), spawn.clone(), seed.clone(), y_start.clone(), primary_biome.clone(), primary_env_biome.clone(), primary_region_params.clone(), primary_sub_region_params.clone(), (1.0f32, 1.0f32), sub_region_size.clone(), env.clone())
+    if o1.err != "" { return (o1.layout.clone(), o1.err.clone()) }
+    layout = o1.layout.clone()
+    layer = o1.layer.clone()
+    rel = o1.relative_sizes.clone()
+    total = o1.total_relative.clone()
+    mix = o1.mix.clone()
+    spawn = o1.spawn_biomes.clone()
+    let si = 0u64
+    while si < secondary_regions.len() {
+        if si >= secondary_sub_regions.len() { return (layout.clone(), "WorldLayout::addLayer secondarySubRegions out of range".clone()) }
+        let o2 = wly_add_region(layout.clone(), layer.clone(), rel.clone(), total.clone(), mix.clone(), spawn.clone(), seed.clone(), y_start.clone(), primary_biome.clone(), primary_env_biome.clone(), secondary_regions[si.clone()].clone(), secondary_sub_regions[si.clone()].clone(), secondary_region_size.clone(), sub_region_size.clone(), env.clone())
+        if o2.err != "" { return (o2.layout.clone(), o2.err.clone()) }
+        layout = o2.layout.clone()
+        layer = o2.layer.clone()
+        rel = o2.relative_sizes.clone()
+        total = o2.total_relative.clone()
+        mix = o2.mix.clone()
+        spawn = o2.spawn_biomes.clone()
+        si = si + 1u64
+    }
+    if layout.world_w == 0u64 { return (layout.clone(), "WorldLayout::addLayer called with zero world width".clone()) }
+    let next0 = wly_sr_layer_offset(seed.clone(), y_start.clone(), layout.world_w.clone())
+    layer.boundaries.push(next0.clone())
+    let mut_next = next0.clone()
+    let bi = 0u64
+    while bi.clone() + 1u64 < rel.len() {
+        let region_size = (layout.world_w.to_f32() * (rel[bi.clone()].clone() / total.clone())).to_i64()
+        mut_next = mut_next.clone() + region_size.clone()
+        layer.boundaries.push(mut_next.clone())
+        bi = bi + 1u64
+    }
+    let guard = 0u64
+    while layer.boundaries.len() > 0u64 && layer.boundaries[layer.boundaries.len() - 1u64].clone() > layout.world_w.to_i64() {
+        let last_b = layer.boundaries[layer.boundaries.len() - 1u64].clone()
+        let nb = Vec.new<i64>()
+        nb.push(last_b.clone() - layout.world_w.to_i64())
+        let j = 0u64
+        while j + 1u64 < layer.boundaries.len() {
+            nb.push(layer.boundaries[j.clone()].clone())
+            j = j + 1u64
+        }
+        layer.boundaries = nb.clone()
+        let last_c = layer.cells[layer.cells.len() - 1u64].clone()
+        let nc = Vec.new<u64>()
+        nc.push(last_c.clone())
+        let k = 0u64
+        while k + 1u64 < layer.cells.len() {
+            nc.push(layer.cells[k.clone()].clone())
+            k = k + 1u64
+        }
+        layer.cells = nc.clone()
+        guard = guard + 1u64
+        if guard > 100000u64 { return (layout.clone(), "WorldLayout::addLayer wrap loop exceeded".clone()) }
+    }
+    if layer.cells.len() > 0u64 {
+        let last_c2 = layer.cells[layer.cells.len() - 1u64].clone()
+        let nc2 = Vec.new<u64>()
+        nc2.push(last_c2.clone())
+        let k = 0u64
+        while k < layer.cells.len() {
+            nc2.push(layer.cells[k.clone()].clone())
+            k = k + 1u64
+        }
+        layer.cells = nc2.clone()
+    }
+    let y_range = env.player_start_search_y_range.clone()
+    let i = 0u64
+    let mut_last_b: i64 = 0i64
+    while i < layer.cells.len() {
+        let next_boundary: i64 = if i < layer.boundaries.len() { layer.boundaries[i.clone()].clone() } else { layout.world_w.to_i64() }
+        let cid = layer.cells[i.clone()].clone()
+        let bidx = wly_region_at(layout.clone(), cid.clone()).block_biome_index.clone()
+        if wly_biome_index_contains(spawn.clone(), bidx.clone()) {
+            let y0 = imax(0i64, y_base.clone() - y_range.clone())
+            let y1 = imin(layout.world_h.to_i64(), y_base.clone() + y_range.clone())
+            layout.player_start_search_regions.push(RectI { x0: mut_last_b.clone(), y0: y0, x1: next_boundary.clone(), y1: y1 })
+        }
+        mut_last_b = next_boundary.clone()
+        i = i + 1u64
+    }
+    layout.layers.push(layer.clone())
+    (layout.clone(), "".clone())
+}
+/// finalize (StarWorldLayout.cpp:957-965): sort layers by yStart; Parallax fadeToSkyColor Deferred.
+priv fn wly_finalize(layout0: WlyLayout, main_sky_color: StarColor) -> WlyLayout {
+    let layout = layout0.clone()
+    let out = Vec.new<WlyLayer>()
+    let i = 0u64
+    while i < layout.layers.len() {
+        let cur = layout.layers[i.clone()].clone()
+        let res = Vec.new<WlyLayer>()
+        let placed = false
+        let k = 0u64
+        while k < out.len() {
+            if placed == false && cur.y_start < out[k.clone()].clone().y_start { res.push(cur.clone()); placed = true }
+            res.push(out[k.clone()].clone())
+            k = k + 1u64
+        }
+        if placed == false { res.push(cur.clone()) }
+        out = res
+        i = i + 1u64
+    }
+    layout.layers = out.clone()
+    let _ = main_sky_color.clone()
+    layout.clone()
+}
+/// buildTerrestrialLayout (StarWorldLayout.cpp:106-238): layer order core, underground reversed, subsurface,
+/// surface, atmosphere, space; blockNoise/blendNoise from configs; finalize with sky mainColor.
+priv fn wly_build_terrestrial_layout(params: WlyTerrestrialParams, seed: u64, env: WlyEnv) -> (WlyLayout, str) {
+    let layout = wly_layout_new_sized(params.world_size.0.clone(), params.world_size.1.clone())
+    let layers = Vec.new<WlyTerrestrialLayer>()
+    layers.push(params.core_layer.clone())
+    let ui = params.underground_layers.len()
+    let mut_ui = ui.clone()
+    while mut_ui > 0u64 {
+        mut_ui = mut_ui - 1u64
+        layers.push(params.underground_layers[mut_ui.clone()].clone())
+    }
+    layers.push(params.subsurface_layer.clone())
+    layers.push(params.surface_layer.clone())
+    layers.push(params.atmosphere_layer.clone())
+    layers.push(params.space_layer.clone())
+    let li = 0u64
+    while li < layers.len() {
+        let tl = layers[li.clone()].clone()
+        let prim = wly_region_params_from_terrestrial(tl.primary_region.clone(), tl.layer_base_height.clone(), params.threat_level.clone())
+        let psub = wly_region_params_from_terrestrial(tl.primary_sub_region.clone(), tl.layer_base_height.clone(), params.threat_level.clone())
+        let sregs = Vec.new<WlyRegionParams>()
+        let si = 0u64
+        while si < tl.secondary_regions.len() {
+            sregs.push(wly_region_params_from_terrestrial(tl.secondary_regions[si.clone()].clone(), tl.layer_base_height.clone(), params.threat_level.clone()))
+            si = si + 1u64
+        }
+        let ssubs = Vec.new<WlyRegionParams>()
+        let sj = 0u64
+        while sj < tl.secondary_sub_regions.len() {
+            ssubs.push(wly_region_params_from_terrestrial(tl.secondary_sub_regions[sj.clone()].clone(), tl.layer_base_height.clone(), params.threat_level.clone()))
+            sj = sj + 1u64
+        }
+        let al = wly_add_layer_terrestrial(layout.clone(), seed.clone(), tl.layer_min_height.clone(), tl.layer_base_height.clone(), params.primary_biome.clone(), prim.clone(), psub.clone(), sregs.clone(), ssubs.clone(), tl.secondary_region_size_range.clone(), tl.sub_region_size_range.clone(), env.clone())
+        if al.1 != "" { return (al.0.clone(), al.1.clone()) }
+        layout = al.0.clone()
+        li = li + 1u64
+    }
+    layout.region_blending = params.blend_size.clone()
+    if params.block_noise_config is .Some(bcfg) {
+        let bn = wly_block_noise_build(bcfg.clone(), seed.clone())
+        if bn.1 != "" { return (layout.clone(), bn.1.clone()) }
+        layout.block_noise = .Some(bn.0.clone())
+    }
+    if params.blend_noise_config is .Some(pcfg) {
+        let pn = wly_perlinf_from_seed(pcfg.clone(), wly_sr_u64_str(seed.clone(), "BlendNoise".clone()))
+        if pn.1 != "" { return (layout.clone(), pn.1.clone()) }
+        layout.blend_noise = .Some(pn.0.clone())
+    }
+    let fin = wly_finalize(layout.clone(), params.sky_main_color.clone())
+    (fin.clone(), "".clone())
+}
+/// buildAsteroidsLayout (StarWorldLayout.cpp:240-290): injected /asteroids_worlds.config, RandomSource randFrom.
+/// bps_rng_pick clamps the upper tail of randUInt to n-1 (E211 documented divergence).
+priv fn wly_build_asteroids_layout(params: WlyAsteroidsParams, seed: u64, env: WlyEnv) -> (WlyLayout, str) {
+    let layout = wly_layout_new_sized(params.world_size.0.clone(), params.world_size.1.clone())
+    let cfg = params.asteroids_config.clone()
+    let tg = spt_key_get(cfg.clone(), "terrains".clone())
+    if tg.1 != "" { return (layout.clone(), tg.1.clone()) }
+    let ta = spt_to_array(tg.0 ?? std.json.Value.Null)
+    if ta.1 != "" { return (layout.clone(), ta.1.clone()) }
+    let tav = ta.0 ?? std.json.Value.Null
+    let tn = star_json_size(tav.clone()) ?? 0u64
+    if tn == 0u64 { return (layout.clone(), "Empty container in randFrom".clone()) }
+    let pick = bps_rng_pick(rs_new(seed.clone()), tn.clone())
+    let idx = pick.0 ?? 0u64
+    let asteroid_cfg = star_json_at(tav.clone(), idx.clone()) ?? std.json.Value.Null
+    let eg = spt_key_get(cfg.clone(), "emptyTerrain".clone())
+    if eg.1 != "" { return (layout.clone(), eg.1.clone()) }
+    let empty_cfg = eg.0 ?? std.json.Value.Null
+    let base_h = plx_wrap_i32(params.world_size.1.to_i64()) / 2i64
+    let ar = wly_region_params_from_asteroid_cfg(asteroid_cfg.clone(), base_h.clone(), params.threat_level.clone(), params.asteroid_biome.clone())
+    if ar.1 != "" { return (layout.clone(), ar.1.clone()) }
+    let er = wly_region_params_from_asteroid_cfg(empty_cfg.clone(), base_h.clone(), params.threat_level.clone(), params.asteroid_biome.clone())
+    if er.1 != "" { return (layout.clone(), er.1.clone()) }
+    let l1 = wly_add_layer_single(layout.clone(), seed.clone(), 0i64, er.0.clone(), env.clone())
+    if l1.1 != "" { return (l1.0.clone(), l1.1.clone()) }
+    layout = l1.0.clone()
+    let l2 = wly_add_layer_single(layout.clone(), seed.clone(), params.asteroid_bottom_level.clone(), ar.0.clone(), env.clone())
+    if l2.1 != "" { return (l2.0.clone(), l2.1.clone()) }
+    layout = l2.0.clone()
+    let l3 = wly_add_layer_single(layout.clone(), seed.clone(), params.asteroid_top_level.clone(), er.0.clone(), env.clone())
+    if l3.1 != "" { return (l3.0.clone(), l3.1.clone()) }
+    layout = l3.0.clone()
+    layout.region_blending = params.blend_size.clone()
+    let bno = star_json_get_key(cfg.clone(), "blockNoise".clone())
+    if bno is .Some(bv) {
+        if star_json_is_null(bv.clone()) == false {
+            let bn = wly_block_noise_build(bv.clone(), seed.clone())
+            if bn.1 != "" { return (layout.clone(), bn.1.clone()) }
+            layout.block_noise = .Some(bn.0.clone())
+        }
+    }
+    layout.player_start_search_regions.push(RectI { x0: 0i64, y0: params.asteroid_bottom_level.clone(), x1: params.world_size.0.to_i64(), y1: params.asteroid_top_level.clone() })
+    let fin = wly_finalize(layout.clone(), color_rgbf(0.0f32, 0.0f32, 0.0f32))
+    (fin.clone(), "".clone())
+}
+/// buildFloatingDungeonLayout (StarWorldLayout.cpp:292-316): single layer at y=0; biome Some -> sky-coloring
+/// lookup (result discarded, finalize skipped); biome None -> finalize(Color::Black).
+priv fn wly_build_floating_dungeon_layout(params: WlyFloatingDungeonParams, seed: u64, env: WlyEnv) -> (WlyLayout, str) {
+    let layout = wly_layout_new_sized(params.world_size.0.clone(), params.world_size.1.clone())
+    let p = wly_region_params_new()
+    p.base_height = params.dungeon_surface_height.clone()
+    p.threat_level = params.threat_level.clone()
+    p.biome_name = params.biome.clone()
+    let l1 = wly_add_layer_single(layout.clone(), seed.clone(), 0i64, p.clone(), env.clone())
+    if l1.1 != "" { return (l1.0.clone(), l1.1.clone()) }
+    layout = l1.0.clone()
+    if params.biome is .Some(bn) {
+        let sc = wly_biome_sky_coloring(env.biome_factory.clone(), bn.clone(), seed.clone())
+        if sc != "" { return (layout.clone(), sc.clone()) }
+    } else {
+        layout = wly_finalize(layout.clone(), color_rgbf(0.0f32, 0.0f32, 0.0f32))
+    }
+    (layout.clone(), "".clone())
+}
+/// addBiomeRegion (StarWorldLayout.cpp:533-618): copies target selectors/liquids, creates biome, copies old
+/// biome's ores, builds subBlock selectors, inserts + expands the new region to `width`.
+priv fn wly_add_biome_region(layout0: WlyLayout, terrestrial_params: WlyTerrestrialParams, seed: u64, px: i64, py: i64, biome_name: str, sub_block_selector: str, width: i64, env: WlyEnv) -> (WlyLayout, str) {
+    let layout = layout0.clone()
+    if layout.layers.len() == 0u64 { return (layout.clone(), "WorldLayout::addBiomeRegion called on empty layout".clone()) }
+    let lc = wly_find_layer_and_cell(layout.clone(), px.clone(), py.clone())
+    let target_layer = layout.layers[lc.0.clone()].clone()
+    let tlayer = terrestrial_params.core_layer.clone()
+    let ti = 0u64
+    while ti < terrestrial_params.underground_layers.len() {
+        if terrestrial_params.underground_layers[ti.clone()].clone().layer_min_height == target_layer.y_start { tlayer = terrestrial_params.underground_layers[ti.clone()].clone() }
+        ti = ti + 1u64
+    }
+    if terrestrial_params.subsurface_layer.clone().layer_min_height == target_layer.y_start { tlayer = terrestrial_params.subsurface_layer.clone() }
+    if terrestrial_params.surface_layer.clone().layer_min_height == target_layer.y_start { tlayer = terrestrial_params.surface_layer.clone() }
+    if terrestrial_params.atmosphere_layer.clone().layer_min_height == target_layer.y_start { tlayer = terrestrial_params.atmosphere_layer.clone() }
+    if terrestrial_params.space_layer.clone().layer_min_height == target_layer.y_start { tlayer = terrestrial_params.space_layer.clone() }
+    let target_region_id = target_layer.cells[lc.1.clone()].clone()
+    let target_region = wly_region_at(layout.clone(), target_region_id.clone())
+    let new_region = wly_region_new()
+    new_region.terrain_selector_index = target_region.terrain_selector_index.clone()
+    new_region.foreground_cave_selector_index = target_region.foreground_cave_selector_index.clone()
+    new_region.background_cave_selector_index = target_region.background_cave_selector_index.clone()
+    new_region.foreground_ore_selector_indexes = target_region.foreground_ore_selector_indexes.clone()
+    new_region.background_ore_selector_indexes = target_region.background_ore_selector_indexes.clone()
+    new_region.region_liquids = target_region.region_liquids.clone()
+    let cr = wly_biome_create(env.biome_factory.clone(), biome_name.clone(), wly_sr_u64_str(seed.clone(), "BiomeSeed".clone()), tlayer.layer_base_height.to_f32(), terrestrial_params.threat_level.clone())
+    if cr.1 != "" { return (layout.clone(), cr.1.clone()) }
+    let new_biome = cr.0 ?? biome_new()
+    let old = wly_get_biome(layout.clone(), target_region.block_biome_index.to_i64())
+    if old.1 != "" { return (layout.clone(), old.1.clone()) }
+    let old_biome = old.0 ?? biome_new()
+    new_biome.ores = old_biome.ores.clone()
+    let base = TlrParams { world_width: layout.world_w.to_u32(), base_height: tlayer.layer_base_height.to_f32(), seed: 0u64, commonality: 1.0f32 }
+    let i = 0u64
+    while i < new_biome.sub_blocks.len() {
+        let sp = tlr_params_with_seed(base.clone(), wly_sr_u64_u64_str(seed.clone(), i.clone(), "subBlocks".clone()))
+        let sr = tlr_db_create_named(env.terrain_db.clone(), sub_block_selector.clone(), sp.clone())
+        if sr.2 != "" { return (layout.clone(), sr.2.clone()) }
+        let reg = wly_register_selector(layout.clone(), WlySel { tree: sr.0.clone(), root: sr.1.clone() })
+        layout = reg.0.clone()
+        new_region.sub_block_selector_indexes.push(reg.1.clone())
+        i = i + 1u64
+    }
+    new_region.environment_biome_index = target_region.environment_biome_index.clone()
+    let rb = wly_register_biome(layout.clone(), new_biome.clone())
+    layout = rb.0.clone()
+    new_region.block_biome_index = (rb.1.clone() & 255u32).to_u8()
+    layout.regions.push(new_region.clone())
+    let new_region_id = layout.regions.len() - 1u64
+    let insert_x: i64 = if px > 0i64 { px.clone() } else { 1i64 }
+    let mut_layer = WlyLayer { y_start: target_layer.y_start.clone(), boundaries: target_layer.boundaries.clone(), cells: target_layer.cells.clone() }
+    mut_layer.boundaries = wly_insert_i64(mut_layer.boundaries.clone(), lc.1.clone(), insert_x.clone())
+    mut_layer.cells = wly_insert_u64(mut_layer.cells.clone(), lc.1.clone(), new_region_id.clone())
+    mut_layer.boundaries = wly_insert_i64(mut_layer.boundaries.clone(), lc.1.clone(), insert_x.clone() - 1i64)
+    mut_layer.cells = wly_insert_u64(mut_layer.cells.clone(), lc.1.clone(), target_region_id.clone())
+    let res = wly_expand_region_in_layer(layout.clone(), mut_layer.clone(), lc.1.clone() + 1u64, width.clone())
+    if res.err != "" { return (layout.clone(), res.err.clone()) }
+    layout.layers[lc.0.clone()] = res.layer.clone()
+    (layout.clone(), "".clone())
+}
+
+// ===== E223a tests: WorldLayout value core =====
+// Expected values come from the independent JS model in /tmp/midori/e223a/vectors (vec.mjs, gen.mjs, model.mjs),
+// which re-implements StarStaticRandom.hpp / StarXXHash.hpp / StarRandom.cpp / StarPerlin.hpp and the
+// StarWorldLayout.cpp formulas without importing Blood code.
+
+priv fn wly_t_jp(s: str) -> std.json.Value { star_json_parse_value(s.clone()) ?? std.json.Value.Null }
+
+priv fn wly_t_rect(x0: i64, y0: i64, x1: i64, y1: i64) -> RectI { RectI { x0: x0.clone(), y0: y0.clone(), x1: x1.clone(), y1: y1.clone() } }
+priv fn wly_t_eq_rect(a: RectI, x0: i64, y0: i64, x1: i64, y1: i64) -> bool {
+    a.x0 == x0.clone() && a.y0 == y0.clone() && a.x1 == x1.clone() && a.y1 == y1.clone()
+}
+priv fn wly_t_i64s1(a: i64) -> Vec<i64> { let v = Vec.new<i64>(); v.push(a.clone()); v.clone() }
+priv fn wly_t_i64s2(a: i64, b: i64) -> Vec<i64> { let v = Vec.new<i64>(); v.push(a.clone()); v.push(b.clone()); v.clone() }
+priv fn wly_t_i64s3(a: i64, b: i64, c: i64) -> Vec<i64> { let v = Vec.new<i64>(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.clone() }
+priv fn wly_t_u64s1(a: u64) -> Vec<u64> { let v = Vec.new<u64>(); v.push(a.clone()); v.clone() }
+priv fn wly_t_u64s2(a: u64, b: u64) -> Vec<u64> { let v = Vec.new<u64>(); v.push(a.clone()); v.push(b.clone()); v.clone() }
+priv fn wly_t_u64s3(a: u64, b: u64, c: u64) -> Vec<u64> { let v = Vec.new<u64>(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.clone() }
+priv fn wly_t_u64s4(a: u64, b: u64, c: u64, d: u64) -> Vec<u64> { let v = Vec.new<u64>(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.clone() }
+priv fn wly_t_u32s1(a: u32) -> Vec<u32> { let v = Vec.new<u32>(); v.push(a.clone()); v.clone() }
+priv fn wly_t_u32s2(a: u32, b: u32) -> Vec<u32> { let v = Vec.new<u32>(); v.push(a.clone()); v.push(b.clone()); v.clone() }
+priv fn wly_t_eq_i64s(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() { if a[i.clone()].clone() != b[i.clone()].clone() { return false }; i = i + 1u64 }
+    true
+}
+priv fn wly_t_eq_u64s(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() { if a[i.clone()].clone() != b[i.clone()].clone() { return false }; i = i + 1u64 }
+    true
+}
+priv fn wly_t_eq_u32s(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() { if a[i.clone()].clone() != b[i.clone()].clone() { return false }; i = i + 1u64 }
+    true
+}
+priv fn wly_t_layer(y: i64, bounds: Vec<i64>, cells: Vec<u64>) -> WlyLayer {
+    WlyLayer { y_start: y.clone(), boundaries: bounds.clone(), cells: cells.clone() }
+}
+priv fn wly_t_layout_dummy(ww: u64, wh: u64, n_regions: u64) -> WlyLayout {
+    let l = wly_layout_new_sized(ww.clone(), wh.clone())
+    let i = 0u64
+    while i < n_regions {
+        let r = wly_region_new()
+        r.block_biome_index = 1u8
+        r.environment_biome_index = 1u8
+        l.regions.push(r.clone())
+        i = i + 1u64
+    }
+    l.clone()
+}
+priv fn wly_t_db_add(db0: TlrDb, name: str, value: f32) -> TlrDb {
+    let cfg = gtype_empty_obj()
+    cfg = jp_obj_set(cfg.clone(), "name".clone(), std.json.Value.Str { value: name.clone() })
+    cfg = jp_obj_set(cfg.clone(), "value".clone(), std.json.Value.from_f64(value.to_f64()))
+    let r = tlr_db_register(db0.clone(), "constant".clone(), cfg.clone())
+    r.0.clone()
+}
+priv fn wly_t_sel_const(v: f32) -> WlySel {
+    let cfg = gtype_empty_obj()
+    cfg = jp_obj_set(cfg.clone(), "value".clone(), std.json.Value.from_f64(v.to_f64()))
+    let p = TlrParams { world_width: 100u32, base_height: 0.0f32, seed: 42u64, commonality: 1.0f32 }
+    let r = tlr_create_type(tlr_tree_empty(), "constant".clone(), cfg.clone(), p.clone())
+    WlySel { tree: r.0.clone(), root: r.1.clone() }
+}
+priv fn wly_t_sel_value(layout: WlyLayout, index: i64) -> f32 {
+    let g = wly_get_terrain_selector(layout.clone(), index.clone())
+    if g.0 is .Some(s) {
+        let r = wly_sel_get(s.clone(), 0i64, 0i64)
+        return r.1.clone()
+    }
+    -999.0f32
+}
+priv fn wly_t_sel_params(layout: WlyLayout, index: i64) -> TlrParams {
+    if index >= 1i64 && index <= layout.selectors.len().to_i64() {
+        let s = layout.selectors[(index - 1i64).to_u64()].clone()
+        if s.root >= 0i64 {
+            let nd = s.tree.nodes[s.root.to_u64()].clone()
+            return nd.params.clone()
+        }
+    }
+    TlrParams { world_width: 0u32, base_height: 0.0f32, seed: 0u64, commonality: 0.0f32 }
+}
+priv fn wly_t_bn_cfg() -> std.json.Value {
+    wly_t_jp("{\"horizontalNoise\":{\"type\":\"perlin\",\"octaves\":1,\"frequency\":0.01,\"amplitude\":20,\"bias\":0.5},\"verticalNoise\":{\"type\":\"perlin\",\"octaves\":2,\"frequency\":0.02,\"amplitude\":10,\"bias\":0},\"noise\":{\"type\":\"perlin\",\"octaves\":1,\"frequency\":0.005,\"amplitude\":5,\"bias\":1.5}}")
+}
+priv fn wly_t_terr_region(biome: str) -> WlyTerrestrialRegion {
+    WlyTerrestrialRegion { biome: biome.clone(), block_selector: "T".clone(), fg_cave_selector: "FG".clone(), bg_cave_selector: "BG".clone(), fg_ore_selector: "FO".clone(), bg_ore_selector: "BO".clone(), sub_block_selector: "SB".clone(), cave_liquid: 0u8, cave_liquid_seed_density: 0.0f32, ocean_liquid: 0u8, ocean_liquid_level: 0i64, enclose_liquids: false, fill_microdungeons: false }
+}
+priv fn wly_t_terr_layer(min_h: i64, base_h: i64, biome: str) -> WlyTerrestrialLayer {
+    WlyTerrestrialLayer { layer_min_height: min_h.clone(), layer_base_height: base_h.clone(), primary_region: wly_t_terr_region(biome.clone()), primary_sub_region: wly_t_terr_region(biome.clone()), secondary_regions: Vec.new<WlyTerrestrialRegion>(), secondary_sub_regions: Vec.new<WlyTerrestrialRegion>(), secondary_region_size_range: (1.0f32, 1.0f32), sub_region_size_range: (0.5f32, 0.5f32) }
+}
+priv fn wly_t_terr_params(biome: str, threat: f32, blend: f32, core_base: i64) -> WlyTerrestrialParams {
+    WlyTerrestrialParams { world_size: (100u64, 50u64), primary_biome: biome.clone(), threat_level: threat.clone(), blend_size: blend.clone(), sky_main_color: color_rgbf(0.1f32, 0.2f32, 0.3f32), block_noise_config: Option<std.json.Value>.None, blend_noise_config: Option<std.json.Value>.None, core_layer: wly_t_terr_layer(0i64, core_base.clone(), biome.clone()), underground_layers: Vec.new<WlyTerrestrialLayer>(), subsurface_layer: wly_t_terr_layer(10i64, core_base.clone() + 10i64, biome.clone()), surface_layer: wly_t_terr_layer(20i64, core_base.clone() + 20i64, biome.clone()), atmosphere_layer: wly_t_terr_layer(30i64, core_base.clone() + 30i64, biome.clone()), space_layer: wly_t_terr_layer(40i64, core_base.clone() + 40i64, biome.clone()) }
+}
+priv fn wly_t_factory_beta() -> WlyBiomeFactory {
+    let b = biome_new()
+    b.base_name = "beta".clone()
+    wly_biome_factory_add(wly_biome_factory_new(), "beta".clone(), b.clone())
+}
+priv fn wly_t_db_terr() -> TlrDb {
+    let db = tlr_db_new()
+    db = wly_t_db_add(db.clone(), "T".clone(), 1.0f32)
+    db = wly_t_db_add(db.clone(), "FG".clone(), 2.0f32)
+    db = wly_t_db_add(db.clone(), "BG".clone(), 3.0f32)
+    db = wly_t_db_add(db.clone(), "SB".clone(), 4.0f32)
+    db = wly_t_db_add(db.clone(), "FO".clone(), 5.0f32)
+    db = wly_t_db_add(db.clone(), "BO".clone(), 6.0f32)
+    db.clone()
+}
+priv fn wly_t_region_params_terr(biome: str, base_h: i64, threat: f32) -> WlyRegionParams {
+    let p = wly_region_params_new()
+    p.base_height = base_h.clone()
+    p.threat_level = threat.clone()
+    p.biome_name = .Some(biome.clone())
+    p.terrain_selector = .Some("T".clone())
+    p.fg_cave_selector = .Some("FG".clone())
+    p.bg_cave_selector = .Some("BG".clone())
+    p.fg_ore_selector = .Some("FO".clone())
+    p.bg_ore_selector = .Some("BO".clone())
+    p.sub_block_selector = .Some("SB".clone())
+    p.clone()
+}
+
+test "bloodbound.E223a static random and layer offset" {
+    assert wly_sr_u64_str(42u64, "Terrain".clone()) == 16196973387081780793u64
+    assert wly_sr_u64_str(42u64, "ForegroundCaveSeed".clone()) == 11263699840001798218u64
+    assert wly_sr_u64_str(42u64, "BackgroundCave".clone()) == 183425878750060230u64
+    assert wly_sr_u64_str(42u64, "BiomeSeed".clone()) == 7777545911382764491u64
+    assert wly_sr_u64_str(42u64, "HorizontalNoise".clone()) == 85308530680552502u64
+    assert wly_sr_u64_str(42u64, "VerticalNoise".clone()) == 18372760988004768270u64
+    assert wly_sr_u64_str(42u64, "XNoise".clone()) == 16811717156194039614u64
+    assert wly_sr_u64_str(42u64, "yNoise".clone()) == 15749728439228684039u64
+    assert wly_sr_u64_str(42u64, "BlendNoise".clone()) == 14335331718968165488u64
+
+    assert wly_sr_u64_u64_str(42u64, 0u64, "subBlocks".clone()) == 1683378751565551641u64
+    assert wly_sr_u64_u64_str(42u64, 1u64, "subBlocks".clone()) == 15154516756925682585u64
+    assert wly_sr_u64_u64_str(42u64, 2u64, "subBlocks".clone()) == 5660846032912625265u64
+    assert wly_sr_u64_u64_str(42u64, 0u64, "FGOreSelector".clone()) == 1218853620263580861u64
+    assert wly_sr_u64_u64_str(42u64, 0u64, "BGOreSelector".clone()) == 3637309001944410923u64
+    assert wly_sr_u64_u64_str(42u64, 1u64, "FGOreSelector".clone()) == 17023390994605624789u64
+    assert wly_sr_u64_u64_str(42u64, 1u64, "BGOreSelector".clone()) == 2252700267347354392u64
+
+    assert wly_sr_u64_str(123456789u64, "Terrain".clone()) == 13915098602312591238u64
+    assert wly_sr_u64_str(123456789u64, "BiomeSeed".clone()) == 7577236644685217312u64
+    assert wly_sr_u64_str(123456789u64, "HorizontalNoise".clone()) == 9040801250711588817u64
+    assert wly_sr_u64_str(123456789u64, "VerticalNoise".clone()) == 824658496988938612u64
+    assert wly_sr_u64_str(123456789u64, "XNoise".clone()) == 2425549166798092679u64
+    assert wly_sr_u64_str(123456789u64, "yNoise".clone()) == 15905975890591823191u64
+    assert wly_sr_u64_str(123456789u64, "BlendNoise".clone()) == 10956304437340011026u64
+
+    assert wly_sr_layer_offset(42u64, 0i64, 100u64) == 96i64
+    assert wly_sr_layer_offset(42u64, 10i64, 100u64) == 59i64
+    assert wly_sr_layer_offset(42u64, 20i64, 100u64) == 22i64
+    assert wly_sr_layer_offset(42u64, 25i64, 100u64) == 30i64
+    assert wly_sr_layer_offset(123456789u64, 0i64, 100u64) == 28i64
+    assert wly_sr_layer_offset(123456789u64, 10i64, 100u64) == 95i64
+    assert wly_sr_layer_offset(123456789u64, 20i64, 100u64) == 24i64
+    assert wly_sr_layer_offset(123456789u64, 25i64, 100u64) == 12i64
+    assert wly_sr_layer_offset(7u64, 0i64, 100u64) == 6i64
+    assert wly_sr_layer_offset(7u64, 10i64, 100u64) == 51i64
+    assert wly_sr_layer_offset(7u64, 20i64, 100u64) == 63i64
+    assert wly_sr_layer_offset(7u64, 25i64, 100u64) == 26i64
+    assert wly_sr_layer_offset(1u64, 0i64, 100u64) == 34i64
+    assert wly_sr_layer_offset(1u64, 10i64, 100u64) == 72i64
+    assert wly_sr_layer_offset(1u64, 20i64, 100u64) == 15i64
+    assert wly_sr_layer_offset(1u64, 25i64, 100u64) == 89i64
+    assert wly_sr_layer_offset(0u64, 0i64, 100u64) == 17i64
+    assert wly_sr_layer_offset(0u64, 10i64, 100u64) == 42i64
+    assert wly_sr_layer_offset(0u64, 20i64, 100u64) == 97i64
+    assert wly_sr_layer_offset(0u64, 25i64, 100u64) == 96i64
+    assert wly_sr_layer_offset(3u64, 0i64, 100u64) == 98i64
+
+    assert wly_sr_float_range(0.2f32, 0.6f32, 42u64, 1i64, 10i64) == 0.5061718821525574f32
+    assert wly_sr_float_range(0.4f32, 0.8f32, 42u64, 1i64, 10i64) == 0.7061718702316284f32
+    assert wly_sr_float_range(0.2f32, 0.6f32, 42u64, 2i64, 10i64) == 0.519397497177124f32
+    assert wly_sr_float_range(0.4f32, 0.8f32, 42u64, 2i64, 10i64) == 0.7193974256515503f32
+    assert wly_sr_float_range(0.2f32, 0.6f32, 42u64, 3i64, 10i64) == 0.35252702236175537f32
+    assert wly_sr_float_range(0.4f32, 0.8f32, 42u64, 3i64, 10i64) == 0.5525270104408264f32
+    assert wly_sr_float_range(0.2f32, 0.6f32, 42u64, 4i64, 10i64) == 0.22248418629169464f32
+    assert wly_sr_float_range(0.4f32, 0.8f32, 42u64, 4i64, 10i64) == 0.4224841892719269f32
+    assert wly_sr_float_range(0.2f32, 0.6f32, 123456789u64, 1i64, 0i64) == 0.21520309150218964f32
+    assert wly_sr_float_range(0.4f32, 0.8f32, 123456789u64, 1i64, 0i64) == 0.4152030944824219f32
+    assert wly_sr_float_range(0.2f32, 0.6f32, 123456789u64, 2i64, 0i64) == 0.47067785263061523f32
+    assert wly_sr_float_range(0.4f32, 0.8f32, 123456789u64, 2i64, 0i64) == 0.6706778407096863f32
+}
+
+test "bloodbound.E223a block noise build apply json" {
+    let cfg = wly_t_bn_cfg()
+    let r = wly_block_noise_build(cfg.clone(), 42u64)
+    assert r.1 == ""
+    let bn = r.0.clone()
+    let a = wly_block_noise_apply(bn.clone(), 10i64, 20i64, 100u64, 50u64)
+    assert a.1 == "" && a.0.0 == 13i64 && a.0.1 == 19i64
+    let b = wly_block_noise_apply(bn.clone(), 0i64, 0i64, 100u64, 50u64)
+    assert b.1 == "" && b.0.0 == 2i64 && b.0.1 == 3i64
+    let c = wly_block_noise_apply(bn.clone(), 50i64, 25i64, 100u64, 50u64)
+    assert c.1 == "" && c.0.0 == 52i64 && c.0.1 == 21i64
+    let d = wly_block_noise_apply(bn.clone(), 99i64, 49i64, 100u64, 50u64)
+    assert d.1 == "" && d.0.0 == 102i64 && d.0.1 == 50i64
+    let e = wly_block_noise_apply(bn.clone(), 33i64, 7i64, 100u64, 50u64)
+    assert e.1 == "" && e.0.0 == 35i64 && e.0.1 == 2i64
+    let g = wly_block_noise_apply(bn.clone(), 1i64, 49i64, 100u64, 50u64)
+    assert g.1 == "" && g.0.0 == 4i64 && g.0.1 == 50i64
+    let r2 = wly_block_noise_build(cfg.clone(), 123456789u64)
+    assert r2.1 == ""
+    let h = wly_block_noise_apply(r2.0.clone(), 10i64, 20i64, 100u64, 50u64)
+    assert h.1 == "" && h.0.0 == 8i64 && h.0.1 == 17i64
+    let i = wly_block_noise_apply(r2.0.clone(), 50i64, 25i64, 100u64, 50u64)
+    assert i.1 == "" && i.0.0 == 46i64 && i.0.1 == 27i64
+
+    let j = wly_block_noise_to_json(bn.clone())
+    let keys = aps_obj_entries(j.clone())
+    assert keys.len() == 4u64
+    assert keys[0].0 == "horizontalNoise" && keys[1].0 == "verticalNoise" && keys[2].0 == "xNoise" && keys[3].0 == "yNoise"
+    let back = wly_block_noise_from_json(j.clone())
+    assert back.1 == ""
+    let a2 = wly_block_noise_apply(back.0.clone(), 10i64, 20i64, 100u64, 50u64)
+    assert a2.1 == "" && a2.0.0 == 13i64 && a2.0.1 == 19i64
+    let j2 = wly_block_noise_to_json(back.0.clone())
+    assert star_json_equal(j.clone(), j2.clone()) == true
+
+    let bad1 = wly_block_noise_from_json(gtype_empty_obj())
+    assert bad1.1 == "No such key in Json::get(\"horizontalNoise\")"
+    let bad2 = wly_block_noise_from_json(wly_t_jp("{\"horizontalNoise\":{\"type\":\"perlin\"}}"))
+    assert bad2.1 == "No such key in Json::get(\"seed\")"
+    let bad3 = wly_block_noise_build(wly_t_jp("{\"horizontalNoise\":5}"), 42u64)
+    assert bad3.1 == "Improper conversion to JsonObject from int"
+    let bad4 = wly_block_noise_build(wly_t_jp("{\"horizontalNoise\":{\"type\":\"bogus\"}}"), 42u64)
+    assert bad4.1 == "Key 'bogus' not found in Map::get()"
+    let bad5 = wly_block_noise_from_json(wly_t_jp("{\"horizontalNoise\":{\"seed\":1,\"type\":\"perlin\"}}"))
+    assert bad5.1 == "No such key in Json::get(\"verticalNoise\")"
+}
+
+test "bloodbound.E223a json extra conversions" {
+    let v1 = wly_json_to_vec2u(wly_t_jp("[100,50]"))
+    assert v1.1 == "" && v1.0.0 == 100u64 && v1.0.1 == 50u64
+    let v2 = wly_json_to_vec2u(wly_t_jp("[-1,5]"))
+    assert v2.1 == "" && v2.0.0 == 4294967295u64 && v2.0.1 == 5u64
+    let v3 = wly_json_to_vec2u(wly_t_jp("[1]"))
+    assert v3.1 == "Json not an array of size 2 in jsonToVec2I"
+    let v4 = wly_json_to_vec2u(wly_t_jp("\"x\""))
+    assert v4.1 == "Json not an array of size 2 in jsonToVec2I"
+    let v5 = wly_json_to_vec2u(wly_t_jp("[1,\"a\"]"))
+    assert v5.1 == "Improper conversion to int from string"
+    let v6 = wly_json_to_vec2u(wly_t_jp("[2.9,3.9]"))
+    assert v6.1 == "" && v6.0.0 == 2u64 && v6.0.1 == 3u64
+    let vr = wly_json_to_vec2u(wly_json_from_vec2u(100u64, 50u64))
+    assert vr.1 == "" && vr.0.0 == 100u64 && vr.0.1 == 50u64
+
+    let i1 = wly_json_to_vec2i(wly_t_jp("[3,4]"))
+    assert i1.1 == "" && i1.0.0 == 3i64 && i1.0.1 == 4i64
+    let i2 = wly_json_to_vec2i(wly_t_jp("[3,4,5]"))
+    assert i2.1 == "Json not an array of size 2 in jsonToVec2I"
+
+    let r1 = wly_json_to_recti(wly_t_jp("[1,2,3,4]"))
+    assert r1.1 == "" && wly_t_eq_rect(r1.0.clone(), 1i64, 2i64, 3i64, 4i64)
+    let r2 = wly_json_to_recti(wly_t_jp("[[1,2],[3,4]]"))
+    assert r2.1 == "" && wly_t_eq_rect(r2.0.clone(), 1i64, 2i64, 3i64, 4i64)
+    let r3 = wly_json_to_recti(wly_t_jp("[1,2,3]"))
+    assert r3.1 == "Json not an array of proper size in jsonToRectI"
+    let r4 = wly_json_to_recti(wly_t_jp("[1,2]"))
+    assert r4.1 == "Inner position not well formed in jsonToRectI: Json not an array of size 2 in jsonToVec2I"
+    let r5 = wly_json_to_recti(wly_t_jp("[[1,2],5]"))
+    assert r5.1 == "Inner position not well formed in jsonToRectI: Json not an array of size 2 in jsonToVec2I"
+    let r6 = wly_json_to_recti(wly_t_jp("\"x\""))
+    assert r6.1 == "Json not an array in jsonToRectI"
+    let rj = wly_json_from_recti(wly_t_rect(0i64, 10i64, 20i64, 15i64))
+    let r7 = wly_json_to_recti(rj.clone())
+    assert r7.1 == "" && wly_t_eq_rect(r7.0.clone(), 0i64, 10i64, 20i64, 15i64)
+}
+
+test "bloodbound.E223a region and layout json" {
+    let r = wly_region_new()
+    r.terrain_selector_index = 1u32
+    r.foreground_cave_selector_index = 2u32
+    r.background_cave_selector_index = 3u32
+    r.block_biome_index = 4u8
+    r.environment_biome_index = 5u8
+    r.sub_block_selector_indexes.push(6u32)
+    r.sub_block_selector_indexes.push(7u32)
+    r.foreground_ore_selector_indexes.push(8u32)
+    r.background_ore_selector_indexes.push(9u32)
+    r.region_liquids.cave_liquid = 3u8
+    r.region_liquids.cave_liquid_seed_density = 0.25f32
+    r.region_liquids.ocean_liquid = 2u8
+    r.region_liquids.ocean_liquid_level = 12i64
+    r.region_liquids.enclose_liquids = true
+    r.region_liquids.fill_microdungeons = true
+    let j = wly_region_to_json(r.clone())
+    let ks = aps_obj_entries(j.clone())
+    assert ks.len() == 14u64
+    assert ks[0].0 == "terrainSelectorIndex" && ks[1].0 == "foregroundCaveSelectorIndex" && ks[2].0 == "backgroundCaveSelectorIndex"
+    assert ks[3].0 == "blockBiomeIndex" && ks[4].0 == "environmentBiomeIndex" && ks[5].0 == "caveLiquid"
+    assert ks[6].0 == "caveLiquidSeedDensity" && ks[7].0 == "oceanLiquid" && ks[8].0 == "oceanLiquidLevel"
+    assert ks[9].0 == "encloseLiquids" && ks[10].0 == "fillMicrodungeons" && ks[11].0 == "subBlockSelectorIndexes"
+    assert ks[12].0 == "foregroundOreSelectorIndexes" && ks[13].0 == "backgroundOreSelectorIndexes"
+    let b = wly_region_from_json(j.clone())
+    assert b.1 == ""
+    let br = b.0.clone()
+    assert br.terrain_selector_index == 1u32 && br.foreground_cave_selector_index == 2u32 && br.background_cave_selector_index == 3u32
+    assert br.block_biome_index == 4u8 && br.environment_biome_index == 5u8
+    assert wly_t_eq_u32s(br.sub_block_selector_indexes.clone(), wly_t_u32s2(6u32, 7u32)) == true
+    assert wly_t_eq_u32s(br.foreground_ore_selector_indexes.clone(), wly_t_u32s1(8u32)) == true
+    assert wly_t_eq_u32s(br.background_ore_selector_indexes.clone(), wly_t_u32s1(9u32)) == true
+    assert br.region_liquids.cave_liquid == 3u8 && br.region_liquids.cave_liquid_seed_density == 0.25f32
+    assert br.region_liquids.ocean_liquid == 2u8 && br.region_liquids.ocean_liquid_level == 12i64
+    assert br.region_liquids.enclose_liquids == true && br.region_liquids.fill_microdungeons == true
+    let j2 = wly_region_to_json(br.clone())
+    assert star_json_equal(j.clone(), j2.clone()) == true
+
+    let e1 = wly_region_from_json(gtype_empty_obj())
+    assert e1.1 == "No such key in Json::get(\"terrainSelectorIndex\")"
+    let e2 = wly_region_from_json(wly_t_jp("{\"terrainSelectorIndex\":1,\"foregroundCaveSelectorIndex\":2,\"backgroundCaveSelectorIndex\":3,\"blockBiomeIndex\":1,\"environmentBiomeIndex\":1,\"caveLiquid\":0,\"caveLiquidSeedDensity\":0,\"oceanLiquid\":0,\"oceanLiquidLevel\":0,\"encloseLiquids\":1,\"fillMicrodungeons\":false,\"subBlockSelectorIndexes\":[],\"foregroundOreSelectorIndexes\":[],\"backgroundOreSelectorIndexes\":[]}"))
+    assert e2.1 == "Improper conversion to bool from int"
+    let e3 = wly_region_from_json(wly_t_jp("{\"terrainSelectorIndex\":1}"))
+    assert e3.1 == "No such key in Json::get(\"foregroundCaveSelectorIndex\")"
+}
+
+test "bloodbound.E223a cell lookup and weighting" {
+    let layout = wly_t_layout_dummy(100u64, 50u64, 4u64)
+    layout.region_blending = 10.0f32
+    layout.layers.push(wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64)))
+    layout.layers.push(wly_t_layer(20i64, wly_t_i64s1(30i64), wly_t_u64s2(2u64, 3u64)))
+    let l0 = layout.layers[0u64].clone()
+    let fc1 = wly_find_containing_cell(layout.clone(), l0.clone(), 50i64)
+    assert fc1.0 == 0u64 && fc1.1 == 50i64
+    let fc2 = wly_find_containing_cell(layout.clone(), l0.clone(), -10i64)
+    assert fc2.0 == 1u64 && fc2.1 == 90i64
+    let fc3 = wly_find_containing_cell(layout.clone(), l0.clone(), 150i64)
+    assert fc3.0 == 0u64 && fc3.1 == 50i64
+    let lc0 = wly_left_cell(layout.clone(), l0.clone(), 0u64, 50i64)
+    assert lc0.0 == 1u64 && lc0.1 == 150i64
+    let lc1 = wly_left_cell(layout.clone(), l0.clone(), 1u64, 50i64)
+    assert lc1.0 == 0u64 && lc1.1 == 50i64
+    let rc0 = wly_right_cell(layout.clone(), l0.clone(), 0u64, 50i64)
+    assert rc0.0 == 1u64 && rc0.1 == 50i64
+    let rc1 = wly_right_cell(layout.clone(), l0.clone(), 1u64, 50i64)
+    assert rc1.0 == 0u64 && rc1.1 == -50i64
+    let fl1 = wly_find_layer_and_cell(layout.clone(), 25i64, 10i64)
+    assert fl1.0 == 0u64 && fl1.1 == 0u64
+    let fl2 = wly_find_layer_and_cell(layout.clone(), 60i64, 20i64)
+    assert fl2.0 == 0u64 && fl2.1 == 1u64
+    let fl3 = wly_find_layer_and_cell(layout.clone(), 25i64, 25i64)
+    assert fl3.0 == 1u64 && fl3.1 == 0u64
+    let fl4 = wly_find_layer_and_cell(layout.clone(), 35i64, 25i64)
+    assert fl4.0 == 1u64 && fl4.1 == 1u64
+
+    let w = wly_get_weighting(layout.clone(), 25i64, 0i64)
+    assert w.len() == 1u64 && w[0].weight == 1.0f32 && w[0].x_value == 25i64 && w[0].region_id == 0u64
+    let w2 = wly_get_weighting(layout.clone(), 49i64, 0i64)
+    assert w2.len() == 2u64
+    assert w2[0].weight == 0.6000000238418579f32 && w2[0].x_value == 49i64 && w2[0].region_id == 0u64
+    assert w2[1].weight == 0.4000000059604645f32 && w2[1].x_value == 49i64 && w2[1].region_id == 1u64
+    let w3 = wly_get_weighting(layout.clone(), 50i64, 0i64)
+    assert w3.len() == 2u64
+    assert w3[0].weight == 0.5f32 && w3[0].x_value == 50i64 && w3[0].region_id == 0u64
+    assert w3[1].weight == 0.5f32 && w3[1].x_value == 50i64 && w3[1].region_id == 1u64
+    let w4 = wly_get_weighting(layout.clone(), 25i64, 2i64)
+    assert w4.len() == 1u64 && w4[0].weight == 1.0f32 && w4[0].region_id == 0u64
+    let w5 = wly_get_weighting(layout.clone(), 25i64, 5i64)
+    assert w5.len() == 1u64 && w5[0].weight == 1.0f32 && w5[0].region_id == 0u64
+    let w6 = wly_get_weighting(layout.clone(), 25i64, 15i64)
+    assert w6.len() == 1u64 && w6[0].weight == 1.0f32 && w6[0].region_id == 0u64
+    let w7 = wly_get_weighting(layout.clone(), 25i64, 19i64)
+    assert w7.len() == 2u64
+    assert w7[0].weight == 0.6000000238418579f32 && w7[0].region_id == 0u64
+    assert w7[1].weight == 0.4000000059604645f32 && w7[1].region_id == 2u64
+    let w8 = wly_get_weighting(layout.clone(), 25i64, 20i64)
+    assert w8.len() == 2u64
+    assert w8[0].weight == 0.5f32 && w8[0].region_id == 2u64
+    assert w8[1].weight == 0.5f32 && w8[1].region_id == 0u64
+    let w9 = wly_get_weighting(layout.clone(), 25i64, 22i64)
+    assert w9.len() == 2u64
+    assert w9[0].weight == 0.699999988079071f32 && w9[0].region_id == 2u64
+    assert w9[1].weight == 0.30000001192092896f32 && w9[1].region_id == 0u64
+    let w10 = wly_get_weighting(layout.clone(), 25i64, 24i64)
+    assert w10.len() == 2u64
+    assert w10[0].weight == 0.8999999761581421f32 && w10[0].region_id == 2u64
+    assert w10[1].weight == 0.10000002384185791f32 && w10[1].region_id == 0u64
+    let w11 = wly_get_weighting(layout.clone(), 25i64, 25i64)
+    assert w11.len() == 1u64 && w11[0].weight == 1.0f32 && w11[0].region_id == 2u64
+    let w12 = wly_get_weighting(layout.clone(), -10i64, 0i64)
+    assert w12.len() == 1u64 && w12[0].weight == 1.0f32 && w12[0].x_value == 90i64 && w12[0].region_id == 1u64
+    let w13 = wly_get_weighting(layout.clone(), 120i64, 5i64)
+    assert w13.len() == 1u64 && w13[0].weight == 1.0f32 && w13[0].x_value == 20i64 && w13[0].region_id == 0u64
+    let w14 = wly_get_weighting(layout.clone(), 25i64, 40i64)
+    assert w14.len() == 1u64 && w14[0].weight == 1.0f32 && w14[0].x_value == 25i64 && w14[0].region_id == 2u64
+    let w15 = wly_get_weighting(layout.clone(), 25i64, -1i64)
+    assert w15.len() == 0u64
+    let w16 = wly_get_weighting(layout.clone(), 50i64, 22i64)
+    assert w16.len() == 3u64
+    assert w16[0].weight == 0.699999988079071f32 && w16[0].x_value == 50i64 && w16[0].region_id == 3u64
+    assert w16[1].weight == 0.15000000596046448f32 && w16[1].x_value == 50i64 && w16[1].region_id == 0u64
+    assert w16[2].weight == 0.15000000596046448f32 && w16[2].x_value == 50i64 && w16[2].region_id == 1u64
+    let w17 = wly_get_weighting(layout.clone(), 0i64, 22i64)
+    assert w17.len() == 4u64
+    assert w17[0].weight == 0.3499999940395355f32 && w17[0].x_value == 0i64 && w17[0].region_id == 2u64
+    assert w17[1].weight == 0.3499999940395355f32 && w17[1].x_value == 100i64 && w17[1].region_id == 3u64
+    assert w17[2].weight == 0.15000000596046448f32 && w17[2].x_value == 0i64 && w17[2].region_id == 0u64
+    assert w17[3].weight == 0.15000000596046448f32 && w17[3].x_value == 100i64 && w17[3].region_id == 1u64
+    let w18 = wly_get_weighting(layout.clone(), 100i64, 22i64)
+    assert w18.len() == 4u64
+    assert w18[0].weight == 0.3499999940395355f32 && w18[0].x_value == 0i64 && w18[0].region_id == 2u64
+    assert w18[1].weight == 0.3499999940395355f32 && w18[1].x_value == 100i64 && w18[1].region_id == 3u64
+    assert w18[2].weight == 0.15000000596046448f32 && w18[2].x_value == 0i64 && w18[2].region_id == 0u64
+    assert w18[3].weight == 0.15000000596046448f32 && w18[3].x_value == 100i64 && w18[3].region_id == 1u64
+    let w19 = wly_get_weighting(layout.clone(), 99i64, 22i64)
+    assert w19.len() == 4u64
+    assert w19[0].weight == 0.42000001668930054f32 && w19[0].x_value == 99i64 && w19[0].region_id == 3u64
+    assert w19[1].weight == 0.2800000011920929f32 && w19[1].x_value == -1i64 && w19[1].region_id == 2u64
+    assert w19[2].weight == 0.18000000715255737f32 && w19[2].x_value == 99i64 && w19[2].region_id == 1u64
+    assert w19[3].weight == 0.12000000476837158f32 && w19[3].x_value == -1i64 && w19[3].region_id == 0u64
+}
+
+test "bloodbound.E223a weighting blending zero" {
+    let layout = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    layout.region_blending = 0.0f32
+    layout.layers.push(wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64)))
+    let w1 = wly_get_weighting(layout.clone(), 25i64, 0i64)
+    assert w1.len() == 1u64 && w1[0].weight == 1.0f32 && w1[0].x_value == 25i64 && w1[0].region_id == 0u64
+    let w2 = wly_get_weighting(layout.clone(), 50i64, 0i64)
+    assert w2.len() == 0u64
+}
+
+test "bloodbound.E223a expand region in layer" {
+    let l1 = wly_t_layout_dummy(100u64, 50u64, 3u64)
+    let lay1 = wly_t_layer(0i64, wly_t_i64s2(30i64, 70i64), wly_t_u64s3(0u64, 1u64, 2u64))
+    l1.layers.push(lay1.clone())
+    let e1 = wly_expand_region_in_layer(l1.clone(), lay1.clone(), 1u64, 30i64)
+    assert e1.err == "" && e1.rects.len() == 0u64
+    assert wly_t_eq_u64s(e1.layer.cells.clone(), lay1.cells.clone()) == true
+    let e2 = wly_expand_region_in_layer(l1.clone(), lay1.clone(), 1u64, 50i64)
+    assert e2.err == "" && e2.rects.len() == 2u64
+    assert wly_t_eq_rect(e2.rects[0u64].clone(), 70i64, 0i64, 75i64, 50i64) == true
+    assert wly_t_eq_rect(e2.rects[1u64].clone(), 25i64, 0i64, 30i64, 50i64) == true
+    assert wly_t_eq_i64s(e2.layer.boundaries.clone(), wly_t_i64s2(25i64, 75i64)) == true
+    assert wly_t_eq_u64s(e2.layer.cells.clone(), wly_t_u64s3(0u64, 1u64, 2u64)) == true
+    let e3 = wly_expand_region_in_layer(l1.clone(), lay1.clone(), 1u64, 100i64)
+    assert e3.err == "" && e3.rects.len() == 1u64
+    assert wly_t_eq_rect(e3.rects[0u64].clone(), 0i64, 0i64, 100i64, 50i64) == true
+    assert e3.layer.boundaries.len() == 0u64 && wly_t_eq_u64s(e3.layer.cells.clone(), wly_t_u64s1(1u64)) == true
+
+    let l2 = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    let lay2 = wly_t_layer(0i64, wly_t_i64s1(10i64), wly_t_u64s2(0u64, 1u64))
+    l2.layers.push(lay2.clone())
+    let e4 = wly_expand_region_in_layer(l2.clone(), lay2.clone(), 0u64, 30i64)
+    assert e4.err == "" && e4.rects.len() == 2u64
+    assert wly_t_eq_rect(e4.rects[0u64].clone(), 10i64, 0i64, 20i64, 50i64) == true
+    assert wly_t_eq_rect(e4.rects[1u64].clone(), -10i64, 0i64, 0i64, 50i64) == true
+    assert wly_t_eq_i64s(e4.layer.boundaries.clone(), wly_t_i64s2(20i64, 90i64)) == true
+    assert wly_t_eq_u64s(e4.layer.cells.clone(), wly_t_u64s3(0u64, 1u64, 0u64)) == true
+
+    let l3 = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    let lay3 = wly_t_layer(0i64, wly_t_i64s1(90i64), wly_t_u64s2(0u64, 1u64))
+    l3.layers.push(lay3.clone())
+    let e5 = wly_expand_region_in_layer(l3.clone(), lay3.clone(), 1u64, 30i64)
+    assert e5.err == "" && e5.rects.len() == 2u64
+    assert wly_t_eq_rect(e5.rects[0u64].clone(), 100i64, 0i64, 110i64, 50i64) == true
+    assert wly_t_eq_rect(e5.rects[1u64].clone(), 80i64, 0i64, 90i64, 50i64) == true
+    assert wly_t_eq_i64s(e5.layer.boundaries.clone(), wly_t_i64s2(10i64, 80i64)) == true
+    assert wly_t_eq_u64s(e5.layer.cells.clone(), wly_t_u64s3(1u64, 0u64, 1u64)) == true
+
+    let l4 = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    let lay4 = wly_t_layer(0i64, wly_t_i64s2(20i64, 60i64), wly_t_u64s3(0u64, 1u64, 0u64))
+    l4.layers.push(lay4.clone())
+    let e6 = wly_expand_region_in_layer(l4.clone(), lay4.clone(), 0u64, 50i64)
+    assert e6.err == "" && e6.rects.len() == 0u64
+    assert wly_t_eq_i64s(e6.layer.boundaries.clone(), lay4.boundaries.clone()) == true
+    let e7 = wly_expand_region_in_layer(l4.clone(), lay4.clone(), 0u64, 70i64)
+    assert e7.err == "" && e7.rects.len() == 2u64
+    assert wly_t_eq_rect(e7.rects[0u64].clone(), 20i64, 0i64, 25i64, 50i64) == true
+    assert wly_t_eq_rect(e7.rects[1u64].clone(), 55i64, 0i64, 60i64, 50i64) == true
+    assert wly_t_eq_i64s(e7.layer.boundaries.clone(), wly_t_i64s2(25i64, 55i64)) == true
+    assert wly_t_eq_u64s(e7.layer.cells.clone(), wly_t_u64s3(0u64, 1u64, 0u64)) == true
+
+    let l5 = wly_t_layout_dummy(100u64, 50u64, 1u64)
+    let lay5 = wly_t_layer(0i64, Vec.new<i64>(), wly_t_u64s2(0u64, 0u64))
+    let lay5b = wly_t_layer(0i64, Vec.new<i64>(), wly_t_u64s2(0u64, 0u64))
+    l5.layers.push(wly_t_layer(0i64, Vec.new<i64>(), Vec.new<u64>()))
+    l5.layers[0u64] = WlyLayer { y_start: 0i64, boundaries: Vec.new<i64>(), cells: Vec.new<u64>() }
+    l5.layers[0u64].cells.push(0u64)
+    let e8 = wly_expand_region_in_layer(l5.clone(), l5.layers[0u64].clone(), 0u64, 50i64)
+    assert e8.err == "" && e8.rects.len() == 0u64
+    assert e8.layer.cells.len() == 1u64 && e8.layer.cells[0u64].clone() == 0u64 && e8.layer.boundaries.len() == 0u64
+}
+
+test "bloodbound.E223a preview add and expand" {
+    let l6 = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    let lay6 = wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64))
+    l6.layers.push(lay6.clone())
+    let p1 = wly_preview_add_biome_region(l6.clone(), 30i64, 10i64, 20i64)
+    assert p1.len() == 2u64
+    assert wly_t_eq_rect(p1[0u64].clone(), 30i64, 0i64, 40i64, 50i64) == true
+    assert wly_t_eq_rect(p1[1u64].clone(), 20i64, 0i64, 29i64, 50i64) == true
+    let p2 = wly_preview_add_biome_region(l6.clone(), 60i64, 10i64, 20i64)
+    assert p2.len() == 2u64
+    assert wly_t_eq_rect(p2[0u64].clone(), 60i64, 0i64, 70i64, 50i64) == true
+    assert wly_t_eq_rect(p2[1u64].clone(), 50i64, 0i64, 59i64, 50i64) == true
+    let p3 = wly_preview_add_biome_region(l6.clone(), 50i64, 10i64, 20i64)
+    assert p3.len() == 2u64
+    assert wly_t_eq_rect(p3[0u64].clone(), 50i64, 0i64, 60i64, 50i64) == true
+    assert wly_t_eq_rect(p3[1u64].clone(), 40i64, 0i64, 49i64, 50i64) == true
+    let p4 = wly_preview_expand_biome_region(l6.clone(), 50i64, 10i64, 60i64)
+    assert p4.len() == 2u64
+    assert wly_t_eq_rect(p4[0u64].clone(), 50i64, 0i64, 55i64, 50i64) == true
+    assert wly_t_eq_rect(p4[1u64].clone(), -5i64, 0i64, 0i64, 50i64) == true
+    let p5 = wly_preview_expand_biome_region(l6.clone(), 30i64, 10i64, 40i64)
+    assert p5.len() == 0u64
+}
+
+test "bloodbound.E223a expand biome region" {
+    let l6 = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    let lay6 = wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64))
+    l6.layers.push(lay6.clone())
+    let e1 = wly_expand_biome_region(l6.clone(), 30i64, 10i64, 60i64)
+    assert wly_t_eq_i64s(e1.layers[0u64].clone().boundaries.clone(), wly_t_i64s2(55i64, 95i64)) == true
+    assert wly_t_eq_u64s(e1.layers[0u64].clone().cells.clone(), wly_t_u64s3(0u64, 1u64, 0u64)) == true
+    let e2 = wly_expand_biome_region(l6.clone(), 30i64, 10i64, 30i64)
+    assert wly_t_eq_i64s(e2.layers[0u64].clone().boundaries.clone(), wly_t_i64s1(50i64)) == true
+    assert wly_t_eq_u64s(e2.layers[0u64].clone().cells.clone(), wly_t_u64s2(0u64, 1u64)) == true
+}
+
+test "bloodbound.E223a set layer environment biome" {
+    let layout = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    let ba = biome_new()
+    ba.base_name = "alpha".clone()
+    let bb = biome_new()
+    bb.base_name = "beta".clone()
+    layout.biomes.push(ba.clone())
+    layout.biomes.push(bb.clone())
+    layout.regions[0u64].block_biome_index = 1u8
+    layout.regions[0u64].environment_biome_index = 1u8
+    layout.regions[1u64].block_biome_index = 2u8
+    layout.regions[1u64].environment_biome_index = 2u8
+    layout.layers.push(wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64)))
+    let r1 = wly_set_layer_environment_biome(layout.clone(), 25i64, 10i64)
+    assert r1.2 == "" && r1.1 == "alpha"
+    assert r1.0.regions[0u64].clone().environment_biome_index == 1u8
+    assert r1.0.regions[1u64].clone().environment_biome_index == 1u8
+    let r2 = wly_set_layer_environment_biome(layout.clone(), 75i64, 10i64)
+    assert r2.2 == "" && r2.1 == "beta"
+    assert r2.0.regions[0u64].clone().environment_biome_index == 2u8
+    assert r2.0.regions[1u64].clone().environment_biome_index == 2u8
+
+    let bad = wly_t_layout_dummy(100u64, 50u64, 2u64)
+    bad.biomes.push(ba.clone())
+    bad.regions[0u64].block_biome_index = 0u8
+    bad.layers.push(wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64)))
+    let r3 = wly_set_layer_environment_biome(bad.clone(), 25i64, 10i64)
+    assert r3.2 == "WorldLayout::getTerrainSelector called with null or out of range BiomeIndex"
+}
+
+test "bloodbound.E223a build region selectors and errors" {
+    let db = wly_t_db_terr()
+    let ba = biome_new()
+    ba.base_name = "alpha".clone()
+    ba.sub_blocks.push(10i64)
+    ba.sub_blocks.push(11i64)
+    ba.ores.push((100i64, 0.5f32))
+    ba.ores.push((101i64, 0.25f32))
+    let fac = wly_biome_factory_add(wly_biome_factory_new(), "alpha".clone(), ba.clone())
+    let env = wly_env_new(fac.clone(), db.clone(), false, 8i64)
+    let layout0 = wly_layout_new_sized(100u64, 50u64)
+    let p = wly_region_params_new()
+    p.base_height = 25i64
+    p.threat_level = 0.75f32
+    p.biome_name = .Some("alpha".clone())
+    p.terrain_selector = .Some("T".clone())
+    p.fg_cave_selector = .Some("FG".clone())
+    p.bg_cave_selector = .Some("BG".clone())
+    p.fg_ore_selector = .Some("FO".clone())
+    p.bg_ore_selector = .Some("BO".clone())
+    p.sub_block_selector = .Some("SB".clone())
+    let r = wly_build_region(layout0.clone(), 42u64, p.clone(), env.clone())
+    assert r.2 == ""
+    let layout = r.0.clone()
+    assert layout.biomes.len() == 1u64 && layout.biomes[0u64].clone().base_name == "alpha"
+    assert layout.selectors.len() == 9u64
+    let reg = r.1.clone()
+    assert reg.terrain_selector_index == 1u32 && reg.foreground_cave_selector_index == 2u32 && reg.background_cave_selector_index == 3u32
+    assert reg.block_biome_index == 1u8 && reg.environment_biome_index == 1u8
+    assert wly_t_eq_u32s(reg.sub_block_selector_indexes.clone(), wly_t_u32s2(4u32, 5u32)) == true
+    assert wly_t_eq_u32s(reg.foreground_ore_selector_indexes.clone(), wly_t_u32s2(6u32, 8u32)) == true
+    assert wly_t_eq_u32s(reg.background_ore_selector_indexes.clone(), wly_t_u32s2(7u32, 9u32)) == true
+
+    let s1 = wly_t_sel_params(layout.clone(), 1i64)
+    assert s1.world_width == 100u32 && s1.base_height == 25.0f32 && s1.commonality == 1.0f32 && s1.seed == 16196973387081780793u64
+    let s2 = wly_t_sel_params(layout.clone(), 2i64)
+    assert s2.seed == 11263699840001798218u64 && s2.base_height == 25.0f32 && s2.commonality == 1.0f32
+    let s3 = wly_t_sel_params(layout.clone(), 3i64)
+    assert s3.seed == 183425878750060230u64
+    let s4 = wly_t_sel_params(layout.clone(), 4i64)
+    assert s4.seed == 1683378751565551641u64 && s4.commonality == 1.0f32 && s4.base_height == 25.0f32 && s4.world_width == 100u32
+    let s5 = wly_t_sel_params(layout.clone(), 5i64)
+    assert s5.seed == 15154516756925682585u64 && s5.commonality == 1.0f32
+    let s6 = wly_t_sel_params(layout.clone(), 6i64)
+    assert s6.seed == 1218853620263580861u64 && s6.commonality == 0.5f32 && s6.world_width == 100u32 && s6.base_height == 25.0f32
+    let s7 = wly_t_sel_params(layout.clone(), 7i64)
+    assert s7.seed == 3637309001944410923u64 && s7.commonality == 0.5f32
+    let s8 = wly_t_sel_params(layout.clone(), 8i64)
+    assert s8.seed == 17023390994605624789u64 && s8.commonality == 0.25f32
+    let s9 = wly_t_sel_params(layout.clone(), 9i64)
+    assert s9.seed == 2252700267347354392u64 && s9.commonality == 0.25f32
+    assert wly_t_sel_value(layout.clone(), 1i64) == 1.0f32
+    assert wly_t_sel_value(layout.clone(), 4i64) == 4.0f32
+    assert wly_t_sel_value(layout.clone(), 6i64) == 5.0f32
+    assert wly_t_sel_value(layout.clone(), 9i64) == 6.0f32
+
+    let p_bad1 = p.clone()
+    p_bad1.terrain_selector = .Some("ZZ".clone())
+    let e1 = wly_build_region(layout0.clone(), 42u64, p_bad1.clone(), env.clone())
+    assert e1.2 == "No such terrain selector 'ZZ'"
+    let p_bad2 = p.clone()
+    p_bad2.biome_name = .Some("nope".clone())
+    let e2 = wly_build_region(layout0.clone(), 42u64, p_bad2.clone(), env.clone())
+    assert e2.2 == "No such biome 'nope'"
+    let p_bad3 = p.clone()
+    p_bad3.terrain_selector = .Some("".clone())
+    let e3 = wly_build_region(layout0.clone(), 42u64, p_bad3.clone(), env.clone())
+    assert e3.2 == "No such terrain selector ''"
+    let g1 = wly_get_biome(layout.clone(), 0i64)
+    assert g1.1 == "WorldLayout::getTerrainSelector called with null or out of range BiomeIndex"
+    let g2 = wly_get_biome(layout.clone(), 2i64)
+    assert g2.1 == "WorldLayout::getTerrainSelector called with null or out of range BiomeIndex"
+    let g3 = wly_get_terrain_selector(layout.clone(), 0i64)
+    assert g3.1 == "WorldLayout::getTerrainSelector called with null or out of range TerrainSelectorIndex"
+    let g4 = wly_get_terrain_selector(layout.clone(), 10i64)
+    assert g4.1 == "WorldLayout::getTerrainSelector called with null or out of range TerrainSelectorIndex"
+    let g5 = wly_get_biome(layout.clone(), 1i64)
+    assert g5.1 == "" && (g5.0 is .Some(_))
+}
+
+test "bloodbound.E223a terrestrial layout" {
+    let db = wly_t_db_terr()
+    let fac = wly_t_factory_beta()
+    let env = wly_env_new(fac.clone(), db.clone(), false, 8i64)
+    let params = wly_t_terr_params("beta".clone(), 0.0f32, 10.0f32, 5i64)
+    let r = wly_build_terrestrial_layout(params.clone(), 42u64, env.clone())
+    assert r.1 == ""
+    let layout = r.0.clone()
+    assert layout.world_w == 100u64 && layout.world_h == 50u64 && layout.region_blending == 10.0f32
+    assert layout.layers.len() == 5u64
+    assert layout.biomes.len() == 15u64
+    assert layout.selectors.len() == 45u64
+    assert layout.regions.len() == 10u64
+    assert layout.player_start_search_regions.len() == 20u64
+    assert layout.block_noise is .None && layout.blend_noise is .None
+
+    let y_starts = wly_t_i64s3(0i64, 10i64, 20i64)
+    assert layout.layers[0u64].clone().y_start == 0i64 && layout.layers[1u64].clone().y_start == 10i64
+    assert layout.layers[2u64].clone().y_start == 20i64 && layout.layers[3u64].clone().y_start == 30i64
+    assert layout.layers[4u64].clone().y_start == 40i64
+    assert wly_t_eq_i64s(layout.layers[0u64].clone().boundaries.clone(), wly_t_i64s3(21i64, 71i64, 96i64)) == true
+    assert wly_t_eq_i64s(layout.layers[1u64].clone().boundaries.clone(), wly_t_i64s3(34i64, 59i64, 84i64)) == true
+    assert wly_t_eq_i64s(layout.layers[2u64].clone().boundaries.clone(), wly_t_i64s3(22i64, 47i64, 97i64)) == true
+    assert wly_t_eq_i64s(layout.layers[3u64].clone().boundaries.clone(), wly_t_i64s3(29i64, 54i64, 79i64)) == true
+    assert wly_t_eq_i64s(layout.layers[4u64].clone().boundaries.clone(), wly_t_i64s3(6i64, 56i64, 81i64)) == true
+    assert wly_t_eq_u64s(layout.layers[0u64].clone().cells.clone(), wly_t_u64s4(0u64, 1u64, 0u64, 0u64)) == true
+    assert wly_t_eq_u64s(layout.layers[1u64].clone().cells.clone(), wly_t_u64s4(3u64, 2u64, 2u64, 3u64)) == true
+    assert wly_t_eq_u64s(layout.layers[2u64].clone().cells.clone(), wly_t_u64s4(4u64, 4u64, 5u64, 4u64)) == true
+    assert wly_t_eq_u64s(layout.layers[3u64].clone().cells.clone(), wly_t_u64s4(7u64, 6u64, 6u64, 7u64)) == true
+    assert wly_t_eq_u64s(layout.layers[4u64].clone().cells.clone(), wly_t_u64s4(8u64, 9u64, 8u64, 8u64)) == true
+
+    let li = 0u64
+    while li < 5u64 {
+        let base = li.clone() * 2u64
+        let r0 = layout.regions[base.clone()].clone()
+        let r1 = layout.regions[base.clone() + 1u64].clone()
+        let b0 = (li.clone() * 3u64) + 2u64
+        let b1 = (li.clone() * 3u64) + 3u64
+        let e0 = (li.clone() * 3u64) + 1u64
+        assert r0.block_biome_index.to_u64() == b0 && r1.block_biome_index.to_u64() == b1
+        assert r0.environment_biome_index.to_u64() == e0 && r1.environment_biome_index.to_u64() == e0
+        let sbase = li.clone() * 9u64
+        assert r0.terrain_selector_index.to_u64() == sbase.clone() + 4u64
+        assert r0.foreground_cave_selector_index.to_u64() == sbase.clone() + 5u64
+        assert r0.background_cave_selector_index.to_u64() == sbase.clone() + 6u64
+        assert r1.terrain_selector_index.to_u64() == sbase.clone() + 7u64
+        assert r1.foreground_cave_selector_index.to_u64() == sbase.clone() + 8u64
+        assert r1.background_cave_selector_index.to_u64() == sbase.clone() + 9u64
+        li = li + 1u64
+    }
+
+    let base_hs = [5.0f32, 15.0f32, 25.0f32, 35.0f32, 45.0f32]
+    let seeds = [16196973387081780793u64, 11263699840001798218u64, 183425878750060230u64]
+    let li2 = 0u64
+    while li2 < 5u64 {
+        let k = 0u64
+        while k < 9u64 {
+            let idx = (li2.clone() * 9u64) + k.clone() + 1u64
+            let sp = wly_t_sel_params(layout.clone(), idx.to_i64())
+            assert sp.world_width == 100u32
+            assert sp.base_height == base_hs[li2.clone()]
+            assert sp.commonality == 1.0f32
+            assert sp.seed == seeds[k.clone() % 3u64]
+            k = k + 1u64
+        }
+        li2 = li2 + 1u64
+    }
+    assert wly_t_sel_value(layout.clone(), 1i64) == 1.0f32
+    assert wly_t_sel_value(layout.clone(), 2i64) == 2.0f32
+    assert wly_t_sel_value(layout.clone(), 3i64) == 3.0f32
+    assert wly_t_sel_value(layout.clone(), 44i64) == 2.0f32
+
+    let ps = layout.player_start_search_regions.clone()
+    assert wly_t_eq_rect(ps[0u64].clone(), 0i64, 0i64, 21i64, 13i64) == true
+    assert wly_t_eq_rect(ps[1u64].clone(), 21i64, 0i64, 71i64, 13i64) == true
+    assert wly_t_eq_rect(ps[2u64].clone(), 71i64, 0i64, 96i64, 13i64) == true
+    assert wly_t_eq_rect(ps[3u64].clone(), 96i64, 0i64, 100i64, 13i64) == true
+    assert wly_t_eq_rect(ps[4u64].clone(), 0i64, 7i64, 34i64, 23i64) == true
+    assert wly_t_eq_rect(ps[5u64].clone(), 34i64, 7i64, 59i64, 23i64) == true
+    assert wly_t_eq_rect(ps[6u64].clone(), 59i64, 7i64, 84i64, 23i64) == true
+    assert wly_t_eq_rect(ps[7u64].clone(), 84i64, 7i64, 100i64, 23i64) == true
+    assert wly_t_eq_rect(ps[8u64].clone(), 0i64, 17i64, 22i64, 33i64) == true
+    assert wly_t_eq_rect(ps[9u64].clone(), 22i64, 17i64, 47i64, 33i64) == true
+    assert wly_t_eq_rect(ps[10u64].clone(), 47i64, 17i64, 97i64, 33i64) == true
+    assert wly_t_eq_rect(ps[11u64].clone(), 97i64, 17i64, 100i64, 33i64) == true
+    assert wly_t_eq_rect(ps[12u64].clone(), 0i64, 27i64, 29i64, 43i64) == true
+    assert wly_t_eq_rect(ps[13u64].clone(), 29i64, 27i64, 54i64, 43i64) == true
+    assert wly_t_eq_rect(ps[14u64].clone(), 54i64, 27i64, 79i64, 43i64) == true
+    assert wly_t_eq_rect(ps[15u64].clone(), 79i64, 27i64, 100i64, 43i64) == true
+    assert wly_t_eq_rect(ps[16u64].clone(), 0i64, 37i64, 6i64, 50i64) == true
+    assert wly_t_eq_rect(ps[17u64].clone(), 6i64, 37i64, 56i64, 50i64) == true
+    assert wly_t_eq_rect(ps[18u64].clone(), 56i64, 37i64, 81i64, 50i64) == true
+    assert wly_t_eq_rect(ps[19u64].clone(), 81i64, 37i64, 100i64, 50i64) == true
+
+    let env_true = wly_env_new(fac.clone(), db.clone(), true, 8i64)
+    let r2 = wly_build_terrestrial_layout(params.clone(), 42u64, env_true.clone())
+    assert r2.1 == ""
+    let l2 = r2.0.clone()
+    assert l2.regions[0u64].clone().environment_biome_index == 2u8
+    assert l2.regions[1u64].clone().environment_biome_index == 2u8
+    assert l2.regions[2u64].clone().environment_biome_index == 5u8
+    assert l2.regions[3u64].clone().environment_biome_index == 5u8
+    assert l2.regions[8u64].clone().environment_biome_index == 14u8
+    assert l2.regions[9u64].clone().environment_biome_index == 14u8
+
+    let pn = wly_perlinf_from_seed(wly_t_jp("{\"type\":\"perlin\",\"octaves\":2,\"frequency\":0.1,\"amplitude\":3.0,\"bias\":0.5}"), 12345u64)
+    assert pn.1 == ""
+    let params2 = params.clone()
+    params2.block_noise_config = .Some(wly_t_bn_cfg())
+    params2.blend_noise_config = .Some(wly_t_jp("{\"type\":\"perlin\",\"octaves\":2,\"frequency\":0.1,\"amplitude\":3.0,\"bias\":0.5}"))
+    let r3 = wly_build_terrestrial_layout(params2.clone(), 42u64, env.clone())
+    assert r3.1 == ""
+    assert r3.0.block_noise is .Some(_) && r3.0.blend_noise is .Some(_)
+    if r3.0.blend_noise is .Some(bn) {
+        assert bn.seed == 14335331718968165488u64
+        assert bn.octaves == 2i64 && bn.freq == 0.1f32 && bn.amp == 3.0f32 && bn.bias == 0.5f32 && bn.typ == 1i64
+    }
+    if r3.0.block_noise is .Some(bnc) {
+        let ap = wly_block_noise_apply(bnc.clone(), 10i64, 20i64, 100u64, 50u64)
+        assert ap.1 == "" && ap.0.0 == 13i64 && ap.0.1 == 19i64
+    }
+}
+
+test "bloodbound.E223a add layer boundaries and errors" {
+    let db = wly_t_db_terr()
+    let fac = wly_t_factory_beta()
+    let env = wly_env_new(fac.clone(), db.clone(), false, 8i64)
+    let p = wly_t_region_params_terr("beta".clone(), 5i64, 0.0f32)
+    let psub = wly_t_region_params_terr("beta".clone(), 5i64, 0.0f32)
+    let nos = Vec.new<WlyRegionParams>()
+    let ys = [0i64, 10i64, 20i64, 30i64, 40i64]
+    let eb = [wly_t_i64s3(21i64, 71i64, 96i64), wly_t_i64s3(34i64, 59i64, 84i64), wly_t_i64s3(22i64, 47i64, 97i64), wly_t_i64s3(29i64, 54i64, 79i64), wly_t_i64s3(6i64, 56i64, 81i64)]
+    let ec = [wly_t_u64s4(0u64, 1u64, 0u64, 0u64), wly_t_u64s4(1u64, 0u64, 0u64, 1u64), wly_t_u64s4(0u64, 0u64, 1u64, 0u64), wly_t_u64s4(1u64, 0u64, 0u64, 1u64), wly_t_u64s4(0u64, 1u64, 0u64, 0u64)]
+    let i = 0u64
+    while i < 5u64 {
+        let l0 = wly_layout_new_sized(100u64, 50u64)
+        let a = wly_add_layer_terrestrial(l0.clone(), 42u64, ys[i.clone()], 5i64, "beta".clone(), p.clone(), psub.clone(), nos.clone(), nos.clone(), (1.0f32, 1.0f32), (0.5f32, 0.5f32), env.clone())
+        assert a.1 == ""
+        let lay = a.0.layers[0u64].clone()
+        assert wly_t_eq_i64s(lay.boundaries.clone(), eb[i.clone()].clone()) == true
+        assert wly_t_eq_u64s(lay.cells.clone(), ec[i.clone()].clone()) == true
+        assert a.0.regions.len() == 2u64 && a.0.biomes.len() == 3u64 && a.0.selectors.len() == 9u64
+        assert a.0.regions[0u64].clone().block_biome_index == 2u8 && a.0.regions[1u64].clone().block_biome_index == 3u8
+        assert a.0.regions[0u64].clone().environment_biome_index == 1u8 && a.0.regions[1u64].clone().environment_biome_index == 1u8
+        assert a.0.player_start_search_regions.len() == 4u64
+        i = i + 1u64
+    }
+
+    let lv = wly_layout_new_sized(100u64, 50u64)
+    let av = wly_add_layer_terrestrial(lv.clone(), 42u64, 10i64, 15i64, "beta".clone(), p.clone(), psub.clone(), nos.clone(), nos.clone(), (0.5f32, 1.0f32), (0.2f32, 0.5f32), env.clone())
+    assert av.1 == ""
+    assert wly_t_eq_i64s(av.0.layers[0u64].clone().boundaries.clone(), wly_t_i64s3(30i64, 59i64, 87i64)) == true
+    assert wly_t_eq_u64s(av.0.layers[0u64].clone().cells.clone(), wly_t_u64s4(1u64, 0u64, 0u64, 1u64)) == true
+
+    let lw = wly_layout_new_sized(100u64, 50u64)
+    let aw = wly_add_layer_terrestrial(lw.clone(), 3u64, 0i64, 5i64, "beta".clone(), p.clone(), psub.clone(), nos.clone(), nos.clone(), (1.0f32, 1.0f32), (0.5f32, 0.5f32), env.clone())
+    assert aw.1 == ""
+    assert wly_t_eq_i64s(aw.0.layers[0u64].clone().boundaries.clone(), wly_t_i64s3(23i64, 73i64, 98i64)) == true
+    assert wly_t_eq_u64s(aw.0.layers[0u64].clone().cells.clone(), wly_t_u64s4(0u64, 1u64, 0u64, 0u64)) == true
+
+    let lerr = wly_layout_new_sized(100u64, 50u64)
+    let aerr = wly_add_layer_terrestrial(lerr.clone(), 42u64, 0i64, 5i64, "beta".clone(), p.clone(), psub.clone(), nos.clone(), nos.clone(), (1.0f32, 1.0f32), (1.0f32, 1.0f32), env.clone())
+    assert aerr.1 == "Relative size of subRegion must be less than 1.0!"
+
+    let lbi = wly_layout_new_sized(100u64, 50u64)
+    let pbad = wly_t_region_params_terr("nope".clone(), 5i64, 0.0f32)
+    let abi = wly_add_layer_single(lbi.clone(), 42u64, 0i64, pbad.clone(), env.clone())
+    assert abi.1 == "No such biome 'nope'"
+    let lbi2 = wly_layout_new_sized(100u64, 50u64)
+    let abi2 = wly_add_layer_single(lbi2.clone(), 42u64, 0i64, p.clone(), env.clone())
+    assert abi2.1 == ""
+    assert abi2.0.layers.len() == 1u64 && abi2.0.regions.len() == 1u64 && abi2.0.biomes.len() == 1u64 && abi2.0.selectors.len() == 3u64
+    assert abi2.0.layers[0u64].clone().boundaries.len() == 0u64 && abi2.0.layers[0u64].clone().cells.len() == 1u64
+}
+
+test "bloodbound.E223a asteroids layout" {
+    let names = ["TA", "CA", "CBA", "OA", "SBA", "TB", "CB", "CBB", "OB", "SBB", "TE", "CE", "CBE", "OE", "SBE"]
+    let vals = [1.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32, 2.0f32, 21.0f32, 22.0f32, 23.0f32, 24.0f32, 3.0f32, 31.0f32, 32.0f32, 33.0f32, 34.0f32]
+    let db = tlr_db_new()
+    let i = 0u64
+    while i < names.len() {
+        db = wly_t_db_add(db.clone(), names[i.clone()].clone(), vals[i.clone()].clone())
+        i = i + 1u64
+    }
+    let b = biome_new()
+    b.base_name = "rock".clone()
+    let fac = wly_biome_factory_add(wly_biome_factory_new(), "rock".clone(), b.clone())
+    let env = wly_env_new(fac.clone(), db.clone(), false, 8i64)
+    let cfg = wly_t_jp("{\"terrains\":[{\"terrainSelector\":\"TA\",\"caveSelector\":\"CA\",\"bgCaveSelector\":\"CBA\",\"oreSelector\":\"OA\",\"subBlockSelector\":\"SBA\"},{\"terrainSelector\":\"TB\",\"caveSelector\":\"CB\",\"bgCaveSelector\":\"CBB\",\"oreSelector\":\"OB\",\"subBlockSelector\":\"SBB\"}],\"emptyTerrain\":{\"terrainSelector\":\"TE\",\"caveSelector\":\"CE\",\"bgCaveSelector\":\"CBE\",\"oreSelector\":\"OE\",\"subBlockSelector\":\"SBE\"}}")
+    let p = WlyAsteroidsParams { world_size: (100u64, 50u64), threat_level: 0.5f32, blend_size: 8.0f32, asteroid_biome: "rock".clone(), asteroid_top_level: 40i64, asteroid_bottom_level: 10i64, asteroids_config: cfg.clone() }
+    let r = wly_build_asteroids_layout(p.clone(), 42u64, env.clone())
+    assert r.1 == ""
+    let layout = r.0.clone()
+    assert layout.world_w == 100u64 && layout.world_h == 50u64 && layout.region_blending == 8.0f32
+    assert layout.layers.len() == 3u64
+    assert layout.layers[0u64].clone().y_start == 0i64 && layout.layers[1u64].clone().y_start == 10i64 && layout.layers[2u64].clone().y_start == 40i64
+    assert layout.regions.len() == 3u64 && layout.biomes.len() == 3u64 && layout.selectors.len() == 9u64
+    assert layout.regions[0u64].clone().terrain_selector_index == 1u32 && layout.regions[0u64].clone().block_biome_index == 1u8
+    assert layout.regions[1u64].clone().terrain_selector_index == 4u32 && layout.regions[1u64].clone().block_biome_index == 2u8
+    assert layout.regions[2u64].clone().terrain_selector_index == 7u32 && layout.regions[2u64].clone().block_biome_index == 3u8
+    assert wly_t_eq_u64s(layout.layers[0u64].clone().cells.clone(), wly_t_u64s1(0u64)) == true
+    assert layout.layers[1u64].clone().cells[0u64].clone() == 1u64 && layout.layers[2u64].clone().cells[0u64].clone() == 2u64
+    let s4 = wly_t_sel_params(layout.clone(), 4i64)
+    assert s4.world_width == 100u32 && s4.base_height == 25.0f32 && s4.seed == 16196973387081780793u64 && s4.commonality == 1.0f32
+    let s5 = wly_t_sel_params(layout.clone(), 5i64)
+    assert s5.seed == 11263699840001798218u64
+    let s6 = wly_t_sel_params(layout.clone(), 6i64)
+    assert s6.seed == 183425878750060230u64
+    assert wly_t_sel_value(layout.clone(), 4i64) == 2.0f32
+    assert wly_t_sel_value(layout.clone(), 7i64) == 3.0f32
+    assert layout.player_start_search_regions.len() == 1u64
+    assert wly_t_eq_rect(layout.player_start_search_regions[0u64].clone(), 0i64, 10i64, 100i64, 40i64) == true
+    assert layout.block_noise is .None && layout.blend_noise is .None
+
+    let r2 = wly_build_asteroids_layout(p.clone(), 123456789u64, env.clone())
+    assert r2.1 == ""
+    let l2 = r2.0.clone()
+    assert wly_t_sel_value(l2.clone(), 4i64) == 1.0f32
+    assert l2.regions[1u64].clone().terrain_selector_index == 4u32
+    let s4b = wly_t_sel_params(l2.clone(), 4i64)
+    assert s4b.seed == 13915098602312591238u64
+
+    let badcfg = wly_t_jp("{\"terrains\":[],\"emptyTerrain\":{\"terrainSelector\":\"TE\",\"caveSelector\":\"CE\",\"bgCaveSelector\":\"CBE\",\"oreSelector\":\"OE\",\"subBlockSelector\":\"SBE\"}}")
+    let pbad = WlyAsteroidsParams { world_size: (100u64, 50u64), threat_level: 0.5f32, blend_size: 8.0f32, asteroid_biome: "rock".clone(), asteroid_top_level: 40i64, asteroid_bottom_level: 10i64, asteroids_config: badcfg.clone() }
+    let r3 = wly_build_asteroids_layout(pbad.clone(), 42u64, env.clone())
+    assert r3.1 == "Empty container in randFrom"
+    let missing = wly_t_jp("{\"emptyTerrain\":{\"terrainSelector\":\"TE\",\"caveSelector\":\"CE\",\"bgCaveSelector\":\"CBE\",\"oreSelector\":\"OE\",\"subBlockSelector\":\"SBE\"}}")
+    let pm = WlyAsteroidsParams { world_size: (100u64, 50u64), threat_level: 0.5f32, blend_size: 8.0f32, asteroid_biome: "rock".clone(), asteroid_top_level: 40i64, asteroid_bottom_level: 10i64, asteroids_config: missing.clone() }
+    let r4 = wly_build_asteroids_layout(pm.clone(), 42u64, env.clone())
+    assert r4.1 == "No such key in Json::get(\"terrains\")"
+}
+
+test "bloodbound.E223a floating dungeon layout" {
+    let db = tlr_db_new()
+    let b = biome_new()
+    b.base_name = "beta".clone()
+    let fac = wly_biome_factory_add(wly_biome_factory_new(), "beta".clone(), b.clone())
+    let env = wly_env_new(fac.clone(), db.clone(), false, 8i64)
+    let p = WlyFloatingDungeonParams { world_size: (50u64, 50u64), threat_level: 0.25f32, dungeon_surface_height: 20i64, biome: .Some("beta".clone()) }
+    let r = wly_build_floating_dungeon_layout(p.clone(), 7u64, env.clone())
+    assert r.1 == ""
+    let layout = r.0.clone()
+    assert layout.world_w == 50u64 && layout.world_h == 50u64
+    assert layout.layers.len() == 1u64 && layout.layers[0u64].clone().y_start == 0i64
+    assert layout.layers[0u64].clone().cells.len() == 1u64 && layout.layers[0u64].clone().cells[0u64].clone() == 0u64
+    assert layout.layers[0u64].clone().boundaries.len() == 0u64
+    assert layout.regions.len() == 1u64 && layout.regions[0u64].clone().block_biome_index == 1u8 && layout.regions[0u64].clone().environment_biome_index == 1u8
+    assert layout.selectors.len() == 0u64 && layout.biomes.len() == 1u64 && layout.player_start_search_regions.len() == 0u64
+
+    let pn = WlyFloatingDungeonParams { world_size: (50u64, 50u64), threat_level: 0.25f32, dungeon_surface_height: 20i64, biome: Option<str>.None }
+    let rn = wly_build_floating_dungeon_layout(pn.clone(), 7u64, env.clone())
+    assert rn.1 == ""
+    assert rn.0.layers.len() == 1u64 && rn.0.regions[0u64].clone().block_biome_index == 0u8 && rn.0.regions[0u64].clone().environment_biome_index == 0u8
+    assert rn.0.biomes.len() == 0u64 && rn.0.selectors.len() == 0u64
+
+    let pb = WlyFloatingDungeonParams { world_size: (50u64, 50u64), threat_level: 0.25f32, dungeon_surface_height: 20i64, biome: .Some("nope".clone()) }
+    let rb = wly_build_floating_dungeon_layout(pb.clone(), 7u64, env.clone())
+    assert rb.1 == "No such biome 'nope'"
+    assert rb.0.layers.len() == 0u64
+}
+
+test "bloodbound.E223a add biome region" {
+    let db = wly_t_db_add(tlr_db_new(), "SB".clone(), 4.0f32)
+    let ba = biome_new()
+    ba.base_name = "alpha".clone()
+    ba.sub_blocks.push(1i64)
+    ba.ores.push((10i64, 0.5f32))
+    let bb = biome_new()
+    bb.base_name = "beta".clone()
+    let fac = wly_biome_factory_add(wly_biome_factory_add(wly_biome_factory_new(), "alpha".clone(), ba.clone()), "beta".clone(), bb.clone())
+    let env = wly_env_new(fac.clone(), db.clone(), false, 8i64)
+
+    let layout = wly_layout_new_sized(100u64, 50u64)
+    layout.region_blending = 10.0f32
+    layout.selectors.push(wly_t_sel_const(1.0f32))
+    layout.selectors.push(wly_t_sel_const(2.0f32))
+    layout.selectors.push(wly_t_sel_const(3.0f32))
+    let olda = biome_new()
+    olda.base_name = "alpha".clone()
+    olda.ores.push((99i64, 1.0f32))
+    let oldb = biome_new()
+    oldb.base_name = "beta".clone()
+    layout.biomes.push(olda.clone())
+    layout.biomes.push(oldb.clone())
+    let r0 = wly_region_new()
+    r0.terrain_selector_index = 1u32
+    r0.foreground_cave_selector_index = 2u32
+    r0.background_cave_selector_index = 3u32
+    r0.block_biome_index = 1u8
+    r0.environment_biome_index = 1u8
+    r0.region_liquids.cave_liquid = 3u8
+    r0.region_liquids.cave_liquid_seed_density = 0.125f32
+    r0.region_liquids.fill_microdungeons = true
+    let r1 = wly_region_new()
+    r1.terrain_selector_index = 1u32
+    r1.foreground_cave_selector_index = 2u32
+    r1.background_cave_selector_index = 3u32
+    r1.block_biome_index = 2u8
+    r1.environment_biome_index = 2u8
+    layout.regions.push(r0.clone())
+    layout.regions.push(r1.clone())
+    layout.layers.push(wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64)))
+
+    let params = wly_t_terr_params("alpha".clone(), 0.5f32, 10.0f32, 5i64)
+    let a = wly_add_biome_region(layout.clone(), params.clone(), 42u64, 30i64, 10i64, "alpha".clone(), "SB".clone(), 20i64, env.clone())
+    assert a.1 == ""
+    let l2 = a.0.clone()
+    assert l2.regions.len() == 3u64 && l2.biomes.len() == 3u64 && l2.selectors.len() == 4u64
+    let nr = l2.regions[2u64].clone()
+    assert nr.block_biome_index == 3u8 && nr.environment_biome_index == 1u8
+    assert nr.terrain_selector_index == 1u32 && nr.foreground_cave_selector_index == 2u32 && nr.background_cave_selector_index == 3u32
+    assert nr.foreground_ore_selector_indexes.len() == 0u64 && nr.background_ore_selector_indexes.len() == 0u64
+    assert wly_t_eq_u32s(nr.sub_block_selector_indexes.clone(), wly_t_u32s1(4u32)) == true
+    assert nr.region_liquids.cave_liquid == 3u8 && nr.region_liquids.cave_liquid_seed_density == 0.125f32 && nr.region_liquids.fill_microdungeons == true
+    assert l2.biomes[2u64].clone().base_name == "alpha"
+    assert l2.biomes[2u64].clone().ores.len() == 1u64 && l2.biomes[2u64].clone().ores[0u64].0.clone() == 99i64 && l2.biomes[2u64].clone().ores[0u64].1.clone() == 1.0f32
+    assert l2.biomes[2u64].clone().sub_blocks.len() == 1u64 && l2.biomes[2u64].clone().sub_blocks[0u64].clone() == 1i64
+    let sp = wly_t_sel_params(l2.clone(), 4i64)
+    assert sp.seed == 1683378751565551641u64 && sp.world_width == 100u32 && sp.base_height == 5.0f32 && sp.commonality == 1.0f32
+    assert wly_t_eq_u64s(l2.layers[0u64].clone().cells.clone(), wly_t_u64s4(0u64, 2u64, 0u64, 1u64)) == true
+    assert wly_t_eq_i64s(l2.layers[0u64].clone().boundaries.clone(), wly_t_i64s3(20i64, 40i64, 50i64)) == true
+    assert l2.regions[0u64].clone().block_biome_index == 1u8 && l2.regions[1u64].clone().block_biome_index == 2u8
+
+    let badb = wly_add_biome_region(layout.clone(), params.clone(), 42u64, 30i64, 10i64, "nope".clone(), "SB".clone(), 20i64, env.clone())
+    assert badb.1 == "No such biome 'nope'"
+    let bads = wly_add_biome_region(layout.clone(), params.clone(), 42u64, 30i64, 10i64, "alpha".clone(), "ZZ".clone(), 20i64, env.clone())
+    assert bads.1 == "No such terrain selector 'ZZ'"
+}
+
+test "bloodbound.E223a layout roundtrip and errors" {
+    let layout = wly_layout_new_sized(100u64, 50u64)
+    let b0 = biome_new()
+    b0.base_name = "gamma".clone()
+    b0.description = "d".clone()
+    b0.main_block = 5i64
+    b0.sub_blocks.push(1i64)
+    b0.sub_blocks.push(2i64)
+    b0.ores.push((10i64, 0.5f32))
+    b0.ores.push((11i64, 0.25f32))
+    b0.hue_shift = 0.5f32
+    b0.material_hue = 7i64
+    layout.biomes.push(b0.clone())
+    let si = 1i64
+    while si <= 8i64 {
+        layout.selectors.push(wly_t_sel_const(si.to_f32()))
+        si = si + 1i64
+    }
+    let r0 = wly_region_new()
+    r0.terrain_selector_index = 1u32
+    r0.foreground_cave_selector_index = 2u32
+    r0.background_cave_selector_index = 3u32
+    r0.block_biome_index = 1u8
+    r0.environment_biome_index = 2u8
+    r0.sub_block_selector_indexes.push(4u32)
+    r0.sub_block_selector_indexes.push(5u32)
+    r0.foreground_ore_selector_indexes.push(6u32)
+    r0.background_ore_selector_indexes.push(7u32)
+    r0.background_ore_selector_indexes.push(8u32)
+    r0.region_liquids.cave_liquid = 3u8
+    r0.region_liquids.cave_liquid_seed_density = 0.25f32
+    r0.region_liquids.ocean_liquid = 2u8
+    r0.region_liquids.ocean_liquid_level = 12i64
+    r0.region_liquids.enclose_liquids = true
+    r0.region_liquids.fill_microdungeons = true
+    let r1 = wly_region_new()
+    r1.terrain_selector_index = 8u32
+    r1.block_biome_index = 1u8
+    r1.environment_biome_index = 1u8
+    layout.regions.push(r0.clone())
+    layout.regions.push(r1.clone())
+    layout.layers.push(wly_t_layer(0i64, wly_t_i64s1(50i64), wly_t_u64s2(0u64, 1u64)))
+    layout.layers.push(wly_t_layer(20i64, wly_t_i64s1(30i64), wly_t_u64s2(1u64, 0u64)))
+    layout.region_blending = 10.0f32
+    let bnr = wly_block_noise_build(wly_t_bn_cfg(), 42u64)
+    layout.block_noise = .Some(bnr.0.clone())
+    let pn = wly_perlinf_from_seed(wly_t_jp("{\"type\":\"perlin\",\"octaves\":2,\"frequency\":0.1,\"amplitude\":3.0,\"bias\":0.5}"), 12345u64)
+    layout.blend_noise = .Some(pn.0.clone())
+    layout.player_start_search_regions.push(wly_t_rect(0i64, 10i64, 20i64, 15i64))
+    layout.player_start_search_regions.push(wly_t_rect(30i64, 0i64, 50i64, 20i64))
+
+    let j1 = wly_layout_to_json(layout.clone())
+    let ks = aps_obj_entries(j1.clone())
+    assert ks.len() == 8u64
+    assert ks[0].0 == "worldSize" && ks[1].0 == "biomes" && ks[2].0 == "terrainSelectors" && ks[3].0 == "layers"
+    assert ks[4].0 == "regionBlending" && ks[5].0 == "blockNoise" && ks[6].0 == "blendNoise" && ks[7].0 == "playerStartSearchRegions"
+    let layersv = star_json_get_key(j1.clone(), "layers".clone()) ?? std.json.Value.Null
+    let l0v = star_json_at(layersv.clone(), 0u64) ?? std.json.Value.Null
+    let l0ks = aps_obj_entries(l0v.clone())
+    assert l0ks.len() == 3u64 && l0ks[0].0 == "yStart" && l0ks[1].0 == "boundaries" && l0ks[2].0 == "cells"
+    let cellsv = star_json_get_key(l0v.clone(), "cells".clone()) ?? std.json.Value.Null
+    let c0v = star_json_at(cellsv.clone(), 0u64) ?? std.json.Value.Null
+    let rks = aps_obj_entries(c0v.clone())
+    assert rks.len() == 14u64 && rks[0].0 == "terrainSelectorIndex" && rks[13].0 == "backgroundOreSelectorIndexes"
+
+    let ld = wly_layout_from_json(j1.clone())
+    assert ld.1 == ""
+    let l1 = ld.0.clone()
+    assert l1.world_w == 100u64 && l1.world_h == 50u64 && l1.region_blending == 10.0f32
+    assert l1.biomes.len() == 1u64 && l1.biomes[0u64].clone().base_name == "gamma" && l1.biomes[0u64].clone().main_block == 5i64
+    assert l1.selectors.len() == 8u64 && l1.regions.len() == 4u64 && l1.layers.len() == 2u64
+    assert l1.block_noise is .Some(_) && l1.blend_noise is .Some(_)
+    assert l1.player_start_search_regions.len() == 2u64
+    assert wly_t_eq_rect(l1.player_start_search_regions[0u64].clone(), 0i64, 10i64, 20i64, 15i64) == true
+    assert wly_t_eq_rect(l1.player_start_search_regions[1u64].clone(), 30i64, 0i64, 50i64, 20i64) == true
+    assert wly_t_eq_i64s(l1.layers[0u64].clone().boundaries.clone(), wly_t_i64s1(50i64)) == true
+    assert wly_t_eq_u64s(l1.layers[0u64].clone().cells.clone(), wly_t_u64s2(0u64, 1u64)) == true
+    assert wly_t_eq_u64s(l1.layers[1u64].clone().cells.clone(), wly_t_u64s2(2u64, 3u64)) == true
+    let lr0 = l1.regions[0u64].clone()
+    assert lr0.terrain_selector_index == 1u32 && lr0.foreground_cave_selector_index == 2u32 && lr0.background_cave_selector_index == 3u32
+    assert lr0.block_biome_index == 1u8 && lr0.environment_biome_index == 2u8
+    assert wly_t_eq_u32s(lr0.sub_block_selector_indexes.clone(), wly_t_u32s2(4u32, 5u32)) == true
+    assert lr0.region_liquids.cave_liquid == 3u8 && lr0.region_liquids.cave_liquid_seed_density == 0.25f32
+    assert lr0.region_liquids.ocean_liquid == 2u8 && lr0.region_liquids.ocean_liquid_level == 12i64
+    assert lr0.region_liquids.enclose_liquids == true && lr0.region_liquids.fill_microdungeons == true
+    assert wly_t_sel_value(l1.clone(), 1i64) == 1.0f32
+    assert wly_t_sel_value(l1.clone(), 8i64) == 8.0f32
+    let s1p = wly_t_sel_params(l1.clone(), 1i64)
+    assert s1p.world_width == 100u32 && s1p.base_height == 0.0f32 && s1p.seed == 42u64 && s1p.commonality == 1.0f32
+    let j2 = wly_layout_to_json(l1.clone())
+    assert star_json_equal(j1.clone(), j2.clone()) == true
+
+    let empty = wly_layout_new_sized(100u64, 50u64)
+    let je = wly_layout_to_json(empty.clone())
+    let ebn = star_json_get_key(je.clone(), "blockNoise".clone()) ?? std.json.Value.Null
+    let ebl = star_json_get_key(je.clone(), "blendNoise".clone()) ?? std.json.Value.Null
+    assert ebn is .Null && ebl is .Null
+    let el = wly_layout_from_json(je.clone())
+    assert el.1 == "" && el.0.block_noise is .None && el.0.blend_noise is .None
+
+    let minimal = wly_t_jp("{\"worldSize\":[100,50],\"biomes\":[],\"terrainSelectors\":[],\"layers\":[],\"regionBlending\":0,\"blockNoise\":null,\"blendNoise\":null,\"playerStartSearchRegions\":[]}")
+    let ml = wly_layout_from_json(minimal.clone())
+    assert ml.1 == ""
+    assert ml.0.block_noise is .None && ml.0.blend_noise is .None
+
+    let e1 = wly_layout_from_json(gtype_empty_obj())
+    assert e1.1 == "No such key in Json::get(\"worldSize\")"
+    let e2 = wly_layout_from_json(wly_t_jp("{\"worldSize\":[100],\"biomes\":[],\"terrainSelectors\":[],\"layers\":[],\"regionBlending\":0,\"playerStartSearchRegions\":[]}"))
+    assert e2.1 == "Json not an array of size 2 in jsonToVec2I"
+    let e3 = wly_layout_from_json(wly_t_jp("{\"worldSize\":[100,50],\"biomes\":[5],\"terrainSelectors\":[],\"layers\":[],\"regionBlending\":0,\"playerStartSearchRegions\":[]}"))
+    assert e3.1 == "Cannot call get with key on Json type int, must be Object type"
+    let e4 = wly_layout_from_json(wly_t_jp("{\"worldSize\":[100,50],\"biomes\":[],\"terrainSelectors\":[],\"layers\":[{\"yStart\":\"x\",\"boundaries\":[],\"cells\":[]}],\"regionBlending\":0,\"playerStartSearchRegions\":[]}"))
+    assert e4.1 == "Improper conversion to int from string"
+    let e5 = wly_layout_from_json(wly_t_jp("{\"worldSize\":[100,50],\"biomes\":[],\"terrainSelectors\":[],\"regionBlending\":0,\"playerStartSearchRegions\":[]}"))
+    assert e5.1 == "No such key in Json::get(\"layers\")"
+    let e6 = wly_layout_from_json(wly_t_jp("{\"worldSize\":[100,50],\"biomes\":[],\"terrainSelectors\":[],\"layers\":[],\"regionBlending\":\"x\",\"playerStartSearchRegions\":[]}"))
+    assert e6.1 == "Improper conversion to double from string"
+}
