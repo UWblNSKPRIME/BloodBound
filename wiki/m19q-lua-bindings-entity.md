@@ -1,6 +1,6 @@
 # E217a / M19q — Lua <-> Blood converters and the LuaEntityContext surface
 
-Status: **implemented, awaiting independent verification** (ORC integration r1 2026-12-30). Draft by BLOO-6 (`E217-T1--midori-imp-e217--r1.md`), comment-cleaned by BLOO-20 (`E217-T1--midori-comments--r1.md`); no separate draft verification was recorded for E217a (BLOO-19 verified E216f, E218, E222a, E223a, E225a, E226, E227a). Report: `coord/reports/E217-T1--orc-impl--r1.md`.
+Status: **implemented, awaiting independent verification** (ORC integration r1 2026-12-30). Draft by BLOO-6 (`E217-T1--midori-imp-e217--r1.md`), comment-cleaned by BLOO-20 (`E217-T1--midori-comments--r1.md`), draft-verified ACCEPT by BLOO-19 (`E217-T1--midori-ver-drafts--r2.md`). Report: `coord/reports/E217-T1--orc-impl--r1.md`.
 
 Originals: `core/StarLua.hpp` (38-47, 753-1099, 1490-1534, 1620-1625, 1910-1979, 2052-2099, 2150-2194), `core/StarLua.cpp` (8-61, 137-207, 768-799, 1351-1579), `core/StarLuaConverters.hpp` (15-283), `core/StarLuaConverters.cpp` (6-59), `game/scripting/StarLuaEntityContext.hpp` (1-31), `game/scripting/StarLuaEntityContext.cpp` (22-970), `core/StarColor.cpp` (221-231), `core/StarRect.hpp` (344-348), `game/StarGameTypes.hpp` (134).
 
@@ -48,4 +48,5 @@ Snapshot: `main.blood` 121 869 lines, SHA256 `e732532cdcaa29ae6a2890b093e4e6b6a9
 
 ## Verification
 
+- Draft verification: `coord/reports/E217-T1--midori-ver-drafts--r2.md` (ACCEPT, 0 blockers; independent vector test passes).
 - Independent wave verification: pending.

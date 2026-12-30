@@ -1,6 +1,6 @@
 # E221a / M16s — PlayerInventory value core
 
-Status: **implemented, awaiting independent verification** (ORC integration r1 2026-12-30). Draft by BLOO-7 (`E221-T1--midori-imp-e221--r1.md`), comment-cleaned by BLOO-20 (`E221-T1--midori-comments--r1.md`); no separate draft verification was recorded for E221a. Report: `coord/reports/E221-T1--orc-impl--r1.md`.
+Status: **implemented, awaiting independent verification** (ORC integration r1 2026-12-30). Draft by BLOO-7 (`E221-T1--midori-imp-e221--r1.md`), comment-cleaned by BLOO-20 (`E221-T1--midori-comments--r1.md`), draft-verified ACCEPT by BLOO-19 (`E221-T1--midori-ver-drafts--r2.md`). Report: `coord/reports/E221-T1--orc-impl--r1.md`.
 
 Originals: `game/StarPlayerInventory.hpp` (41-243), `game/StarPlayerInventory.cpp` (17-40, 42-96, 98-100, 102-122, 124-128, 130-147, 149-173, 175-188, 190-199, 418-464, 630-653, 782-784, 786-795, 899-935, 937-969, 995-1054, 1056-1078, 1080-1092), `game/StarInventoryTypes.hpp` (9-67), `game/StarInventoryTypes.cpp` (43-79), `game/StarItem.cpp` (81-147), `game/StarItemBag.cpp` (40-44, 64-70, 88-97, 108-112), `game/StarItemDatabase.cpp` (33-59, 75-88, 184-193, 460-515), `core/StarJson.cpp` (181-587, 1015-1065), `core/StarMaybe.hpp` (274-295), `core/StarList.hpp` (668-678), `core/StarMultiArray.hpp` (455-478).
 
@@ -45,4 +45,5 @@ Snapshot: `main.blood` 123 591 lines, SHA256 `02d7d459e968901de180dcf9c44a026178
 
 ## Verification
 
+- Draft verification: `coord/reports/E221-T1--midori-ver-drafts--r2.md` (ACCEPT, 0 blockers; code integrated in `4d46a3f` equals the draft with comment cleanup).
 - Independent wave verification: pending.

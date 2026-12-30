@@ -129202,3 +129202,1851 @@ test "bloodbound.E223a layout roundtrip and errors" {
     let e6 = wly_layout_from_json(wly_t_jp("{\"worldSize\":[100,50],\"biomes\":[],\"terrainSelectors\":[],\"layers\":[],\"regionBlending\":\"x\",\"playerStartSearchRegions\":[]}"))
     assert e6.1 == "Improper conversion to double from string"
 }
+
+// ----- E224a/M22c: Quest descriptor + template value core -----
+// Original: game/StarQuestDescriptor.hpp:17-141, game/StarQuestDescriptor.cpp:13-322
+//   (QuestItem/QuestEntity/QuestLocation/QuestMonsterType/QuestNpcType/QuestCoordinate,
+//    questParamDetailFromJson :41-86, QuestParam::fromJson/diskLoad :88-110,
+//    questParamDetailToJson :112-170, QuestParam::toJson/diskStore :172-197, operator== :199-201,
+//    QuestDescriptor :203-239, QuestArcDescriptor :241-272, questParamText :274-294,
+//    questParamTags :304-306, questParamsFromJson/DiskLoad/ToJson/DiskStore :308-322),
+//   game/StarQuestTemplateDatabase.hpp:18-78, game/StarQuestTemplateDatabase.cpp:10-82.
+// Depends on existing main.blood value cores: SDesc/desc_* (ItemDescriptor), VDb/VJson/vdb_*/vj_* + vdb_make_current/vdb_update (versioning), celc_* (CelestialCoordinate),
+// pfr_rectd (jsonToRectD), star_json_*/spt_*/liq_key_* (StarJson), mon_flat_hash_order (FlatHashTable
+// order simulation, main.blood:86500), ef_ci_eq.
+// Seams (Injected): Random::randu64 -> QstRng (one draw per descriptor fromJson/diskLoad call, always
+// evaluated before getUInt even when "seed" is present, matching C++ argument evaluation);
+// ItemDatabase::itemShared(...)->friendlyName() -> Vec<(SDesc, str)> table (name+parameters match);
+// assets->scanExtension("questtemplate")/assets->json -> caller-supplied config list;
+// Logger::error on missing template -> returned log string; Lua versioning update scripts -> VDb outcomes.
+// Divergences: errors are returned as text (upstream throws); JsonObject output keys follow source
+// initializer/insertion order (upstream JsonObject is a FlatHashMap; mon_flat_hash_order is used where
+// StringMap/JsonObject input iteration order is observable); pfr_rectd inner-cause text and celc_from_string
+// outer-only text follow existing main.blood helpers; vdb_update failure on a script returns the generic
+// "Could not bring VersionedJson ... best version was ..." text (partial script progress / script-null
+// texts Deferred); DataStream operators (cpp:324-442) and Lua callbacks Deferred (no W1 consumer).
+priv const QST_DETAIL_NONE: i64 = 0i64
+priv const QST_DETAIL_ITEM: i64 = 1i64
+priv const QST_DETAIL_ITEM_TAG: i64 = 2i64
+priv const QST_DETAIL_ITEM_LIST: i64 = 3i64
+priv const QST_DETAIL_ENTITY: i64 = 4i64
+priv const QST_DETAIL_LOCATION: i64 = 5i64
+priv const QST_DETAIL_MONSTER_TYPE: i64 = 6i64
+priv const QST_DETAIL_NPC_TYPE: i64 = 7i64
+priv const QST_DETAIL_COORDINATE: i64 = 8i64
+priv const QST_DETAIL_JSON: i64 = 9i64
+priv const QST_GENDER_MALE: i64 = 0i64
+priv const QST_GENDER_FEMALE: i64 = 1i64
+
+priv struct QstRng { next: u64 }
+priv fn qst_rng_new(next: u64) -> QstRng { QstRng { next: next } }
+// Random::randu64() seam: deterministic stand-in returning the current value and advancing by one.
+@overflow(wrap)
+priv fn qst_rand_u64(r: QstRng) -> (u64, QstRng) {
+    (r.next.clone(), QstRng { next: r.next.clone() + 1u64 })
+}
+
+priv struct QstParam {
+    tag: i64,
+    item_name: str,
+    tag_str: str,
+    items: Vec<SDesc>,
+    unique_id: Option<str>,
+    species: str,
+    species_opt: Option<str>,
+    gender: Option<i64>,
+    rgn: RectD,
+    type_name: str,
+    parameters: std.json.Value,
+    seed: Option<u64>,
+    coord: CelCoord,
+    raw_json: std.json.Value,
+    name: Option<str>,
+    portrait: Option<std.json.Value>,
+    indicator: Option<str>
+}
+priv struct QstDesc {
+    quest_id: str,
+    template_id: str,
+    parameters: Vec<(str, QstParam)>,
+    seed: u64
+}
+priv struct QstArcDesc {
+    quests: Vec<QstDesc>,
+    stagehand_unique_id: Option<str>
+}
+priv struct QstTemplate {
+    config: std.json.Value,
+    template_id: str,
+    title: str,
+    text: str,
+    completion_text: str,
+    failure_text: str,
+    parameter_types: Vec<(str, str)>,
+    parameter_examples: Vec<(str, std.json.Value)>,
+    money_range: (u32, u32),
+    rewards: Vec<Vec<SDesc>>,
+    reward_parameters: Vec<str>,
+    completion_cinema: Option<str>,
+    can_be_abandoned: bool,
+    ephemeral: bool,
+    show_in_log: bool,
+    show_accept_dialog: bool,
+    show_complete_dialog: bool,
+    show_fail_dialog: bool,
+    main_quest: bool,
+    hide_cross_server: bool,
+    quest_giver_indicator: str,
+    quest_receiver_indicator: str,
+    prerequisite_quests: Vec<str>,
+    required_ship_level: Option<u32>,
+    required_items: Vec<SDesc>,
+    update_delta: u32,
+    script: Option<str>,
+    script_config: std.json.Value,
+    new_quest_gui_config: Option<str>,
+    quest_complete_gui_config: Option<str>,
+    quest_failed_gui_config: Option<str>
+}
+priv struct QstTemplateDb { templates: Vec<(str, QstTemplate)> }
+
+priv fn qst_jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn qst_ji64(v: i64) -> std.json.Value { oj_jv_int(v.clone()) }
+priv fn qst_ju64(v: u64) -> std.json.Value { oj_jv_u64(v.clone()) }
+priv fn qst_jbool(v: bool) -> std.json.Value { oj_jv_bool(v.clone()) }
+priv fn qst_jf64(v: f64) -> std.json.Value { oj_jv_f64(v.clone()) }
+priv fn qst_jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < items.len() { b.push(items[i].clone()); i = i + 1u64 }
+    .List { items: move b }
+}
+priv fn qst_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let ok: buf<str> = std.buf.new<str>()
+    let ov: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < entries.len() {
+        ok.push(entries[i].0.clone())
+        ov.push(entries[i].1.clone())
+        i = i + 1u64
+    }
+    .Object { keys: move ok, values: move ov }
+}
+priv fn qst_sopt_null(o: Option<str>) -> std.json.Value {
+    if o is .Some(x) { return qst_jstr(x.clone()) }
+    std.json.Value.Null
+}
+priv fn qst_u64opt_null(o: Option<u64>) -> std.json.Value {
+    if o is .Some(x) { return qst_ju64(x.clone()) }
+    std.json.Value.Null
+}
+priv fn qst_jopt_null(o: Option<std.json.Value>) -> std.json.Value {
+    if o is .Some(x) { return x.clone() }
+    std.json.Value.Null
+}
+priv fn qst_u64_str(n: u64) -> str { std.json.Value.encode(std.json.Value.from_u64(n.clone())) }
+priv fn qst_pair_idx(keys: Vec<str>, key: str) -> i64 {
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i].clone() == key.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn qst_keys_of(params: Vec<(str, QstParam)>) -> Vec<str> {
+    let ks = Vec.new<str>()
+    let i = 0u64
+    while i < params.len() { ks.push(params[i].0.clone()); i = i + 1u64 }
+    ks
+}
+priv fn qst_to_bool(v: std.json.Value) -> (bool, str) {
+    if v is .Bool { .. } { return (v.as_bool() ?? false, "".clone()) }
+    let e = "Improper conversion to bool from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (false, e.clone())
+}
+priv fn qst_to_uint(v: std.json.Value) -> (u64, str) {
+    let u = star_json_opt_uint(v.clone())
+    if u is .Some(x) { return (x.clone(), "".clone()) }
+    let e = "Improper conversion to unsigned int from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    (0u64, e.clone())
+}
+priv fn qst_get_str(obj: std.json.Value, key: str) -> (str, str) {
+    let g = spt_key_get(obj.clone(), key.clone())
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    spt_to_string(g.0 ?? std.json.Value.Null)
+}
+priv fn qst_get_str_def(obj: std.json.Value, key: str, def: str) -> (str, str) {
+    let g = spt_key_get_or(obj.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return ("".clone(), g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    spt_to_string(v.clone())
+}
+priv fn qst_get_bool_def(obj: std.json.Value, key: str, def: bool) -> (bool, str) {
+    let g = spt_key_get_or(obj.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (false, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (def.clone(), "".clone()) }
+    qst_to_bool(v.clone())
+}
+priv fn qst_opt_str(obj: std.json.Value, key: str) -> (Option<str>, str) {
+    let g = spt_key_get_or(obj.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (.None, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (.None, "".clone()) }
+    let s = spt_to_string(v.clone())
+    if s.1 != "" { return (.None, s.1.clone()) }
+    (.Some(s.0.clone()), "".clone())
+}
+priv fn qst_opt_uint(obj: std.json.Value, key: str) -> (Option<u64>, str) {
+    let g = spt_key_get_or(obj.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (.None, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (.None, "".clone()) }
+    let u = qst_to_uint(v.clone())
+    if u.1 != "" { return (.None, u.1.clone()) }
+    (.Some(u.0.clone()), "".clone())
+}
+priv fn qst_opt_json(obj: std.json.Value, key: str) -> (Option<std.json.Value>, str) {
+    let g = spt_key_get_or(obj.clone(), key.clone(), std.json.Value.Null)
+    if g.1 != "" { return (.None, g.1.clone()) }
+    let v = g.0 ?? std.json.Value.Null
+    if star_json_is_null(v.clone()) { return (.None, "".clone()) }
+    (.Some(v.clone()), "".clone())
+}
+priv fn qst_get_array_req(obj: std.json.Value, key: str) -> (std.json.Value, str) {
+    let g = spt_key_get(obj.clone(), key.clone())
+    if g.1 != "" { return (std.json.Value.Null, g.1.clone()) }
+    let a = spt_to_array(g.0 ?? std.json.Value.Null)
+    if a.1 != "" { return (std.json.Value.Null, a.1.clone()) }
+    (a.0 ?? std.json.Value.Null, "".clone())
+}
+priv fn qst_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return x == y }
+        return false
+    }
+    b is .None
+}
+priv fn qst_opt_i64_eq(a: Option<i64>, b: Option<i64>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return x == y }
+        return false
+    }
+    b is .None
+}
+priv fn qst_opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return x == y }
+        return false
+    }
+    b is .None
+}
+priv fn qst_opt_json_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return star_json_equal(x.clone(), y.clone()) }
+        return false
+    }
+    b is .None
+}
+// C++ (uint32_t)i64 / (uint32_t)u64 truncation.
+priv fn qst_i64_to_u32(n: i64) -> u32 {
+    let m = n % 4294967296i64
+    if m < 0i64 { m = m + 4294967296i64 }
+    m.to_u32()
+}
+priv fn qst_u64_to_u32(n: u64) -> u32 { (n % 4294967296u64).to_u32() }
+
+// jsonToVec2U (StarJsonExtra.cpp:52-57): note the original typo "jsonToVec2I" in the message.
+priv fn qst_json_to_vec2u(v: std.json.Value) -> ((u32, u32), str) {
+    let z = (0u32, 0u32)
+    if (v is .List { .. }) == false { return (z.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 2u64 { return (z.clone(), "Json not an array of size 2 in jsonToVec2I".clone()) }
+    let x = spt_to_int(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    if x.1 != "" { return (z.clone(), x.1.clone()) }
+    let y = spt_to_int(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if y.1 != "" { return (z.clone(), y.1.clone()) }
+    ((qst_i64_to_u32(x.0.clone()), qst_i64_to_u32(y.0.clone())), "".clone())
+}
+// jsonToVec3I (StarJsonExtra.cpp:92-97).
+priv fn qst_json_to_vec3i(v: std.json.Value) -> ((i64, i64, i64), str) {
+    let z = (0i64, 0i64, 0i64)
+    if (v is .List { .. }) == false { return (z.clone(), "Json not an array of size 3 in jsonToVec3I".clone()) }
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 3u64 { return (z.clone(), "Json not an array of size 3 in jsonToVec3I".clone()) }
+    let x = spt_to_int(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    if x.1 != "" { return (z.clone(), x.1.clone()) }
+    let y = spt_to_int(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if y.1 != "" { return (z.clone(), y.1.clone()) }
+    let zz = spt_to_int(star_json_at(v.clone(), 2u64) ?? std.json.Value.Null)
+    if zz.1 != "" { return (z.clone(), zz.1.clone()) }
+    ((x.0.clone(), y.0.clone(), zz.0.clone()), "".clone())
+}
+// jsonToStringList (StarJsonExtra.cpp:289-294).
+priv fn qst_json_to_string_list(v: std.json.Value) -> (Vec<str>, str) {
+    let out = Vec.new<str>()
+    if (v is .List { .. }) == false {
+        let e = "Improper conversion to JsonArray from ".clone()
+        e.push(star_json_type_name(v.clone()))
+        return (out.clone(), e.clone())
+    }
+    let n = star_json_size(v.clone()) ?? 0u64
+    let i = 0u64
+    while i < n {
+        let s = spt_to_string(star_json_at(v.clone(), i) ?? std.json.Value.Null)
+        if s.1 != "" { return (out.clone(), s.1.clone()) }
+        out.push(s.0.clone())
+        i = i + 1u64
+    }
+    (out.clone(), "".clone())
+}
+// GenderNames (StarGameTypes.cpp:14-17, StarGameTypes.hpp:43-47): case-insensitive right map.
+priv fn qst_gender_name(g: i64) -> (str, str) {
+    if g == QST_GENDER_MALE { return ("male".clone(), "".clone()) }
+    if g == QST_GENDER_FEMALE { return ("female".clone(), "".clone()) }
+    ("".clone(), "Key '${g}' not found in Map::get()".clone())
+}
+priv fn qst_gender_from_name(name: str) -> (i64, str) {
+    if ef_ci_eq(name.clone(), "male".clone()) { return (QST_GENDER_MALE, "".clone()) }
+    if ef_ci_eq(name.clone(), "female".clone()) { return (QST_GENDER_FEMALE, "".clone()) }
+    (QST_GENDER_MALE, "Key '${name}' not found in Map::get()".clone())
+}
+
+// ---- ItemDescriptor bridge (StarItemDescriptor.cpp:18-47,99-112) ----
+// ItemDescriptor(Json const& spec): exact strict semantics (contains("name") then getString even
+// when the value is null/non-string; count default only on missing/null; parameters default
+// evaluated after data).
+priv fn qst_item_from_json(spec: std.json.Value) -> (SDesc, str) {
+    let none_desc = SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    if spec is .List { .. } {
+        let n0 = spt_to_string(star_json_at(spec.clone(), 0u64) ?? std.json.Value.Null)
+        if n0.1 != "" { return (none_desc.clone(), n0.1.clone()) }
+        let c1 = liq_idx_int(spec.clone(), 1u64, 1i64)
+        if c1.1 != "" { return (none_desc.clone(), c1.1.clone()) }
+        let p2 = liq_idx_obj(spec.clone(), 2u64, empty_json_obj())
+        if p2.1 != "" { return (none_desc.clone(), p2.1.clone()) }
+        return (SDesc { name: n0.0.clone(), params: std.json.Value.encode(p2.0.clone()), count: c1.0.clone().to_u64() }, "".clone())
+    }
+    if spec is .Object { .. } {
+        let nm = "".clone()
+        if star_json_contains_key(spec.clone(), "name".clone()) {
+            let nr = qst_get_str(spec.clone(), "name".clone())
+            if nr.1 != "" { return (none_desc.clone(), nr.1.clone()) }
+            nm = nr.0.clone()
+        } else if star_json_contains_key(spec.clone(), "item".clone()) {
+            let ir = qst_get_str(spec.clone(), "item".clone())
+            if ir.1 != "" { return (none_desc.clone(), ir.1.clone()) }
+            nm = ir.0.clone()
+        } else {
+            return (none_desc.clone(), "Item name missing.".clone())
+        }
+        let cnt = liq_key_int(spec.clone(), "count".clone(), 1i64)
+        if cnt.1 != "" { return (none_desc.clone(), cnt.1.clone()) }
+        let dr = spt_key_object(spec.clone(), "data".clone(), empty_json_obj())
+        if dr.1 != "" { return (none_desc.clone(), dr.1.clone()) }
+        let pr = spt_key_object(spec.clone(), "parameters".clone(), dr.0.clone())
+        if pr.1 != "" { return (none_desc.clone(), pr.1.clone()) }
+        return (SDesc { name: nm.clone(), params: std.json.Value.encode(pr.0.clone()), count: cnt.0.clone().to_u64() }, "".clone())
+    }
+    if spec is .Str { .. } {
+        let s = spec.as_str() ?? "".clone()
+        return (SDesc { name: s.clone(), params: "{}".clone(), count: 1u64 }, "".clone())
+    }
+    if spec is .Null { return (none_desc.clone(), "".clone()) }
+    (none_desc.clone(), "ItemDescriptor spec variant not list, map, string, or null".clone())
+}
+priv fn qst_item_to_json(d: SDesc) -> std.json.Value {
+    if desc_is_null(d.clone()) { return std.json.Value.Null }
+    let e = Vec.new<(str, std.json.Value)>()
+    e.push(("name".clone(), qst_jstr(d.name.clone())))
+    e.push(("count".clone(), qst_ju64(d.count.clone())))
+    e.push(("parameters".clone(), desc_params_obj(d.clone())))
+    qst_obj(e.clone())
+}
+priv fn qst_vmake_current(db: VDb, id: str, content: std.json.Value) -> (VJson, str) {
+    let cur = vj_map_get(db.current.clone(), id.clone())
+    if cur is .None {
+        return (VJson { id: id.clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }, "Key '${id}' not found in Map::get()".clone())
+    }
+    (vdb_make_current(db.clone(), id.clone(), content.clone()), "".clone())
+}
+priv fn qst_item_disk_store(db: VDb, d: SDesc) -> (std.json.Value, str) {
+    let e = Vec.new<(str, std.json.Value)>()
+    e.push(("name".clone(), qst_jstr(d.name.clone())))
+    e.push(("count".clone(), qst_ju64(d.count.clone())))
+    e.push(("parameters".clone(), desc_params_obj(d.clone())))
+    let mc = qst_vmake_current(db.clone(), "Item".clone(), qst_obj(e.clone()))
+    if mc.1 != "" { return (std.json.Value.Null, mc.1.clone()) }
+    (vj_to_json(mc.0.clone()), "".clone())
+}
+
+// ---- VersionedJson::fromJson + VersioningDatabase::loadVersionedJson ----
+// StarVersioningDatabase.cpp:67-100, 189-209, 272-292. VDb carries the injected current-version table
+// and Lua update script outcomes (E38/M06l).
+priv fn qst_vj_from_json(src: std.json.Value) -> (Option<VJson>, str) {
+    let id0 = qst_opt_str(src.clone(), "id".clone())
+    if id0.1 != "" { return (.None, id0.1.clone()) }
+    let id1 = qst_opt_str(src.clone(), "__id".clone())
+    if id1.1 != "" { return (.None, id1.1.clone()) }
+    let id: Option<str> = if id0.0 is .Some(_) { id0.0.clone() } else { id1.0.clone() }
+    let v0 = qst_opt_uint(src.clone(), "version".clone())
+    if v0.1 != "" { return (.None, v0.1.clone()) }
+    let v1 = qst_opt_uint(src.clone(), "__version".clone())
+    if v1.1 != "" { return (.None, v1.1.clone()) }
+    let ver: Option<u64> = if v0.0 is .Some(_) { v0.0.clone() } else { v1.0.clone() }
+    let c0 = qst_opt_json(src.clone(), "content".clone())
+    if c0.1 != "" { return (.None, c0.1.clone()) }
+    let c1 = qst_opt_json(src.clone(), "__content".clone())
+    if c1.1 != "" { return (.None, c1.1.clone()) }
+    let con: Option<std.json.Value> = if c0.0 is .Some(_) { c0.0.clone() } else { c1.0.clone() }
+    let sv = spt_key_object(src.clone(), "subVersions".clone(), empty_json_obj())
+    if sv.1 != "" { return (.None, sv.1.clone()) }
+    let subs = Vec.new<(str, u64)>()
+    let pairs = sc_obj_pairs(sv.0.clone())
+    let i = 0u64
+    while i < pairs.0.len() {
+        let u = qst_to_uint(pairs.1[i].clone())
+        if u.1 != "" { return (.None, u.1.clone()) }
+        subs.push((pairs.0[i].clone(), u.0.clone()))
+        i = i + 1u64
+    }
+    if id is .None { return (.None, "InvalidMaybeAccessException".clone()) }
+    if ver is .None { return (.None, "InvalidMaybeAccessException".clone()) }
+    if con is .None { return (.None, "InvalidMaybeAccessException".clone()) }
+    (.Some(VJson { id: id ?? "".clone(), version: ver ?? 0u64, content: con ?? std.json.Value.Null, subs: subs.clone() }), "".clone())
+}
+priv fn qst_vload(db: VDb, spec: std.json.Value, expected: str, outcomes: Vec<(str, Option<std.json.Value>)>) -> (Option<std.json.Value>, str) {
+    let vjo = qst_vj_from_json(spec.clone())
+    if vjo.1 != "" { return (.None, vjo.1.clone()) }
+    let vj = vjo.0 ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+    if vj.id != expected.clone() {
+        return (.None, "VersionedJson identifier mismatch, expected '${expected}' but got '${vj.id}'".clone())
+    }
+    let target_o = vj_map_get(db.current.clone(), vj.id.clone())
+    if target_o is .None { return (.None, "Key '${vj.id}' not found in Map::get()".clone()) }
+    let target = target_o ?? 0u64
+    if vdb_is_current(db.clone(), vj.clone()) { return (.Some(vj.content.clone()), "".clone()) }
+    let up = vdb_update(db.clone(), vj.clone(), outcomes.clone())
+    if up is .None {
+        if vj.version > target {
+            return (.None, "VersionedJson with identifier '${vj.id}' and version ${qst_u64_str(vj.version.clone())} is newer than current version of Just (${qst_u64_str(target.clone())}), cannot load".clone())
+        }
+        return (.None, "Could not bring VersionedJson with identifier '${vj.id}' and version ${qst_u64_str(vj.version.clone())} forward to current version of Just (${qst_u64_str(target.clone())}), best version was ${qst_u64_str(vj.version.clone())}".clone())
+    }
+    (.Some((up ?? vj.clone()).content.clone()), "".clone())
+}
+priv fn qst_item_load_store(db: VDb, spec: std.json.Value, outcomes: Vec<(str, Option<std.json.Value>)>) -> (Option<SDesc>, str) {
+    let r = qst_vload(db.clone(), spec.clone(), "Item".clone(), outcomes.clone())
+    if r.1 != "" { return (.None, r.1.clone()) }
+    let d = qst_item_from_json(r.0 ?? std.json.Value.Null)
+    if d.1 != "" { return (.None, d.1.clone()) }
+    (.Some(d.0.clone()), "".clone())
+}
+
+priv fn qst_celc_from_json(v: std.json.Value) -> (CelCoord, str) {
+    let nul = celc_null()
+    if v is .Str { .. } {
+        let s = v.as_str() ?? "".clone()
+        let r = celc_from_string(s.clone())
+        if r.1.clone() == false { return (nul.clone(), r.2.clone()) }
+        return (r.0.clone(), "".clone())
+    }
+    if v is .Object { .. } {
+        let lv = spt_key_get(v.clone(), "location".clone())
+        if lv.1 != "" { return (nul.clone(), lv.1.clone()) }
+        let v3 = qst_json_to_vec3i(lv.0 ?? std.json.Value.Null)
+        if v3.1 != "" { return (nul.clone(), v3.1.clone()) }
+        let pl = liq_key_int(v.clone(), "planet".clone(), 0i64)
+        if pl.1 != "" { return (nul.clone(), pl.1.clone()) }
+        let sa = liq_key_int(v.clone(), "satellite".clone(), 0i64)
+        if sa.1 != "" { return (nul.clone(), sa.1.clone()) }
+        return (CelCoord { x: v3.0.0.clone(), y: v3.0.1.clone(), z: v3.0.2.clone(), porbit: pl.0.clone(), sorbit: sa.0.clone() }, "".clone())
+    }
+    if v is .Null { return (nul.clone(), "".clone()) }
+    (nul.clone(), "Improper variant type ${star_json_type_name(v.clone())} trying to convert to SystemCoordinate".clone())
+}
+// jsonToRectF (StarJsonExtra.cpp:135-164): RectD -> RectF narrows each coordinate to f32.
+priv fn qst_rectf_round(rd: RectD) -> RectD {
+    RectD {
+        mn: V2 { x: rd.mn.x.clone().to_f32().to_f64(), y: rd.mn.y.clone().to_f32().to_f64() },
+        mx: V2 { x: rd.mx.x.clone().to_f32().to_f64(), y: rd.mx.y.clone().to_f32().to_f64() }
+    }
+}
+priv fn qst_rectf_to_json(rd: RectD) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    items.push(qst_jf64(rd.mn.x.clone()))
+    items.push(qst_jf64(rd.mn.y.clone()))
+    items.push(qst_jf64(rd.mx.x.clone()))
+    items.push(qst_jf64(rd.mx.y.clone()))
+    qst_jlist(items.clone())
+}
+
+priv fn qst_param_blank() -> QstParam {
+    QstParam {
+        tag: QST_DETAIL_NONE,
+        item_name: "".clone(),
+        tag_str: "".clone(),
+        items: Vec.new<SDesc>(),
+        unique_id: .None,
+        species: "".clone(),
+        species_opt: .None,
+        gender: .None,
+        rgn: RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } },
+        type_name: "".clone(),
+        parameters: empty_json_obj(),
+        seed: .None,
+        coord: celc_null(),
+        raw_json: std.json.Value.Null,
+        name: .None,
+        portrait: .None,
+        indicator: .None
+    }
+}
+priv fn qst_detail_from_json(json: std.json.Value) -> (QstParam, str) {
+    let p = qst_param_blank()
+    let tr = qst_get_str(json.clone(), "type".clone())
+    if tr.1 != "" { return (p.clone(), tr.1.clone()) }
+    let typ = tr.0.clone()
+    if typ == "item".clone() {
+        let it = spt_key_get(json.clone(), "item".clone())
+        if it.1 != "" { return (p.clone(), it.1.clone()) }
+        let d = qst_item_from_json(it.0 ?? std.json.Value.Null)
+        if d.1 != "" { return (p.clone(), d.1.clone()) }
+        p.tag = QST_DETAIL_ITEM
+        p.item_name = d.0.name.clone()
+        p.parameters = desc_params_obj(d.0.clone())
+        return (p.clone(), "".clone())
+    }
+    if typ == "itemTag".clone() {
+        let tg = qst_get_str(json.clone(), "tag".clone())
+        if tg.1 != "" { return (p.clone(), tg.1.clone()) }
+        p.tag = QST_DETAIL_ITEM_TAG
+        p.tag_str = tg.0.clone()
+        return (p.clone(), "".clone())
+    }
+    if typ == "itemList".clone() {
+        let ia = qst_get_array_req(json.clone(), "items".clone())
+        if ia.1 != "" { return (p.clone(), ia.1.clone()) }
+        let arr = ia.0.clone()
+        let n = star_json_size(arr.clone()) ?? 0u64
+        let items = Vec.new<SDesc>()
+        let i = 0u64
+        while i < n {
+            let d = qst_item_from_json(star_json_at(arr.clone(), i) ?? std.json.Value.Null)
+            if d.1 != "" { return (p.clone(), d.1.clone()) }
+            items.push(d.0.clone())
+            i = i + 1u64
+        }
+        p.tag = QST_DETAIL_ITEM_LIST
+        p.items = items.clone()
+        return (p.clone(), "".clone())
+    }
+    if typ == "entity".clone() {
+        let u = qst_opt_str(json.clone(), "uniqueId".clone())
+        if u.1 != "" { return (p.clone(), u.1.clone()) }
+        let sp = qst_opt_str(json.clone(), "species".clone())
+        if sp.1 != "" { return (p.clone(), sp.1.clone()) }
+        let g = qst_opt_str(json.clone(), "gender".clone())
+        if g.1 != "" { return (p.clone(), g.1.clone()) }
+        let gender: Option<i64> = .None
+        if g.0 is .Some(gs) {
+            let gr = qst_gender_from_name(gs.clone())
+            if gr.1 != "" { return (p.clone(), gr.1.clone()) }
+            gender = .Some(gr.0.clone())
+        }
+        p.tag = QST_DETAIL_ENTITY
+        p.unique_id = u.0.clone()
+        p.species_opt = sp.0.clone()
+        p.gender = gender.clone()
+        return (p.clone(), "".clone())
+    }
+    if typ == "location".clone() {
+        let u = qst_opt_str(json.clone(), "uniqueId".clone())
+        if u.1 != "" { return (p.clone(), u.1.clone()) }
+        let rg = spt_key_get(json.clone(), "region".clone())
+        if rg.1 != "" { return (p.clone(), rg.1.clone()) }
+        let rd = pfr_rectd(rg.0 ?? std.json.Value.Null)
+        if rd.1 != "" { return (p.clone(), rd.1.clone()) }
+        p.tag = QST_DETAIL_LOCATION
+        p.unique_id = u.0.clone()
+        p.rgn = qst_rectf_round(rd.0.clone())
+        return (p.clone(), "".clone())
+    }
+    if typ == "monsterType".clone() {
+        let tn = qst_get_str(json.clone(), "typeName".clone())
+        if tn.1 != "" { return (p.clone(), tn.1.clone()) }
+        let pr = spt_key_object(json.clone(), "parameters".clone(), empty_json_obj())
+        if pr.1 != "" { return (p.clone(), pr.1.clone()) }
+        p.tag = QST_DETAIL_MONSTER_TYPE
+        p.type_name = tn.0.clone()
+        p.parameters = pr.0.clone()
+        return (p.clone(), "".clone())
+    }
+    if typ == "npcType".clone() {
+        let sp = qst_get_str(json.clone(), "species".clone())
+        if sp.1 != "" { return (p.clone(), sp.1.clone()) }
+        let tn = qst_get_str(json.clone(), "typeName".clone())
+        if tn.1 != "" { return (p.clone(), tn.1.clone()) }
+        let pr = spt_key_object(json.clone(), "parameters".clone(), empty_json_obj())
+        if pr.1 != "" { return (p.clone(), pr.1.clone()) }
+        let sd = qst_opt_uint(json.clone(), "seed".clone())
+        if sd.1 != "" { return (p.clone(), sd.1.clone()) }
+        p.tag = QST_DETAIL_NPC_TYPE
+        p.species = sp.0.clone()
+        p.type_name = tn.0.clone()
+        p.parameters = pr.0.clone()
+        p.seed = sd.0.clone()
+        return (p.clone(), "".clone())
+    }
+    if typ == "coordinate".clone() {
+        let cv = spt_key_get(json.clone(), "coordinate".clone())
+        if cv.1 != "" { return (p.clone(), cv.1.clone()) }
+        let c = qst_celc_from_json(cv.0 ?? std.json.Value.Null)
+        if c.1 != "" { return (p.clone(), c.1.clone()) }
+        p.tag = QST_DETAIL_COORDINATE
+        p.coord = c.0.clone()
+        return (p.clone(), "".clone())
+    }
+    if typ == "json".clone() {
+        p.tag = QST_DETAIL_JSON
+        p.raw_json = json.clone()
+        return (p.clone(), "".clone())
+    }
+    if typ == "noDetail".clone() {
+        p.tag = QST_DETAIL_NONE
+        return (p.clone(), "".clone())
+    }
+    (p.clone(), "Invalid QuestParam type ${typ}".clone())
+}
+priv fn qst_detail_disk_load(json: std.json.Value, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>) -> (QstParam, str) {
+    let p = qst_param_blank()
+    let tr = qst_get_str(json.clone(), "type".clone())
+    if tr.1 != "" { return (p.clone(), tr.1.clone()) }
+    let typ = tr.0.clone()
+    if typ == "item".clone() {
+        let it = spt_key_get(json.clone(), "item".clone())
+        if it.1 != "" { return (p.clone(), it.1.clone()) }
+        let d = qst_item_load_store(db.clone(), it.0 ?? std.json.Value.Null, outcomes.clone())
+        if d.1 != "" { return (p.clone(), d.1.clone()) }
+        let sd = d.0 ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+        p.tag = QST_DETAIL_ITEM
+        p.item_name = sd.name.clone()
+        p.parameters = desc_params_obj(sd.clone())
+        return (p.clone(), "".clone())
+    }
+    if typ == "itemList".clone() {
+        let ia = qst_get_array_req(json.clone(), "items".clone())
+        if ia.1 != "" { return (p.clone(), ia.1.clone()) }
+        let arr = ia.0.clone()
+        let n = star_json_size(arr.clone()) ?? 0u64
+        let items = Vec.new<SDesc>()
+        let i = 0u64
+        while i < n {
+            let d = qst_item_load_store(db.clone(), star_json_at(arr.clone(), i) ?? std.json.Value.Null, outcomes.clone())
+            if d.1 != "" { return (p.clone(), d.1.clone()) }
+            items.push(d.0 ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 })
+            i = i + 1u64
+        }
+        p.tag = QST_DETAIL_ITEM_LIST
+        p.items = items.clone()
+        return (p.clone(), "".clone())
+    }
+    qst_detail_from_json(json.clone())
+}
+priv fn qst_param_from_json(json: std.json.Value) -> (QstParam, str) {
+    let d = qst_detail_from_json(json.clone())
+    if d.1 != "" { return (d.0.clone(), d.1.clone()) }
+    let p = d.0.clone()
+    let n = qst_opt_str(json.clone(), "name".clone())
+    if n.1 != "" { return (p.clone(), n.1.clone()) }
+    p.name = n.0.clone()
+    let po = qst_opt_json(json.clone(), "portrait".clone())
+    if po.1 != "" { return (p.clone(), po.1.clone()) }
+    p.portrait = po.0.clone()
+    let ind = qst_opt_str(json.clone(), "indicator".clone())
+    if ind.1 != "" { return (p.clone(), ind.1.clone()) }
+    p.indicator = ind.0.clone()
+    (p.clone(), "".clone())
+}
+priv fn qst_param_disk_load(json: std.json.Value, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>) -> (QstParam, str) {
+    let d = qst_detail_disk_load(json.clone(), db.clone(), outcomes.clone())
+    if d.1 != "" { return (d.0.clone(), d.1.clone()) }
+    let p = d.0.clone()
+    let n = qst_opt_str(json.clone(), "name".clone())
+    if n.1 != "" { return (p.clone(), n.1.clone()) }
+    p.name = n.0.clone()
+    let po = qst_opt_json(json.clone(), "portrait".clone())
+    if po.1 != "" { return (p.clone(), po.1.clone()) }
+    p.portrait = po.0.clone()
+    let ind = qst_opt_str(json.clone(), "indicator".clone())
+    if ind.1 != "" { return (p.clone(), ind.1.clone()) }
+    p.indicator = ind.0.clone()
+    (p.clone(), "".clone())
+}
+priv fn qst_detail_to_json(p: QstParam) -> (std.json.Value, str) {
+    let e = Vec.new<(str, std.json.Value)>()
+    if p.tag == QST_DETAIL_ITEM {
+        let d = SDesc { name: p.item_name.clone(), params: std.json.Value.encode(p.parameters.clone()), count: 1u64 }
+        e.push(("type".clone(), qst_jstr("item".clone())))
+        e.push(("item".clone(), qst_item_to_json(d.clone())))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_ITEM_TAG {
+        e.push(("type".clone(), qst_jstr("itemTag".clone())))
+        e.push(("tag".clone(), qst_jstr(p.tag_str.clone())))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_ITEM_LIST {
+        let items = Vec.new<std.json.Value>()
+        let i = 0u64
+        while i < p.items.len() { items.push(qst_item_to_json(p.items[i].clone())); i = i + 1u64 }
+        e.push(("type".clone(), qst_jstr("itemList".clone())))
+        e.push(("items".clone(), qst_jlist(items.clone())))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_ENTITY {
+        let gj = std.json.Value.Null
+        if p.gender is .Some(g) {
+            let gn = qst_gender_name(g.clone())
+            if gn.1 != "" { return (std.json.Value.Null, gn.1.clone()) }
+            gj = qst_jstr(gn.0.clone())
+        }
+        e.push(("type".clone(), qst_jstr("entity".clone())))
+        e.push(("uniqueId".clone(), qst_sopt_null(p.unique_id.clone())))
+        e.push(("species".clone(), qst_sopt_null(p.species_opt.clone())))
+        e.push(("gender".clone(), gj.clone()))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_LOCATION {
+        e.push(("type".clone(), qst_jstr("location".clone())))
+        e.push(("uniqueId".clone(), qst_sopt_null(p.unique_id.clone())))
+        e.push(("region".clone(), qst_rectf_to_json(p.rgn.clone())))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_MONSTER_TYPE {
+        e.push(("type".clone(), qst_jstr("monsterType".clone())))
+        e.push(("typeName".clone(), qst_jstr(p.type_name.clone())))
+        e.push(("parameters".clone(), p.parameters.clone()))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_NPC_TYPE {
+        e.push(("type".clone(), qst_jstr("npcType".clone())))
+        e.push(("species".clone(), qst_jstr(p.species.clone())))
+        e.push(("typeName".clone(), qst_jstr(p.type_name.clone())))
+        e.push(("parameters".clone(), p.parameters.clone()))
+        e.push(("seed".clone(), qst_u64opt_null(p.seed.clone())))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_COORDINATE {
+        e.push(("type".clone(), qst_jstr("coordinate".clone())))
+        e.push(("coordinate".clone(), celc_to_json(p.coord.clone())))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_JSON {
+        if (p.raw_json is .Object { .. }) == false {
+            let er = "Improper conversion to JsonObject from ".clone()
+            er.push(star_json_type_name(p.raw_json.clone()))
+            return (std.json.Value.Null, er.clone())
+        }
+        return (jp_obj_set(p.raw_json.clone(), "type".clone(), qst_jstr("json".clone())), "".clone())
+    }
+    e.push(("type".clone(), qst_jstr("noDetail".clone())))
+    (qst_obj(e.clone()), "".clone())
+}
+priv fn qst_param_to_json(p: QstParam) -> (std.json.Value, str) {
+    let dj = qst_detail_to_json(p.clone())
+    if dj.1 != "" { return (std.json.Value.Null, dj.1.clone()) }
+    let out = dj.0.clone()
+    out = jp_obj_set(out.clone(), "name".clone(), qst_sopt_null(p.name.clone()))
+    out = jp_obj_set(out.clone(), "portrait".clone(), qst_jopt_null(p.portrait.clone()))
+    out = jp_obj_set(out.clone(), "indicator".clone(), qst_sopt_null(p.indicator.clone()))
+    (out.clone(), "".clone())
+}
+priv fn qst_detail_disk_store(p: QstParam, db: VDb) -> (std.json.Value, str) {
+    let e = Vec.new<(str, std.json.Value)>()
+    if p.tag == QST_DETAIL_ITEM {
+        let d = SDesc { name: p.item_name.clone(), params: std.json.Value.encode(p.parameters.clone()), count: 1u64 }
+        let ij = qst_item_disk_store(db.clone(), d.clone())
+        if ij.1 != "" { return (std.json.Value.Null, ij.1.clone()) }
+        e.push(("type".clone(), qst_jstr("item".clone())))
+        e.push(("item".clone(), ij.0.clone()))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    if p.tag == QST_DETAIL_ITEM_LIST {
+        let items = Vec.new<std.json.Value>()
+        let i = 0u64
+        while i < p.items.len() {
+            let ij = qst_item_disk_store(db.clone(), p.items[i].clone())
+            if ij.1 != "" { return (std.json.Value.Null, ij.1.clone()) }
+            items.push(ij.0.clone())
+            i = i + 1u64
+        }
+        e.push(("type".clone(), qst_jstr("itemList".clone())))
+        e.push(("items".clone(), qst_jlist(items.clone())))
+        return (qst_obj(e.clone()), "".clone())
+    }
+    qst_detail_to_json(p.clone())
+}
+priv fn qst_param_disk_store(p: QstParam, db: VDb) -> (std.json.Value, str) {
+    let dj = qst_detail_disk_store(p.clone(), db.clone())
+    if dj.1 != "" { return (std.json.Value.Null, dj.1.clone()) }
+    let out = dj.0.clone()
+    out = jp_obj_set(out.clone(), "name".clone(), qst_sopt_null(p.name.clone()))
+    out = jp_obj_set(out.clone(), "portrait".clone(), qst_jopt_null(p.portrait.clone()))
+    out = jp_obj_set(out.clone(), "indicator".clone(), qst_sopt_null(p.indicator.clone()))
+    (out.clone(), "".clone())
+}
+priv fn qst_item_key_eq(a: SDesc, b: SDesc) -> bool {
+    a.name == b.name && star_json_equal(desc_params_obj(a.clone()), desc_params_obj(b.clone()))
+}
+priv fn qst_item_eq(a: SDesc, b: SDesc) -> bool {
+    a.name == b.name && a.count == b.count && star_json_equal(desc_params_obj(a.clone()), desc_params_obj(b.clone()))
+}
+priv fn qst_detail_eq(a: QstParam, b: QstParam) -> bool {
+    if a.tag != b.tag { return false }
+    if a.tag == QST_DETAIL_ITEM { return a.item_name == b.item_name && star_json_equal(a.parameters.clone(), b.parameters.clone()) }
+    if a.tag == QST_DETAIL_ITEM_TAG { return a.tag_str == b.tag_str }
+    if a.tag == QST_DETAIL_ITEM_LIST {
+        if a.items.len() != b.items.len() { return false }
+        let i = 0u64
+        while i < a.items.len() {
+            if qst_item_eq(a.items[i].clone(), b.items[i].clone()) == false { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    if a.tag == QST_DETAIL_ENTITY {
+        return qst_opt_str_eq(a.unique_id.clone(), b.unique_id.clone()) && qst_opt_str_eq(a.species_opt.clone(), b.species_opt.clone()) && qst_opt_i64_eq(a.gender.clone(), b.gender.clone())
+    }
+    if a.tag == QST_DETAIL_LOCATION {
+        return qst_opt_str_eq(a.unique_id.clone(), b.unique_id.clone()) && a.rgn.mn.x == b.rgn.mn.x && a.rgn.mn.y == b.rgn.mn.y && a.rgn.mx.x == b.rgn.mx.x && a.rgn.mx.y == b.rgn.mx.y
+    }
+    if a.tag == QST_DETAIL_MONSTER_TYPE { return a.type_name == b.type_name && star_json_equal(a.parameters.clone(), b.parameters.clone()) }
+    if a.tag == QST_DETAIL_NPC_TYPE {
+        return a.species == b.species && a.type_name == b.type_name && star_json_equal(a.parameters.clone(), b.parameters.clone()) && qst_opt_u64_eq(a.seed.clone(), b.seed.clone())
+    }
+    if a.tag == QST_DETAIL_COORDINATE { return celc_eq(a.coord.clone(), b.coord.clone()) }
+    if a.tag == QST_DETAIL_JSON { return star_json_equal(a.raw_json.clone(), b.raw_json.clone()) }
+    true
+}
+priv fn qst_param_eq(a: QstParam, b: QstParam) -> bool {
+    qst_detail_eq(a.clone(), b.clone()) && qst_opt_str_eq(a.name.clone(), b.name.clone()) && qst_opt_json_eq(a.portrait.clone(), b.portrait.clone()) && qst_opt_str_eq(a.indicator.clone(), b.indicator.clone())
+}
+priv fn qst_params_eq(a: Vec<(str, QstParam)>, b: Vec<(str, QstParam)>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let k = a[i].0.clone()
+        let idx = qst_pair_idx(qst_keys_of(b.clone()), k.clone())
+        if idx < 0i64 { return false }
+        if qst_param_eq(a[i].1.clone(), b[idx.to_u64()].1.clone()) == false { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn qst_params_from_json(json: std.json.Value) -> (Vec<(str, QstParam)>, str) {
+    let empty = Vec.new<(str, QstParam)>()
+    if (json is .Object { .. }) == false {
+        let e = "Improper conversion to JsonObject from ".clone()
+        e.push(star_json_type_name(json.clone()))
+        return (empty.clone(), e.clone())
+    }
+    let pairs = sc_obj_pairs(json.clone())
+    let ord = mon_flat_hash_order(pairs.0.clone())
+    let out = Vec.new<(str, QstParam)>()
+    let i = 0u64
+    while i < ord.len() {
+        let k = ord[i].clone()
+        let idx = qst_pair_idx(pairs.0.clone(), k.clone())
+        let v = if idx >= 0i64 { pairs.1[idx.to_u64()].clone() } else { std.json.Value.Null }
+        let r = qst_param_from_json(v.clone())
+        if r.1 != "" { return (out.clone(), r.1.clone()) }
+        out.push((k.clone(), r.0.clone()))
+        i = i + 1u64
+    }
+    let keys = qst_keys_of(out.clone())
+    let ord2 = mon_flat_hash_order(keys.clone())
+    let fin = Vec.new<(str, QstParam)>()
+    let m = 0u64
+    while m < ord2.len() {
+        let k = ord2[m].clone()
+        let idx = qst_pair_idx(keys.clone(), k.clone())
+        fin.push((k.clone(), out[idx.to_u64()].1.clone()))
+        m = m + 1u64
+    }
+    (fin.clone(), "".clone())
+}
+priv fn qst_params_disk_load(json: std.json.Value, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>) -> (Vec<(str, QstParam)>, str) {
+    let empty = Vec.new<(str, QstParam)>()
+    if (json is .Object { .. }) == false {
+        let e = "Improper conversion to JsonObject from ".clone()
+        e.push(star_json_type_name(json.clone()))
+        return (empty.clone(), e.clone())
+    }
+    let pairs = sc_obj_pairs(json.clone())
+    let ord = mon_flat_hash_order(pairs.0.clone())
+    let out = Vec.new<(str, QstParam)>()
+    let i = 0u64
+    while i < ord.len() {
+        let k = ord[i].clone()
+        let idx = qst_pair_idx(pairs.0.clone(), k.clone())
+        let v = if idx >= 0i64 { pairs.1[idx.to_u64()].clone() } else { std.json.Value.Null }
+        let r = qst_param_disk_load(v.clone(), db.clone(), outcomes.clone())
+        if r.1 != "" { return (out.clone(), r.1.clone()) }
+        out.push((k.clone(), r.0.clone()))
+        i = i + 1u64
+    }
+    let keys = qst_keys_of(out.clone())
+    let ord2 = mon_flat_hash_order(keys.clone())
+    let fin = Vec.new<(str, QstParam)>()
+    let m = 0u64
+    while m < ord2.len() {
+        let k = ord2[m].clone()
+        let idx = qst_pair_idx(keys.clone(), k.clone())
+        fin.push((k.clone(), out[idx.to_u64()].1.clone()))
+        m = m + 1u64
+    }
+    (fin.clone(), "".clone())
+}
+priv fn qst_params_to_json(params: Vec<(str, QstParam)>) -> (std.json.Value, str) {
+    let vals = Vec.new<(str, std.json.Value)>()
+    let i = 0u64
+    while i < params.len() {
+        let r = qst_param_to_json(params[i].1.clone())
+        if r.1 != "" { return (std.json.Value.Null, r.1.clone()) }
+        vals.push((params[i].0.clone(), r.0.clone()))
+        i = i + 1u64
+    }
+    let keys = qst_keys_of(params.clone())
+    let ord = mon_flat_hash_order(keys.clone())
+    let out = empty_json_obj()
+    let m = 0u64
+    while m < ord.len() {
+        let k = ord[m].clone()
+        let idx = qst_pair_idx(keys.clone(), k.clone())
+        out = jp_obj_set(out.clone(), k.clone(), vals[idx.to_u64()].1.clone())
+        m = m + 1u64
+    }
+    (out.clone(), "".clone())
+}
+priv fn qst_params_disk_store(params: Vec<(str, QstParam)>, db: VDb) -> (std.json.Value, str) {
+    let vals = Vec.new<(str, std.json.Value)>()
+    let i = 0u64
+    while i < params.len() {
+        let r = qst_param_disk_store(params[i].1.clone(), db.clone())
+        if r.1 != "" { return (std.json.Value.Null, r.1.clone()) }
+        vals.push((params[i].0.clone(), r.0.clone()))
+        i = i + 1u64
+    }
+    let keys = qst_keys_of(params.clone())
+    let ord = mon_flat_hash_order(keys.clone())
+    let out = empty_json_obj()
+    let m = 0u64
+    while m < ord.len() {
+        let k = ord[m].clone()
+        let idx = qst_pair_idx(keys.clone(), k.clone())
+        out = jp_obj_set(out.clone(), k.clone(), vals[idx.to_u64()].1.clone())
+        m = m + 1u64
+    }
+    (out.clone(), "".clone())
+}
+priv fn qst_item_friendly(item_db: Vec<(SDesc, str)>, d: SDesc) -> (str, str) {
+    let i = 0u64
+    while i < item_db.len() {
+        let e = item_db[i].clone()
+        if qst_item_key_eq(e.0.clone(), d.clone()) { return (e.1.clone(), "".clone()) }
+        i = i + 1u64
+    }
+    ("".clone(), "Injected item seam missing friendlyName for '${d.name}'".clone())
+}
+// questParamText (StarQuestDescriptor.cpp:274-294): injected ItemDatabase friendlyName table.
+priv fn qst_quest_param_text(p: QstParam, item_db: Vec<(SDesc, str)>) -> (str, str) {
+    if p.name is .Some(x) { return (x.clone(), "".clone()) }
+    if p.tag == QST_DETAIL_ITEM {
+        let d = SDesc { name: p.item_name.clone(), params: std.json.Value.encode(p.parameters.clone()), count: 1u64 }
+        return qst_item_friendly(item_db.clone(), d.clone())
+    }
+    if p.tag == QST_DETAIL_ITEM_LIST {
+        let parts = Vec.new<str>()
+        let i = 0u64
+        while i < p.items.len() {
+            let d = p.items[i].clone()
+            let fnm = qst_item_friendly(item_db.clone(), d.clone())
+            if fnm.1 != "" { return ("".clone(), fnm.1.clone()) }
+            let s = qst_u64_str(d.count.clone())
+            s.push(" ".clone())
+            s.push(fnm.0.clone())
+            parts.push(s.clone())
+            i = i + 1u64
+        }
+        let out = "".clone()
+        let j = 0u64
+        while j < parts.len() {
+            if j > 0u64 { out.push(", ".clone()) }
+            out.push(parts[j].clone())
+            j = j + 1u64
+        }
+        return (out.clone(), "".clone())
+    }
+    ("".clone(), "".clone())
+}
+// questParamTags (StarQuestDescriptor.cpp:304-306): transformedMapValues keeps map bucket order.
+priv fn qst_quest_param_tags(params: Vec<(str, QstParam)>, item_db: Vec<(SDesc, str)>) -> (Vec<(str, str)>, str) {
+    let vals = Vec.new<(str, str)>()
+    let i = 0u64
+    while i < params.len() {
+        let r = qst_quest_param_text(params[i].1.clone(), item_db.clone())
+        if r.1 != "" { return (vals.clone(), r.1.clone()) }
+        vals.push((params[i].0.clone(), r.0.clone()))
+        i = i + 1u64
+    }
+    let keys = qst_keys_of(params.clone())
+    let ord = mon_flat_hash_order(keys.clone())
+    let out = Vec.new<(str, str)>()
+    let m = 0u64
+    while m < ord.len() {
+        let k = ord[m].clone()
+        let idx = qst_pair_idx(keys.clone(), k.clone())
+        out.push((k.clone(), vals[idx.to_u64()].1.clone()))
+        m = m + 1u64
+    }
+    (out.clone(), "".clone())
+}
+
+priv fn qst_desc_blank() -> QstDesc {
+    QstDesc { quest_id: "".clone(), template_id: "".clone(), parameters: Vec.new<(str, QstParam)>(), seed: 0u64 }
+}
+priv fn qst_arc_blank() -> QstArcDesc {
+    QstArcDesc { quests: Vec.new<QstDesc>(), stagehand_unique_id: .None }
+}
+priv fn qst_desc_from_json(json: std.json.Value, rng: QstRng) -> (QstDesc, QstRng, str) {
+    if json is .Str { .. } {
+        let s = json.as_str() ?? "".clone()
+        let r = qst_rand_u64(rng.clone())
+        return (QstDesc { quest_id: s.clone(), template_id: s.clone(), parameters: Vec.new<(str, QstParam)>(), seed: r.0.clone() }, r.1.clone(), "".clone())
+    }
+    let qid = qst_get_str(json.clone(), "questId".clone())
+    if qid.1 != "" { return (qst_desc_blank(), rng.clone(), qid.1.clone()) }
+    let tid = qst_get_str(json.clone(), "templateId".clone())
+    if tid.1 != "" { return (qst_desc_blank(), rng.clone(), tid.1.clone()) }
+    let pr = spt_key_get(json.clone(), "parameters".clone())
+    if pr.1 != "" { return (qst_desc_blank(), rng.clone(), pr.1.clone()) }
+    let ps = qst_params_from_json(pr.0 ?? std.json.Value.Null)
+    if ps.1 != "" { return (qst_desc_blank(), rng.clone(), ps.1.clone()) }
+    let r = qst_rand_u64(rng.clone())
+    let sd = spt_key_uint(json.clone(), "seed".clone(), r.0.clone())
+    if sd.1 != "" { return (qst_desc_blank(), r.1.clone(), sd.1.clone()) }
+    (QstDesc { quest_id: qid.0.clone(), template_id: tid.0.clone(), parameters: ps.0.clone(), seed: sd.0.clone() }, r.1.clone(), "".clone())
+}
+priv fn qst_desc_disk_load(spec: std.json.Value, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>, rng: QstRng) -> (QstDesc, QstRng, str) {
+    let v = qst_vload(db.clone(), spec.clone(), "QuestDescriptor".clone(), outcomes.clone())
+    if v.1 != "" { return (qst_desc_blank(), rng.clone(), v.1.clone()) }
+    let json = v.0 ?? std.json.Value.Null
+    let qid = qst_get_str(json.clone(), "questId".clone())
+    if qid.1 != "" { return (qst_desc_blank(), rng.clone(), qid.1.clone()) }
+    let tid = qst_get_str(json.clone(), "templateId".clone())
+    if tid.1 != "" { return (qst_desc_blank(), rng.clone(), tid.1.clone()) }
+    let pr = spt_key_get(json.clone(), "parameters".clone())
+    if pr.1 != "" { return (qst_desc_blank(), rng.clone(), pr.1.clone()) }
+    let ps = qst_params_disk_load(pr.0 ?? std.json.Value.Null, db.clone(), outcomes.clone())
+    if ps.1 != "" { return (qst_desc_blank(), rng.clone(), ps.1.clone()) }
+    let r = qst_rand_u64(rng.clone())
+    let sd = spt_key_uint(json.clone(), "seed".clone(), r.0.clone())
+    if sd.1 != "" { return (qst_desc_blank(), r.1.clone(), sd.1.clone()) }
+    (QstDesc { quest_id: qid.0.clone(), template_id: tid.0.clone(), parameters: ps.0.clone(), seed: sd.0.clone() }, r.1.clone(), "".clone())
+}
+priv fn qst_desc_to_json(d: QstDesc) -> (std.json.Value, str) {
+    let ps = qst_params_to_json(d.parameters.clone())
+    if ps.1 != "" { return (std.json.Value.Null, ps.1.clone()) }
+    let e = Vec.new<(str, std.json.Value)>()
+    e.push(("questId".clone(), qst_jstr(d.quest_id.clone())))
+    e.push(("templateId".clone(), qst_jstr(d.template_id.clone())))
+    e.push(("parameters".clone(), ps.0.clone()))
+    e.push(("seed".clone(), qst_ju64(d.seed.clone())))
+    (qst_obj(e.clone()), "".clone())
+}
+priv fn qst_desc_disk_store(d: QstDesc, db: VDb) -> (std.json.Value, str) {
+    let ps = qst_params_disk_store(d.parameters.clone(), db.clone())
+    if ps.1 != "" { return (std.json.Value.Null, ps.1.clone()) }
+    let e = Vec.new<(str, std.json.Value)>()
+    e.push(("questId".clone(), qst_jstr(d.quest_id.clone())))
+    e.push(("templateId".clone(), qst_jstr(d.template_id.clone())))
+    e.push(("parameters".clone(), ps.0.clone()))
+    e.push(("seed".clone(), qst_ju64(d.seed.clone())))
+    let mc = qst_vmake_current(db.clone(), "QuestDescriptor".clone(), qst_obj(e.clone()))
+    if mc.1 != "" { return (std.json.Value.Null, mc.1.clone()) }
+    (vj_to_json(mc.0.clone()), "".clone())
+}
+priv fn qst_desc_eq(a: QstDesc, b: QstDesc) -> bool {
+    a.quest_id == b.quest_id && a.template_id == b.template_id && a.seed == b.seed && qst_params_eq(a.parameters.clone(), b.parameters.clone())
+}
+priv fn qst_arc_from_json(json: std.json.Value, rng: QstRng) -> (QstArcDesc, QstRng, str) {
+    let has_quests = false
+    if json is .Object { .. } {
+        if star_json_contains_key(json.clone(), "quests".clone()) { has_quests = true }
+    }
+    if has_quests {
+        let arr = qst_get_array_req(json.clone(), "quests".clone())
+        if arr.1 != "" { return (qst_arc_blank(), rng.clone(), arr.1.clone()) }
+        let a = arr.0.clone()
+        let n = star_json_size(a.clone()) ?? 0u64
+        let qs = Vec.new<QstDesc>()
+        let r = rng.clone()
+        let i = 0u64
+        while i < n {
+            let dr = qst_desc_from_json(star_json_at(a.clone(), i) ?? std.json.Value.Null, r.clone())
+            if dr.2 != "" { return (qst_arc_blank(), dr.1.clone(), dr.2.clone()) }
+            r = dr.1.clone()
+            qs.push(dr.0.clone())
+            i = i + 1u64
+        }
+        let sh = qst_opt_str(json.clone(), "stagehandUniqueId".clone())
+        if sh.1 != "" { return (QstArcDesc { quests: qs.clone(), stagehand_unique_id: .None }, r.clone(), sh.1.clone()) }
+        return (QstArcDesc { quests: qs.clone(), stagehand_unique_id: sh.0.clone() }, r.clone(), "".clone())
+    }
+    let dr = qst_desc_from_json(json.clone(), rng.clone())
+    if dr.2 != "" { return (qst_arc_blank(), dr.1.clone(), dr.2.clone()) }
+    let qs = Vec.new<QstDesc>()
+    qs.push(dr.0.clone())
+    (QstArcDesc { quests: qs.clone(), stagehand_unique_id: .None }, dr.1.clone(), "".clone())
+}
+priv fn qst_arc_disk_load(spec: std.json.Value, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>, rng: QstRng) -> (QstArcDesc, QstRng, str) {
+    let v = qst_vload(db.clone(), spec.clone(), "QuestArcDescriptor".clone(), outcomes.clone())
+    if v.1 != "" { return (qst_arc_blank(), rng.clone(), v.1.clone()) }
+    let json = v.0 ?? std.json.Value.Null
+    let arr = qst_get_array_req(json.clone(), "quests".clone())
+    if arr.1 != "" { return (qst_arc_blank(), rng.clone(), arr.1.clone()) }
+    let a = arr.0.clone()
+    let n = star_json_size(a.clone()) ?? 0u64
+    let qs = Vec.new<QstDesc>()
+    let r = rng.clone()
+    let i = 0u64
+    while i < n {
+        let dr = qst_desc_disk_load(star_json_at(a.clone(), i) ?? std.json.Value.Null, db.clone(), outcomes.clone(), r.clone())
+        if dr.2 != "" { return (qst_arc_blank(), dr.1.clone(), dr.2.clone()) }
+        r = dr.1.clone()
+        qs.push(dr.0.clone())
+        i = i + 1u64
+    }
+    let sh = qst_opt_str(json.clone(), "stagehandUniqueId".clone())
+    if sh.1 != "" { return (QstArcDesc { quests: qs.clone(), stagehand_unique_id: .None }, r.clone(), sh.1.clone()) }
+    (QstArcDesc { quests: qs.clone(), stagehand_unique_id: sh.0.clone() }, r.clone(), "".clone())
+}
+priv fn qst_arc_to_json(a: QstArcDesc) -> (std.json.Value, str) {
+    let qs = Vec.new<std.json.Value>()
+    let i = 0u64
+    while i < a.quests.len() {
+        let r = qst_desc_to_json(a.quests[i].clone())
+        if r.1 != "" { return (std.json.Value.Null, r.1.clone()) }
+        qs.push(r.0.clone())
+        i = i + 1u64
+    }
+    let e = Vec.new<(str, std.json.Value)>()
+    e.push(("quests".clone(), qst_jlist(qs.clone())))
+    e.push(("stagehandUniqueId".clone(), qst_sopt_null(a.stagehand_unique_id.clone())))
+    (qst_obj(e.clone()), "".clone())
+}
+priv fn qst_arc_disk_store(a: QstArcDesc, db: VDb) -> (std.json.Value, str) {
+    let qs = Vec.new<std.json.Value>()
+    let i = 0u64
+    while i < a.quests.len() {
+        let r = qst_desc_disk_store(a.quests[i].clone(), db.clone())
+        if r.1 != "" { return (std.json.Value.Null, r.1.clone()) }
+        qs.push(r.0.clone())
+        i = i + 1u64
+    }
+    let e = Vec.new<(str, std.json.Value)>()
+    e.push(("quests".clone(), qst_jlist(qs.clone())))
+    e.push(("stagehandUniqueId".clone(), qst_sopt_null(a.stagehand_unique_id.clone())))
+    let mc = qst_vmake_current(db.clone(), "QuestArcDescriptor".clone(), qst_obj(e.clone()))
+    if mc.1 != "" { return (std.json.Value.Null, mc.1.clone()) }
+    (vj_to_json(mc.0.clone()), "".clone())
+}
+priv fn qst_arc_eq(a: QstArcDesc, b: QstArcDesc) -> bool {
+    if a.quests.len() != b.quests.len() { return false }
+    if qst_opt_str_eq(a.stagehand_unique_id.clone(), b.stagehand_unique_id.clone()) == false { return false }
+    let i = 0u64
+    while i < a.quests.len() {
+        if qst_desc_eq(a.quests[i].clone(), b.quests[i].clone()) == false { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn qst_template_blank(config: std.json.Value) -> QstTemplate {
+    QstTemplate {
+        config: config.clone(),
+        template_id: "".clone(),
+        title: "".clone(),
+        text: "".clone(),
+        completion_text: "".clone(),
+        failure_text: "".clone(),
+        parameter_types: Vec.new<(str, str)>(),
+        parameter_examples: Vec.new<(str, std.json.Value)>(),
+        money_range: (0u32, 0u32),
+        rewards: Vec.new<Vec<SDesc>>(),
+        reward_parameters: Vec.new<str>(),
+        completion_cinema: .None,
+        can_be_abandoned: true,
+        ephemeral: false,
+        show_in_log: true,
+        show_accept_dialog: true,
+        show_complete_dialog: true,
+        show_fail_dialog: true,
+        main_quest: false,
+        hide_cross_server: false,
+        quest_giver_indicator: "questgiver".clone(),
+        quest_receiver_indicator: "questreceiver".clone(),
+        prerequisite_quests: Vec.new<str>(),
+        required_ship_level: .None,
+        required_items: Vec.new<SDesc>(),
+        update_delta: 10u32,
+        script: .None,
+        script_config: empty_json_obj(),
+        new_quest_gui_config: .None,
+        quest_complete_gui_config: .None,
+        quest_failed_gui_config: .None
+    }
+}
+priv fn qst_template_from_config(config: std.json.Value) -> (QstTemplate, str) {
+    let t = qst_template_blank(config.clone())
+    let r = qst_get_str(config.clone(), "id".clone())
+    if r.1 != "" { return (t.clone(), r.1.clone()) }
+    t.template_id = r.0.clone()
+    r = qst_get_str_def(config.clone(), "title".clone(), "".clone())
+    if r.1 != "" { return (t.clone(), r.1.clone()) }
+    t.title = r.0.clone()
+    r = qst_get_str_def(config.clone(), "text".clone(), "".clone())
+    if r.1 != "" { return (t.clone(), r.1.clone()) }
+    t.text = r.0.clone()
+    r = qst_get_str_def(config.clone(), "completionText".clone(), "".clone())
+    if r.1 != "" { return (t.clone(), r.1.clone()) }
+    t.completion_text = r.0.clone()
+    r = qst_get_str_def(config.clone(), "failureText".clone(), "".clone())
+    if r.1 != "" { return (t.clone(), r.1.clone()) }
+    t.failure_text = r.0.clone()
+    // parameters: config.getObject("parameters", JsonObject{}), iterated in JsonObject bucket order.
+    let po = spt_key_object(config.clone(), "parameters".clone(), empty_json_obj())
+    if po.1 != "" { return (t.clone(), po.1.clone()) }
+    let pairs = sc_obj_pairs(po.0.clone())
+    let ord = mon_flat_hash_order(pairs.0.clone())
+    let ptypes = Vec.new<(str, str)>()
+    let pex = Vec.new<(str, std.json.Value)>()
+    let pi = 0u64
+    while pi < ord.len() {
+        let k = ord[pi].clone()
+        let idx = qst_pair_idx(pairs.0.clone(), k.clone())
+        let ev = if idx >= 0i64 { pairs.1[idx.to_u64()].clone() } else { std.json.Value.Null }
+        let ty = qst_get_str(ev.clone(), "type".clone())
+        if ty.1 != "" { return (t.clone(), ty.1.clone()) }
+        ptypes.push((k.clone(), ty.0.clone()))
+        if star_json_contains_key(ev.clone(), "example".clone()) {
+            let ex = spt_key_get(ev.clone(), "example".clone())
+            if ex.1 != "" { return (t.clone(), ex.1.clone()) }
+            pex.push((k.clone(), ex.0 ?? std.json.Value.Null))
+        }
+        pi = pi + 1u64
+    }
+    // StringMap/JsonObject insertion in `ord` order -> bucket order mon_flat_hash_order(ord keys).
+    let ord_pt = mon_flat_hash_order(ord.clone())
+    let pt_out = Vec.new<(str, str)>()
+    let qi = 0u64
+    while qi < ord_pt.len() {
+        let k = ord_pt[qi].clone()
+        let idx = qst_pair_idx(ord.clone(), k.clone())
+        pt_out.push((k.clone(), ptypes[idx.to_u64()].1.clone()))
+        qi = qi + 1u64
+    }
+    t.parameter_types = pt_out.clone()
+    let ex_keys = Vec.new<str>()
+    let ei = 0u64
+    while ei < pex.len() { ex_keys.push(pex[ei].0.clone()); ei = ei + 1u64 }
+    let ord_ex = mon_flat_hash_order(ex_keys.clone())
+    let pex_out = Vec.new<(str, std.json.Value)>()
+    let qj = 0u64
+    while qj < ord_ex.len() {
+        let k = ord_ex[qj].clone()
+        let idx = qst_pair_idx(ex_keys.clone(), k.clone())
+        pex_out.push((k.clone(), pex[idx.to_u64()].1.clone()))
+        qj = qj + 1u64
+    }
+    t.parameter_examples = pex_out.clone()
+    // moneyRange: Json::get(key, def) returns present null (not def) -> jsonToVec2U(null) throws.
+    let mr = spt_key_get_or(config.clone(), "moneyRange".clone(), spt_arr2_f64(0.0, 0.0))
+    if mr.1 != "" { return (t.clone(), mr.1.clone()) }
+    let mrv = qst_json_to_vec2u(mr.0 ?? std.json.Value.Null)
+    if mrv.1 != "" { return (t.clone(), mrv.1.clone()) }
+    t.money_range = mrv.0.clone()
+    // rewards: config.getArray("rewards", {}) typed getter (null -> default []).
+    let rw = liq_key_array(config.clone(), "rewards".clone(), spt_empty_arr())
+    if rw.1 != "" { return (t.clone(), rw.1.clone()) }
+    let rwn = star_json_size(rw.0.clone()) ?? 0u64
+    let rewards = Vec.new<Vec<SDesc>>()
+    let ri = 0u64
+    while ri < rwn {
+        let optv = star_json_at(rw.0.clone(), ri) ?? std.json.Value.Null
+        let oa = spt_to_array(optv.clone())
+        if oa.1 != "" { return (t.clone(), oa.1.clone()) }
+        let optarr = oa.0 ?? std.json.Value.Null
+        let on = star_json_size(optarr.clone()) ?? 0u64
+        let inner = Vec.new<SDesc>()
+        let rj = 0u64
+        while rj < on {
+            let d = qst_item_from_json(star_json_at(optarr.clone(), rj) ?? std.json.Value.Null)
+            if d.1 != "" { return (t.clone(), d.1.clone()) }
+            inner.push(d.0.clone())
+            rj = rj + 1u64
+        }
+        rewards.push(inner.clone())
+        ri = ri + 1u64
+    }
+    t.rewards = rewards.clone()
+    let rp = liq_key_array(config.clone(), "rewardParameters".clone(), spt_empty_arr())
+    if rp.1 != "" { return (t.clone(), rp.1.clone()) }
+    let rpn = star_json_size(rp.0.clone()) ?? 0u64
+    let rps = Vec.new<str>()
+    let rpi = 0u64
+    while rpi < rpn {
+        let s = spt_to_string(star_json_at(rp.0.clone(), rpi) ?? std.json.Value.Null)
+        if s.1 != "" { return (t.clone(), s.1.clone()) }
+        rps.push(s.0.clone())
+        rpi = rpi + 1u64
+    }
+    t.reward_parameters = rps.clone()
+    let ro = qst_opt_str(config.clone(), "completionCinema".clone())
+    if ro.1 != "" { return (t.clone(), ro.1.clone()) }
+    t.completion_cinema = ro.0.clone()
+    let rb = qst_get_bool_def(config.clone(), "canBeAbandoned".clone(), true)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.can_be_abandoned = rb.0.clone()
+    rb = qst_get_bool_def(config.clone(), "ephemeral".clone(), false)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.ephemeral = rb.0.clone()
+    rb = qst_get_bool_def(config.clone(), "showInLog".clone(), true)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.show_in_log = rb.0.clone()
+    rb = qst_get_bool_def(config.clone(), "showAcceptDialog".clone(), true)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.show_accept_dialog = rb.0.clone()
+    rb = qst_get_bool_def(config.clone(), "showCompleteDialog".clone(), true)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.show_complete_dialog = rb.0.clone()
+    rb = qst_get_bool_def(config.clone(), "showFailDialog".clone(), true)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.show_fail_dialog = rb.0.clone()
+    rb = qst_get_bool_def(config.clone(), "mainQuest".clone(), false)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.main_quest = rb.0.clone()
+    rb = qst_get_bool_def(config.clone(), "hideCrossServer".clone(), false)
+    if rb.1 != "" { return (t.clone(), rb.1.clone()) }
+    t.hide_cross_server = rb.0.clone()
+    r = qst_get_str_def(config.clone(), "questGiverIndicator".clone(), "questgiver".clone())
+    if r.1 != "" { return (t.clone(), r.1.clone()) }
+    t.quest_giver_indicator = r.0.clone()
+    r = qst_get_str_def(config.clone(), "questReceiverIndicator".clone(), "questreceiver".clone())
+    if r.1 != "" { return (t.clone(), r.1.clone()) }
+    t.quest_receiver_indicator = r.0.clone()
+    // prerequisites: get(key, def) -> present null is Null -> jsonToStringList throws.
+    let pq = spt_key_get_or(config.clone(), "prerequisites".clone(), spt_empty_arr())
+    if pq.1 != "" { return (t.clone(), pq.1.clone()) }
+    let pql = qst_json_to_string_list(pq.0 ?? std.json.Value.Null)
+    if pql.1 != "" { return (t.clone(), pql.1.clone()) }
+    t.prerequisite_quests = pql.0.clone()
+    let rsl = qst_opt_uint(config.clone(), "requiredShipLevel".clone())
+    if rsl.1 != "" { return (t.clone(), rsl.1.clone()) }
+    let rsl2: Option<u32> = .None
+    if rsl.0 is .Some(x) { rsl2 = .Some(qst_u64_to_u32(x.clone())) }
+    t.required_ship_level = rsl2.clone()
+    let rqi = liq_key_array(config.clone(), "requiredItems".clone(), spt_empty_arr())
+    if rqi.1 != "" { return (t.clone(), rqi.1.clone()) }
+    let rqin = star_json_size(rqi.0.clone()) ?? 0u64
+    let rqis = Vec.new<SDesc>()
+    let rqii = 0u64
+    while rqii < rqin {
+        let d = qst_item_from_json(star_json_at(rqi.0.clone(), rqii) ?? std.json.Value.Null)
+        if d.1 != "" { return (t.clone(), d.1.clone()) }
+        rqis.push(d.0.clone())
+        rqii = rqii + 1u64
+    }
+    t.required_items = rqis.clone()
+    let ud = spt_key_uint(config.clone(), "updateDelta".clone(), 10u64)
+    if ud.1 != "" { return (t.clone(), ud.1.clone()) }
+    t.update_delta = qst_u64_to_u32(ud.0.clone())
+    ro = qst_opt_str(config.clone(), "script".clone())
+    if ro.1 != "" { return (t.clone(), ro.1.clone()) }
+    t.script = ro.0.clone()
+    let sc = spt_key_object(config.clone(), "scriptConfig".clone(), empty_json_obj())
+    if sc.1 != "" { return (t.clone(), sc.1.clone()) }
+    t.script_config = sc.0.clone()
+    let gc = qst_opt_json(config.clone(), "guiConfigs".clone())
+    if gc.1 != "" { return (t.clone(), gc.1.clone()) }
+    if gc.0 is .Some(gv) {
+        let nq = qst_opt_str(gv.clone(), "newQuest".clone())
+        if nq.1 != "" { return (t.clone(), nq.1.clone()) }
+        t.new_quest_gui_config = nq.0.clone()
+        let qc = qst_opt_str(gv.clone(), "questComplete".clone())
+        if qc.1 != "" { return (t.clone(), qc.1.clone()) }
+        t.quest_complete_gui_config = qc.0.clone()
+        let qf = qst_opt_str(gv.clone(), "questFailed".clone())
+        if qf.1 != "" { return (t.clone(), qf.1.clone()) }
+        t.quest_failed_gui_config = qf.0.clone()
+    }
+    (t.clone(), "".clone())
+}
+priv fn qst_tdb_new(configs: Vec<std.json.Value>) -> (QstTemplateDb, str) {
+    let tpls = Vec.new<(str, QstTemplate)>()
+    let i = 0u64
+    while i < configs.len() {
+        let tr = qst_template_from_config(configs[i].clone())
+        if tr.1 != "" { return (QstTemplateDb { templates: tpls.clone() }, tr.1.clone()) }
+        let tid = tr.0.template_id.clone()
+        let dup = false
+        let j = 0u64
+        while j < tpls.len() {
+            if tpls[j].0.clone() == tid.clone() { dup = true }
+            j = j + 1u64
+        }
+        if dup {
+            return (QstTemplateDb { templates: tpls.clone() }, "Duplicate quest template '${tid}'".clone())
+        }
+        tpls.push((tid.clone(), tr.0.clone()))
+        i = i + 1u64
+    }
+    (QstTemplateDb { templates: tpls.clone() }, "".clone())
+}
+priv fn qst_tdb_all_ids(db: QstTemplateDb) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let i = 0u64
+    while i < db.templates.len() { keys.push(db.templates[i].0.clone()); i = i + 1u64 }
+    mon_flat_hash_order(keys.clone())
+}
+// QuestTemplateDatabase::questTemplate (StarQuestTemplateDatabase.cpp:76-82): missing logs
+// Logger::error("No quest template found for id '{}'", templateId) and returns null; the log text
+// is returned as the second value ("" when found).
+priv fn qst_tdb_quest_template(db: QstTemplateDb, template_id: str) -> (Option<QstTemplate>, str) {
+    let i = 0u64
+    while i < db.templates.len() {
+        if db.templates[i].0.clone() == template_id.clone() { return (.Some(db.templates[i].1.clone()), "".clone()) }
+        i = i + 1u64
+    }
+    (.None, "No quest template found for id '${template_id}'".clone())
+}
+
+
+test "bloodbound.E224a quest param json" {
+    // item: count 2 in descriptor is dropped (QuestItem::descriptor = ItemDescriptor(name, 1, params))
+    let r = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":\"bandage\",\"count\":2}}") ?? std.json.Value.Null)
+    assert r.1 == ""
+    assert r.0.tag == QST_DETAIL_ITEM && r.0.item_name == "bandage"
+    assert std.json.Value.encode(r.0.parameters.clone()) == "{}"
+    let j = qst_param_to_json(r.0.clone())
+    assert j.1 == ""
+    assert std.json.Value.encode(j.0.clone()) == "{\"type\":\"item\",\"item\":{\"name\":\"bandage\",\"count\":1,\"parameters\":{}},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rs = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":\"apple\"}") ?? std.json.Value.Null)
+    assert rs.1 == "" && rs.0.item_name == "apple"
+    assert std.json.Value.encode((qst_param_to_json(rs.0.clone())).0.clone()) == "{\"type\":\"item\",\"item\":{\"name\":\"apple\",\"count\":1,\"parameters\":{}},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // item null spec -> null descriptor -> item toJson is null
+    let rn = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":null}") ?? std.json.Value.Null)
+    assert rn.1 == "" && rn.0.item_name == "" && std.json.Value.encode(rn.0.parameters.clone()) == "{}"
+    assert std.json.Value.encode((qst_param_to_json(rn.0.clone())).0.clone()) == "{\"type\":\"item\",\"item\":null,\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // item parameters + name/portrait/indicator
+    let rp = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":\"x\",\"parameters\":{\"k\":1}},\"name\":\"N\",\"portrait\":[\"p\"],\"indicator\":\"ind\"}") ?? std.json.Value.Null)
+    assert rp.1 == ""
+    assert rp.0.name is .Some("N") && rp.0.indicator is .Some("ind") && rp.0.portrait is .Some(_)
+    assert std.json.Value.encode((qst_param_to_json(rp.0.clone())).0.clone()) == "{\"type\":\"item\",\"item\":{\"name\":\"x\",\"count\":1,\"parameters\":{\"k\":1}},\"name\":\"N\",\"portrait\":[\"p\"],\"indicator\":\"ind\"}"
+    let rt = qst_param_from_json(star_json_parse_value("{\"type\":\"itemTag\",\"tag\":\"weapon\"}") ?? std.json.Value.Null)
+    assert rt.1 == "" && rt.0.tag == QST_DETAIL_ITEM_TAG && rt.0.tag_str == "weapon"
+    assert std.json.Value.encode((qst_param_to_json(rt.0.clone())).0.clone()) == "{\"type\":\"itemTag\",\"tag\":\"weapon\",\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // itemList keeps per-item counts and parameters
+    let rl = qst_param_from_json(star_json_parse_value("{\"type\":\"itemList\",\"items\":[{\"name\":\"bandage\",\"count\":3},{\"name\":\"apple\",\"count\":2,\"parameters\":{\"q\":1}}]}") ?? std.json.Value.Null)
+    assert rl.1 == "" && rl.0.tag == QST_DETAIL_ITEM_LIST && rl.0.items.len() == 2u64
+    assert rl.0.items[0].count == 3u64 && rl.0.items[1].count == 2u64
+    assert std.json.Value.encode((qst_param_to_json(rl.0.clone())).0.clone()) == "{\"type\":\"itemList\",\"items\":[{\"name\":\"bandage\",\"count\":3,\"parameters\":{}},{\"name\":\"apple\",\"count\":2,\"parameters\":{\"q\":1}}],\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // entity: case-insensitive gender lookup, absent fields are null
+    let re = qst_param_from_json(star_json_parse_value("{\"type\":\"entity\",\"uniqueId\":\"u1\",\"species\":\"human\",\"gender\":\"Female\"}") ?? std.json.Value.Null)
+    assert re.1 == "" && re.0.tag == QST_DETAIL_ENTITY && re.0.gender is .Some(1i64)
+    assert std.json.Value.encode((qst_param_to_json(re.0.clone())).0.clone()) == "{\"type\":\"entity\",\"uniqueId\":\"u1\",\"species\":\"human\",\"gender\":\"female\",\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let re2 = qst_param_from_json(star_json_parse_value("{\"type\":\"entity\",\"gender\":\"MALE\"}") ?? std.json.Value.Null)
+    assert re2.1 == "" && re2.0.gender is .Some(0i64)
+    let re3 = qst_param_from_json(star_json_parse_value("{\"type\":\"entity\"}") ?? std.json.Value.Null)
+    assert re3.1 == "" && re3.0.gender is .None && re3.0.unique_id is .None
+    assert std.json.Value.encode((qst_param_to_json(re3.0.clone())).0.clone()) == "{\"type\":\"entity\",\"uniqueId\":null,\"species\":null,\"gender\":null,\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // location: RectD -> RectF narrowing; f32 round-trip
+    let rloc = qst_param_from_json(star_json_parse_value("{\"type\":\"location\",\"uniqueId\":\"loc\",\"region\":[1.5,2.25,3.75,4.125]}") ?? std.json.Value.Null)
+    assert rloc.1 == "" && rloc.0.tag == QST_DETAIL_LOCATION
+    assert std.json.Value.encode((qst_param_to_json(rloc.0.clone())).0.clone()) == "{\"type\":\"location\",\"uniqueId\":\"loc\",\"region\":[1.5,2.25,3.75,4.125],\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rloc2 = qst_param_from_json(star_json_parse_value("{\"type\":\"location\",\"region\":[0.1,2.0000002,3.3,-4.7]}") ?? std.json.Value.Null)
+    assert rloc2.1 == ""
+    let e1: f64 = 0.10000000149011612
+    let e2: f64 = 2.000000238418579
+    let e3: f64 = 3.299999952316284
+    let e4: f64 = -4.699999809265137
+    assert rloc2.0.rgn.mn.x == e1 && rloc2.0.rgn.mn.y == e2 && rloc2.0.rgn.mx.x == e3 && rloc2.0.rgn.mx.y == e4
+    assert std.json.Value.encode((qst_param_to_json(rloc2.0.clone())).0.clone()) == "{\"type\":\"location\",\"uniqueId\":null,\"region\":[0.10000000149011612,2.000000238418579,3.299999952316284,-4.699999809265137],\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // location: 2-point [[x0,y0],[x1,y1]] form
+    let rloc3 = qst_param_from_json(star_json_parse_value("{\"type\":\"location\",\"region\":[[1.5,2.5],[3.5,4.5]]}") ?? std.json.Value.Null)
+    assert rloc3.1 == ""
+    assert std.json.Value.encode((qst_param_to_json(rloc3.0.clone())).0.clone()) == "{\"type\":\"location\",\"uniqueId\":null,\"region\":[1.5,2.5,3.5,4.5],\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rm = qst_param_from_json(star_json_parse_value("{\"type\":\"monsterType\",\"typeName\":\"foo\",\"parameters\":{\"x\":1}}") ?? std.json.Value.Null)
+    assert rm.1 == "" && rm.0.tag == QST_DETAIL_MONSTER_TYPE && rm.0.type_name == "foo"
+    assert std.json.Value.encode((qst_param_to_json(rm.0.clone())).0.clone()) == "{\"type\":\"monsterType\",\"typeName\":\"foo\",\"parameters\":{\"x\":1},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rnp = qst_param_from_json(star_json_parse_value("{\"type\":\"npcType\",\"species\":\"human\",\"typeName\":\"bar\",\"seed\":7}") ?? std.json.Value.Null)
+    assert rnp.1 == "" && rnp.0.tag == QST_DETAIL_NPC_TYPE && rnp.0.species == "human" && rnp.0.seed is .Some(7u64)
+    assert std.json.Value.encode((qst_param_to_json(rnp.0.clone())).0.clone()) == "{\"type\":\"npcType\",\"species\":\"human\",\"typeName\":\"bar\",\"parameters\":{},\"seed\":7,\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rnp2 = qst_param_from_json(star_json_parse_value("{\"type\":\"npcType\",\"species\":\"h\",\"typeName\":\"t\"}") ?? std.json.Value.Null)
+    assert rnp2.1 == "" && rnp2.0.seed is .None
+    assert std.json.Value.encode((qst_param_to_json(rnp2.0.clone())).0.clone()) == "{\"type\":\"npcType\",\"species\":\"h\",\"typeName\":\"t\",\"parameters\":{},\"seed\":null,\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // coordinate: string id, object form (satellite defaults 0), null, empty string
+    let rc = qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":\"1:2:3:4:5\"}") ?? std.json.Value.Null)
+    assert rc.1 == "" && rc.0.tag == QST_DETAIL_COORDINATE
+    assert std.json.Value.encode((qst_param_to_json(rc.0.clone())).0.clone()) == "{\"type\":\"coordinate\",\"coordinate\":{\"location\":[1,2,3],\"planet\":4,\"satellite\":5},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rc2 = qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":{\"location\":[1,2,3],\"planet\":4}}") ?? std.json.Value.Null)
+    assert rc2.1 == "" && rc2.0.coord.sorbit == 0i64
+    assert std.json.Value.encode((qst_param_to_json(rc2.0.clone())).0.clone()) == "{\"type\":\"coordinate\",\"coordinate\":{\"location\":[1,2,3],\"planet\":4,\"satellite\":0},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rc3 = qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":null}") ?? std.json.Value.Null)
+    assert rc3.1 == ""
+    assert std.json.Value.encode((qst_param_to_json(rc3.0.clone())).0.clone()) == "{\"type\":\"coordinate\",\"coordinate\":null,\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rc4 = qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":\"\"}") ?? std.json.Value.Null)
+    assert rc4.1 == "" && celc_is_null(rc4.0.coord.clone())
+    // json detail: raw object with type set to "json"; outer name/portrait/indicator set
+    let rj = qst_param_from_json(star_json_parse_value("{\"type\":\"json\",\"a\":1}") ?? std.json.Value.Null)
+    assert rj.1 == "" && rj.0.tag == QST_DETAIL_JSON
+    assert std.json.Value.encode((qst_param_to_json(rj.0.clone())).0.clone()) == "{\"type\":\"json\",\"a\":1,\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let rj2 = qst_param_from_json(star_json_parse_value("{\"type\":\"json\",\"z\":2,\"name\":\"raw\"}") ?? std.json.Value.Null)
+    assert rj2.1 == "" && rj2.0.name is .Some("raw")
+    assert std.json.Value.encode((qst_param_to_json(rj2.0.clone())).0.clone()) == "{\"type\":\"json\",\"z\":2,\"name\":\"raw\",\"portrait\":null,\"indicator\":null}"
+    let rnd = qst_param_from_json(star_json_parse_value("{\"type\":\"noDetail\"}") ?? std.json.Value.Null)
+    assert rnd.1 == "" && rnd.0.tag == QST_DETAIL_NONE
+    assert std.json.Value.encode((qst_param_to_json(rnd.0.clone())).0.clone()) == "{\"type\":\"noDetail\",\"name\":null,\"portrait\":null,\"indicator\":null}"
+    assert qst_param_eq(rp.0.clone(), rp.0.clone()) == true
+    assert qst_param_eq(rp.0.clone(), rs.0.clone()) == false
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"bogus\"}") ?? std.json.Value.Null)).1 == "Invalid QuestParam type bogus"
+    assert (qst_param_from_json(star_json_parse_value("{}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"type\")"
+    assert (qst_param_from_json(std.json.Value.from_i64(5i64))).1 == "Cannot call get with key on Json type int, must be Object type"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"parameters\":{}}}") ?? std.json.Value.Null)).1 == "Item name missing."
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":5}") ?? std.json.Value.Null)).1 == "ItemDescriptor spec variant not list, map, string, or null"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":\"x\",\"parameters\":5}}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonObject from int"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":[\"x\",null]}") ?? std.json.Value.Null)).1 == "Improper conversion to int from null"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":null,\"item\":\"x\"}}") ?? std.json.Value.Null)).1 == "Cannot convert from null to string"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":5,\"item\":\"x\"}}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    let cnull = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":\"x\",\"count\":null}}") ?? std.json.Value.Null)
+    assert cnull.1 == "" && cnull.0.item_name == "x"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"itemList\",\"items\":5}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonArray from int"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"itemTag\"}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"tag\")"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"entity\",\"gender\":\"bogus\"}") ?? std.json.Value.Null)).1 == "Key 'bogus' not found in Map::get()"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"entity\",\"uniqueId\":5}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"location\"}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"region\")"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"location\",\"region\":[1,2,3]}") ?? std.json.Value.Null)).1 == "Json not an array of proper size in jsonToRectD"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"location\",\"region\":[1,2,3,\"x\"]}") ?? std.json.Value.Null)).1 == "Improper conversion to double from string"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"location\",\"region\":5}") ?? std.json.Value.Null)).1 == "Json not an array in jsonToRectD"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"location\",\"region\":[[1,2],[3]]}") ?? std.json.Value.Null)).1 == "Inner position not well formed in jsonToRectD: Json not an array of size 2 in jsonToVec2D"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"monsterType\"}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"typeName\")"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"monsterType\",\"typeName\":\"m\",\"parameters\":5}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonObject from int"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"npcType\",\"species\":\"h\"}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"typeName\")"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"npcType\",\"species\":\"h\",\"typeName\":\"t\",\"seed\":\"x\"}") ?? std.json.Value.Null)).1 == "Improper conversion to unsigned int from string"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":\"bad\"}") ?? std.json.Value.Null)).1 == "Error parsing CelestialCoordinate from 'bad'"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":{\"planet\":1}}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"location\")"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":{\"location\":[1,2],\"planet\":1}}") ?? std.json.Value.Null)).1 == "Json not an array of size 3 in jsonToVec3I"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":{\"location\":[1,2,3],\"planet\":\"x\"}}") ?? std.json.Value.Null)).1 == "Improper conversion to int from string"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"coordinate\",\"coordinate\":5}") ?? std.json.Value.Null)).1 == "Improper variant type int trying to convert to SystemCoordinate"
+    assert (qst_param_from_json(star_json_parse_value("{\"type\":\"noDetail\",\"name\":5}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+}
+
+test "bloodbound.E224a quest params maps text" {
+    // input object keys b,a -> JsonObject bucket order a,b; parsed map insertion order a,b; output keys a,b
+    let pj = star_json_parse_value("{\"b\":{\"type\":\"itemTag\",\"tag\":\"tb\"},\"a\":{\"type\":\"item\",\"item\":\"apple\",\"name\":\"Apple\"}}") ?? std.json.Value.Null
+    let ps = qst_params_from_json(pj.clone())
+    assert ps.1 == "" && ps.0.len() == 2u64
+    assert ps.0[0].0 == "a" && ps.0[1].0 == "b"
+    let to = qst_params_to_json(ps.0.clone())
+    assert to.1 == ""
+    assert std.json.Value.encode(to.0.clone()) == "{\"a\":{\"type\":\"item\",\"item\":{\"name\":\"apple\",\"count\":1,\"parameters\":{}},\"name\":\"Apple\",\"portrait\":null,\"indicator\":null},\"b\":{\"type\":\"itemTag\",\"tag\":\"tb\",\"name\":null,\"portrait\":null,\"indicator\":null}}"
+    // error precedence follows JsonObject bucket order: input b,a -> iterate a first
+    let bad = qst_params_from_json(star_json_parse_value("{\"b\":{\"type\":\"badb\"},\"a\":{\"type\":\"bada\"}}") ?? std.json.Value.Null)
+    assert bad.1 == "Invalid QuestParam type bada"
+    assert (qst_params_from_json(std.json.Value.from_i64(5i64))).1 == "Improper conversion to JsonObject from int"
+    // questParamText / questParamTags with injected item database table
+    let db = Vec.new<(SDesc, str)>()
+    let ab = SDesc { name: "apple".clone(), params: "{}".clone(), count: 1u64 }
+    let ba = SDesc { name: "bandage".clone(), params: "{}".clone(), count: 1u64 }
+    db.push((ab.clone(), "Apple".clone()))
+    db.push((ba.clone(), "Bandage".clone()))
+    let tags = qst_quest_param_tags(ps.0.clone(), db.clone())
+    assert tags.1 == "" && tags.0.len() == 2u64
+    assert tags.0[0].0 == "a" && tags.0[0].1 == "Apple" && tags.0[1].0 == "b" && tags.0[1].1 == ""
+    // itemList text: "1 Bandage, 3 Apple"
+    let il = qst_param_from_json(star_json_parse_value("{\"type\":\"itemList\",\"items\":[{\"name\":\"bandage\",\"count\":1},{\"name\":\"apple\",\"count\":3}]}") ?? std.json.Value.Null)
+    assert il.1 == ""
+    let ilt = qst_quest_param_text(il.0.clone(), db.clone())
+    assert ilt.1 == "" && ilt.0 == "1 Bandage, 3 Apple"
+    // single item text via item db; name overrides lookup
+    let si = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":\"apple\"}") ?? std.json.Value.Null)
+    assert (qst_quest_param_text(si.0.clone(), db.clone())).0 == "Apple"
+    let nm = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":\"unknown\",\"name\":\"Named\"}") ?? std.json.Value.Null)
+    assert (qst_quest_param_text(nm.0.clone(), db.clone())).0 == "Named"
+    // missing seam entry -> injected error
+    let un = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":\"unknown\"}") ?? std.json.Value.Null)
+    assert (qst_quest_param_text(un.0.clone(), db.clone())).1 == "Injected item seam missing friendlyName for 'unknown'"
+    // itemList parameter match uses name+parameters
+    let ip = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":\"apple\",\"parameters\":{\"k\":1}}}") ?? std.json.Value.Null)
+    assert (qst_quest_param_text(ip.0.clone(), db.clone())).1 == "Injected item seam missing friendlyName for 'apple'"
+    // non-item/no-name types yield ""
+    let tg = qst_param_from_json(star_json_parse_value("{\"type\":\"itemTag\",\"tag\":\"weapon\"}") ?? std.json.Value.Null)
+    assert (qst_quest_param_text(tg.0.clone(), db.clone())).0 == ""
+    // equality ignores map order
+    let pj2 = star_json_parse_value("{\"a\":{\"type\":\"item\",\"item\":\"apple\",\"name\":\"Apple\"},\"b\":{\"type\":\"itemTag\",\"tag\":\"tb\"}}") ?? std.json.Value.Null
+    let ps2 = qst_params_from_json(pj2.clone())
+    assert ps2.1 == "" && qst_params_eq(ps.0.clone(), ps2.0.clone())
+}
+
+test "bloodbound.E224a quest descriptors" {
+    // string descriptor: one RNG draw
+    let rng = qst_rng_new(42u64)
+    let d1 = qst_desc_from_json(star_json_parse_value("\"foo\"") ?? std.json.Value.Null, rng.clone())
+    assert d1.2 == "" && d1.0.quest_id == "foo" && d1.0.template_id == "foo" && d1.0.seed == 42u64 && d1.1.next == 43u64
+    assert d1.0.parameters.len() == 0u64
+    let j1 = qst_desc_to_json(d1.0.clone())
+    assert j1.1 == "" && std.json.Value.encode(j1.0.clone()) == "{\"questId\":\"foo\",\"templateId\":\"foo\",\"parameters\":{},\"seed\":42}"
+    // object with explicit seed: draw still consumed (getUInt default argument evaluated)
+    let d2 = qst_desc_from_json(star_json_parse_value("{\"questId\":\"q1\",\"templateId\":\"t1\",\"parameters\":{},\"seed\":5}") ?? std.json.Value.Null, rng.clone())
+    assert d2.2 == "" && d2.0.quest_id == "q1" && d2.0.template_id == "t1" && d2.0.seed == 5u64 && d2.1.next == 43u64
+    assert std.json.Value.encode((qst_desc_to_json(d2.0.clone())).0.clone()) == "{\"questId\":\"q1\",\"templateId\":\"t1\",\"parameters\":{},\"seed\":5}"
+    // missing seed and null seed use the drawn value
+    let d3 = qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{}}") ?? std.json.Value.Null, rng.clone())
+    assert d3.2 == "" && d3.0.seed == 42u64 && d3.1.next == 43u64
+    let d4 = qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{},\"seed\":null}") ?? std.json.Value.Null, rng.clone())
+    assert d4.2 == "" && d4.0.seed == 42u64 && d4.1.next == 43u64
+    // seed -1: toUInt wraps to u64 max; Json(uint64) stores int64 bits -> prints -1
+    let d5 = qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{},\"seed\":-1}") ?? std.json.Value.Null, rng.clone())
+    assert d5.2 == "" && d5.0.seed == 18446744073709551615u64 && d5.1.next == 43u64
+    assert std.json.Value.encode((qst_desc_to_json(d5.0.clone())).0.clone()) == "{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{},\"seed\":-1}"
+    // error precedence / RNG consumption
+    assert (qst_desc_from_json(star_json_parse_value("{\"templateId\":\"t\",\"parameters\":{}}") ?? std.json.Value.Null, rng.clone())).2 == "No such key in Json::get(\"questId\")"
+    assert (qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"parameters\":{}}") ?? std.json.Value.Null, rng.clone())).2 == "No such key in Json::get(\"templateId\")"
+    assert (qst_desc_from_json(star_json_parse_value("{\"questId\":5,\"templateId\":\"t\",\"parameters\":{}}") ?? std.json.Value.Null, rng.clone())).2 == "Cannot convert from int to string"
+    assert (qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\"}") ?? std.json.Value.Null, rng.clone())).2 == "No such key in Json::get(\"parameters\")"
+    assert (qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":null}") ?? std.json.Value.Null, rng.clone())).2 == "Improper conversion to JsonObject from null"
+    assert (qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":5}") ?? std.json.Value.Null, rng.clone())).2 == "Improper conversion to JsonObject from int"
+    let badp = qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{\"p\":{\"type\":\"bogus\"}}}") ?? std.json.Value.Null, rng.clone())
+    assert badp.2 == "Invalid QuestParam type bogus" && badp.1.next == 42u64
+    let bads = qst_desc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{},\"seed\":\"x\"}") ?? std.json.Value.Null, rng.clone())
+    assert bads.2 == "Improper conversion to unsigned int from string" && bads.1.next == 43u64
+    assert (qst_desc_from_json(std.json.Value.from_i64(5i64), rng.clone())).2 == "Cannot call get with key on Json type int, must be Object type"
+    let d3b = qst_desc_from_json(star_json_parse_value("{\"questId\":\"foo\",\"templateId\":\"foo\",\"parameters\":{},\"seed\":42}") ?? std.json.Value.Null, rng.clone())
+    assert d3b.2 == "" && qst_desc_eq(d1.0.clone(), d3b.0.clone()) == true && qst_desc_eq(d1.0.clone(), d2.0.clone()) == false
+    // arc from single string
+    let a1 = qst_arc_from_json(star_json_parse_value("\"foo\"") ?? std.json.Value.Null, qst_rng_new(42u64))
+    assert a1.2 == "" && a1.0.quests.len() == 1u64 && a1.0.quests[0].seed == 42u64 && a1.0.stagehand_unique_id is .None && a1.1.next == 43u64
+    assert std.json.Value.encode((qst_arc_to_json(a1.0.clone())).0.clone()) == "{\"quests\":[{\"questId\":\"foo\",\"templateId\":\"foo\",\"parameters\":{},\"seed\":42}],\"stagehandUniqueId\":null}"
+    // arc object with quests list and stagehandUniqueId: one draw per descriptor in order
+    let a2 = qst_arc_from_json(star_json_parse_value("{\"quests\":[\"a\",\"b\"],\"stagehandUniqueId\":\"sh\"}") ?? std.json.Value.Null, qst_rng_new(10u64))
+    assert a2.2 == "" && a2.0.quests.len() == 2u64 && a2.0.quests[0].seed == 10u64 && a2.0.quests[1].seed == 11u64 && a2.1.next == 12u64 && a2.0.stagehand_unique_id is .Some("sh")
+    assert std.json.Value.encode((qst_arc_to_json(a2.0.clone())).0.clone()) == "{\"quests\":[{\"questId\":\"a\",\"templateId\":\"a\",\"parameters\":{},\"seed\":10},{\"questId\":\"b\",\"templateId\":\"b\",\"parameters\":{},\"seed\":11}],\"stagehandUniqueId\":\"sh\"}"
+    // explicit seed still consumes one draw
+    let a3 = qst_arc_from_json(star_json_parse_value("{\"quests\":[{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{},\"seed\":7},\"s\"]}") ?? std.json.Value.Null, qst_rng_new(10u64))
+    assert a3.2 == "" && a3.0.quests[0].seed == 7u64 && a3.0.quests[1].seed == 11u64 && a3.1.next == 12u64
+    // object without "quests" is a single descriptor
+    let a4 = qst_arc_from_json(star_json_parse_value("{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{},\"seed\":3}") ?? std.json.Value.Null, qst_rng_new(10u64))
+    assert a4.2 == "" && a4.0.quests.len() == 1u64 && a4.0.quests[0].quest_id == "q" && a4.0.stagehand_unique_id is .None && a4.1.next == 11u64
+    assert (qst_arc_from_json(star_json_parse_value("{\"quests\":5}") ?? std.json.Value.Null, qst_rng_new(10u64))).2 == "Improper conversion to JsonArray from int"
+    let ae1 = qst_arc_from_json(star_json_parse_value("{\"quests\":[\"a\"],\"stagehandUniqueId\":5}") ?? std.json.Value.Null, qst_rng_new(10u64))
+    assert ae1.2 == "Cannot convert from int to string" && ae1.1.next == 11u64
+    let ae2 = qst_arc_from_json(star_json_parse_value("{\"quests\":[\"a\",5]}") ?? std.json.Value.Null, qst_rng_new(10u64))
+    assert ae2.2 == "Cannot call get with key on Json type int, must be Object type" && ae2.1.next == 11u64
+    assert qst_arc_eq(a2.0.clone(), a2.0.clone()) == true
+}
+
+test "bloodbound.E224a quest disk store and load" {
+    let db = vdb_new(star_json_parse_value("{\"QuestDescriptor\":1,\"QuestArcDescriptor\":1,\"Item\":1}") ?? std.json.Value.Null, star_json_parse_value("{}") ?? std.json.Value.Null)
+    let db0 = vdb_new(star_json_parse_value("{}") ?? std.json.Value.Null, star_json_parse_value("{}") ?? std.json.Value.Null)
+    let empty_out = Vec.new<(str, Option<std.json.Value>)>()
+    // item param diskStore: QuestItem descriptor count 1, versioned Item envelope
+    let ip = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":{\"name\":\"bandage\",\"count\":2,\"parameters\":{\"a\":1}}}") ?? std.json.Value.Null)
+    assert ip.1 == ""
+    let ids = qst_param_disk_store(ip.0.clone(), db.clone())
+    assert ids.1 == ""
+    assert std.json.Value.encode(ids.0.clone()) == "{\"type\":\"item\",\"item\":{\"id\":\"Item\",\"version\":1,\"content\":{\"name\":\"bandage\",\"count\":1,\"parameters\":{\"a\":1}},\"subVersions\":{}},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let ild = qst_param_disk_load(ids.0.clone(), db.clone(), empty_out.clone())
+    assert ild.1 == "" && ild.0.item_name == "bandage" && std.json.Value.encode(ild.0.parameters.clone()) == "{\"a\":1}"
+    assert std.json.Value.encode((qst_param_to_json(ild.0.clone())).0.clone()) == "{\"type\":\"item\",\"item\":{\"name\":\"bandage\",\"count\":1,\"parameters\":{\"a\":1}},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // itemList diskStore keeps counts per item
+    let ilp = qst_param_from_json(star_json_parse_value("{\"type\":\"itemList\",\"items\":[{\"name\":\"bandage\",\"count\":3},{\"name\":\"apple\",\"count\":2}]}") ?? std.json.Value.Null)
+    assert ilp.1 == ""
+    let ils = qst_param_disk_store(ilp.0.clone(), db.clone())
+    assert ils.1 == ""
+    assert std.json.Value.encode(ils.0.clone()) == "{\"type\":\"itemList\",\"items\":[{\"id\":\"Item\",\"version\":1,\"content\":{\"name\":\"bandage\",\"count\":3,\"parameters\":{}},\"subVersions\":{}},{\"id\":\"Item\",\"version\":1,\"content\":{\"name\":\"apple\",\"count\":2,\"parameters\":{}},\"subVersions\":{}}],\"name\":null,\"portrait\":null,\"indicator\":null}"
+    let ildl = qst_param_disk_load(ils.0.clone(), db.clone(), empty_out.clone())
+    assert ildl.1 == "" && ildl.0.items.len() == 2u64 && ildl.0.items[0].count == 3u64 && ildl.0.items[1].count == 2u64
+    // null item descriptor: toJson item is null, diskStore keeps {name:"",count:1,parameters:{}}
+    let inull = qst_param_from_json(star_json_parse_value("{\"type\":\"item\",\"item\":null}") ?? std.json.Value.Null)
+    assert inull.1 == ""
+    let inulld = qst_param_disk_store(inull.0.clone(), db.clone())
+    assert inulld.1 == ""
+    assert std.json.Value.encode(inulld.0.clone()) == "{\"type\":\"item\",\"item\":{\"id\":\"Item\",\"version\":1,\"content\":{\"name\":\"\",\"count\":1,\"parameters\":{}},\"subVersions\":{}},\"name\":null,\"portrait\":null,\"indicator\":null}"
+    // non-item param diskStore == toJson
+    let tg = qst_param_from_json(star_json_parse_value("{\"type\":\"itemTag\",\"tag\":\"weapon\"}") ?? std.json.Value.Null)
+    assert tg.1 == ""
+    let tgs = qst_param_disk_store(tg.0.clone(), db.clone())
+    assert tgs.1 == "" && std.json.Value.encode(tgs.0.clone()) == std.json.Value.encode((qst_param_to_json(tg.0.clone())).0.clone())
+    // descriptor diskStore envelope
+    let d1 = qst_desc_from_json(star_json_parse_value("\"foo\"") ?? std.json.Value.Null, qst_rng_new(42u64))
+    assert d1.2 == ""
+    let ds = qst_desc_disk_store(d1.0.clone(), db.clone())
+    assert ds.1 == ""
+    assert std.json.Value.encode(ds.0.clone()) == "{\"id\":\"QuestDescriptor\",\"version\":1,\"content\":{\"questId\":\"foo\",\"templateId\":\"foo\",\"parameters\":{},\"seed\":42},\"subVersions\":{}}"
+    // round-trip diskLoad consumes one draw even with explicit seed
+    let dl = qst_desc_disk_load(ds.0.clone(), db.clone(), empty_out.clone(), qst_rng_new(99u64))
+    assert dl.2 == "" && dl.0.quest_id == "foo" && dl.0.seed == 42u64 && dl.1.next == 100u64
+    // diskLoad missing seed draws
+    let ds_noseed = star_json_parse_value("{\"id\":\"QuestDescriptor\",\"version\":1,\"content\":{\"questId\":\"q\",\"templateId\":\"t\",\"parameters\":{}},\"subVersions\":{}}") ?? std.json.Value.Null
+    let dl2 = qst_desc_disk_load(ds_noseed.clone(), db.clone(), empty_out.clone(), qst_rng_new(99u64))
+    assert dl2.2 == "" && dl2.0.seed == 99u64 && dl2.1.next == 100u64
+    // arc diskStore + round-trip (two draws)
+    let a2 = qst_arc_from_json(star_json_parse_value("{\"quests\":[\"a\",\"b\"],\"stagehandUniqueId\":\"sh\"}") ?? std.json.Value.Null, qst_rng_new(10u64))
+    assert a2.2 == ""
+    let ads = qst_arc_disk_store(a2.0.clone(), db.clone())
+    assert ads.1 == ""
+    assert std.json.Value.encode(ads.0.clone()) == "{\"id\":\"QuestArcDescriptor\",\"version\":1,\"content\":{\"quests\":[{\"id\":\"QuestDescriptor\",\"version\":1,\"content\":{\"questId\":\"a\",\"templateId\":\"a\",\"parameters\":{},\"seed\":10},\"subVersions\":{}},{\"id\":\"QuestDescriptor\",\"version\":1,\"content\":{\"questId\":\"b\",\"templateId\":\"b\",\"parameters\":{},\"seed\":11},\"subVersions\":{}}],\"stagehandUniqueId\":\"sh\"},\"subVersions\":{}}"
+    let al = qst_arc_disk_load(ads.0.clone(), db.clone(), empty_out.clone(), qst_rng_new(50u64))
+    assert al.2 == "" && al.0.quests.len() == 2u64 && al.0.quests[0].seed == 10u64 && al.0.quests[1].seed == 11u64 && al.0.stagehand_unique_id is .Some("sh") && al.1.next == 52u64
+    // versioning errors (exact texts)
+    let wrong = star_json_parse_value("{\"id\":\"Wrong\",\"version\":1,\"content\":{},\"subVersions\":{}}") ?? std.json.Value.Null
+    let ew = qst_desc_disk_load(wrong.clone(), db.clone(), empty_out.clone(), qst_rng_new(1u64))
+    assert ew.2 == "VersionedJson identifier mismatch, expected 'QuestDescriptor' but got 'Wrong'" && ew.1.next == 1u64
+    let okid = star_json_parse_value("{\"id\":\"QuestDescriptor\",\"version\":1,\"content\":{},\"subVersions\":{}}") ?? std.json.Value.Null
+    assert (qst_desc_disk_load(okid.clone(), db0.clone(), empty_out.clone(), qst_rng_new(1u64))).2 == "Key 'QuestDescriptor' not found in Map::get()"
+    let newer = star_json_parse_value("{\"id\":\"QuestDescriptor\",\"version\":2,\"content\":{},\"subVersions\":{}}") ?? std.json.Value.Null
+    assert (qst_desc_disk_load(newer.clone(), db.clone(), empty_out.clone(), qst_rng_new(1u64))).2 == "VersionedJson with identifier 'QuestDescriptor' and version 2 is newer than current version of Just (1), cannot load"
+    let older = star_json_parse_value("{\"id\":\"QuestDescriptor\",\"version\":0,\"content\":{},\"subVersions\":{}}") ?? std.json.Value.Null
+    assert (qst_desc_disk_load(older.clone(), db.clone(), empty_out.clone(), qst_rng_new(1u64))).2 == "Could not bring VersionedJson with identifier 'QuestDescriptor' and version 0 forward to current version of Just (1), best version was 0"
+    assert (qst_desc_disk_load(star_json_parse_value("{\"version\":1,\"content\":{},\"subVersions\":{}}") ?? std.json.Value.Null, db.clone(), empty_out.clone(), qst_rng_new(1u64))).2 == "InvalidMaybeAccessException"
+    assert (qst_desc_disk_load(std.json.Value.from_i64(5i64), db.clone(), empty_out.clone(), qst_rng_new(1u64))).2 == "Cannot call get with key on Json type int, must be Object type"
+    assert (qst_desc_disk_load(star_json_parse_value("{\"id\":\"QuestDescriptor\",\"version\":1,\"content\":{},\"subVersions\":5}") ?? std.json.Value.Null, db.clone(), empty_out.clone(), qst_rng_new(1u64))).2 == "Improper conversion to JsonObject from int"
+    // unregistered Item on diskStore
+    assert (qst_param_disk_store(ip.0.clone(), db0.clone())).1 == "Key 'Item' not found in Map::get()"
+    // versioning upgrade script via VDb outcomes: Item 1 -> 2
+    let db2o = vdb_add_script(vdb_new(star_json_parse_value("{\"Item\":2}") ?? std.json.Value.Null, star_json_parse_value("{}") ?? std.json.Value.Null), "item_1_2.lua".clone())
+    assert db2o is .Some(_)
+    let db2 = db2o ?? db
+    let outcomes = Vec.new<(str, Option<std.json.Value>)>()
+    outcomes.push(("item_1_2.lua".clone(), .Some(star_json_parse_value("{\"name\":\"bandage\",\"count\":4,\"parameters\":{\"u\":true}}") ?? std.json.Value.Null)))
+    let old_item = star_json_parse_value("{\"id\":\"Item\",\"version\":1,\"content\":{\"name\":\"x\",\"count\":1,\"parameters\":{}},\"subVersions\":{}}") ?? std.json.Value.Null
+    let up = qst_item_load_store(db2.clone(), old_item.clone(), outcomes.clone())
+    assert up.1 == ""
+    let upd = up.0 ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }
+    assert upd.name == "bandage" && upd.count == 4u64 && upd.params == "{\"u\":true}"
+    // failed upgrade outcome -> error
+    let bad_out = Vec.new<(str, Option<std.json.Value>)>()
+    assert (qst_item_load_store(db2.clone(), old_item.clone(), bad_out.clone())).1 == "Could not bring VersionedJson with identifier 'Item' and version 1 forward to current version of Just (2), best version was 1"
+    // current Item 2 loads directly
+    let cur_item = star_json_parse_value("{\"id\":\"Item\",\"version\":2,\"content\":{\"name\":\"apple\",\"count\":2,\"parameters\":{}},\"subVersions\":{}}") ?? std.json.Value.Null
+    let cur = qst_item_load_store(db2.clone(), cur_item.clone(), bad_out.clone())
+    assert cur.1 == "" && (cur.0 ?? SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }).name == "apple"
+}
+
+test "bloodbound.E224a quest template and database" {
+    // minimal template: all defaults
+    let t0 = qst_template_from_config(star_json_parse_value("{\"id\":\"t\"}") ?? std.json.Value.Null)
+    assert t0.1 == ""
+    let t = t0.0.clone()
+    assert t.template_id == "t" && t.title == "" && t.text == "" && t.completion_text == "" && t.failure_text == ""
+    assert t.parameter_types.len() == 0u64 && t.parameter_examples.len() == 0u64
+    assert t.money_range.0 == 0u32 && t.money_range.1 == 0u32
+    assert t.rewards.len() == 0u64 && t.reward_parameters.len() == 0u64 && t.completion_cinema is .None
+    assert t.can_be_abandoned == true && t.ephemeral == false && t.show_in_log == true
+    assert t.show_accept_dialog == true && t.show_complete_dialog == true && t.show_fail_dialog == true
+    assert t.main_quest == false && t.hide_cross_server == false
+    assert t.quest_giver_indicator == "questgiver" && t.quest_receiver_indicator == "questreceiver"
+    assert t.prerequisite_quests.len() == 0u64 && t.required_ship_level is .None && t.required_items.len() == 0u64
+    assert t.update_delta == 10u32 && t.script is .None && std.json.Value.encode(t.script_config.clone()) == "{}"
+    assert t.new_quest_gui_config is .None && t.quest_complete_gui_config is .None && t.quest_failed_gui_config is .None
+    assert std.json.Value.encode(t.config.clone()) == "{\"id\":\"t\"}"
+    let full = star_json_parse_value("{\"id\":\"t2\",\"title\":\"T\",\"text\":\"X\",\"completionText\":\"C\",\"failureText\":\"F\",\"parameters\":{\"b\":{\"type\":\"itemTag\",\"example\":\"tag\"},\"a\":{\"type\":\"item\"}},\"moneyRange\":[5,10],\"rewards\":[[{\"name\":\"bandage\",\"count\":2}],[\"apple\"]],\"rewardParameters\":[\"money\",\"apple\"],\"completionCinema\":\"cin\",\"canBeAbandoned\":false,\"ephemeral\":true,\"showInLog\":false,\"showAcceptDialog\":false,\"showCompleteDialog\":false,\"showFailDialog\":false,\"mainQuest\":true,\"hideCrossServer\":true,\"questGiverIndicator\":\"g\",\"questReceiverIndicator\":\"r\",\"prerequisites\":[\"p1\",\"p2\"],\"requiredShipLevel\":3,\"requiredItems\":[{\"name\":\"bandage\",\"count\":2}],\"updateDelta\":25,\"script\":\"/s.lua\",\"scriptConfig\":{\"k\":1},\"guiConfigs\":{\"newQuest\":\"nq\",\"questComplete\":\"qc\",\"questFailed\":\"qf\"}}") ?? std.json.Value.Null
+    let tf0 = qst_template_from_config(full.clone())
+    assert tf0.1 == ""
+    let tf = tf0.0.clone()
+    assert tf.template_id == "t2" && tf.title == "T" && tf.text == "X" && tf.completion_text == "C" && tf.failure_text == "F"
+    assert tf.parameter_types.len() == 2u64 && tf.parameter_types[0].0 == "a" && tf.parameter_types[0].1 == "item" && tf.parameter_types[1].0 == "b" && tf.parameter_types[1].1 == "itemTag"
+    assert tf.parameter_examples.len() == 1u64 && tf.parameter_examples[0].0 == "b" && std.json.Value.encode(tf.parameter_examples[0].1.clone()) == "\"tag\""
+    assert tf.money_range.0 == 5u32 && tf.money_range.1 == 10u32
+    assert tf.rewards.len() == 2u64 && tf.rewards[0].len() == 1u64 && tf.rewards[0][0].name == "bandage" && tf.rewards[0][0].count == 2u64
+    assert tf.rewards[1].len() == 1u64 && tf.rewards[1][0].name == "apple" && tf.rewards[1][0].count == 1u64
+    assert tf.reward_parameters.len() == 2u64 && tf.reward_parameters[0] == "money" && tf.reward_parameters[1] == "apple"
+    assert tf.completion_cinema is .Some("cin")
+    assert tf.can_be_abandoned == false && tf.ephemeral == true && tf.show_in_log == false
+    assert tf.show_accept_dialog == false && tf.show_complete_dialog == false && tf.show_fail_dialog == false
+    assert tf.main_quest == true && tf.hide_cross_server == true
+    assert tf.quest_giver_indicator == "g" && tf.quest_receiver_indicator == "r"
+    assert tf.prerequisite_quests.len() == 2u64 && tf.prerequisite_quests[0] == "p1" && tf.prerequisite_quests[1] == "p2"
+    assert tf.required_ship_level is .Some(3u32)
+    assert tf.required_items.len() == 1u64 && tf.required_items[0].name == "bandage" && tf.required_items[0].count == 2u64
+    assert tf.update_delta == 25u32 && tf.script is .Some("/s.lua")
+    assert std.json.Value.encode(tf.script_config.clone()) == "{\"k\":1}"
+    assert tf.new_quest_gui_config is .Some("nq") && tf.quest_complete_gui_config is .Some("qc") && tf.quest_failed_gui_config is .Some("qf")
+    // numeric truncation: moneyRange [-1, 4294967296] -> (4294967295, 0); updateDelta 4294967297 -> 1; requiredShipLevel -1 -> 4294967295
+    let tr = qst_template_from_config(star_json_parse_value("{\"id\":\"w\",\"moneyRange\":[-1,4294967296],\"updateDelta\":4294967297,\"requiredShipLevel\":-1}") ?? std.json.Value.Null)
+    assert tr.1 == ""
+    assert tr.0.money_range.0 == 4294967295u32 && tr.0.money_range.1 == 0u32
+    assert tr.0.update_delta == 1u32
+    assert tr.0.required_ship_level is .Some(4294967295u32)
+    // null values that use typed defaults
+    let tn = qst_template_from_config(star_json_parse_value("{\"id\":\"n\",\"title\":null,\"parameters\":null,\"rewards\":null,\"rewardParameters\":null,\"requiredItems\":null,\"scriptConfig\":null,\"guiConfigs\":null,\"prerequisites\":null}") ?? std.json.Value.Null)
+    // prerequisites uses Json::get(key, def): present null is Null -> jsonToStringList throws
+    assert tn.1 == "Improper conversion to JsonArray from null"
+    let tn2 = qst_template_from_config(star_json_parse_value("{\"id\":\"n\",\"title\":null,\"parameters\":null,\"rewards\":null,\"rewardParameters\":null,\"requiredItems\":null,\"scriptConfig\":null,\"guiConfigs\":null,\"completionCinema\":null,\"requiredShipLevel\":null,\"script\":null}") ?? std.json.Value.Null)
+    assert tn2.1 == "" && tn2.0.title == "" && tn2.0.parameter_types.len() == 0u64 && tn2.0.rewards.len() == 0u64 && tn2.0.required_items.len() == 0u64 && tn2.0.completion_cinema is .None && tn2.0.required_ship_level is .None && tn2.0.script is .None
+    assert (qst_template_from_config(star_json_parse_value("{}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"id\")"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":5}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"title\":5}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"parameters\":5}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonObject from int"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"parameters\":{\"p\":5}}") ?? std.json.Value.Null)).1 == "Cannot call get with key on Json type int, must be Object type"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"parameters\":{\"p\":{}}}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"type\")"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"moneyRange\":null}") ?? std.json.Value.Null)).1 == "Json not an array of size 2 in jsonToVec2I"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"moneyRange\":[1]}") ?? std.json.Value.Null)).1 == "Json not an array of size 2 in jsonToVec2I"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"moneyRange\":[1,\"x\"]}") ?? std.json.Value.Null)).1 == "Improper conversion to int from string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"rewards\":5}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonArray from int"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"rewards\":[5]}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonArray from int"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"rewards\":[[5]]}") ?? std.json.Value.Null)).1 == "ItemDescriptor spec variant not list, map, string, or null"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"rewardParameters\":[5]}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"canBeAbandoned\":1}") ?? std.json.Value.Null)).1 == "Improper conversion to bool from int"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"prerequisites\":[1]}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"requiredShipLevel\":\"x\"}") ?? std.json.Value.Null)).1 == "Improper conversion to unsigned int from string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"requiredItems\":5}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonArray from int"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"updateDelta\":\"x\"}") ?? std.json.Value.Null)).1 == "Improper conversion to unsigned int from string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"script\":5}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"scriptConfig\":5}") ?? std.json.Value.Null)).1 == "Improper conversion to JsonObject from int"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"guiConfigs\":5}") ?? std.json.Value.Null)).1 == "Cannot call get with key on Json type int, must be Object type"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"guiConfigs\":{\"newQuest\":5}}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    // first failing field in C++ statement order
+    assert (qst_template_from_config(star_json_parse_value("{\"title\":5}") ?? std.json.Value.Null)).1 == "No such key in Json::get(\"id\")"
+    assert (qst_template_from_config(star_json_parse_value("{\"id\":\"t\",\"title\":5,\"parameters\":5}") ?? std.json.Value.Null)).1 == "Cannot convert from int to string"
+    // database: ids in map bucket order, duplicate, lookup miss log
+    let cfgs = Vec.new<std.json.Value>()
+    cfgs.push(star_json_parse_value("{\"id\":\"one\"}") ?? std.json.Value.Null)
+    cfgs.push(star_json_parse_value("{\"id\":\"two\"}") ?? std.json.Value.Null)
+    cfgs.push(star_json_parse_value("{\"id\":\"three\"}") ?? std.json.Value.Null)
+    cfgs.push(star_json_parse_value("{\"id\":\"four\"}") ?? std.json.Value.Null)
+    cfgs.push(star_json_parse_value("{\"id\":\"five\"}") ?? std.json.Value.Null)
+    cfgs.push(star_json_parse_value("{\"id\":\"six\"}") ?? std.json.Value.Null)
+    let dbo = qst_tdb_new(cfgs.clone())
+    assert dbo.1 == ""
+    let ids = qst_tdb_all_ids(dbo.0.clone())
+    assert ids.len() == 6u64
+    assert ids[0] == "four" && ids[1] == "six" && ids[2] == "one" && ids[3] == "five" && ids[4] == "two" && ids[5] == "three"
+    let lt = qst_tdb_quest_template(dbo.0.clone(), "three".clone())
+    assert lt.0 is .Some(_) && lt.1 == ""
+    assert (lt.0 ?? t.clone()).template_id == "three"
+    let miss = qst_tdb_quest_template(dbo.0.clone(), "zz".clone())
+    assert miss.0 is .None && miss.1 == "No quest template found for id 'zz'"
+    let dups = Vec.new<std.json.Value>()
+    dups.push(star_json_parse_value("{\"id\":\"dup\"}") ?? std.json.Value.Null)
+    dups.push(star_json_parse_value("{\"id\":\"dup\"}") ?? std.json.Value.Null)
+    assert (qst_tdb_new(dups.clone())).1 == "Duplicate quest template 'dup'"
+    let bads = Vec.new<std.json.Value>()
+    bads.push(star_json_parse_value("{\"id\":\"a\"}") ?? std.json.Value.Null)
+    bads.push(star_json_parse_value("{\"id\":\"b\",\"canBeAbandoned\":1}") ?? std.json.Value.Null)
+    assert (qst_tdb_new(bads.clone())).1 == "Improper conversion to bool from int"
+}
