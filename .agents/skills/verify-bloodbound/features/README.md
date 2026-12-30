@@ -38,6 +38,9 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
+- [Verification scripts](./verification-scripts.md) covers the prop/fuzz/mutation/oracle/smoke/bench scripts and their evidence locations.
+- [Test matrix](./test-matrix.md) maps every test type to its status, command and gap.
+- [Threat model: Lua FFI and mod loading](./threat-model-lua-ffi.md) records the Lua FFI and mod-loading boundary risks and controls.
 - [Gates and tests](./gates-and-tests.md) covers the five gates over `main.blood`: check, targeted and full tests, lint, release build, preview.
 - [Preview on Workshop assets](./preview-workshop.md) covers launching the release `bloodbound.exe` against the Starbound/Workshop content.
 - [Coord dashboard](./dashboard.md) covers the static dashboard snapshot, its validation and the live server.

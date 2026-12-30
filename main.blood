@@ -131050,3 +131050,1184 @@ test "bloodbound.E224a quest template and database" {
     bads.push(star_json_parse_value("{\"id\":\"b\",\"canBeAbandoned\":1}") ?? std.json.Value.Null)
     assert (qst_tdb_new(bads.clone())).1 == "Improper conversion to bool from int"
 }
+
+// ----- E225a / M12r1: Render command value model + headless recording renderer -----
+// Sources read in full: application/StarRenderer.hpp:1-171; application/StarRenderer.cpp:1-89.
+// Observable renderer state transitions: application/StarRenderer_opengl.cpp:104-137 (ctor
+// defaults), 149-156 (rendererId/screenSize), 551-575 (setEffectParameter),
+// 577-601 (setEffectScriptableParameter/get), 621-644 (setTexture), 646-707 (switchEffectConfig),
+// 708-721 (setScissorRect), 723-725 (createTexture), 760-786 (createTextureGroup),
+// 788-805 (immediatePrimitives/render/renderBuffer/flush), 1242-1250 (flushImmediatePrimitives),
+// 1300-1360 (renderGlBuffer loop); core/StarMatrix3.hpp:8-120,123-151,308-313,395-427 (Mat3F);
+// core/StarBiMap.hpp:121-125,214-221 (EnumMap getLeft/getRight).
+// Prefix: rd_ / Rd*; tests: bloodbound.E225a.
+// Headless model: RdRenderer is the injected recording implementation of the Renderer
+// interface (the interface itself is virtual in C++; Blood has no traits, so the recorder is a
+// concrete value model). Draw commands accumulate in `immediate`; flush/scissor changes/
+// renderBuffer move them into `tape` batches (scissor + transform + primitives). GPU calls,
+// shader compilation, GL texture uploads and vertex packing are Deferred to E226; the
+// headless renderer records only the deterministic command stream and config state.
+// Divergences documented in the report: errors are returned as strings (no exceptions),
+// i32 RectI is the existing i64 RectI, f32 LV2/RdRectF/RdMat3F keep C++ float typing.
+
+priv const RD_TEX_ADDRESSING_CLAMP: i64 = 0i64
+priv const RD_TEX_ADDRESSING_WRAP: i64 = 1i64
+priv const RD_TEX_FILTERING_NEAREST: i64 = 0i64
+priv const RD_TEX_FILTERING_LINEAR: i64 = 1i64
+priv const RD_TEX_GROUP_SMALL: i64 = 0i64
+priv const RD_TEX_GROUP_MEDIUM: i64 = 1i64
+priv const RD_TEX_GROUP_LARGE: i64 = 2i64
+priv const RD_PRIM_TRIANGLE: i64 = 0i64
+priv const RD_PRIM_QUAD: i64 = 1i64
+priv const RD_PRIM_POLY: i64 = 2i64
+priv const RD_EFFECT_FLOAT: i64 = 0i64
+priv const RD_EFFECT_INT: i64 = 1i64
+priv const RD_EFFECT_VEC4: i64 = 2i64
+priv const RD_EFFECT_VEC3: i64 = 3i64
+priv const RD_EFFECT_VEC2: i64 = 4i64
+priv const RD_EFFECT_BOOL: i64 = 5i64
+priv const RD_TAPE_IMMEDIATE: i64 = 0i64
+priv const RD_TAPE_BUFFER: i64 = 1i64
+
+// EnumMap<TextureAddressing> / EnumMap<TextureFiltering> (StarRenderer.cpp:5-14).
+// EnumMap string keys are case-insensitive (StarBiMap.hpp:121-125); getLeft throws
+// MapException "Key '<key>' not found in Map::get()" (StarMap.hpp:184).
+priv fn rd_map_key_err(key: str) -> str {
+    let o = "Key '".clone()
+    o.push(key.clone())
+    o.push("' not found in Map::get()".clone())
+    o.clone()
+}
+priv fn rd_texture_addressing_name(v: i64) -> Option<str> {
+    if v == RD_TEX_ADDRESSING_CLAMP { return .Some("Clamp".clone()) }
+    if v == RD_TEX_ADDRESSING_WRAP { return .Some("Wrap".clone()) }
+    .None
+}
+priv fn rd_texture_filtering_name(v: i64) -> Option<str> {
+    if v == RD_TEX_FILTERING_NEAREST { return .Some("Nearest".clone()) }
+    if v == RD_TEX_FILTERING_LINEAR { return .Some("Linear".clone()) }
+    .None
+}
+priv fn rd_texture_addressing_parse(name: str) -> (bool, str, i64) {
+    let low = std.text.lower(name.clone())
+    if low == "clamp".clone() { return (true, "".clone(), RD_TEX_ADDRESSING_CLAMP) }
+    if low == "wrap".clone() { return (true, "".clone(), RD_TEX_ADDRESSING_WRAP) }
+    (false, rd_map_key_err(name.clone()), RD_TEX_ADDRESSING_CLAMP)
+}
+priv fn rd_texture_filtering_parse(name: str) -> (bool, str, i64) {
+    let low = std.text.lower(name.clone())
+    if low == "nearest".clone() { return (true, "".clone(), RD_TEX_FILTERING_NEAREST) }
+    if low == "linear".clone() { return (true, "".clone(), RD_TEX_FILTERING_LINEAR) }
+    (false, rd_map_key_err(name.clone()), RD_TEX_FILTERING_NEAREST)
+}
+
+// f32 vector/rect helpers (Vec2F/RectF are float in the original: StarVector.hpp:220,
+// StarRect.hpp:268). Existing LV2 is the f32 2D vector (M09); existing RectI is i64.
+priv fn rd_v2(x: f32, y: f32) -> LV2 { LV2 { x: x, y: y } }
+priv fn rd_v2_eq(a: LV2, b: LV2) -> bool { a.x == b.x && a.y == b.y }
+
+@derive(Copy)
+priv struct RdRectF { mn: LV2, mx: LV2 }
+priv fn rd_rectf(x0: f32, y0: f32, x1: f32, y1: f32) -> RdRectF { RdRectF { mn: LV2 { x: x0, y: y0 }, mx: LV2 { x: x1, y: y1 } } }
+priv fn rd_rectf_with_size(mn: LV2, sz: LV2) -> RdRectF { RdRectF { mn: mn.clone(), mx: LV2 { x: mn.x + sz.x, y: mn.y + sz.y } } }
+priv fn rd_rectf_xmin(r: RdRectF) -> f32 { r.mn.x }
+priv fn rd_rectf_ymin(r: RdRectF) -> f32 { r.mn.y }
+priv fn rd_rectf_xmax(r: RdRectF) -> f32 { r.mx.x }
+priv fn rd_rectf_ymax(r: RdRectF) -> f32 { r.mx.y }
+priv fn rd_rectf_width(r: RdRectF) -> f32 { r.mx.x - r.mn.x }
+priv fn rd_rectf_height(r: RdRectF) -> f32 { r.mx.y - r.mn.y }
+priv fn rd_rectf_from_d(r: RectD) -> RdRectF {
+    RdRectF { mn: LV2 { x: r.mn.x.to_f32(), y: r.mn.y.to_f32() }, mx: LV2 { x: r.mx.x.to_f32(), y: r.mx.y.to_f32() } }
+}
+priv fn rd_rectf_to_d(r: RdRectF) -> RectD {
+    RectD { mn: V2 { x: r.mn.x.to_f64(), y: r.mn.y.to_f64() }, mx: V2 { x: r.mx.x.to_f64(), y: r.mx.y.to_f64() } }
+}
+
+priv fn rd_recti(x0: i64, y0: i64, x1: i64, y1: i64) -> RectI { RectI { x0: x0, y0: y0, x1: x1, y1: y1 } }
+priv fn rd_recti_eq(a: RectI, b: RectI) -> bool { a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1 }
+priv fn rd_recti_width(r: RectI) -> i64 { r.x1 - r.x0 }
+priv fn rd_recti_height(r: RectI) -> i64 { r.y1 - r.y0 }
+priv fn rd_opt_recti_eq(a: Option<RectI>, b: Option<RectI>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return rd_recti_eq(x, y) }
+        return false
+    }
+    if b is .Some(y) { return false }
+    true
+}
+
+// Vec4B is a 4-byte tuple in this port (same convention as TextStyleM.color).
+priv fn rd_color_white() -> (u8, u8, u8, u8) { (255u8, 255u8, 255u8, 255u8) }
+priv fn rd_color_zero() -> (u8, u8, u8, u8) { (0u8, 0u8, 0u8, 0u8) }
+
+// Texture stub (StarRenderer.hpp:92-99): size/filtering/addressing only; pixel storage is
+// GPU-side and Deferred (E226). id models TexturePtr identity inside the headless model.
+@derive(Copy)
+priv struct RdTexture { id: u64, w: u64, h: u64, filtering: i64, addressing: i64 }
+priv fn rd_texture_make(id: u64, w: u64, h: u64, filtering: i64, addressing: i64) -> RdTexture {
+    RdTexture { id: id, w: w, h: h, filtering: filtering, addressing: addressing }
+}
+priv fn rd_texture_size(t: RdTexture) -> (u64, u64) { (t.w, t.h) }
+priv fn rd_texture_filtering(t: RdTexture) -> i64 { t.filtering }
+priv fn rd_texture_addressing(t: RdTexture) -> i64 { t.addressing }
+priv fn rd_texture_eq(a: RdTexture, b: RdTexture) -> bool {
+    a.id == b.id && a.w == b.w && a.h == b.h && a.filtering == b.filtering && a.addressing == b.addressing
+}
+
+// TextureGroup (StarRenderer.hpp:101-112): create(Image) -> TexturePtr; grouped textures
+// always use clamped addressing (StarRenderer.hpp:105-107).
+priv struct RdTextureGroup { id: u64, size: i64, filtering: i64, next_id: u64 }
+priv fn rd_texture_group_new(id: u64, size: i64, filtering: i64) -> RdTextureGroup {
+    RdTextureGroup { id: id, size: size, filtering: filtering, next_id: 1u64 }
+}
+priv fn rd_texture_group_filtering(g: RdTextureGroup) -> i64 { g.filtering }
+priv fn rd_texture_group_size(g: RdTextureGroup) -> i64 { g.size }
+priv fn rd_texture_group_create(g0: RdTextureGroup, img: StarImage) -> (RdTextureGroup, RdTexture) {
+    let g = g0.clone()
+    let t = RdTexture { id: g.next_id, w: img.w, h: img.h, filtering: g.filtering, addressing: RD_TEX_ADDRESSING_CLAMP }
+    g.next_id = g.next_id + 1u64
+    (g.clone(), t.clone())
+}
+
+// RenderVertex (StarRenderer.hpp:45-50). Default value-init: Vec2F()/Vec4B() are zeroed and
+// param1 is zeroed (see report note on C++ value-initialization).
+priv struct RdVertex { screen: LV2, tex: LV2, color: (u8, u8, u8, u8), param1: f32 }
+priv fn rd_vertex_new(screen: LV2, tex: LV2, color: (u8, u8, u8, u8), param1: f32) -> RdVertex {
+    RdVertex { screen: screen.clone(), tex: tex.clone(), color: color.clone(), param1: param1.clone() }
+}
+priv fn rd_vertex_flat(pos: LV2, color: (u8, u8, u8, u8), param1: f32) -> RdVertex {
+    RdVertex { screen: pos.clone(), tex: LV2 { x: 0.0f32, y: 0.0f32 }, color: color.clone(), param1: param1.clone() }
+}
+priv fn rd_vertex_default() -> RdVertex {
+    RdVertex { screen: LV2 { x: 0.0f32, y: 0.0f32 }, tex: LV2 { x: 0.0f32, y: 0.0f32 }, color: (0u8, 0u8, 0u8, 0u8), param1: 0.0f32 }
+}
+priv fn rd_vertex_eq(a: RdVertex, b: RdVertex) -> bool {
+    rd_v2_eq(a.screen.clone(), b.screen.clone()) && rd_v2_eq(a.tex.clone(), b.tex.clone()) && a.color.clone() == b.color.clone() && a.param1 == b.param1
+}
+
+// RenderTriangle (StarRenderer.hpp:52-60; StarRenderer.cpp:60-72).
+priv struct RdTriangle { texture: Option<RdTexture>, a: RdVertex, b: RdVertex, c: RdVertex }
+priv fn rd_tri_default() -> RdTriangle {
+    RdTriangle { texture: .None, a: rd_vertex_default(), b: rd_vertex_default(), c: rd_vertex_default() }
+}
+priv fn rd_tri_flat(pos_a: LV2, pos_b: LV2, pos_c: LV2, color: (u8, u8, u8, u8), param1: f32) -> RdTriangle {
+    RdTriangle {
+        texture: .None,
+        a: rd_vertex_flat(pos_a.clone(), color.clone(), param1.clone()),
+        b: rd_vertex_flat(pos_b.clone(), color.clone(), param1.clone()),
+        c: rd_vertex_flat(pos_c.clone(), color.clone(), param1.clone()),
+    }
+}
+priv fn rd_tri_tex(tex: RdTexture, pos_a: LV2, uv_a: LV2, pos_b: LV2, uv_b: LV2, pos_c: LV2, uv_c: LV2, color: (u8, u8, u8, u8), param1: f32) -> RdTriangle {
+    RdTriangle {
+        texture: .Some(tex.clone()),
+        a: rd_vertex_new(pos_a.clone(), uv_a.clone(), color.clone(), param1.clone()),
+        b: rd_vertex_new(pos_b.clone(), uv_b.clone(), color.clone(), param1.clone()),
+        c: rd_vertex_new(pos_c.clone(), uv_c.clone(), color.clone(), param1.clone()),
+    }
+}
+
+// RenderQuad (StarRenderer.hpp:62-74; StarRenderer.cpp:15-53). Seven C++ constructors:
+// default, pos4, tex+minScreen+textureScale, tex+RectF, tex+4pos/uv, tex+4RenderVertex,
+// RectF flat. Overloads get rd_quad_* suffixes in this port.
+priv struct RdQuad { texture: Option<RdTexture>, a: RdVertex, b: RdVertex, c: RdVertex, d: RdVertex }
+priv fn rd_quad_default() -> RdQuad {
+    RdQuad { texture: .None, a: rd_vertex_default(), b: rd_vertex_default(), c: rd_vertex_default(), d: rd_vertex_default() }
+}
+priv fn rd_quad_pos4(pos_a: LV2, pos_b: LV2, pos_c: LV2, pos_d: LV2, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    RdQuad {
+        texture: .None,
+        a: rd_vertex_flat(pos_a.clone(), color.clone(), param1.clone()),
+        b: rd_vertex_flat(pos_b.clone(), color.clone(), param1.clone()),
+        c: rd_vertex_flat(pos_c.clone(), color.clone(), param1.clone()),
+        d: rd_vertex_flat(pos_d.clone(), color.clone(), param1.clone()),
+    }
+}
+priv fn rd_quad_tex_min(tex: RdTexture, min_position: LV2, texture_scale: f32, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    let w = tex.w.to_f32()
+    let h = tex.h.to_f32()
+    let x1 = min_position.x + w * texture_scale
+    let y1 = min_position.y + h * texture_scale
+    RdQuad {
+        texture: .Some(tex.clone()),
+        a: rd_vertex_new(min_position.clone(), LV2 { x: 0.0f32, y: 0.0f32 }, color.clone(), param1.clone()),
+        b: rd_vertex_new(LV2 { x: x1, y: min_position.y }, LV2 { x: w, y: 0.0f32 }, color.clone(), param1.clone()),
+        c: rd_vertex_new(LV2 { x: x1, y: y1 }, LV2 { x: w, y: h }, color.clone(), param1.clone()),
+        d: rd_vertex_new(LV2 { x: min_position.x, y: y1 }, LV2 { x: 0.0f32, y: h }, color.clone(), param1.clone()),
+    }
+}
+priv fn rd_quad_tex_rect(tex: RdTexture, screen_coords: RdRectF, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    let w = tex.w.to_f32()
+    let h = tex.h.to_f32()
+    let mn = screen_coords.mn.clone()
+    let mx = screen_coords.mx.clone()
+    RdQuad {
+        texture: .Some(tex.clone()),
+        a: rd_vertex_new(mn.clone(), LV2 { x: 0.0f32, y: 0.0f32 }, color.clone(), param1.clone()),
+        b: rd_vertex_new(LV2 { x: mx.x, y: mn.y }, LV2 { x: w, y: 0.0f32 }, color.clone(), param1.clone()),
+        c: rd_vertex_new(mx.clone(), LV2 { x: w, y: h }, color.clone(), param1.clone()),
+        d: rd_vertex_new(LV2 { x: mn.x, y: mx.y }, LV2 { x: 0.0f32, y: h }, color.clone(), param1.clone()),
+    }
+}
+priv fn rd_quad_tex_uv(tex: RdTexture, pos_a: LV2, uv_a: LV2, pos_b: LV2, uv_b: LV2, pos_c: LV2, uv_c: LV2, pos_d: LV2, uv_d: LV2, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    RdQuad {
+        texture: .Some(tex.clone()),
+        a: rd_vertex_new(pos_a.clone(), uv_a.clone(), color.clone(), param1.clone()),
+        b: rd_vertex_new(pos_b.clone(), uv_b.clone(), color.clone(), param1.clone()),
+        c: rd_vertex_new(pos_c.clone(), uv_c.clone(), color.clone(), param1.clone()),
+        d: rd_vertex_new(pos_d.clone(), uv_d.clone(), color.clone(), param1.clone()),
+    }
+}
+priv fn rd_quad_tex_verts(tex: RdTexture, va: RdVertex, vb: RdVertex, vc: RdVertex, vd: RdVertex) -> RdQuad {
+    RdQuad { texture: .Some(tex.clone()), a: va.clone(), b: vb.clone(), c: vc.clone(), d: vd.clone() }
+}
+priv fn rd_quad_rect(rect: RdRectF, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    let mn = rect.mn.clone()
+    let mx = rect.mx.clone()
+    RdQuad {
+        texture: .None,
+        a: rd_vertex_flat(mn.clone(), color.clone(), param1.clone()),
+        b: rd_vertex_flat(LV2 { x: mx.x, y: mn.y }, color.clone(), param1.clone()),
+        c: rd_vertex_flat(mx.clone(), color.clone(), param1.clone()),
+        d: rd_vertex_flat(LV2 { x: mn.x, y: mx.y }, color.clone(), param1.clone()),
+    }
+}
+
+// RenderPoly (StarRenderer.hpp:76-83; StarRenderer.cpp:55-58).
+priv struct RdPoly { texture: Option<RdTexture>, vertexes: Vec<RdVertex> }
+priv fn rd_poly_default() -> RdPoly { RdPoly { texture: .None, vertexes: Vec.new<RdVertex>() } }
+priv fn rd_poly_new(verts: Vec<LV2>, color: (u8, u8, u8, u8), param1: f32) -> RdPoly {
+    let out = Vec.new<RdVertex>()
+    let i = 0u64
+    while i < verts.len() {
+        out.push(rd_vertex_flat(verts[i].clone(), color.clone(), param1.clone()))
+        i = i + 1u64
+    }
+    RdPoly { texture: .None, vertexes: out.clone() }
+}
+
+// PolyF (float polygon) for renderFlatPoly (StarRenderer.cpp:81-83). PolyD is the
+// existing f64 polygon model; conversion narrows once at the boundary like Vec2F.
+priv struct RdPolyF { verts: Vec<LV2> }
+priv fn rd_polyf_new(verts: Vec<LV2>) -> RdPolyF { RdPolyF { verts: verts.clone() } }
+priv fn rd_polyf_from_d(p: PolyD) -> RdPolyF {
+    let out = Vec.new<LV2>()
+    let i = 0u64
+    while i < p.verts.len() {
+        out.push(LV2 { x: p.verts[i].x.to_f32(), y: p.verts[i].y.to_f32() })
+        i = i + 1u64
+    }
+    RdPolyF { verts: out.clone() }
+}
+priv fn rd_polyf_vertexes(p: RdPolyF) -> Vec<LV2> { p.verts.clone() }
+
+// Factories (StarRenderer.hpp:85-88; StarRenderer.cpp:73-88).
+priv fn rd_render_textured_rect_min(texture: RdTexture, min_position: LV2, texture_scale: f32, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    rd_quad_tex_min(texture.clone(), min_position.clone(), texture_scale.clone(), color.clone(), param1.clone())
+}
+priv fn rd_render_textured_rect_rect(texture: RdTexture, screen_coords: RdRectF, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    rd_quad_tex_rect(texture.clone(), screen_coords.clone(), color.clone(), param1.clone())
+}
+priv fn rd_render_flat_rect(rect: RdRectF, color: (u8, u8, u8, u8), param1: f32) -> RdQuad {
+    rd_quad_rect(rect.clone(), color.clone(), param1.clone())
+}
+priv fn rd_render_flat_poly(poly: RdPolyF, color: (u8, u8, u8, u8), param1: f32) -> RdPoly {
+    rd_poly_new(poly.verts.clone(), color.clone(), param1.clone())
+}
+
+// RenderPrimitive = Variant<RenderTriangle, RenderQuad, RenderPoly> (StarRenderer.hpp:90).
+// Variant order 0/1/2; modeled as a flat tagged struct (same convention as LuaVal).
+priv struct RdPrimitive { kind: i64, tri: RdTriangle, quad: RdQuad, poly: RdPoly }
+priv fn rd_prim_triangle(tri: RdTriangle) -> RdPrimitive {
+    RdPrimitive { kind: RD_PRIM_TRIANGLE, tri: tri.clone(), quad: rd_quad_default(), poly: rd_poly_default() }
+}
+priv fn rd_prim_quad(quad: RdQuad) -> RdPrimitive {
+    RdPrimitive { kind: RD_PRIM_QUAD, tri: rd_tri_default(), quad: quad.clone(), poly: rd_poly_default() }
+}
+priv fn rd_prim_poly(poly: RdPoly) -> RdPrimitive {
+    RdPrimitive { kind: RD_PRIM_POLY, tri: rd_tri_default(), quad: rd_quad_default(), poly: poly.clone() }
+}
+priv fn rd_prim_kind(p: RdPrimitive) -> i64 { p.kind }
+
+// Mat3F (core/StarMatrix3.hpp:8-120,123-151,308-313,395-427): f32 3x3 row-major affine
+// transform used by flush()/renderBuffer(). Existing Mat3 is f64; this keeps float typing.
+@derive(Copy)
+priv struct RdMat3F { m00: f32, m01: f32, m02: f32, m10: f32, m11: f32, m12: f32, m20: f32, m21: f32, m22: f32 }
+priv fn rd_mat3f_new(m00: f32, m01: f32, m02: f32, m10: f32, m11: f32, m12: f32, m20: f32, m21: f32, m22: f32) -> RdMat3F {
+    RdMat3F { m00: m00, m01: m01, m02: m02, m10: m10, m11: m11, m12: m12, m20: m20, m21: m21, m22: m22 }
+}
+priv fn rd_mat3f_identity() -> RdMat3F {
+    RdMat3F { m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m20: 0.0f32, m21: 0.0f32, m22: 1.0f32 }
+}
+priv fn rd_mat3f_translation(x: f32, y: f32) -> RdMat3F {
+    RdMat3F { m00: 1.0f32, m01: 0.0f32, m02: x, m10: 0.0f32, m11: 1.0f32, m12: y, m20: 0.0f32, m21: 0.0f32, m22: 1.0f32 }
+}
+priv fn rd_mat3f_rotation(angle: f32, px: f32, py: f32) -> RdMat3F {
+    let s = angle.sin()
+    let c = angle.cos()
+    RdMat3F {
+        m00: c, m01: -s, m02: px - c * px + s * py,
+        m10: s, m11: c, m12: py - s * px - c * py,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32,
+    }
+}
+priv fn rd_mat3f_scaling(sx: f32, sy: f32, px: f32, py: f32) -> RdMat3F {
+    RdMat3F {
+        m00: sx, m01: 0.0f32, m02: px - px * sx,
+        m10: 0.0f32, m11: sy, m12: py - py * sy,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32,
+    }
+}
+priv fn rd_mat3f_scaling_uniform(s: f32, px: f32, py: f32) -> RdMat3F { rd_mat3f_scaling(s, s, px, py) }
+priv fn rd_mat3f_mul(a: RdMat3F, b: RdMat3F) -> RdMat3F {
+    RdMat3F {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    }
+}
+priv fn rd_mat3f_vec2(m: RdMat3F, v: LV2) -> LV2 {
+    LV2 { x: m.m00 * v.x + m.m01 * v.y + m.m02, y: m.m10 * v.x + m.m11 * v.y + m.m12 }
+}
+priv fn rd_mat3f_eq(a: RdMat3F, b: RdMat3F) -> bool {
+    a.m00 == b.m00 && a.m01 == b.m01 && a.m02 == b.m02 &&
+    a.m10 == b.m10 && a.m11 == b.m11 && a.m12 == b.m12 &&
+    a.m20 == b.m20 && a.m21 == b.m21 && a.m22 == b.m22
+}
+
+// RenderEffectParameter = Variant<float,int,Vec4F,Vec3F,Vec2F,bool>
+// (StarRenderer.hpp:123). Kind order 0..5 matches Variant index order.
+priv struct RdEffectParam { kind: i64, f: f32, i: i64, v4: (f32, f32, f32, f32), v3: (f32, f32, f32), v2: LV2, b: bool }
+priv fn rd_effect_f32(f: f32) -> RdEffectParam {
+    RdEffectParam { kind: RD_EFFECT_FLOAT, f: f, i: 0i64, v4: (0.0f32, 0.0f32, 0.0f32, 0.0f32), v3: (0.0f32, 0.0f32, 0.0f32), v2: LV2 { x: 0.0f32, y: 0.0f32 }, b: false }
+}
+priv fn rd_effect_i64(i: i64) -> RdEffectParam {
+    RdEffectParam { kind: RD_EFFECT_INT, f: 0.0f32, i: i, v4: (0.0f32, 0.0f32, 0.0f32, 0.0f32), v3: (0.0f32, 0.0f32, 0.0f32), v2: LV2 { x: 0.0f32, y: 0.0f32 }, b: false }
+}
+priv fn rd_effect_v4(x: f32, y: f32, z: f32, w: f32) -> RdEffectParam {
+    RdEffectParam { kind: RD_EFFECT_VEC4, f: 0.0f32, i: 0i64, v4: (x, y, z, w), v3: (0.0f32, 0.0f32, 0.0f32), v2: LV2 { x: 0.0f32, y: 0.0f32 }, b: false }
+}
+priv fn rd_effect_v3(x: f32, y: f32, z: f32) -> RdEffectParam {
+    RdEffectParam { kind: RD_EFFECT_VEC3, f: 0.0f32, i: 0i64, v4: (0.0f32, 0.0f32, 0.0f32, 0.0f32), v3: (x, y, z), v2: LV2 { x: 0.0f32, y: 0.0f32 }, b: false }
+}
+priv fn rd_effect_v2(x: f32, y: f32) -> RdEffectParam {
+    RdEffectParam { kind: RD_EFFECT_VEC2, f: 0.0f32, i: 0i64, v4: (0.0f32, 0.0f32, 0.0f32, 0.0f32), v3: (0.0f32, 0.0f32, 0.0f32), v2: LV2 { x: x, y: y }, b: false }
+}
+priv fn rd_effect_bool(b: bool) -> RdEffectParam {
+    RdEffectParam { kind: RD_EFFECT_BOOL, f: 0.0f32, i: 0i64, v4: (0.0f32, 0.0f32, 0.0f32, 0.0f32), v3: (0.0f32, 0.0f32, 0.0f32), v2: LV2 { x: 0.0f32, y: 0.0f32 }, b: b }
+}
+priv fn rd_effect_type_index(p: RdEffectParam) -> i64 { p.kind }
+priv fn rd_effect_eq(a: RdEffectParam, b: RdEffectParam) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == RD_EFFECT_FLOAT { return a.f == b.f }
+    if a.kind == RD_EFFECT_INT { return a.i == b.i }
+    if a.kind == RD_EFFECT_VEC4 { return a.v4 == b.v4 }
+    if a.kind == RD_EFFECT_VEC3 { return a.v3 == b.v3 }
+    if a.kind == RD_EFFECT_VEC2 { return rd_v2_eq(a.v2, b.v2) }
+    a.b == b.b
+}
+priv fn rd_effect_default(type_index: i64) -> RdEffectParam {
+    if type_index == RD_EFFECT_INT { return rd_effect_i64(0i64) }
+    if type_index == RD_EFFECT_VEC4 { return rd_effect_v4(0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    if type_index == RD_EFFECT_VEC3 { return rd_effect_v3(0.0f32, 0.0f32, 0.0f32) }
+    if type_index == RD_EFFECT_VEC2 { return rd_effect_v2(0.0f32, 0.0f32) }
+    if type_index == RD_EFFECT_BOOL { return rd_effect_bool(false) }
+    rd_effect_f32(0.0f32)
+}
+
+// RenderBuffer (StarRenderer.hpp:114-121): set() stores the primitive list for replay.
+// GL vertex packing/triangulation (StarRenderer_opengl.cpp:1054-1190) is Deferred (E226).
+priv struct RdRenderBuffer { primitives: Vec<RdPrimitive> }
+priv fn rd_render_buffer_new() -> RdRenderBuffer { RdRenderBuffer { primitives: Vec.new<RdPrimitive>() } }
+priv fn rd_render_buffer_set(buf0: RdRenderBuffer, primitives: Vec<RdPrimitive>) -> RdRenderBuffer {
+    let b = buf0.clone()
+    b.primitives = primitives.clone()
+    b.clone()
+}
+priv fn rd_render_buffer_primitives(buf: RdRenderBuffer) -> Vec<RdPrimitive> { buf.primitives.clone() }
+
+// Deterministic frame tape entry: one flushed draw batch with the scissor/transform active
+// at flush time. source: 0 = immediate flush (flush/setScissorRect/switchEffectConfig/
+// setEffectParameter/setTexture), 1 = renderBuffer replay.
+priv struct RdTapeBatch { source: i64, scissor: Option<RectI>, transform: RdMat3F, primitives: Vec<RdPrimitive> }
+
+priv struct RdEffectParamSlot { effect: str, name: str, type_index: i64, has_value: bool, value: RdEffectParam }
+priv struct RdScriptableSlot { effect: str, name: str, type_index: i64, has_value: bool, value: RdEffectParam }
+priv struct RdEffectCfg { name: str, config: std.json.Value, shader_names: Vec<str> }
+priv struct RdDeclaredTexture { name: str, addressing: i64, filtering: i64, w: u64, h: u64, has_image: bool, image_w: u64, image_h: u64, image_pf: i64 }
+
+priv struct RdRenderer {
+    renderer_id: str,
+    screen_w: u64,
+    screen_h: u64,
+    scissor: Option<RectI>,
+    immediate: Vec<RdPrimitive>,
+    tape: Vec<RdTapeBatch>,
+    next_tex_id: u64,
+    next_group_id: u64,
+    limit_texture_group_size: bool,
+    use_multi_texturing: bool,
+    multi_sampling: u64,
+    main_hdr: bool,
+    config: std.json.Value,
+    has_config: bool,
+    effects: Vec<RdEffectCfg>,
+    current_effect: str,
+    effect_params: Vec<RdEffectParamSlot>,
+    scriptables: Vec<RdScriptableSlot>,
+    declared_textures: Vec<RdDeclaredTexture>,
+}
+
+priv fn rd_renderer_new(renderer_id: str, w: u64, h: u64) -> RdRenderer {
+    RdRenderer {
+        renderer_id: renderer_id.clone(),
+        screen_w: w,
+        screen_h: h,
+        scissor: .None,
+        immediate: Vec.new<RdPrimitive>(),
+        tape: Vec.new<RdTapeBatch>(),
+        next_tex_id: 1u64,
+        next_group_id: 1u64,
+        limit_texture_group_size: false,
+        use_multi_texturing: true,
+        multi_sampling: 0u64,
+        main_hdr: true,
+        config: std.json.Value.Null,
+        has_config: false,
+        effects: Vec.new<RdEffectCfg>(),
+        current_effect: "".clone(),
+        effect_params: Vec.new<RdEffectParamSlot>(),
+        scriptables: Vec.new<RdScriptableSlot>(),
+        declared_textures: Vec.new<RdDeclaredTexture>(),
+    }
+}
+
+priv fn rd_renderer_id(r: RdRenderer) -> str { r.renderer_id.clone() }
+priv fn rd_renderer_screen_size(r: RdRenderer) -> (u64, u64) { (r.screen_w, r.screen_h) }
+priv fn rd_renderer_scissor(r: RdRenderer) -> Option<RectI> { r.scissor.clone() }
+priv fn rd_renderer_immediate(r: RdRenderer) -> Vec<RdPrimitive> { r.immediate.clone() }
+priv fn rd_renderer_tape(r: RdRenderer) -> Vec<RdTapeBatch> { r.tape.clone() }
+priv fn rd_renderer_tape_len(r: RdRenderer) -> u64 { r.tape.len() }
+
+// render(RenderPrimitive) and immediatePrimitives().emplace_back both append to the
+// immediate list (StarRenderer_opengl.cpp:788-794).
+priv fn rd_renderer_render(r0: RdRenderer, primitive: RdPrimitive) -> RdRenderer {
+    let r = r0.clone()
+    r.immediate.push(primitive.clone())
+    r.clone()
+}
+priv fn rd_renderer_push(r0: RdRenderer, primitive: RdPrimitive) -> RdRenderer {
+    rd_renderer_render(r0, primitive.clone())
+}
+
+// flushImmediatePrimitives(transformation) (StarRenderer_opengl.cpp:1242-1250): empty list
+// returns without recording; otherwise the list is moved into a batch and cleared.
+priv fn rd_renderer_flush_with(r0: RdRenderer, transformation: RdMat3F) -> RdRenderer {
+    let r = r0.clone()
+    if r.immediate.len() == 0u64 { return r }
+    r.tape.push(RdTapeBatch {
+        source: RD_TAPE_IMMEDIATE,
+        scissor: r.scissor.clone(),
+        transform: transformation.clone(),
+        primitives: r.immediate.clone(),
+    })
+    r.immediate = Vec.new<RdPrimitive>()
+    r.clone()
+}
+priv fn rd_renderer_flush_immediate(r0: RdRenderer) -> RdRenderer {
+    rd_renderer_flush_with(r0, rd_mat3f_identity())
+}
+priv fn rd_renderer_flush(r0: RdRenderer, transformation: RdMat3F) -> RdRenderer {
+    rd_renderer_flush_with(r0, transformation.clone())
+}
+priv fn rd_renderer_flush_default(r0: RdRenderer) -> RdRenderer {
+    rd_renderer_flush_with(r0, rd_mat3f_identity())
+}
+
+// setScissorRect (StarRenderer_opengl.cpp:708-721): equal rect is an early return;
+// otherwise flush immediate primitives under the OLD scissor, then store the new scissor.
+priv fn rd_renderer_set_scissor(r0: RdRenderer, scissor: Option<RectI>) -> RdRenderer {
+    if rd_opt_recti_eq(r0.scissor.clone(), scissor.clone()) { return r0.clone() }
+    let r = rd_renderer_flush_immediate(r0)
+    r.scissor = scissor.clone()
+    r.clone()
+}
+priv fn rd_renderer_reset_scissor(r0: RdRenderer) -> RdRenderer {
+    rd_renderer_set_scissor(r0, .None)
+}
+
+// renderBuffer (StarRenderer_opengl.cpp:796-799): flush immediate first, then replay the
+// buffer with the supplied transformation. Empty buffer yields no draw batch.
+priv fn rd_renderer_render_buffer(r0: RdRenderer, buf: RdRenderBuffer, transformation: RdMat3F) -> RdRenderer {
+    let r = rd_renderer_flush_immediate(r0)
+    if buf.primitives.len() == 0u64 { return r }
+    r.tape.push(RdTapeBatch {
+        source: RD_TAPE_BUFFER,
+        scissor: r.scissor.clone(),
+        transform: transformation.clone(),
+        primitives: buf.primitives.clone(),
+    })
+    r.clone()
+}
+priv fn rd_renderer_render_buffer_default(r0: RdRenderer, buf: RdRenderBuffer) -> RdRenderer {
+    rd_renderer_render_buffer(r0, buf.clone(), rd_mat3f_identity())
+}
+
+// createTexture / createTextureGroup / createRenderBuffer (StarRenderer_opengl.cpp:723-725,
+// 760-786, 788-790). GL allocation/atlas selection is Deferred (E226); the stub records
+// image dimensions and parameters with a monotonic texture/group id.
+priv fn rd_renderer_create_texture(r0: RdRenderer, img: StarImage, addressing: i64, filtering: i64) -> (RdRenderer, RdTexture) {
+    let r = r0.clone()
+    let t = RdTexture { id: r.next_tex_id, w: img.w, h: img.h, filtering: filtering, addressing: addressing }
+    r.next_tex_id = r.next_tex_id + 1u64
+    (r.clone(), t.clone())
+}
+priv fn rd_renderer_create_texture_default(r0: RdRenderer, img: StarImage) -> (RdRenderer, RdTexture) {
+    rd_renderer_create_texture(r0, img.clone(), RD_TEX_ADDRESSING_CLAMP, RD_TEX_FILTERING_NEAREST)
+}
+priv fn rd_renderer_create_texture_group(r0: RdRenderer, size: i64, filtering: i64) -> (RdRenderer, RdTextureGroup) {
+    let r = r0.clone()
+    let g = rd_texture_group_new(r.next_group_id, size, filtering)
+    r.next_group_id = r.next_group_id + 1u64
+    (r.clone(), g.clone())
+}
+priv fn rd_renderer_create_texture_group_default(r0: RdRenderer) -> (RdRenderer, RdTextureGroup) {
+    rd_renderer_create_texture_group(r0, RD_TEX_GROUP_MEDIUM, RD_TEX_FILTERING_NEAREST)
+}
+priv fn rd_renderer_create_render_buffer(r0: RdRenderer) -> (RdRenderer, RdRenderBuffer) {
+    (r0.clone(), rd_render_buffer_new())
+}
+
+// --- Effect/config state (GPU/shader/JSON effect-config parsing Deferred to E226) ---
+// Explicit injected seams replace OpenGL shader compilation and effectConfig JSON parsing:
+// effects are registered with rd_renderer_load_effect_config, parameters and scriptables are
+// declared with rd_renderer_declare_effect_param / rd_renderer_declare_scriptable, and
+// textures with rd_renderer_declare_texture. Runtime semantics (flush-before-change, type
+// mismatch texts, scriptable getters) follow StarRenderer_opengl.cpp:551-707.
+
+priv fn rd_find_effect_cfg(effects: Vec<RdEffectCfg>, name: str) -> i64 {
+    let i = 0u64
+    while i < effects.len() {
+        if effects[i].name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn rd_find_effect_param_slot(slots: Vec<RdEffectParamSlot>, effect: str, name: str) -> i64 {
+    let i = 0u64
+    while i < slots.len() {
+        if slots[i].effect == effect && slots[i].name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn rd_find_scriptable_slot(slots: Vec<RdScriptableSlot>, effect: str, name: str) -> i64 {
+    let i = 0u64
+    while i < slots.len() {
+        if slots[i].effect == effect && slots[i].name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn rd_find_declared_texture(slots: Vec<RdDeclaredTexture>, name: str) -> i64 {
+    let i = 0u64
+    while i < slots.len() {
+        if slots[i].name == name { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv fn rd_renderer_load_config(r0: RdRenderer, config: std.json.Value) -> RdRenderer {
+    let r = r0.clone()
+    r.config = config.clone()
+    r.has_config = true
+    r.clone()
+}
+
+// loadEffectConfig (StarRenderer_opengl.cpp:366-545): reloading an existing effect erases
+// and recreates it; the newly loaded effect becomes current.
+priv fn rd_renderer_load_effect_config(r0: RdRenderer, name: str, config: std.json.Value, shader_names: Vec<str>) -> RdRenderer {
+    let r = r0.clone()
+    let cfg = RdEffectCfg { name: name.clone(), config: config.clone(), shader_names: shader_names.clone() }
+    let idx = rd_find_effect_cfg(r.effects.clone(), name.clone())
+    if idx >= 0i64 {
+        r.effects[idx.to_u64()] = cfg.clone()
+    } else {
+        r.effects.push(cfg.clone())
+    }
+    r.current_effect = name.clone()
+    r.clone()
+}
+
+// switchEffectConfig (StarRenderer_opengl.cpp:646-707): flushes immediate primitives
+// before looking up the effect; missing effect -> false.
+priv fn rd_renderer_switch_effect(r0: RdRenderer, name: str) -> (RdRenderer, bool) {
+    let r = rd_renderer_flush_immediate(r0)
+    let idx = rd_find_effect_cfg(r.effects.clone(), name.clone())
+    if idx < 0i64 { return (r.clone(), false) }
+    if r.current_effect != name.clone() { r.current_effect = name.clone() }
+    (r.clone(), true)
+}
+
+priv fn rd_renderer_declare_effect_param(r0: RdRenderer, effect: str, name: str, type_index: i64) -> RdRenderer {
+    let r = r0.clone()
+    if rd_find_effect_param_slot(r.effect_params.clone(), effect.clone(), name.clone()) >= 0i64 { return r }
+    r.effect_params.push(RdEffectParamSlot {
+        effect: effect.clone(), name: name.clone(), type_index: type_index,
+        has_value: false, value: rd_effect_default(type_index),
+    })
+    r.clone()
+}
+
+// setEffectParameter (StarRenderer_opengl.cpp:551-575): missing param or equal existing
+// value -> silent early return (no flush); type mismatch -> RendererException text, no
+// flush; otherwise flushImmediatePrimitives() then store the value.
+priv fn rd_renderer_set_effect_param(r0: RdRenderer, name: str, value: RdEffectParam) -> (RdRenderer, str) {
+    let r = r0.clone()
+    let idx = rd_find_effect_param_slot(r.effect_params.clone(), r.current_effect.clone(), name.clone())
+    if idx < 0i64 { return (r.clone(), "".clone()) }
+    let cur = r.effect_params[idx.to_u64()].clone()
+    if cur.has_value && rd_effect_eq(cur.value.clone(), value.clone()) { return (r.clone(), "".clone()) }
+    if cur.type_index != value.kind {
+        let o = "OpenGlRenderer::setEffectParameter '".clone()
+        o.push(name.clone())
+        o.push("' parameter type mismatch".clone())
+        return (r.clone(), o.clone())
+    }
+    let r2 = rd_renderer_flush_immediate(r)
+    let idx2 = rd_find_effect_param_slot(r2.effect_params.clone(), r2.current_effect.clone(), name.clone())
+    let slot = r2.effect_params[idx2.to_u64()].clone()
+    slot.has_value = true
+    slot.value = value.clone()
+    r2.effect_params[idx2.to_u64()] = slot.clone()
+    (r2.clone(), "".clone())
+}
+
+priv fn rd_renderer_declare_scriptable(r0: RdRenderer, effect: str, name: str, type_index: i64) -> RdRenderer {
+    let r = r0.clone()
+    if rd_find_scriptable_slot(r.scriptables.clone(), effect.clone(), name.clone()) >= 0i64 { return r }
+    r.scriptables.push(RdScriptableSlot {
+        effect: effect.clone(), name: name.clone(), type_index: type_index,
+        has_value: false, value: rd_effect_default(type_index),
+    })
+    r.clone()
+}
+
+// setEffectScriptableParameter (StarRenderer_opengl.cpp:577-592): does NOT flush
+// immediate primitives; missing effect/param -> silent return; equal value -> silent;
+// type mismatch -> RendererException text.
+priv fn rd_renderer_set_scriptable_param(r0: RdRenderer, effect: str, name: str, value: RdEffectParam) -> (RdRenderer, str) {
+    let r = r0.clone()
+    let idx = rd_find_scriptable_slot(r.scriptables.clone(), effect.clone(), name.clone())
+    if idx < 0i64 { return (r.clone(), "".clone()) }
+    let cur = r.scriptables[idx.to_u64()].clone()
+    if cur.has_value && rd_effect_eq(cur.value.clone(), value.clone()) { return (r.clone(), "".clone()) }
+    if cur.type_index != value.kind {
+        let o = "OpenGlRenderer::setEffectScriptableParameter '".clone()
+        o.push(name.clone())
+        o.push("' parameter type mismatch".clone())
+        return (r.clone(), o.clone())
+    }
+    let slot = r.scriptables[idx.to_u64()].clone()
+    slot.has_value = true
+    slot.value = value.clone()
+    r.scriptables[idx.to_u64()] = slot.clone()
+    (r.clone(), "".clone())
+}
+priv fn rd_renderer_get_scriptable_param(r: RdRenderer, effect: str, name: str) -> Option<RdEffectParam> {
+    let idx = rd_find_scriptable_slot(r.scriptables.clone(), effect.clone(), name.clone())
+    if idx < 0i64 { return .None }
+    let cur = r.scriptables[idx.to_u64()].clone()
+    if cur.has_value == false { return .None }
+    .Some(cur.value.clone())
+}
+priv fn rd_renderer_get_scriptable_param_type(r: RdRenderer, effect: str, name: str) -> Option<i64> {
+    let idx = rd_find_scriptable_slot(r.scriptables.clone(), effect.clone(), name.clone())
+    if idx < 0i64 { return .None }
+    .Some(r.scriptables[idx.to_u64()].type_index)
+}
+
+priv fn rd_renderer_declare_texture(r0: RdRenderer, name: str, addressing: i64, filtering: i64, w: u64, h: u64) -> RdRenderer {
+    let r = r0.clone()
+    if rd_find_declared_texture(r.declared_textures.clone(), name.clone()) >= 0i64 { return r }
+    r.declared_textures.push(RdDeclaredTexture {
+        name: name.clone(), addressing: addressing, filtering: filtering, w: w, h: h,
+        has_image: false, image_w: 0u64, image_h: 0u64, image_pf: 1i64,
+    })
+    r.clone()
+}
+
+// setTexture (StarRenderer_opengl.cpp:621-644): unknown name -> silent return (no flush);
+// declared name -> flushImmediatePrimitives(), then upload (recorded as image metadata;
+// GL upload is Deferred E226).
+priv fn rd_renderer_set_texture(r0: RdRenderer, name: str, img: StarImage) -> RdRenderer {
+    if rd_find_declared_texture(r0.declared_textures.clone(), name.clone()) < 0i64 { return r0.clone() }
+    let r = rd_renderer_flush_immediate(r0)
+    let idx = rd_find_declared_texture(r.declared_textures.clone(), name.clone())
+    let slot = r.declared_textures[idx.to_u64()].clone()
+    slot.has_image = true
+    slot.image_w = img.w
+    slot.image_h = img.h
+    slot.image_pf = img.pf
+    r.declared_textures[idx.to_u64()] = slot.clone()
+    r.clone()
+}
+
+priv fn rd_renderer_set_size_limit(r0: RdRenderer, enabled: bool) -> RdRenderer {
+    let r = r0.clone()
+    r.limit_texture_group_size = enabled
+    r.clone()
+}
+priv fn rd_renderer_set_multi_texturing(r0: RdRenderer, enabled: bool) -> RdRenderer {
+    let r = r0.clone()
+    r.use_multi_texturing = enabled
+    r.clone()
+}
+priv fn rd_renderer_set_multi_sampling(r0: RdRenderer, samples: u64) -> RdRenderer {
+    let r = r0.clone()
+    if r.multi_sampling == samples { return r }
+    r.multi_sampling = samples
+    r.clone()
+}
+priv fn rd_renderer_set_main_hdr(r0: RdRenderer, enabled: bool) -> RdRenderer {
+    let r = r0.clone()
+    if r.main_hdr == enabled { return r }
+    r.main_hdr = enabled
+    r.clone()
+}
+
+// E225a tests: vectors recomputed independently from application/StarRenderer.cpp and
+// core/StarMatrix3.hpp (Python oracle in the report). Prefix: bloodbound.E225a.
+
+test "bloodbound.E225a render primitives constructors and factories" {
+    let tex = rd_texture_make(7u64, 16u64, 8u64, RD_TEX_FILTERING_LINEAR, RD_TEX_ADDRESSING_WRAP)
+    assert rd_texture_size(tex.clone()) == (16u64, 8u64)
+    assert rd_texture_filtering(tex.clone()) == RD_TEX_FILTERING_LINEAR && rd_texture_addressing(tex.clone()) == RD_TEX_ADDRESSING_WRAP
+
+    // V1a: RenderQuad(tex, minScreen=(10,20), textureScale=2, color=(1,2,3,4), param1=0.5)
+    let q1 = rd_quad_tex_min(tex.clone(), rd_v2(10.0f32, 20.0f32), 2.0f32, (1u8, 2u8, 3u8, 4u8), 0.5f32)
+    if q1.texture is .Some(t1) { assert rd_texture_eq(t1, tex.clone()) } else { assert false }
+    assert rd_v2_eq(q1.a.screen.clone(), rd_v2(10.0f32, 20.0f32)) && rd_v2_eq(q1.a.tex.clone(), rd_v2(0.0f32, 0.0f32))
+    assert rd_v2_eq(q1.b.screen.clone(), rd_v2(42.0f32, 20.0f32)) && rd_v2_eq(q1.b.tex.clone(), rd_v2(16.0f32, 0.0f32))
+    assert rd_v2_eq(q1.c.screen.clone(), rd_v2(42.0f32, 36.0f32)) && rd_v2_eq(q1.c.tex.clone(), rd_v2(16.0f32, 8.0f32))
+    assert rd_v2_eq(q1.d.screen.clone(), rd_v2(10.0f32, 36.0f32)) && rd_v2_eq(q1.d.tex.clone(), rd_v2(0.0f32, 8.0f32))
+    assert q1.a.color.clone() == (1u8, 2u8, 3u8, 4u8) && q1.c.color.clone() == (1u8, 2u8, 3u8, 4u8) && q1.a.param1 == 0.5f32 && q1.d.param1 == 0.5f32
+
+    // V1b: default scale 1.0, texture (4,2), min (5,6)
+    let tex2 = rd_texture_make(3u64, 4u64, 2u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let q2 = rd_quad_tex_min(tex2.clone(), rd_v2(5.0f32, 6.0f32), 1.0f32, rd_color_white(), 0.0f32)
+    assert rd_v2_eq(q2.a.screen.clone(), rd_v2(5.0f32, 6.0f32)) && rd_v2_eq(q2.b.screen.clone(), rd_v2(9.0f32, 6.0f32))
+    assert rd_v2_eq(q2.c.screen.clone(), rd_v2(9.0f32, 8.0f32)) && rd_v2_eq(q2.d.screen.clone(), rd_v2(5.0f32, 8.0f32))
+    assert rd_v2_eq(q2.c.tex.clone(), rd_v2(4.0f32, 2.0f32)) && q2.a.color.clone() == (255u8, 255u8, 255u8, 255u8)
+
+    // V1c: negative textureScale -1 -> b/c fold to the left, UVs stay positive
+    let q3 = rd_quad_tex_min(tex2.clone(), rd_v2(10.0f32, 10.0f32), -1.0f32, rd_color_white(), 0.0f32)
+    assert rd_v2_eq(q3.a.screen.clone(), rd_v2(10.0f32, 10.0f32)) && rd_v2_eq(q3.b.screen.clone(), rd_v2(6.0f32, 10.0f32))
+    assert rd_v2_eq(q3.c.screen.clone(), rd_v2(6.0f32, 8.0f32)) && rd_v2_eq(q3.d.screen.clone(), rd_v2(10.0f32, 8.0f32))
+    assert rd_v2_eq(q3.b.tex.clone(), rd_v2(4.0f32, 0.0f32)) && rd_v2_eq(q3.d.tex.clone(), rd_v2(0.0f32, 2.0f32))
+
+    // V2: RenderQuad(tex, RectF) with texture (8,4), rect (1,2)-(9,6)
+    let tex3 = rd_texture_make(5u64, 8u64, 4u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let q4 = rd_quad_tex_rect(tex3.clone(), rd_rectf(1.0f32, 2.0f32, 9.0f32, 6.0f32), (9u8, 8u8, 7u8, 6u8), 0.25f32)
+    assert rd_v2_eq(q4.a.screen.clone(), rd_v2(1.0f32, 2.0f32)) && rd_v2_eq(q4.a.tex.clone(), rd_v2(0.0f32, 0.0f32))
+    assert rd_v2_eq(q4.b.screen.clone(), rd_v2(9.0f32, 2.0f32)) && rd_v2_eq(q4.b.tex.clone(), rd_v2(8.0f32, 0.0f32))
+    assert rd_v2_eq(q4.c.screen.clone(), rd_v2(9.0f32, 6.0f32)) && rd_v2_eq(q4.c.tex.clone(), rd_v2(8.0f32, 4.0f32))
+    assert rd_v2_eq(q4.d.screen.clone(), rd_v2(1.0f32, 6.0f32)) && rd_v2_eq(q4.d.tex.clone(), rd_v2(0.0f32, 4.0f32))
+    assert q4.d.color.clone() == (9u8, 8u8, 7u8, 6u8) && q4.d.param1 == 0.25f32
+    // RectD -> RectF narrowing helper (exact binary fractions)
+    let rfrom = rd_rectf_from_d(RectD { mn: V2 { x: 1.5, y: 2.25 }, mx: V2 { x: 9.75, y: 6.125 } })
+    assert rd_rectf_xmin(rfrom.clone()) == 1.5f32 && rd_rectf_ymin(rfrom.clone()) == 2.25f32 && rd_rectf_xmax(rfrom.clone()) == 9.75f32 && rd_rectf_ymax(rfrom.clone()) == 6.125f32
+    assert rd_rectf_width(rfrom.clone()) == 8.25f32 && rd_rectf_height(rfrom.clone()) == 3.875f32
+    let rback = rd_rectf_to_d(rfrom.clone())
+    assert rback.mn.x == 1.5 && rback.mx.y == 6.125
+
+    // V3: RenderQuad(RectF, color, param1) flat
+    let q5 = rd_quad_rect(rd_rectf(0.0f32, 0.0f32, 10.0f32, 5.0f32), (255u8, 0u8, 0u8, 128u8), 1.0f32)
+    assert q5.texture is .None
+    assert rd_v2_eq(q5.a.screen.clone(), rd_v2(0.0f32, 0.0f32)) && rd_v2_eq(q5.b.screen.clone(), rd_v2(10.0f32, 0.0f32))
+    assert rd_v2_eq(q5.c.screen.clone(), rd_v2(10.0f32, 5.0f32)) && rd_v2_eq(q5.d.screen.clone(), rd_v2(0.0f32, 5.0f32))
+    assert rd_v2_eq(q5.a.tex.clone(), rd_v2(0.0f32, 0.0f32)) && rd_v2_eq(q5.c.tex.clone(), rd_v2(0.0f32, 0.0f32)) && q5.b.color.clone() == (255u8, 0u8, 0u8, 128u8) && q5.b.param1 == 1.0f32
+
+    // V4: RenderQuad(posA,posB,posC,posD,color,param1)
+    let q6 = rd_quad_pos4(rd_v2(1.0f32, 2.0f32), rd_v2(3.0f32, 4.0f32), rd_v2(5.0f32, 6.0f32), rd_v2(7.0f32, 8.0f32), (9u8, 10u8, 11u8, 12u8), 0.25f32)
+    assert q6.texture is .None && rd_v2_eq(q6.a.screen.clone(), rd_v2(1.0f32, 2.0f32)) && rd_v2_eq(q6.d.screen.clone(), rd_v2(7.0f32, 8.0f32)) && rd_v2_eq(q6.c.tex.clone(), rd_v2(0.0f32, 0.0f32)) && q6.c.color.clone() == (9u8, 10u8, 11u8, 12u8)
+
+    // V5: RenderQuad(tex, 4 pos/uv) and RenderQuad(tex, 4 RenderVertex)
+    let q7 = rd_quad_tex_uv(tex3.clone(), rd_v2(1.0f32, 1.0f32), rd_v2(0.0f32, 0.0f32), rd_v2(2.0f32, 1.0f32), rd_v2(2.0f32, 0.0f32), rd_v2(2.0f32, 2.0f32), rd_v2(2.0f32, 2.0f32), rd_v2(1.0f32, 2.0f32), rd_v2(0.0f32, 2.0f32), rd_color_white(), 0.0f32)
+    if q7.texture is .Some(t7) { assert rd_texture_eq(t7, tex3.clone()) } else { assert false }
+    assert rd_v2_eq(q7.b.tex.clone(), rd_v2(2.0f32, 0.0f32)) && rd_v2_eq(q7.d.screen.clone(), rd_v2(1.0f32, 2.0f32))
+    let vq = rd_vertex_new(rd_v2(4.0f32, 5.0f32), rd_v2(6.0f32, 7.0f32), (1u8, 1u8, 1u8, 1u8), 0.75f32)
+    let q8 = rd_quad_tex_verts(tex3.clone(), vq.clone(), vq.clone(), vq.clone(), vq.clone())
+    if q8.texture is .Some(t8) { assert rd_texture_eq(t8, tex3.clone()) } else { assert false }
+    assert rd_vertex_eq(q8.a.clone(), vq.clone()) && rd_vertex_eq(q8.d.clone(), vq.clone())
+
+    // V6: RenderTriangle flat and textured
+    let tri1 = rd_tri_flat(rd_v2(1.0f32, 2.0f32), rd_v2(3.0f32, 4.0f32), rd_v2(5.0f32, 6.0f32), (10u8, 20u8, 30u8, 40u8), 0.5f32)
+    assert tri1.texture is .None && rd_v2_eq(tri1.a.screen.clone(), rd_v2(1.0f32, 2.0f32)) && rd_v2_eq(tri1.c.screen.clone(), rd_v2(5.0f32, 6.0f32)) && rd_v2_eq(tri1.b.tex.clone(), rd_v2(0.0f32, 0.0f32)) && tri1.c.param1 == 0.5f32
+    let tri2 = rd_tri_tex(tex3.clone(), rd_v2(1.0f32, 1.0f32), rd_v2(0.0f32, 0.0f32), rd_v2(2.0f32, 1.0f32), rd_v2(1.0f32, 0.0f32), rd_v2(2.0f32, 2.0f32), rd_v2(1.0f32, 1.0f32), rd_color_white(), 0.0f32)
+    if tri2.texture is .Some(t2) { assert rd_texture_eq(t2, tex3.clone()) } else { assert false }
+    assert rd_v2_eq(tri2.b.tex.clone(), rd_v2(1.0f32, 0.0f32)) && rd_v2_eq(tri2.c.tex.clone(), rd_v2(1.0f32, 1.0f32))
+
+    // V7: RenderPoly(List<Vec2F>, color, param1)
+    let pv = Vec.new<LV2>()
+    pv.push(rd_v2(1.0f32, 2.0f32)); pv.push(rd_v2(3.0f32, 4.0f32)); pv.push(rd_v2(5.0f32, 6.0f32))
+    let poly = rd_poly_new(pv.clone(), (10u8, 20u8, 30u8, 40u8), 0.25f32)
+    assert poly.texture is .None && poly.vertexes.len() == 3u64
+    assert rd_v2_eq(poly.vertexes[1u64].screen.clone(), rd_v2(3.0f32, 4.0f32)) && rd_v2_eq(poly.vertexes[2u64].tex.clone(), rd_v2(0.0f32, 0.0f32)) && poly.vertexes[2u64].color.clone() == (10u8, 20u8, 30u8, 40u8) && poly.vertexes[0u64].param1 == 0.25f32
+
+    // V8: factories
+    let f1 = rd_render_textured_rect_min(tex.clone(), rd_v2(10.0f32, 20.0f32), 2.0f32, (1u8, 2u8, 3u8, 4u8), 0.5f32)
+    assert rd_vertex_eq(f1.a.clone(), q1.a.clone()) && rd_vertex_eq(f1.b.clone(), q1.b.clone()) && rd_vertex_eq(f1.c.clone(), q1.c.clone()) && rd_vertex_eq(f1.d.clone(), q1.d.clone())
+    let f2 = rd_render_textured_rect_rect(tex3.clone(), rd_rectf(1.0f32, 2.0f32, 9.0f32, 6.0f32), (9u8, 8u8, 7u8, 6u8), 0.25f32)
+    assert rd_vertex_eq(f2.a.clone(), q4.a.clone()) && rd_vertex_eq(f2.d.clone(), q4.d.clone())
+    let f3 = rd_render_flat_rect(rd_rectf(0.0f32, 0.0f32, 10.0f32, 5.0f32), (255u8, 0u8, 0u8, 128u8), 1.0f32)
+    assert rd_vertex_eq(f3.c.clone(), q5.c.clone()) && f3.texture is .None
+    let pd = PolyD { verts: Vec.new<V2>() }
+    pd.verts.push(V2 { x: 1.0, y: 2.0 }); pd.verts.push(V2 { x: 3.5, y: -4.25 }); pd.verts.push(V2 { x: 5.0, y: 6.0 })
+    let pf = rd_polyf_from_d(pd.clone())
+    assert pf.verts.len() == 3u64 && rd_v2_eq(pf.verts[1u64].clone(), rd_v2(3.5f32, -4.25f32))
+    let f4 = rd_render_flat_poly(pf.clone(), (7u8, 8u8, 9u8, 10u8), 0.5f32)
+    assert f4.texture is .None && f4.vertexes.len() == 3u64 && rd_v2_eq(f4.vertexes[1u64].screen.clone(), rd_v2(3.5f32, -4.25f32)) && f4.vertexes[2u64].color.clone() == (7u8, 8u8, 9u8, 10u8) && f4.vertexes[2u64].param1 == 0.5f32
+
+    // V9: RenderPrimitive variant kinds 0/1/2
+    let p_tri = rd_prim_triangle(tri1.clone())
+    let p_quad = rd_prim_quad(q1.clone())
+    let p_poly = rd_prim_poly(poly.clone())
+    assert rd_prim_kind(p_tri.clone()) == RD_PRIM_TRIANGLE && rd_prim_kind(p_quad.clone()) == RD_PRIM_QUAD && rd_prim_kind(p_poly.clone()) == RD_PRIM_POLY
+    assert rd_prim_kind(p_tri.clone()) == 0i64 && rd_prim_kind(p_quad.clone()) == 1i64 && rd_prim_kind(p_poly.clone()) == 2i64
+    assert rd_vertex_eq(p_quad.quad.a.clone(), q1.a.clone()) && rd_v2_eq(p_poly.poly.vertexes[2u64].screen.clone(), rd_v2(5.0f32, 6.0f32)) && rd_v2_eq(p_tri.tri.b.screen.clone(), rd_v2(3.0f32, 4.0f32))
+    let qd = rd_quad_default()
+    assert qd.texture is .None && qd.a.color.clone() == (0u8, 0u8, 0u8, 0u8) && qd.a.param1 == 0.0f32 && rd_v2_eq(qd.d.screen.clone(), rd_v2(0.0f32, 0.0f32))
+    let td = rd_tri_default()
+    assert td.texture is .None && td.a.color.clone() == (0u8, 0u8, 0u8, 0u8)
+    let pdflt = rd_poly_default()
+    assert pdflt.texture is .None && pdflt.vertexes.len() == 0u64
+}
+
+test "bloodbound.E225a enums mat3f and effect params" {
+    // V10: EnumMap names + case-insensitive parsing + MapException text
+    assert rd_texture_addressing_name(RD_TEX_ADDRESSING_CLAMP) == .Some("Clamp".clone())
+    assert rd_texture_addressing_name(RD_TEX_ADDRESSING_WRAP) == .Some("Wrap".clone())
+    assert rd_texture_addressing_name(9i64) is .None
+    assert rd_texture_filtering_name(RD_TEX_FILTERING_NEAREST) == .Some("Nearest".clone())
+    assert rd_texture_filtering_name(RD_TEX_FILTERING_LINEAR) == .Some("Linear".clone())
+    assert rd_texture_filtering_name(9i64) is .None
+    let a0 = rd_texture_addressing_parse("clamp".clone())
+    assert a0.0 && a0.1.clone() == "".clone() && a0.2 == RD_TEX_ADDRESSING_CLAMP
+    let a1 = rd_texture_addressing_parse("WRAP".clone())
+    assert a1.0 && a1.2 == RD_TEX_ADDRESSING_WRAP
+    let a2 = rd_texture_addressing_parse("bogus".clone())
+    assert a2.0 == false && a2.1.clone() == "Key 'bogus' not found in Map::get()".clone()
+    let f0 = rd_texture_filtering_parse("Linear".clone())
+    assert f0.0 && f0.2 == RD_TEX_FILTERING_LINEAR
+    let f1 = rd_texture_filtering_parse("nope".clone())
+    assert f1.0 == false && f1.1.clone() == "Key 'nope' not found in Map::get()".clone()
+
+    // V11: Mat3F (StarMatrix3.hpp)
+    let id = rd_mat3f_identity()
+    assert rd_mat3f_eq(id.clone(), rd_mat3f_new(1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let tr = rd_mat3f_translation(3.0f32, 4.0f32)
+    assert rd_v2_eq(rd_mat3f_vec2(tr.clone(), rd_v2(1.0f32, 2.0f32)), rd_v2(4.0f32, 6.0f32))
+    let sc = rd_mat3f_scaling(2.0f32, 3.0f32, 5.0f32, 7.0f32)
+    assert rd_mat3f_eq(sc.clone(), rd_mat3f_new(2.0f32, 0.0f32, -5.0f32, 0.0f32, 3.0f32, -14.0f32, 0.0f32, 0.0f32, 1.0f32))
+    assert rd_v2_eq(rd_mat3f_vec2(sc.clone(), rd_v2(5.0f32, 7.0f32)), rd_v2(5.0f32, 7.0f32))
+    assert rd_v2_eq(rd_mat3f_vec2(sc.clone(), rd_v2(6.0f32, 8.0f32)), rd_v2(7.0f32, 10.0f32))
+    let scu = rd_mat3f_scaling_uniform(2.0f32, 5.0f32, 7.0f32)
+    assert rd_mat3f_eq(scu.clone(), rd_mat3f_new(2.0f32, 0.0f32, -5.0f32, 0.0f32, 2.0f32, -7.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let prod = rd_mat3f_mul(rd_mat3f_translation(1.0f32, 2.0f32), rd_mat3f_scaling(2.0f32, 2.0f32, 0.0f32, 0.0f32))
+    assert rd_mat3f_eq(prod.clone(), rd_mat3f_new(2.0f32, 0.0f32, 1.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32))
+    assert rd_v2_eq(rd_mat3f_vec2(prod.clone(), rd_v2(3.0f32, 4.0f32)), rd_v2(7.0f32, 10.0f32))
+    let rot0 = rd_mat3f_rotation(0.0f32, 0.0f32, 0.0f32)
+    assert rd_mat3f_eq(rot0.clone(), id.clone())
+    let rot90 = rd_mat3f_rotation(1.5707964f32, 10.0f32, 0.0f32)
+    assert rot90.m00.abs() < 0.00001f32 && (rot90.m01 + 1.0f32).abs() < 0.00001f32 && (rot90.m02 - 10.0f32).abs() < 0.00001f32
+    assert (rot90.m10 - 1.0f32).abs() < 0.00001f32 && rot90.m11.abs() < 0.00001f32 && (rot90.m12 + 10.0f32).abs() < 0.00001f32
+    let pivot = rd_mat3f_vec2(rot90.clone(), rd_v2(10.0f32, 0.0f32))
+    assert (pivot.x - 10.0f32).abs() < 0.0001f32 && pivot.y.abs() < 0.0001f32
+
+    // RenderEffectParameter variant kinds/order/equality
+    let e_f = rd_effect_f32(1.5f32)
+    let e_i = rd_effect_i64(42i64)
+    let e_4 = rd_effect_v4(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let e_3 = rd_effect_v3(1.0f32, 2.0f32, 3.0f32)
+    let e_2 = rd_effect_v2(1.0f32, 2.0f32)
+    let e_b = rd_effect_bool(true)
+    assert rd_effect_type_index(e_f.clone()) == 0i64 && rd_effect_type_index(e_i.clone()) == 1i64 && rd_effect_type_index(e_4.clone()) == 2i64
+    assert rd_effect_type_index(e_3.clone()) == 3i64 && rd_effect_type_index(e_2.clone()) == 4i64 && rd_effect_type_index(e_b.clone()) == 5i64
+    assert rd_effect_eq(e_f.clone(), rd_effect_f32(1.5f32)) && rd_effect_eq(e_f.clone(), rd_effect_f32(2.0f32)) == false
+    assert rd_effect_eq(e_i.clone(), rd_effect_i64(42i64)) && rd_effect_eq(e_4.clone(), rd_effect_v4(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    assert rd_effect_eq(e_3.clone(), rd_effect_v3(1.0f32, 2.0f32, 3.0f32)) && rd_effect_eq(e_2.clone(), rd_effect_v2(1.0f32, 2.0f32)) && rd_effect_eq(e_b.clone(), rd_effect_bool(true))
+    assert rd_effect_eq(e_f.clone(), e_i.clone()) == false
+    assert rd_effect_eq(rd_effect_default(RD_EFFECT_INT), rd_effect_i64(0i64)) && rd_effect_eq(rd_effect_default(RD_EFFECT_BOOL), rd_effect_bool(false))
+}
+
+test "bloodbound.E225a renderer immediate flush and scissor tape" {
+    let r0 = rd_renderer_new("HeadlessRecording".clone(), 320u64, 200u64)
+    assert rd_renderer_id(r0.clone()) == "HeadlessRecording".clone() && rd_renderer_screen_size(r0.clone()) == (320u64, 200u64)
+    assert r0.scissor is .None && r0.immediate.len() == 0u64 && r0.tape.len() == 0u64
+    assert r0.limit_texture_group_size == false && r0.use_multi_texturing == true && r0.multi_sampling == 0u64 && r0.main_hdr == true
+
+    let tex = rd_texture_make(1u64, 16u64, 16u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let q1 = rd_quad_tex_min(tex.clone(), rd_v2(8.0f32, 8.0f32), 1.0f32, rd_color_white(), 1.0f32)
+    let p1 = rd_prim_quad(q1.clone())
+    let tri1 = rd_tri_flat(rd_v2(0.0f32, 0.0f32), rd_v2(4.0f32, 0.0f32), rd_v2(0.0f32, 4.0f32), (255u8, 0u8, 0u8, 255u8), 0.0f32)
+    let p2 = rd_prim_triangle(tri1.clone())
+
+    // V12: render/push append; flush records one batch and clears; empty flush is no-op
+    let r1 = rd_renderer_render(r0.clone(), p1.clone())
+    let im1 = rd_renderer_immediate(r1.clone())
+    assert im1.len() == 1u64 && r1.tape.len() == 0u64
+    let r2 = rd_renderer_flush_default(r1.clone())
+    assert r2.immediate.len() == 0u64 && r2.tape.len() == 1u64
+    let b0 = r2.tape[0u64].clone()
+    assert b0.source == RD_TAPE_IMMEDIATE && b0.scissor is .None && rd_mat3f_eq(b0.transform.clone(), rd_mat3f_identity()) && b0.primitives.len() == 1u64
+    assert b0.primitives[0u64].kind == RD_PRIM_QUAD && rd_v2_eq(b0.primitives[0u64].quad.a.screen.clone(), rd_v2(8.0f32, 8.0f32))
+    let r3 = rd_renderer_flush_default(r2.clone())
+    assert r3.tape.len() == 1u64
+    let r4 = rd_renderer_push(r3.clone(), p1.clone())
+    let r5 = rd_renderer_push(r4.clone(), p2.clone())
+    let im5 = rd_renderer_immediate(r5.clone())
+    assert im5.len() == 2u64
+    let r6 = rd_renderer_flush(r5.clone(), rd_mat3f_translation(5.0f32, 6.0f32))
+    assert r6.tape.len() == 2u64 && r6.immediate.len() == 0u64
+    let b1 = r6.tape[1u64].clone()
+    assert rd_mat3f_eq(b1.transform.clone(), rd_mat3f_translation(5.0f32, 6.0f32)) && b1.primitives.len() == 2u64
+    assert b1.primitives[0u64].kind == RD_PRIM_QUAD && b1.primitives[1u64].kind == RD_PRIM_TRIANGLE && rd_v2_eq(b1.primitives[1u64].tri.b.screen.clone(), rd_v2(4.0f32, 0.0f32))
+
+    // V13: setScissorRect early-out, flush under OLD scissor, reset
+    let sA = rd_recti(0i64, 0i64, 100i64, 50i64)
+    let sB = rd_recti(10i64, 10i64, 20i64, 20i64)
+    let rs1 = rd_renderer_set_scissor(r0.clone(), .Some(sA.clone()))
+    if rs1.scissor is .Some(s1) { assert rd_recti_eq(s1, sA.clone()) } else { assert false }
+    assert rs1.tape.len() == 0u64 && rs1.immediate.len() == 0u64
+    let rs2 = rd_renderer_push(rs1.clone(), p1.clone())
+    let rs3 = rd_renderer_set_scissor(rs2.clone(), .Some(sA.clone()))
+    assert rs3.immediate.len() == 1u64 && rs3.tape.len() == 0u64
+    let rs4 = rd_renderer_set_scissor(rs3.clone(), .Some(sB.clone()))
+    assert rs4.immediate.len() == 0u64 && rs4.tape.len() == 1u64
+    let sb0 = rs4.tape[0u64].clone()
+    if sb0.scissor is .Some(sc0) { assert rd_recti_eq(sc0, sA.clone()) } else { assert false }
+    assert sb0.source == RD_TAPE_IMMEDIATE && rd_mat3f_eq(sb0.transform.clone(), rd_mat3f_identity()) && sb0.primitives.len() == 1u64
+    if rs4.scissor is .Some(s4) { assert rd_recti_eq(s4, sB.clone()) } else { assert false }
+    let rs5 = rd_renderer_push(rs4.clone(), p2.clone())
+    let rs6 = rd_renderer_flush_default(rs5.clone())
+    assert rs6.tape.len() == 2u64
+    let sb1 = rs6.tape[1u64].clone()
+    if sb1.scissor is .Some(sc1) { assert rd_recti_eq(sc1, sB.clone()) } else { assert false }
+    assert sb1.primitives[0u64].kind == RD_PRIM_TRIANGLE
+    let rs7 = rd_renderer_reset_scissor(rs6.clone())
+    assert rs7.scissor is .None && rs7.tape.len() == 2u64
+    // resetting an already-None scissor is an early return: immediate primitives stay unflushed
+    let rs8 = rd_renderer_push(rs7.clone(), p1.clone())
+    let rs9 = rd_renderer_reset_scissor(rs8.clone())
+    assert rs9.scissor is .None && rs9.tape.len() == 2u64 && rs9.immediate.len() == 1u64
+    let rs10 = rd_renderer_push(rs9.clone(), p2.clone())
+    let rs11 = rd_renderer_reset_scissor(rs10.clone())
+    assert rs11.immediate.len() == 2u64 && rs11.tape.len() == 2u64
+    let rs12 = rd_renderer_flush_default(rs11.clone())
+    assert rs12.tape.len() == 3u64 && rs12.tape[2u64].scissor is .None && rs12.tape[2u64].primitives.len() == 2u64 && rs12.tape[2u64].primitives[1u64].kind == RD_PRIM_TRIANGLE
+    // resetting from Some flushes under the old scissor before clearing it
+    let rt1 = rd_renderer_set_scissor(r0.clone(), .Some(sB.clone()))
+    let rt2 = rd_renderer_push(rt1.clone(), p1.clone())
+    let rt3 = rd_renderer_reset_scissor(rt2.clone())
+    assert rt3.scissor is .None && rt3.tape.len() == 1u64 && rt3.immediate.len() == 0u64
+    let rb = rt3.tape[0u64].clone()
+    if rb.scissor is .Some(scR) { assert rd_recti_eq(scR, sB.clone()) } else { assert false }
+    assert rb.primitives.len() == 1u64 && rb.primitives[0u64].kind == RD_PRIM_QUAD
+}
+
+test "bloodbound.E225a render buffer texture and state" {
+    let r0 = rd_renderer_new("HeadlessRecording".clone(), 640u64, 360u64)
+    let tex = rd_texture_make(2u64, 8u64, 8u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let q = rd_quad_tex_min(tex.clone(), rd_v2(1.0f32, 1.0f32), 1.0f32, rd_color_white(), 0.0f32)
+    let p_quad = rd_prim_quad(q.clone())
+    let p_tri = rd_prim_triangle(rd_tri_flat(rd_v2(0.0f32, 0.0f32), rd_v2(1.0f32, 0.0f32), rd_v2(0.0f32, 1.0f32), rd_color_white(), 0.0f32))
+    let pv = Vec.new<LV2>()
+    pv.push(rd_v2(0.0f32, 0.0f32)); pv.push(rd_v2(2.0f32, 0.0f32)); pv.push(rd_v2(2.0f32, 2.0f32))
+    let p_poly = rd_prim_poly(rd_poly_new(pv.clone(), (1u8, 2u8, 3u8, 4u8), 0.0f32))
+
+    // V14: RenderBuffer set + renderBuffer flushes immediate first, then buffer batch
+    let buf0 = rd_render_buffer_new()
+    assert buf0.primitives.len() == 0u64
+    let bprim = Vec.new<RdPrimitive>()
+    bprim.push(p_tri.clone()); bprim.push(p_poly.clone())
+    let buf1 = rd_render_buffer_set(buf0.clone(), bprim.clone())
+    let bprim_check = rd_render_buffer_primitives(buf1.clone())
+    assert bprim_check.len() == 2u64 && buf0.primitives.len() == 0u64
+    let sA = rd_recti(1i64, 2i64, 30i64, 40i64)
+    let r1 = rd_renderer_set_scissor(r0.clone(), .Some(sA.clone()))
+    let r2 = rd_renderer_push(r1.clone(), p_quad.clone())
+    let r3 = rd_renderer_render_buffer(r2.clone(), buf1.clone(), rd_mat3f_translation(1.0f32, 2.0f32))
+    assert r3.immediate.len() == 0u64 && r3.tape.len() == 2u64
+    let tb0 = r3.tape[0u64].clone()
+    let tb1 = r3.tape[1u64].clone()
+    assert tb0.source == RD_TAPE_IMMEDIATE && tb0.primitives.len() == 1u64 && tb0.primitives[0u64].kind == RD_PRIM_QUAD
+    if tb0.scissor is .Some(sc0) { assert rd_recti_eq(sc0, sA.clone()) } else { assert false }
+    assert tb1.source == RD_TAPE_BUFFER && tb1.primitives.len() == 2u64 && tb1.primitives[0u64].kind == RD_PRIM_TRIANGLE && tb1.primitives[1u64].kind == RD_PRIM_POLY
+    if tb1.scissor is .Some(sc1) { assert rd_recti_eq(sc1, sA.clone()) } else { assert false }
+    assert rd_mat3f_eq(tb1.transform.clone(), rd_mat3f_translation(1.0f32, 2.0f32)) && rd_v2_eq(tb1.primitives[1u64].poly.vertexes[2u64].screen.clone(), rd_v2(2.0f32, 2.0f32))
+    // empty buffer: immediate still flushed, no buffer batch recorded
+    let r4 = rd_renderer_push(r3.clone(), p_quad.clone())
+    let r5 = rd_renderer_render_buffer_default(r4.clone(), buf0.clone())
+    assert r5.tape.len() == 3u64 && r5.tape[2u64].source == RD_TAPE_IMMEDIATE && r5.tape[2u64].primitives.len() == 1u64
+    let r6 = rd_renderer_render_buffer_default(r5.clone(), buf0.clone())
+    assert r6.tape.len() == 3u64
+
+    // V15: createTexture / createTextureGroup / createRenderBuffer
+    let img = image_new(12u64, 7u64, 1i64)
+    let ct1 = rd_renderer_create_texture_default(r0.clone(), img.clone())
+    let r7 = ct1.0.clone()
+    let t1 = ct1.1.clone()
+    assert t1.id == 1u64 && t1.w == 12u64 && t1.h == 7u64 && t1.filtering == RD_TEX_FILTERING_NEAREST && t1.addressing == RD_TEX_ADDRESSING_CLAMP
+    let ct2 = rd_renderer_create_texture(r7.clone(), img.clone(), RD_TEX_ADDRESSING_WRAP, RD_TEX_FILTERING_LINEAR)
+    let r8 = ct2.0.clone()
+    let t2 = ct2.1.clone()
+    assert t2.id == 2u64 && t2.filtering == RD_TEX_FILTERING_LINEAR && t2.addressing == RD_TEX_ADDRESSING_WRAP
+    let cg1 = rd_renderer_create_texture_group_default(r8.clone())
+    let r9 = cg1.0.clone()
+    let g1 = cg1.1.clone()
+    assert g1.id == 1u64 && g1.size == RD_TEX_GROUP_MEDIUM && rd_texture_group_size(g1.clone()) == RD_TEX_GROUP_MEDIUM && rd_texture_group_filtering(g1.clone()) == RD_TEX_FILTERING_NEAREST
+    let gc1 = rd_texture_group_create(g1.clone(), img.clone())
+    let g1b = gc1.0.clone()
+    let gt1 = gc1.1.clone()
+    assert gt1.id == 1u64 && gt1.w == 12u64 && gt1.h == 7u64 && gt1.filtering == RD_TEX_FILTERING_NEAREST && gt1.addressing == RD_TEX_ADDRESSING_CLAMP
+    let gc2 = rd_texture_group_create(g1b.clone(), img.clone())
+    assert gc2.1.id == 2u64 && g1b.next_id == 2u64
+    let cg2 = rd_renderer_create_texture_group(r9.clone(), RD_TEX_GROUP_SMALL, RD_TEX_FILTERING_LINEAR)
+    assert cg2.1.id == 2u64 && cg2.1.size == RD_TEX_GROUP_SMALL && cg2.1.filtering == RD_TEX_FILTERING_LINEAR
+    let crb = rd_renderer_create_render_buffer(r0.clone())
+    assert crb.1.primitives.len() == 0u64
+
+    // V17: config/state setters
+    let cfg = star_json_parse_value("{\"frameBuffers\":{}}".clone())
+    if cfg is .Some(cv) {
+        let rc = rd_renderer_load_config(r0.clone(), cv.clone())
+        assert rc.has_config
+        if rc.config is .Object { .. } { assert true } else { assert false }
+    } else { assert false }
+    let rs = rd_renderer_set_size_limit(r0.clone(), true)
+    assert rs.limit_texture_group_size == true
+    let rm = rd_renderer_set_multi_texturing(r0.clone(), false)
+    assert rm.use_multi_texturing == false
+    let rms = rd_renderer_set_multi_sampling(r0.clone(), 4u64)
+    let rms2 = rd_renderer_set_multi_sampling(rms.clone(), 4u64)
+    assert rms.multi_sampling == 4u64 && rms2.multi_sampling == 4u64
+    let rh = rd_renderer_set_main_hdr(r0.clone(), false)
+    let rh2 = rd_renderer_set_main_hdr(r0.clone(), true)
+    assert rh.main_hdr == false && rh2.main_hdr == true
+    // setTexture: unknown name -> no-op (no flush); declared -> flush + image metadata
+    let rt0 = rd_renderer_push(r0.clone(), p_quad.clone())
+    let rt1 = rd_renderer_set_texture(rt0.clone(), "missing".clone(), img.clone())
+    assert rt1.immediate.len() == 1u64 && rt1.tape.len() == 0u64 && rt1.declared_textures.len() == 0u64
+    let rt2 = rd_renderer_declare_texture(rt1.clone(), "fb".clone(), RD_TEX_ADDRESSING_CLAMP, RD_TEX_FILTERING_NEAREST, 0u64, 0u64)
+    let rt3 = rd_renderer_set_texture(rt2.clone(), "fb".clone(), img.clone())
+    assert rt3.immediate.len() == 0u64 && rt3.tape.len() == 1u64 && rt3.declared_textures[0u64].has_image == true
+    assert rt3.declared_textures[0u64].image_w == 12u64 && rt3.declared_textures[0u64].image_h == 7u64 && rt3.declared_textures[0u64].image_pf == 1i64
+}
+
+test "bloodbound.E225a renderer effects scriptables and golden tape" {
+    // V16: effect config, parameters, scriptables, flush-before-change semantics
+    let r0 = rd_renderer_new("HeadlessRecording".clone(), 640u64, 360u64)
+    let e0 = rd_renderer_load_effect_config(r0.clone(), "internal".clone(), std.json.Value.Null, rd_test_vec_str2("vertex".clone(), "fragment".clone()))
+    assert e0.current_effect == "internal".clone() && e0.effects.len() == 1u64 && e0.effects[0u64].shader_names.len() == 2u64
+    let e1 = rd_renderer_load_effect_config(e0.clone(), "internal".clone(), std.json.Value.Null, rd_test_vec_str2("vertex".clone(), "fragment".clone()))
+    assert e1.effects.len() == 1u64 && e1.current_effect == "internal".clone()
+    let sw0 = rd_renderer_switch_effect(e1.clone(), "internal".clone())
+    assert sw0.1.clone() == true && sw0.0.current_effect == "internal".clone()
+    let sw1 = rd_renderer_switch_effect(e1.clone(), "missing".clone())
+    assert sw1.1.clone() == false && sw1.0.current_effect == "internal".clone()
+    let e2 = rd_renderer_declare_effect_param(e1.clone(), "internal".clone(), "exposure".clone(), RD_EFFECT_FLOAT)
+    assert e2.effect_params.len() == 1u64 && e2.effect_params[0u64].has_value == false
+    let set1 = rd_renderer_set_effect_param(e2.clone(), "exposure".clone(), rd_effect_f32(1.5f32))
+    assert set1.1.clone() == "".clone() && set1.0.effect_params[0u64].has_value == true && set1.0.effect_params[0u64].value.f == 1.5f32
+    // equal value -> early return, no flush
+    let tex = rd_texture_make(1u64, 4u64, 4u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let p_quad = rd_prim_quad(rd_quad_tex_min(tex.clone(), rd_v2(0.0f32, 0.0f32), 1.0f32, rd_color_white(), 0.0f32))
+    let s0 = rd_renderer_push(set1.0.clone(), p_quad.clone())
+    let set2 = rd_renderer_set_effect_param(s0.clone(), "exposure".clone(), rd_effect_f32(1.5f32))
+    assert set2.1.clone() == "".clone() && set2.0.immediate.len() == 1u64 && set2.0.tape.len() == 0u64
+    // type mismatch -> error text, no flush, value unchanged
+    let set3 = rd_renderer_set_effect_param(s0.clone(), "exposure".clone(), rd_effect_i64(2i64))
+    assert set3.1.clone() == "OpenGlRenderer::setEffectParameter 'exposure' parameter type mismatch".clone()
+    assert set3.0.immediate.len() == 1u64 && set3.0.tape.len() == 0u64 && set3.0.effect_params[0u64].value.f == 1.5f32
+    // different valid value -> flushImmediatePrimitives() then update
+    let set4 = rd_renderer_set_effect_param(s0.clone(), "exposure".clone(), rd_effect_f32(2.5f32))
+    assert set4.1.clone() == "".clone() && set4.0.immediate.len() == 0u64 && set4.0.tape.len() == 1u64 && set4.0.effect_params[0u64].value.f == 2.5f32
+    // missing parameter name -> silent no-op, no flush
+    let s1 = rd_renderer_push(set4.0.clone(), p_quad.clone())
+    let set5 = rd_renderer_set_effect_param(s1.clone(), "nope".clone(), rd_effect_f32(1.0f32))
+    assert set5.1.clone() == "".clone() && set5.0.immediate.len() == 1u64 && set5.0.tape.len() == 1u64
+    // switchEffectConfig flushes immediate before the missing-effect check
+    let sw2 = rd_renderer_switch_effect(s1.clone(), "missing".clone())
+    assert sw2.1.clone() == false && sw2.0.immediate.len() == 0u64 && sw2.0.tape.len() == 2u64
+    // scriptables: no flush on set; type mismatch text; getters
+    let e3 = rd_renderer_declare_scriptable(e2.clone(), "internal".clone(), "blur".clone(), RD_EFFECT_VEC2)
+    assert rd_renderer_get_scriptable_param(e3.clone(), "internal".clone(), "blur".clone()) is .None
+    assert rd_renderer_get_scriptable_param_type(e3.clone(), "internal".clone(), "blur".clone()) == .Some(RD_EFFECT_VEC2)
+    assert rd_renderer_get_scriptable_param_type(e3.clone(), "internal".clone(), "nope".clone()) is .None
+    let e4 = rd_renderer_push(e3.clone(), p_quad.clone())
+    let ss1 = rd_renderer_set_scriptable_param(e4.clone(), "internal".clone(), "blur".clone(), rd_effect_v2(1.0f32, 2.0f32))
+    assert ss1.1.clone() == "".clone() && ss1.0.immediate.len() == 1u64 && ss1.0.tape.len() == 0u64
+    let g1 = rd_renderer_get_scriptable_param(ss1.0.clone(), "internal".clone(), "blur".clone())
+    if g1 is .Some(v) { assert rd_effect_eq(v, rd_effect_v2(1.0f32, 2.0f32)) } else { assert false }
+    let ss2 = rd_renderer_set_scriptable_param(ss1.0.clone(), "internal".clone(), "blur".clone(), rd_effect_f32(3.0f32))
+    assert ss2.1.clone() == "OpenGlRenderer::setEffectScriptableParameter 'blur' parameter type mismatch".clone()
+    let ss3 = rd_renderer_set_scriptable_param(ss1.0.clone(), "missing".clone(), "blur".clone(), rd_effect_v2(3.0f32, 4.0f32))
+    assert ss3.1.clone() == "".clone()
+    assert rd_renderer_get_scriptable_param(ss3.0.clone(), "missing".clone(), "blur".clone()) is .None
+
+    // V18: golden tape for a deterministic frame (no window)
+    let g = rd_renderer_new("HeadlessRecording".clone(), 640u64, 360u64)
+    let tex16 = rd_texture_make(1u64, 16u64, 16u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let gq = rd_quad_tex_min(tex16.clone(), rd_v2(8.0f32, 8.0f32), 1.0f32, rd_color_white(), 1.0f32)
+    let gr = rd_quad_rect(rd_rectf(10.0f32, 20.0f32, 30.0f32, 40.0f32), (255u8, 0u8, 0u8, 255u8), 0.0f32)
+    let gpv = Vec.new<LV2>()
+    gpv.push(rd_v2(0.0f32, 0.0f32)); gpv.push(rd_v2(4.0f32, 0.0f32)); gpv.push(rd_v2(0.0f32, 4.0f32))
+    let gpoly = rd_poly_new(gpv.clone(), (0u8, 255u8, 0u8, 128u8), 0.0f32)
+    let gs0 = rd_renderer_set_scissor(g.clone(), .Some(rd_recti(0i64, 0i64, 640i64, 360i64)))
+    let gs1 = rd_renderer_render(gs0.clone(), rd_prim_quad(gq.clone()))
+    let gs2 = rd_renderer_render(gs1.clone(), rd_prim_quad(gr.clone()))
+    let gs3 = rd_renderer_render(gs2.clone(), rd_prim_poly(gpoly.clone()))
+    let gs4 = rd_renderer_flush_default(gs3.clone())
+    assert gs4.tape.len() == 1u64 && gs4.immediate.len() == 0u64
+    let gb0 = gs4.tape[0u64].clone()
+    if gb0.scissor is .Some(sc) { assert rd_recti_eq(sc, rd_recti(0i64, 0i64, 640i64, 360i64)) } else { assert false }
+    assert gb0.source == RD_TAPE_IMMEDIATE && rd_mat3f_eq(gb0.transform.clone(), rd_mat3f_identity()) && gb0.primitives.len() == 3u64
+    assert gb0.primitives[0u64].kind == RD_PRIM_QUAD && gb0.primitives[1u64].kind == RD_PRIM_QUAD && gb0.primitives[2u64].kind == RD_PRIM_POLY
+    assert rd_v2_eq(gb0.primitives[0u64].quad.b.screen.clone(), rd_v2(24.0f32, 8.0f32)) && rd_v2_eq(gb0.primitives[1u64].quad.c.screen.clone(), rd_v2(30.0f32, 40.0f32))
+    assert gb0.primitives[2u64].poly.vertexes.len() == 3u64 && gb0.primitives[2u64].poly.vertexes[1u64].color.clone() == (0u8, 255u8, 0u8, 128u8)
+    let gs5 = rd_renderer_set_scissor(gs4.clone(), .Some(rd_recti(4i64, 4i64, 100i64, 100i64)))
+    assert gs5.tape.len() == 1u64
+    let gs6 = rd_renderer_render(gs5.clone(), rd_prim_triangle(rd_tri_flat(rd_v2(1.0f32, 2.0f32), rd_v2(3.0f32, 4.0f32), rd_v2(5.0f32, 6.0f32), (10u8, 20u8, 30u8, 40u8), 0.0f32)))
+    let gbuf = rd_render_buffer_set(rd_render_buffer_new(), rd_test_vec_prim1(rd_prim_poly(gpoly.clone())))
+    let gs7 = rd_renderer_render_buffer(gs6.clone(), gbuf.clone(), rd_mat3f_translation(2.0f32, 3.0f32))
+    assert gs7.tape.len() == 3u64 && gs7.immediate.len() == 0u64
+    let gb1 = gs7.tape[1u64].clone()
+    let gb2 = gs7.tape[2u64].clone()
+    if gb1.scissor is .Some(sc1) { assert rd_recti_eq(sc1, rd_recti(4i64, 4i64, 100i64, 100i64)) } else { assert false }
+    if gb2.scissor is .Some(sc2) { assert rd_recti_eq(sc2, rd_recti(4i64, 4i64, 100i64, 100i64)) } else { assert false }
+    assert gb1.source == RD_TAPE_IMMEDIATE && gb1.primitives.len() == 1u64 && gb1.primitives[0u64].kind == RD_PRIM_TRIANGLE && rd_v2_eq(gb1.primitives[0u64].tri.c.screen.clone(), rd_v2(5.0f32, 6.0f32))
+    assert gb2.source == RD_TAPE_BUFFER && gb2.primitives.len() == 1u64 && gb2.primitives[0u64].kind == RD_PRIM_POLY && rd_mat3f_eq(gb2.transform.clone(), rd_mat3f_translation(2.0f32, 3.0f32))
+    let gs8 = rd_renderer_reset_scissor(gs7.clone())
+    let gs9 = rd_renderer_flush_default(gs8.clone())
+    assert gs9.tape.len() == 3u64 && gs9.scissor is .None && rd_renderer_tape_len(gs9.clone()) == 3u64
+}
+
+// Small test-local builders (unique to E225a).
+priv fn rd_test_vec_str2(a: str, b: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone()); v.push(b.clone())
+    v
+}
+priv fn rd_test_vec_prim1(p: RdPrimitive) -> Vec<RdPrimitive> {
+    let v = Vec.new<RdPrimitive>()
+    v.push(p.clone())
+    v
+}

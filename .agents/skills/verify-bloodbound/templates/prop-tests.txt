@@ -1,0 +1,234 @@
+// ----- E232v: verification-skill property tests (delivered by BLOO-21, verify-skill) -----
+// Deterministic 31-bit LCG; native-compatible (no tape). Run:
+//   blood test --engine native main.blood -k 'bloodbound.E232v'
+//   blood test --engine native main.blood -k 'bloodbound.E232v' --seeds 0:64   (input sweep)
+// The parser probes call the existing ported functions, so a crash, trap or
+// round-trip instability in JSON/zstd/PNG/DataStream/shell/format/pak surfaces fails the test.
+
+priv fn v232_lcg(x0: u64) -> u64 { (x0 * 1103515245u64 + 12345u64) & 2147483647u64 }
+
+priv fn v232_pick_key(i: u64) -> str {
+    if i == 0u64 { return "a".clone() }
+    if i == 1u64 { return "b".clone() }
+    if i == 2u64 { return "c".clone() }
+    "d".clone()
+}
+
+priv fn v232_gen_json(x0: u64, depth: u64) -> (std.json.Value, u64) {
+    let x = x0
+    let kind = x % 7u64
+    x = v232_lcg(x)
+    if depth == 0u64 || kind < 3u64 {
+        let t = kind % 5u64
+        if t == 0u64 { return (std.json.Value.Null, x) }
+        if t == 1u64 { return (std.json.Value.Bool { value: (x & 1u64) == 0u64 }, x) }
+        if t == 2u64 { return (std.json.Value.from_i64((x % 2001u64).to_i64() - 1000i64), x) }
+        if t == 3u64 { return (std.json.Value.from_f64((x % 2001u64).to_f64() / 10.0), x) }
+        let cs = Vec.new<u32>()
+        cs.push(97u32 + (x % 26u64).to_u32())
+        cs.push(97u32 + ((x / 26u64) % 26u64).to_u32())
+        cs.push(32u32)
+        cs.push(48u32 + ((x / 676u64) % 10u64).to_u32())
+        return (std.json.Value.Str { value: star_str_from_chars(cs) }, x)
+    }
+    if kind < 5u64 {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let n = x % 4u64
+        let i = 0u64
+        while i < n {
+            let r = v232_gen_json(x, depth - 1u64)
+            items.push(r.0.clone())
+            x = r.1
+            i = i + 1u64
+        }
+        return (std.json.Value.List { items: items }, x)
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let n = x % 4u64
+    let i = 0u64
+    while i < n {
+        let r = v232_gen_json(x, depth - 1u64)
+        keys.push(v232_pick_key(i))
+        vals.push(r.0.clone())
+        x = r.1
+        i = i + 1u64
+    }
+    (std.json.Value.Object { keys: keys, values: vals }, x)
+}
+
+test "bloodbound.E232v property json parse encode stability" (seed: u64) {
+    let x = seed + 7u64
+    let k = 0u64
+    while k < 12u64 {
+        let r = v232_gen_json(x, 3u64)
+        x = r.1
+        let v = r.0.clone()
+        let enc = std.json.Value.encode(v.clone())
+        let p1 = star_json_parse(enc.clone())
+        assert p1 is .Some(_)
+        let e1 = std.json.Value.encode(p1 ?? std.json.Value.Null)
+        let p2 = star_json_parse(e1.clone())
+        assert p2 is .Some(_)
+        assert std.json.Value.encode(p2 ?? std.json.Value.Null) == e1
+        let c0 = enc.byte(0)
+        let top = star_json_parse_top(enc.clone())
+        if c0 == 123u8 || c0 == 91u8 { assert top is .Some(_) } else { assert top is .None }
+        let bs = bytes_of_str(enc.clone())
+        let m = 0u64
+        while m < 4u64 {
+            let at = x % bs.len()
+            x = v232_lcg(x)
+            let b2 = bs.clone()
+            b2[at] = (b2[at].to_u64() ^ (1u64 << (x % 8u64))).to_u8()
+            let cs = Vec.new<u32>()
+            let bi = 0u64
+            while bi < b2.len() { cs.push(b2[bi].to_u32()); bi = bi + 1u64 }
+            let mutated = star_str_from_chars(cs)
+            let pm = star_json_parse(mutated.clone())
+            if pm is .Some(_) {
+                let em = std.json.Value.encode(pm ?? std.json.Value.Null)
+                let ppm = star_json_parse(em.clone())
+                assert ppm is .Some(_)
+                assert std.json.Value.encode(ppm ?? std.json.Value.Null) == em
+            }
+            let _ = star_json_parse_value(mutated.clone())
+            let _ = star_json_parse_sequence(mutated.clone())
+            m = m + 1u64
+        }
+        k = k + 1u64
+    }
+}
+
+test "bloodbound.E232v property png write read roundtrip" (seed: u64) {
+    let x = seed + 11u64
+    let k = 0u64
+    while k < 5u64 {
+        x = v232_lcg(x)
+        let w = 1u64 + (x % 16u64)
+        x = v232_lcg(x)
+        let h = 1u64 + (x % 10u64)
+        x = v232_lcg(x)
+        let pf = x % 2u64
+        let ch = if pf == 0u64 { 3u64 } else { 4u64 }
+        let img0 = image_new(w, h, pf.to_i64())
+        let img = StarImage { w: w, h: h, pf: pf.to_i64(), data: img0.data.clone(), fdata: img0.fdata.clone() }
+        assert img.data.len() == w * h * ch
+        let i = 0u64
+        while i < img.data.len() {
+            x = v232_lcg(x)
+            img.data[i] = (x % 256u64).to_u8()
+            i = i + 1u64
+        }
+        let enc = png_write(img.clone())
+        assert enc is .Some(_)
+        let eb = enc ?? Vec.new<u8>()
+        let back = png_read(eb.clone())
+        assert back is .Some(_)
+        let b = back ?? image_new(1u64, 1u64, 0i64)
+        assert b.w == w && b.h == h && b.pf == pf.to_i64() && b.data.len() == img.data.len()
+        let j = 0u64
+        while j < img.data.len() { assert b.data[j] == img.data[j]; j = j + 1u64 }
+        assert live_png(eb.clone()) is .Some(_)
+        let m = 0u64
+        while m < 6u64 {
+            let mb = eb.clone()
+            x = v232_lcg(x)
+            let at = x % mb.len()
+            x = v232_lcg(x)
+            mb[at] = (mb[at].to_u64() ^ (1u64 << (x % 8u64))).to_u8()
+            let _ = png_read(mb.clone())
+            let _ = live_png(mb.clone())
+            m = m + 1u64
+        }
+        k = k + 1u64
+    }
+}
+
+test "bloodbound.E232v property zstd raw frame roundtrip" (seed: u64) {
+    let x = seed + 13u64
+    let k = 0u64
+    while k < 8u64 {
+        x = v232_lcg(x)
+        let n = x % 300u64
+        let data = Vec.new<u8>()
+        let i = 0u64
+        while i < n {
+            x = v232_lcg(x)
+            data.push((x & 255u64).to_u8())
+            i = i + 1u64
+        }
+        x = v232_lcg(x)
+        let frame = zstd_compress(data.clone(), (x & 1u64) == 0u64)
+        let back = zstd_decompress(frame.clone(), 0u64)
+        assert back is .Some(_)
+        let bv = back ?? Vec.new<u8>()
+        assert bv.len() == n
+        let j = 0u64
+        while j < n { assert bv[j] == data[j]; j = j + 1u64 }
+        if n > 1u64 { assert zstd_decompress(frame.clone(), n - 1u64) is .None }
+        let mb = frame.clone()
+        x = v232_lcg(x)
+        let at = x % mb.len()
+        mb[at] = mb[at] ^ 1u8
+        let _ = zstd_decompress(mb.clone(), 0u64)
+        k = k + 1u64
+    }
+}
+
+test "bloodbound.E232v property datastream shell format pak robustness" (seed: u64) {
+    let x = seed + 17u64
+    let k = 0u64
+    while k < 20u64 {
+        x = v232_lcg(x)
+        let n = x % 64u64
+        let b = Vec.new<u8>()
+        let i = 0u64
+        while i < n {
+            x = v232_lcg(x)
+            b.push((x & 255u64).to_u8())
+            i = i + 1u64
+        }
+        let fr = ds_parse_frames(b.clone())
+        if fr is .Some(fv) { assert fv.len() <= 4096u64 }
+        let cs = Vec.new<u32>()
+        let alphabet = "abc \"'{$}:-_0123456789".clone()
+        let ab = bytes_of_str(alphabet)
+        let m = 0u64
+        while m < (1u64 + (x % 24u64)) {
+            x = v232_lcg(x)
+            cs.push(ab[x % ab.len()].to_u32())
+            m = m + 1u64
+        }
+        let s = star_str_from_chars(cs)
+        let t1 = shp_tokenize(s.clone())
+        let t2 = shp_tokenize(s.clone())
+        assert t1.len() == t2.len()
+        let ti = 0u64
+        while ti < t1.len() { assert t1[ti] == t2[ti]; ti = ti + 1u64 }
+        let f1 = fmt_format(s.clone(), Vec.new<FmtArg>())
+        let f2 = fmt_format(s.clone(), Vec.new<FmtArg>())
+        assert f1 == f2
+        k = k + 1u64
+    }
+    let pk = Vec.new<u8>()
+    let pk_i = 0u64
+    while pk_i < 32u64 { pk.push((pk_i * 7u64).to_u8()); pk_i = pk_i + 1u64 }
+    let idx = Vec.new<str>()
+    idx.push("/ok".clone())
+    idx.push("/over".clone())
+    let offs = Vec.new<u64>()
+    offs.push(4u64)
+    offs.push(30u64)
+    let sizes = Vec.new<u64>()
+    sizes.push(8u64)
+    sizes.push(10u64)
+    let r = asrc_pak_new(pk.clone(), "{}".clone(), idx.clone(), offs.clone(), sizes.clone(), true, true)
+    assert r.1 == 0i64
+    let rd = asrc_pak_read(r.0.clone(), "/ok".clone())
+    assert rd.1 == 0i64 && rd.0.len() == 8u64 && rd.0[0] == 28u8
+    let ro = asrc_pak_read(r.0.clone(), "/over".clone())
+    assert ro.1 == 0i64 && ro.0.len() == 10u64 && ro.0[2] == 0u8
+    let rn = asrc_pak_read(r.0.clone(), "/missing".clone())
+    assert rn.1 == -1i64
+}
