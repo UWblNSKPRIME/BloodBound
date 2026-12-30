@@ -119335,3 +119335,2535 @@ test "bloodbound.E220h npc monster role and net state cross-check" {
     assert mon_is_master(mu.0.clone()) == false && mon_is_slave(mu.0.clone()) == false
     assert mu.0.entity_id == 0i64 && mu.0.in_world == false
 }
+
+// ----- E217a: Lua <-> Blood converters + LuaEntityContext surface -----
+// Original: core/StarLua.hpp:38-47,753-1099,1490-1534,1910-1979;
+// core/StarLua.cpp:8-61,118-207,1351-1579; core/StarLuaConverters.hpp:15-283;
+// core/StarLuaConverters.cpp:6-59; game/scripting/StarLuaEntityContext.hpp:1-31;
+// game/scripting/StarLuaEntityContext.cpp:22-970.
+// Value model: tagged LuaValue tree (no live lua_State). Handle identity fields
+// owner/slot model LuaReference equality (StarLua.hpp:1620-1625) and obj models
+// VM object identity for table keys; detached content tables have no engine
+// handle, so table equality falls back to structural comparison (model
+// extension for detached trees, documented in the report).
+// Tags follow the Variant declaration order (StarLua.hpp:38-47):
+// 0 nil, 1 bool, 2 int, 3 float, 4 string, 5 table, 6 function, 7 thread, 8 userdata.
+priv struct LuabVal {
+    tag: i64,
+    b: bool,
+    i: i64,
+    f: f64,
+    s: str,
+    keys: Vec<LuabVal>,
+    vals: Vec<LuabVal>,
+    nils: Vec<LuabVal>,
+    typehint: i64,
+    has_mt: bool,
+    owner: i64,
+    slot: i64,
+    obj: i64,
+    ud_type: i64,
+    pa: i64,
+    pb: i64
+}
+priv fn luab_scalar(tag: i64, b: bool, i: i64, f: f64, s: str) -> LuabVal {
+    LuabVal { tag: tag, b: b, i: i, f: f, s: s.clone(), keys: Vec.new<LuabVal>(), vals: Vec.new<LuabVal>(), nils: Vec.new<LuabVal>(), typehint: 0i64, has_mt: false, owner: 0i64, slot: 0i64, obj: 0i64, ud_type: 0i64, pa: 0i64, pb: 0i64 }
+}
+priv fn luab_nil() -> LuabVal { luab_scalar(0i64, false, 0i64, 0.0, "".clone()) }
+priv fn luab_bool(v: bool) -> LuabVal { luab_scalar(1i64, v, 0i64, 0.0, "".clone()) }
+priv fn luab_int(v: i64) -> LuabVal { luab_scalar(2i64, false, v, 0.0, "".clone()) }
+priv fn luab_float(v: f64) -> LuabVal { luab_scalar(3i64, false, 0i64, v, "".clone()) }
+priv fn luab_str(v: str) -> LuabVal { luab_scalar(4i64, false, 0i64, 0.0, v.clone()) }
+priv fn luab_table_new() -> LuabVal { luab_scalar(5i64, false, 0i64, 0.0, "".clone()) }
+priv fn luab_ref(tag: i64, owner: i64, slot: i64, obj: i64) -> LuabVal {
+    LuabVal { tag: tag, b: false, i: 0i64, f: 0.0, s: "".clone(), keys: Vec.new<LuabVal>(), vals: Vec.new<LuabVal>(), nils: Vec.new<LuabVal>(), typehint: 0i64, has_mt: false, owner: owner, slot: slot, obj: obj, ud_type: 0i64, pa: 0i64, pb: 0i64 }
+}
+priv fn luab_userdata(owner: i64, slot: i64, obj: i64, ud_type: i64) -> LuabVal {
+    LuabVal { tag: 8i64, b: false, i: 0i64, f: 0.0, s: "".clone(), keys: Vec.new<LuabVal>(), vals: Vec.new<LuabVal>(), nils: Vec.new<LuabVal>(), typehint: 0i64, has_mt: false, owner: owner, slot: slot, obj: obj, ud_type: ud_type, pa: 0i64, pb: 0i64 }
+}
+priv fn luab_with_table(v: LuabVal, keys: Vec<LuabVal>, vals: Vec<LuabVal>, nils: Vec<LuabVal>, typehint: i64, has_mt: bool) -> LuabVal {
+    let t = v.clone()
+    LuabVal { tag: t.tag, b: t.b, i: t.i, f: t.f, s: t.s.clone(), keys: keys.clone(), vals: vals.clone(), nils: nils.clone(), typehint: typehint, has_mt: has_mt, owner: t.owner, slot: t.slot, obj: t.obj, ud_type: t.ud_type, pa: t.pa, pb: t.pb }
+}
+priv fn luab_with_payload(v: LuabVal, pa: i64, pb: i64) -> LuabVal {
+    let t = v.clone()
+    LuabVal { tag: t.tag, b: t.b, i: t.i, f: t.f, s: t.s.clone(), keys: t.keys.clone(), vals: t.vals.clone(), nils: t.nils.clone(), typehint: t.typehint, has_mt: t.has_mt, owner: t.owner, slot: t.slot, obj: t.obj, ud_type: t.ud_type, pa: pa, pb: pb }
+}
+
+// Byte/string helpers. Blood strings keep embedded NULs; C-string paths stop at NUL
+// (StarLua.cpp:768-799, StarLua.hpp:780,838).
+priv fn luab_str_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s.clone()) }
+priv fn luab_bytes_str(bs: Vec<u8>) -> str { std.text.from_utf8_lossy(bs.clone()) }
+priv fn luab_str_c_len(s: str) -> u64 {
+    let bs = std.bytes.of_str(s.clone())
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i] == 0u8 { return i }
+        i = i + 1u64
+    }
+    bs.len()
+}
+priv fn luab_str_truncate_nul(s: str) -> str {
+    let bs = std.bytes.of_str(s.clone())
+    let n = luab_str_c_len(s.clone())
+    if n == bs.len() { return s.clone() }
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < n { out.push(bs[i]); i = i + 1u64 }
+    luab_bytes_str(out)
+}
+priv fn luab_str_cstr(s: str) -> str { luab_str_truncate_nul(s.clone()) }
+
+// Host LuaValue equality (StarLua.hpp:38-47,1620-1625): tag-sensitive, then payload.
+// Handles compare engine owner + handle slot; detached non-handle tables compare
+// structurally as a documented model extension.
+priv fn luab_table_struct_eq(a: LuabVal, b: LuabVal) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    if x.keys.len() != y.keys.len() { return false }
+    let i = 0u64
+    while i < x.keys.len() {
+        if luab_val_eq(x.keys[i].clone(), y.keys[i].clone()) == false { return false }
+        if luab_val_eq(x.vals[i].clone(), y.vals[i].clone()) == false { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn luab_val_eq(a: LuabVal, b: LuabVal) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    if x.tag != y.tag { return false }
+    if x.tag == 0i64 { return true }
+    if x.tag == 1i64 { return x.b == y.b }
+    if x.tag == 2i64 { return x.i == y.i }
+    if x.tag == 3i64 { return x.f == y.f }
+    if x.tag == 4i64 { return x.s == y.s }
+    if x.tag == 5i64 {
+        if x.owner != 0i64 || x.slot != 0i64 || y.owner != 0i64 || y.slot != 0i64 {
+            return x.owner == y.owner && x.slot == y.slot
+        }
+        return luab_table_struct_eq(x, y)
+    }
+    if x.owner != 0i64 || x.slot != 0i64 || y.owner != 0i64 || y.slot != 0i64 {
+        return x.owner == y.owner && x.slot == y.slot
+    }
+    x.obj == y.obj
+}
+// VM key equality (lua/lvm.h:81-94, ltable.c): integral floats normalize to integers,
+// references use VM object identity, strings by contents, NaN never equals.
+priv fn luab_num_norm_int(v: LuabVal) -> Option<i64> {
+    let x = v.clone()
+    if x.tag == 2i64 { return .Some(x.i) }
+    if x.tag == 3i64 {
+        if std.f64.is_finite(x.f) == false { return .None }
+        let n = x.f.to_i64()
+        if n.to_f64() == x.f { return .Some(n) }
+    }
+    .None
+}
+priv fn luab_is_nan(v: LuabVal) -> bool {
+    let x = v.clone()
+    x.tag == 3i64 && x.f != x.f
+}
+priv fn luab_vm_key_eq(a: LuabVal, b: LuabVal) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    if (x.tag == 2i64 || x.tag == 3i64) && (y.tag == 2i64 || y.tag == 3i64) {
+        let ix = luab_num_norm_int(x.clone())
+        let iy = luab_num_norm_int(y.clone())
+        if ix is .Some(p) && iy is .Some(q) { return p == q }
+        if ix is .Some(_) || iy is .Some(_) { return false }
+        return x.f == y.f
+    }
+    if x.tag != y.tag { return false }
+    if x.tag == 1i64 { return x.b == y.b }
+    if x.tag == 4i64 { return x.s == y.s }
+    if x.tag == 5i64 || x.tag == 6i64 || x.tag == 7i64 || x.tag == 8i64 {
+        if x.obj != 0i64 || y.obj != 0i64 { return x.obj == y.obj }
+        if x.owner != 0i64 || x.slot != 0i64 || y.owner != 0i64 || y.slot != 0i64 {
+            return x.owner == y.owner && x.slot == y.slot
+        }
+        if x.tag == 5i64 { return luab_table_struct_eq(x, y) }
+        return true
+    }
+    false
+}
+priv fn luab_key_norm(k: LuabVal) -> LuabVal {
+    let x = k.clone()
+    if x.tag == 3i64 {
+        let n = luab_num_norm_int(x.clone())
+        if n is .Some(iv) { return luab_int(iv) }
+    }
+    x
+}
+// VM insertion rejects nil and NaN keys (ltable.c:645-685).
+priv fn luab_key_error(k: LuabVal) -> str {
+    let x = k.clone()
+    if x.tag == 0i64 { return "table index is nil".clone() }
+    if luab_is_nan(x.clone()) { return "table index is NaN".clone() }
+    ""
+}
+priv fn luab_table_find(keys: Vec<LuabVal>, key: LuabVal) -> i64 {
+    let i = 0u64
+    while i < keys.len() {
+        if luab_vm_key_eq(keys[i].clone(), key.clone()) { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn luab_table_find_remove(keys: Vec<LuabVal>, key: LuabVal) -> i64 { luab_table_find(keys.clone(), key.clone()) }
+priv fn luab_table_get(v: LuabVal, key: LuabVal) -> LuabVal {
+    let t = v.clone()
+    if t.tag != 5i64 { return luab_nil() }
+    let k = luab_key_norm(key.clone())
+    let idx = luab_table_find(t.keys.clone(), k.clone())
+    if idx < 0i64 { return luab_nil() }
+    t.vals[idx.to_u64()].clone()
+}
+priv fn luab_table_raw_get_opt(v: LuabVal, key: LuabVal) -> Option<LuabVal> {
+    let t = v.clone()
+    if t.tag != 5i64 { return .None }
+    let k = luab_key_norm(key.clone())
+    let idx = luab_table_find(t.keys.clone(), k.clone())
+    if idx < 0i64 { return .None }
+    .Some(t.vals[idx.to_u64()].clone())
+}
+priv fn luab_table_contains(v: LuabVal, key: LuabVal) -> bool {
+    luab_table_raw_get_opt(v.clone(), key.clone()) is .Some(_)
+}
+// Raw set: bypasses __newindex/marker maintenance; nil value removes the slot.
+// Returns (table, ok, error text).
+priv fn luab_table_raw_set(v: LuabVal, key: LuabVal, val: LuabVal) -> (LuabVal, bool, str) {
+    let err = luab_key_error(key.clone())
+    if err.len() > 0u64 { return (v.clone(), false, err) }
+    let t = v.clone()
+    if t.tag != 5i64 { return (v.clone(), false, "attempt to index a non-table value".clone()) }
+    let k = luab_key_norm(key.clone())
+    let ks = t.keys.clone()
+    let vs = t.vals.clone()
+    let idx = luab_table_find(ks.clone(), k.clone())
+    if val.clone().tag == 0i64 {
+        if idx >= 0i64 {
+            let nk = Vec.new<LuabVal>()
+            let nv = Vec.new<LuabVal>()
+            let i = 0u64
+            while i < ks.len() {
+                if i != idx.to_u64() { nk.push(ks[i].clone()); nv.push(vs[i].clone()) }
+                i = i + 1u64
+            }
+            return (luab_with_table(t.clone(), nk, nv, t.nils.clone(), t.typehint, t.has_mt), true, "".clone())
+        }
+        return (t.clone(), true, "".clone())
+    }
+    if idx >= 0i64 {
+        vs[idx.to_u64()] = val.clone()
+        return (luab_with_table(t.clone(), ks, vs, t.nils.clone(), t.typehint, t.has_mt), true, "".clone())
+    }
+    ks.push(k.clone())
+    vs.push(val.clone())
+    (luab_with_table(t.clone(), ks, vs, t.nils.clone(), t.typehint, t.has_mt), true, "".clone())
+}
+// Ordinary set: honours the JSON __newindex metamethod installed by insertJsonMetatable
+// (StarLua.cpp:1351-1373). Existing raw fields are overwritten/deleted without marker
+// maintenance; absent keys with nil add a __nils marker, absent keys with non-nil clear it.
+priv fn luab_table_set(v: LuabVal, key: LuabVal, val: LuabVal) -> (LuabVal, bool, str) {
+    let err = luab_key_error(key.clone())
+    if err.len() > 0u64 { return (v.clone(), false, err) }
+    let t = v.clone()
+    if t.tag != 5i64 { return (v.clone(), false, "attempt to index a non-table value".clone()) }
+    let k = luab_key_norm(key.clone())
+    if t.has_mt == false { return luab_table_raw_set(t.clone(), k.clone(), val.clone()) }
+    let exists = luab_table_find(t.keys.clone(), k.clone()) >= 0i64
+    if exists {
+        return luab_table_raw_set(t.clone(), k.clone(), val.clone())
+    }
+    let nils = t.nils.clone()
+    let idx = luab_table_find(nils.clone(), k.clone())
+    if val.clone().tag == 0i64 {
+        if idx < 0i64 { nils.push(k.clone()) }
+    } else {
+        if idx >= 0i64 {
+            let nn = Vec.new<LuabVal>()
+            let i = 0u64
+            while i < nils.len() {
+                if i != idx.to_u64() { nn.push(nils[i].clone()) }
+                i = i + 1u64
+            }
+            let base = luab_with_table(t.clone(), t.keys.clone(), t.vals.clone(), nn, t.typehint, t.has_mt)
+            let r = luab_table_raw_set(base.clone(), k.clone(), val.clone())
+            return r
+        }
+    }
+    let base2 = luab_with_table(t.clone(), t.keys.clone(), t.vals.clone(), nils, t.typehint, t.has_mt)
+    luab_table_raw_set(base2.clone(), k.clone(), val.clone())
+}
+priv fn luab_table_set_str(v: LuabVal, key: str, val: LuabVal) -> (LuabVal, bool, str) {
+    luab_table_set(v.clone(), luab_str(key.clone()), val.clone())
+}
+priv fn luab_table_remove(v: LuabVal, key: LuabVal) -> (LuabVal, bool, str) {
+    luab_table_set(v.clone(), key.clone(), luab_nil())
+}
+// Scalar converters: bool, integers, floats, strings (StarLua.hpp:753-911).
+// Error text template: "Error converting LuaValue to type '{}'" (StarLua.hpp:1952,1959);
+// the {} payload is typeid(T).name(), which is ABI-dependent -> passed in by the caller (Deferred).
+priv fn luab_conv_error(type_name: str) -> str { "Error converting LuaValue to type '$type_name'" }
+
+priv fn luab_i64_fmt(i: i64) -> str {
+    let s = ""
+    s.push_i64(i)
+    s
+}
+// fmt::to_string(double) (fmt 10.0.2, extern/fmt/format.h:2602-2735,3278-3350,3600-3680):
+// Dragonbox shortest digits, fixed for decimal exponent in [-4, 15], scientific otherwise
+// with e+NN / e-NN (at least two exponent digits). Blood's push_f64_shortest has the same
+// Dragonbox digits, laid out differently (PointZero, no '+' or zero padding), so re-layout.
+priv fn luab_f64_fmt(f: f64) -> str {
+    if f != f {
+        if std.f64.copysign(1.0, f) < 0.0 { return "-nan".clone() }
+        return "nan".clone()
+    }
+    if f == 1.0 / 0.0 { return "inf".clone() }
+    if f == -1.0 / 0.0 { return "-inf".clone() }
+    let raw = ""
+    raw.push_f64_shortest(f)
+    let bs = luab_str_bytes(raw.clone())
+    let neg = bs.len() > 0u64 && bs[0] == 45u8
+    let start = if neg { 1u64 } else { 0u64 }
+    let epos = bs.len()
+    let i = start
+    while i < bs.len() {
+        if bs[i] == 101u8 || bs[i] == 69u8 { epos = i; i = bs.len() } else { i = i + 1u64 }
+    }
+    let exp_part = 0i64
+    if epos < bs.len() {
+        let ep = Vec.new<u8>()
+        let j = epos + 1u64
+        while j < bs.len() { ep.push(bs[j]); j = j + 1u64 }
+        let es = luab_bytes_str(ep)
+        let parsed = luab_parse_i64_full(es.clone())
+        if parsed is .Some(e) { exp_part = e } else { exp_part = 0i64 }
+    }
+    let digits = Vec.new<u8>()
+    let int_len = 0u64
+    let frac_len = 0u64
+    let seen_dot = false
+    let k = start
+    while k < epos {
+        if bs[k] == 46u8 { seen_dot = true } else {
+            digits.push(bs[k])
+            if seen_dot { frac_len = frac_len + 1u64 } else { int_len = int_len + 1u64 }
+        }
+        k = k + 1u64
+    }
+    let lead = 0u64
+    while lead < digits.len() && digits[lead] == 48u8 { lead = lead + 1u64 }
+    if lead == digits.len() {
+        if neg { return "-0".clone() }
+        return "0".clone()
+    }
+    let sig = Vec.new<u8>()
+    let z = lead
+    while z < digits.len() { sig.push(digits[z]); z = z + 1u64 }
+    let e10 = exp_part - frac_len.to_i64()
+    // Rebuild sig without trailing zeros (Blood Vec has no pop; copy the kept prefix).
+    let lastnz = 0u64
+    let q = 0u64
+    while q < sig.len() {
+        if sig[q] != 48u8 { lastnz = q + 1u64 }
+        q = q + 1u64
+    }
+    let sig2 = Vec.new<u8>()
+    let q2 = 0u64
+    while q2 < lastnz { sig2.push(sig[q2]); q2 = q2 + 1u64 }
+    e10 = e10 + (sig.len() - lastnz).to_i64()
+    let dlen = sig2.len().to_i64()
+    let out_exp = e10 + dlen - 1i64
+    let out = ""
+    if neg { out.push("-".clone()) }
+    if out_exp < -4i64 || out_exp >= 16i64 {
+        let first = Vec.new<u8>()
+        first.push(sig2[0])
+        out.push(luab_bytes_str(first))
+        if sig2.len() > 1u64 {
+            out.push(".".clone())
+            let rest = Vec.new<u8>()
+            let r = 1u64
+            while r < sig2.len() { rest.push(sig2[r]); r = r + 1u64 }
+            out.push(luab_bytes_str(rest))
+        }
+        out.push("e".clone())
+        let ae = if out_exp < 0i64 { -out_exp } else { out_exp }
+        if out_exp < 0i64 { out.push("-".clone()) } else { out.push("+".clone()) }
+        if ae < 10i64 {
+            out.push("0".clone())
+            let one = ""
+            one.push_i64(ae)
+            out.push(one)
+        } else {
+            let two = ""
+            two.push_i64(ae)
+            out.push(two)
+        }
+    } else if e10 >= 0i64 {
+        out.push(luab_bytes_str(sig2))
+        let zi = 0i64
+        while zi < e10 { out.push("0".clone()); zi = zi + 1i64 }
+    } else {
+        let before = dlen + e10
+        if before > 0i64 {
+            let b1 = Vec.new<u8>()
+            let bi = 0i64
+            while bi < before { b1.push(sig2[bi.to_u64()]); bi = bi + 1i64 }
+            let b2 = Vec.new<u8>()
+            let bj = before
+            while bj < dlen { b2.push(sig2[bj.to_u64()]); bj = bj + 1i64 }
+            out.push(luab_bytes_str(b1))
+            out.push(".".clone())
+            out.push(luab_bytes_str(b2))
+        } else {
+            out.push("0.".clone())
+            let zc = 0i64 - before
+            let zj = 0i64
+            while zj < zc { out.push("0".clone()); zj = zj + 1i64 }
+            out.push(luab_bytes_str(sig2))
+        }
+    }
+    out
+}
+
+// fast_float::from_chars integer grammar (extern/fast_float.h:2820-2920): optional '-',
+// decimal digits only, full consumption, no '+', no whitespace. Overflow -> None (Deferred).
+priv fn luab_parse_i64_full(s: str) -> Option<i64> {
+    let bs = luab_str_bytes(s.clone())
+    let n = bs.len()
+    if n == 0u64 { return .None }
+    let i = 0u64
+    let neg = false
+    if bs[0] == 45u8 { neg = true; i = 1u64 }
+    if i >= n { return .None }
+    let acc = 0u64
+    while i < n {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    if neg {
+        if acc == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+        if acc > 9223372036854775808u64 { return .None }
+        return .Some(-(acc.to_i64()))
+    }
+    if acc > 9223372036854775807u64 { return .None }
+    .Some(acc.to_i64())
+}
+priv fn luab_lower_byte(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { (c + 32u8) } else { c } }
+// fast_float::from_chars floating grammar (extern/fast_float.h:1278-1380,3583-3640):
+// optional '-', digits[.digits] or .digits, optional exponent, or inf/infinity/nan[(...)]
+// case-insensitive; full consumption; no '+', no whitespace.
+priv fn luab_f64_syntax_ok(s: str) -> bool {
+    let bs = luab_str_bytes(s.clone())
+    let n = bs.len()
+    if n == 0u64 { return false }
+    let i = 0u64
+    if bs[0] == 45u8 { i = 1u64 }
+    if i >= n { return false }
+    if bs[i] == 43u8 || bs[i] == 32u8 || bs[i] == 9u8 { return false }
+    let rem = n - i
+    if rem >= 3u64 {
+        let c0 = luab_lower_byte(bs[i])
+        let c1 = luab_lower_byte(bs[i + 1u64])
+        let c2 = luab_lower_byte(bs[i + 2u64])
+        if c0 == 110u8 && c1 == 97u8 && c2 == 110u8 {
+            if rem == 3u64 { return true }
+            if bs[i + 3u64] == 40u8 {
+                let j = i + 4u64
+                while j < n {
+                    if bs[j] == 41u8 { return j == n - 1u64 }
+                    let cj = bs[j]
+                    let okc = (cj >= 97u8 && cj <= 122u8) || (cj >= 65u8 && cj <= 90u8) || (cj >= 48u8 && cj <= 57u8) || cj == 95u8
+                    if okc == false { return false }
+                    j = j + 1u64
+                }
+                return false
+            }
+            return false
+        }
+        if c0 == 105u8 && c1 == 110u8 && c2 == 102u8 {
+            if rem == 3u64 { return true }
+            if rem == 8u64 {
+                let d3 = luab_lower_byte(bs[i + 3u64])
+                let d4 = luab_lower_byte(bs[i + 4u64])
+                let d5 = luab_lower_byte(bs[i + 5u64])
+                let d6 = luab_lower_byte(bs[i + 6u64])
+                let d7 = luab_lower_byte(bs[i + 7u64])
+                return d3 == 105u8 && d4 == 110u8 && d5 == 105u8 && d6 == 116u8 && d7 == 121u8
+            }
+            return false
+        }
+    }
+    let digits = 0u64
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 { digits = digits + 1u64; i = i + 1u64 }
+    if i < n && bs[i] == 46u8 {
+        i = i + 1u64
+        while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 { digits = digits + 1u64; i = i + 1u64 }
+    }
+    if digits == 0u64 { return false }
+    if i < n && (bs[i] == 101u8 || bs[i] == 69u8) {
+        i = i + 1u64
+        if i < n && (bs[i] == 43u8 || bs[i] == 45u8) { i = i + 1u64 }
+        let ed = 0u64
+        while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 { ed = ed + 1u64; i = i + 1u64 }
+        if ed == 0u64 { return false }
+    }
+    i == n
+}
+priv fn luab_parse_f64_full(s: str) -> Option<f64> {
+    if luab_f64_syntax_ok(s.clone()) == false { return .None }
+    let r: Option<f64> = try { .Some(std.num.parse_f64(s.clone())?) } catch { std.Malformed { .. } => .None }
+    r
+}
+
+// Bool (StarLua.hpp:753-765): nil and false -> false, every other value -> true.
+priv fn luab_maybe_to_bool(v: LuabVal) -> Option<bool> {
+    let x = v.clone()
+    if x.tag == 1i64 { return .Some(x.b) }
+    if x.tag == 0i64 { return .Some(false) }
+    .Some(true)
+}
+// Integers (StarLua.hpp:768-816): int/float cast (float truncates toward zero);
+// string tries integer then float parse (C-string, full consumption); bool rejected.
+priv fn luab_maybe_to_i64(v: LuabVal) -> Option<i64> {
+    let x = v.clone()
+    if x.tag == 2i64 { return .Some(x.i) }
+    if x.tag == 3i64 { return .Some(x.f.to_i64()) }
+    if x.tag == 4i64 {
+        let cs = luab_str_cstr(x.s.clone())
+        let ri = luab_parse_i64_full(cs.clone())
+        if ri is .Some(n) { return .Some(n) }
+        let rf = luab_parse_f64_full(cs.clone())
+        if rf is .Some(fv) { return .Some(fv.to_i64()) }
+        return .None
+    }
+    .None
+}
+// Floats (StarLua.hpp:819-843): float/int tags; string tries float then integer parse.
+priv fn luab_maybe_to_f64(v: LuabVal) -> Option<f64> {
+    let x = v.clone()
+    if x.tag == 3i64 { return .Some(x.f) }
+    if x.tag == 2i64 { return .Some(x.i.to_f64()) }
+    if x.tag == 4i64 {
+        let cs = luab_str_cstr(x.s.clone())
+        let rf = luab_parse_f64_full(cs.clone())
+        if rf is .Some(fv) { return .Some(fv) }
+        let ri = luab_parse_i64_full(cs.clone())
+        if ri is .Some(n) { return .Some(n.to_f64()) }
+        return .None
+    }
+    .None
+}
+priv fn luab_maybe_to_f32(v: LuabVal) -> Option<f32> {
+    let r = luab_maybe_to_f64(v.clone())
+    if r is .Some(x) { return .Some(x.to_f32()) }
+    .None
+}
+// String / LuaString (StarLua.hpp:846-911): strings and numbers, numbers formatted
+// with fmt::to_string. Null termination truncates when the engine counter is positive.
+priv fn luab_maybe_to_str_n(v: LuabVal, nullterm: bool) -> Option<str> {
+    let x = v.clone()
+    if x.tag == 4i64 {
+        if nullterm { return .Some(luab_str_truncate_nul(x.s.clone())) }
+        return .Some(x.s.clone())
+    }
+    if x.tag == 2i64 { return .Some(luab_i64_fmt(x.i)) }
+    if x.tag == 3i64 { return .Some(luab_f64_fmt(x.f)) }
+    .None
+}
+priv fn luab_maybe_to_str(v: LuabVal) -> Option<str> { luab_maybe_to_str_n(v.clone(), false) }
+priv fn luab_maybe_to_lstr(v: LuabVal, nullterm: bool) -> Option<str> { luab_maybe_to_str_n(v.clone(), nullterm) }
+priv fn luab_from_str_n(s: str, nullterm: bool) -> LuabVal {
+    if nullterm { return luab_str(luab_str_truncate_nul(s.clone())) }
+    luab_str(s.clone())
+}
+priv fn luab_from_bool(v: bool) -> LuabVal { luab_bool(v) }
+priv fn luab_from_i64(v: i64) -> LuabVal { luab_int(v) }
+priv fn luab_from_f64(v: f64) -> LuabVal { luab_float(v) }
+priv fn luab_from_f32(v: f32) -> LuabVal { luab_float(v.to_f64()) }
+priv fn luab_from_str(v: str) -> LuabVal { luab_str(v.clone()) }
+
+// luaTo<T> failure wrappers: exact payload template with an injected type name.
+priv fn luab_to_bool_checked(v: LuabVal) -> (bool, bool, str) {
+    let r = luab_maybe_to_bool(v.clone())
+    if r is .Some(x) { return (true, x, "".clone()) }
+    (false, false, luab_conv_error("bool".clone()))
+}
+priv fn luab_to_i64_checked(v: LuabVal, type_name: str) -> (bool, i64, str) {
+    let r = luab_maybe_to_i64(v.clone())
+    if r is .Some(x) { return (true, x, "".clone()) }
+    (false, 0i64, luab_conv_error(type_name.clone()))
+}
+priv fn luab_to_f64_checked(v: LuabVal, type_name: str) -> (bool, f64, str) {
+    let r = luab_maybe_to_f64(v.clone())
+    if r is .Some(x) { return (true, x, "".clone()) }
+    (false, 0.0, luab_conv_error(type_name.clone()))
+}
+priv fn luab_to_str_checked(v: LuabVal, type_name: str) -> (bool, str, str) {
+    let r = luab_maybe_to_str(v.clone())
+    if r is .Some(x) { return (true, x, "".clone()) }
+    (false, "".clone(), luab_conv_error(type_name.clone()))
+}
+// Maybe<T> converter (StarLua.hpp:951-988): nil -> Some(None); non-nil convertible ->
+// Some(Some(v)); non-nil unconvertible -> outer None (luaTo<Maybe<T>> throws).
+priv fn luab_maybe_of_maybe_i64(v: LuabVal) -> Option<Option<i64>> {
+    if v.clone().tag == 0i64 { return .Some(.None) }
+    let r = luab_maybe_to_i64(v.clone())
+    if r is .Some(x) { return .Some(.Some(x)) }
+    .None
+}
+priv fn luab_maybe_of_maybe_f64(v: LuabVal) -> Option<Option<f64>> {
+    if v.clone().tag == 0i64 { return .Some(.None) }
+    let r = luab_maybe_to_f64(v.clone())
+    if r is .Some(x) { return .Some(.Some(x)) }
+    .None
+}
+priv fn luab_maybe_of_maybe_str(v: LuabVal) -> Option<Option<str>> {
+    if v.clone().tag == 0i64 { return .Some(.None) }
+    let r = luab_maybe_to_str(v.clone())
+    if r is .Some(x) { return .Some(.Some(x)) }
+    .None
+}
+priv fn luab_maybe_of_maybe_bool(v: LuabVal) -> Option<Option<bool>> {
+    if v.clone().tag == 0i64 { return .Some(.None) }
+    let r = luab_maybe_to_bool(v.clone())
+    if r is .Some(x) { return .Some(.Some(x)) }
+    .None
+}
+priv fn luab_maybe_from(o: Option<LuabVal>) -> LuabVal {
+    if o is .Some(x) { x.clone() } else { luab_nil() }
+}
+// Fixed-field, variant, color, callback converters
+// (StarLuaConverters.hpp:15-283; StarLuaConverters.cpp:6-59).
+
+// pair<T1,T2> (StarLuaConverters.hpp:33-56): table keys 1 and 2; extras ignored.
+priv fn luab_from_pair(a: LuabVal, b: LuabVal) -> LuabVal {
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), a.clone())
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), b.clone())
+    r2.0.clone()
+}
+priv fn luab_maybe_to_pair_raw(v: LuabVal) -> Option<(LuabVal, LuabVal)> {
+    if v.clone().tag != 5i64 { return .None }
+    .Some((luab_table_get(v.clone(), luab_int(1i64)), luab_table_get(v.clone(), luab_int(2i64))))
+}
+
+// Vector<T,N> (StarLuaConverters.hpp:60-78): encode keys 1..N; decode reads only keys
+// 1..N via ordinary get, extras ignored, missing key -> nil -> conversion failure for
+// numeric T.
+priv fn luab_from_vec2f(v: LV2) -> LuabVal {
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_float(v.x.to_f64()))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_float(v.y.to_f64()))
+    r2.0.clone()
+}
+priv fn luab_maybe_to_vec2f(v: LuabVal) -> Option<LV2> {
+    if v.clone().tag != 5i64 { return .None }
+    let x = luab_maybe_to_f32(luab_table_get(v.clone(), luab_int(1i64)))
+    let y = luab_maybe_to_f32(luab_table_get(v.clone(), luab_int(2i64)))
+    if x is .Some(xv) && y is .Some(yv) { return .Some(LV2 { x: xv, y: yv }) }
+    .None
+}
+priv fn luab_from_vec2d(v: V2) -> LuabVal {
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_float(v.x))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_float(v.y))
+    r2.0.clone()
+}
+priv fn luab_maybe_to_vec2d(v: LuabVal) -> Option<V2> {
+    if v.clone().tag != 5i64 { return .None }
+    let x = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(1i64)))
+    let y = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(2i64)))
+    if x is .Some(xv) && y is .Some(yv) { return .Some(V2 { x: xv, y: yv }) }
+    .None
+}
+priv fn luab_from_vec3d(v: V3) -> LuabVal {
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_float(v.x))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_float(v.y))
+    let r3 = luab_table_raw_set(r2.0.clone(), luab_int(3i64), luab_float(v.z))
+    r3.0.clone()
+}
+priv fn luab_maybe_to_vec3d(v: LuabVal) -> Option<V3> {
+    if v.clone().tag != 5i64 { return .None }
+    let x = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(1i64)))
+    let y = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(2i64)))
+    let z = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(3i64)))
+    if x is .Some(xv) && y is .Some(yv) && z is .Some(zv) { return .Some(V3 { x: xv, y: yv, z: zv }) }
+    .None
+}
+priv fn luab_from_vec2i(x: i64, y: i64) -> LuabVal {
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_int(x))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_int(y))
+    r2.0.clone()
+}
+
+// Matrix3<T> (StarLuaConverters.hpp:80-102): keys 1..3 are Vec3 rows.
+priv fn luab_from_mat3(m: Mat3) -> LuabVal {
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_from_vec3d(V3 { x: m.m00, y: m.m01, z: m.m02 }))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_from_vec3d(V3 { x: m.m10, y: m.m11, z: m.m12 }))
+    let r3 = luab_table_raw_set(r2.0.clone(), luab_int(3i64), luab_from_vec3d(V3 { x: m.m20, y: m.m21, z: m.m22 }))
+    r3.0.clone()
+}
+priv fn luab_maybe_to_mat3(v: LuabVal) -> Option<Mat3> {
+    if v.clone().tag != 5i64 { return .None }
+    let r1 = luab_maybe_to_vec3d(luab_table_get(v.clone(), luab_int(1i64)))
+    let r2 = luab_maybe_to_vec3d(luab_table_get(v.clone(), luab_int(2i64)))
+    let r3 = luab_maybe_to_vec3d(luab_table_get(v.clone(), luab_int(3i64)))
+    if r1 is .Some(a) && r2 is .Some(b) && r3 is .Some(cc) {
+        return .Some(Mat3 { m00: a.x, m01: a.y, m02: a.z, m10: b.x, m11: b.y, m12: b.z, m20: cc.x, m21: cc.y, m22: cc.z })
+    }
+    .None
+}
+
+// Rect<T> (StarLuaConverters.hpp:104-131): null rect encodes as nil; nil decodes as
+// null rect; otherwise keys 1..4 = xmin,ymin,xmax,ymax; extras ignored.
+priv fn luab_from_rectd(r: RectD) -> LuabVal {
+    if rect_is_null(r.clone()) { return luab_nil() }
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_float(r.mn.x))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_float(r.mn.y))
+    let r3 = luab_table_raw_set(r2.0.clone(), luab_int(3i64), luab_float(r.mx.x))
+    let r4 = luab_table_raw_set(r3.0.clone(), luab_int(4i64), luab_float(r.mx.y))
+    r4.0.clone()
+}
+priv fn luab_maybe_to_rectd(v: LuabVal) -> Option<RectD> {
+    if v.clone().tag == 0i64 { return .Some(rect_null()) }
+    if v.clone().tag != 5i64 { return .None }
+    let x0 = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(1i64)))
+    let y0 = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(2i64)))
+    let x1 = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(3i64)))
+    let y1 = luab_maybe_to_f64(luab_table_get(v.clone(), luab_int(4i64)))
+    if x0 is .Some(a) && y0 is .Some(b) && x1 is .Some(cc) && y1 is .Some(d) {
+        return .Some(RectD { mn: V2 { x: a, y: b }, mx: V2 { x: cc, y: d } })
+    }
+    .None
+}
+// RectF helpers: null sentinel is (+FLT_MAX,+FLT_MAX)-(-FLT_MAX,-FLT_MAX)
+// (StarRect.hpp:344-348). Values are f32 widened to f64.
+priv struct LuabRectF { mnx: f32, mny: f32, mxx: f32, mxy: f32 }
+priv fn luab_f32_max() -> f32 { std.f32.from_bits(0x7f7fffffu32) }
+priv fn luab_rectf_null() -> LuabRectF {
+    let mx = luab_f32_max()
+    let nx = -mx
+    LuabRectF { mnx: mx, mny: mx, mxx: nx, mxy: nx }
+}
+priv fn luab_rectf_is_null(r: LuabRectF) -> bool {
+    let mx = luab_f32_max()
+    let nx = -mx
+    r.mnx == mx && r.mny == mx && r.mxx == nx && r.mxy == nx
+}
+priv fn luab_from_rectf(r: LuabRectF) -> LuabVal {
+    if luab_rectf_is_null(r.clone()) { return luab_nil() }
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_float(r.mnx.to_f64()))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_float(r.mny.to_f64()))
+    let r3 = luab_table_raw_set(r2.0.clone(), luab_int(3i64), luab_float(r.mxx.to_f64()))
+    let r4 = luab_table_raw_set(r3.0.clone(), luab_int(4i64), luab_float(r.mxy.to_f64()))
+    r4.0.clone()
+}
+priv fn luab_maybe_to_rectf(v: LuabVal) -> Option<LuabRectF> {
+    if v.clone().tag == 0i64 { return .Some(luab_rectf_null()) }
+    if v.clone().tag != 5i64 { return .None }
+    let x0 = luab_maybe_to_f32(luab_table_get(v.clone(), luab_int(1i64)))
+    let y0 = luab_maybe_to_f32(luab_table_get(v.clone(), luab_int(2i64)))
+    let x1 = luab_maybe_to_f32(luab_table_get(v.clone(), luab_int(3i64)))
+    let y1 = luab_maybe_to_f32(luab_table_get(v.clone(), luab_int(4i64)))
+    if x0 is .Some(a) && y0 is .Some(b) && x1 is .Some(cc) && y1 is .Some(d) {
+        return .Some(LuabRectF { mnx: a, mny: b, mxx: cc, mxy: d })
+    }
+    .None
+}
+
+// Polygon<T> (StarLuaConverters.hpp:133-144): from = array table of vertex vectors;
+// to = LuaContainerConverter<VertexList>: table, every key must be LuaInt (float keys
+// fail), every value converts to a vertex vector, order = traversal order.
+priv fn luab_from_polyd(p: PolyD) -> LuabVal {
+    let t = luab_table_new()
+    let cur = t.clone()
+    let i = 0u64
+    while i < p.verts.len() {
+        let r = luab_table_raw_set(cur.clone(), luab_int((i + 1u64).to_i64()), luab_from_vec2d(p.verts[i].clone()))
+        cur = r.0.clone()
+        i = i + 1u64
+    }
+    cur
+}
+priv fn luab_maybe_to_polyd(v: LuabVal) -> Option<PolyD> {
+    if v.clone().tag != 5i64 { return .None }
+    let verts = Vec.new<V2>()
+    let keys = v.clone().keys
+    let vals = v.clone().vals
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i].clone().tag != 2i64 { return .None }
+        let p = luab_maybe_to_vec2d(vals[i].clone())
+        if p is .Some(pv) { verts.push(pv) } else { return .None }
+        i = i + 1u64
+    }
+    .Some(PolyD { verts: verts })
+}
+priv fn luab_from_polyf(verts: Vec<LV2>) -> LuabVal {
+    let t = luab_table_new()
+    let cur = t.clone()
+    let i = 0u64
+    while i < verts.len() {
+        let r = luab_table_raw_set(cur.clone(), luab_int((i + 1u64).to_i64()), luab_from_vec2f(verts[i].clone()))
+        cur = r.0.clone()
+        i = i + 1u64
+    }
+    cur
+}
+priv fn luab_maybe_to_polyf(v: LuabVal) -> Option<Vec<LV2>> {
+    if v.clone().tag != 5i64 { return .None }
+    let verts = Vec.new<LV2>()
+    let keys = v.clone().keys
+    let vals = v.clone().vals
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i].clone().tag != 2i64 { return .None }
+        let p = luab_maybe_to_vec2f(vals[i].clone())
+        if p is .Some(pv) { verts.push(pv) } else { return .None }
+        i = i + 1u64
+    }
+    .Some(verts)
+}
+
+// Line<T,N> (StarLuaConverters.hpp:146-163): table keys 1,2 are endpoint vectors.
+priv fn luab_from_line2(l: Line2) -> LuabVal {
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_from_vec2d(l.mn.clone()))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_from_vec2d(l.mx.clone()))
+    r2.0.clone()
+}
+priv fn luab_maybe_to_line2(v: LuabVal) -> Option<Line2> {
+    if v.clone().tag != 5i64 { return .None }
+    let a = luab_maybe_to_vec2d(luab_table_get(v.clone(), luab_int(1i64)))
+    let b = luab_maybe_to_vec2d(luab_table_get(v.clone(), luab_int(2i64)))
+    if a is .Some(mn) && b is .Some(mx) { return .Some(Line2 { mn: mn, mx: mx }) }
+    .None
+}
+
+// Variant / MVariant (StarLuaConverters.hpp:165-260): alternatives tried in declaration
+// order; first luaMaybeTo that succeeds wins. An empty MVariant encodes as nil and nil
+// decodes as empty. Concrete instantiations exercised by test/lua_test.cpp:764-782:
+// Variant<int,String> and MVariant<Maybe<int>,String>.
+priv struct LuabVarIntStr { kind: i64, i: i64, s: str }
+priv fn luab_from_var_int_str(v: LuabVarIntStr) -> LuabVal {
+    if v.kind == 0i64 { return luab_int(v.i) }
+    luab_str(v.s.clone())
+}
+priv fn luab_maybe_to_var_int_str(v: LuabVal) -> Option<LuabVarIntStr> {
+    let r1 = luab_maybe_to_i64(v.clone())
+    if r1 is .Some(n) { return .Some(LuabVarIntStr { kind: 0i64, i: n, s: "".clone() }) }
+    let r2 = luab_maybe_to_str(v.clone())
+    if r2 is .Some(s) { return .Some(LuabVarIntStr { kind: 1i64, i: 0i64, s: s }) }
+    .None
+}
+priv struct LuabMVarMaybeIntStr { kind: i64, has: bool, i: i64, s: str }
+priv fn luab_from_mvar_maybe_int_str(v: LuabMVarMaybeIntStr) -> LuabVal {
+    if v.kind == 0i64 { return luab_nil() }
+    if v.kind == 1i64 {
+        if v.has { return luab_int(v.i) }
+        return luab_nil()
+    }
+    luab_str(v.s.clone())
+}
+priv fn luab_maybe_to_mvar_maybe_int_str(v: LuabVal) -> Option<LuabMVarMaybeIntStr> {
+    if v.clone().tag == 0i64 { return .Some(LuabMVarMaybeIntStr { kind: 0i64, has: false, i: 0i64, s: "".clone() }) }
+    let r1 = luab_maybe_of_maybe_i64(v.clone())
+    if r1 is .Some(inner) {
+        if inner is .Some(n) { return .Some(LuabMVarMaybeIntStr { kind: 1i64, has: true, i: n, s: "".clone() }) }
+        return .Some(LuabMVarMaybeIntStr { kind: 1i64, has: false, i: 0i64, s: "".clone() })
+    }
+    let r2 = luab_maybe_to_str(v.clone())
+    if r2 is .Some(s) { return .Some(LuabMVarMaybeIntStr { kind: 2i64, has: false, i: 0i64, s: s }) }
+    .None
+}
+
+// Color (StarLuaConverters.cpp:6-48): channels are normalized 0..1 floats; encode snaps
+// values within 0.001 of a whole byte to that byte, omits opaque alpha, and always emits
+// LuaFloat entries. Decode: table keys 1..3 required, key 4 optional; missing or
+// nonconvertible alpha defaults to 1 (the inner !a check is dead code in the original
+// because Maybe::operator! tests engagement, StarMaybe.hpp:206). String parse catches
+// ColorException -> None; '#'+hex or case-insensitive named color (StarColor.cpp:221-231).
+priv fn luab_color_component(f: f32) -> f64 {
+    let scaled = f * 255.0f32
+    let rounded = std.f32.round(scaled)
+    let diff = scaled - rounded
+    let adiff = if diff < 0.0f32 { -diff } else { diff }
+    if adiff < 0.001f32 { rounded.to_f64() } else { scaled.to_f64() }
+}
+priv fn luab_from_color(c: StarColor) -> LuabVal {
+    let r = luab_color_component(color_red_f(c.clone()))
+    let g = luab_color_component(color_green_f(c.clone()))
+    let b = luab_color_component(color_blue_f(c.clone()))
+    let a = luab_color_component(color_alpha_f(c.clone()))
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_float(r))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_float(g))
+    let r3 = luab_table_raw_set(r2.0.clone(), luab_int(3i64), luab_float(b))
+    if a == 255.0 { return r3.0.clone() }
+    let r4 = luab_table_raw_set(r3.0.clone(), luab_int(4i64), luab_float(a))
+    r4.0.clone()
+}
+priv fn luab_maybe_to_color(v: LuabVal) -> Option<StarColor> {
+    let x = v.clone()
+    if x.tag == 5i64 {
+        let r = luab_maybe_to_f32(luab_table_get(x.clone(), luab_int(1i64)))
+        let g = luab_maybe_to_f32(luab_table_get(x.clone(), luab_int(2i64)))
+        let b = luab_maybe_to_f32(luab_table_get(x.clone(), luab_int(3i64)))
+        if r is .Some(rv) && g is .Some(gv) && b is .Some(bv) {
+            let c0 = color_rgbaf(rv / 255.0f32, gv / 255.0f32, bv / 255.0f32, 1.0f32)
+            let a = luab_maybe_to_f32(luab_table_get(x.clone(), luab_int(4i64)))
+            if a is .Some(av) { return .Some(color_set_alpha_f(c0.clone(), av / 255.0f32)) }
+            return .Some(c0.clone())
+        }
+        return .None
+    }
+    if x.tag == 4i64 {
+        let cs = luab_str_cstr(x.s.clone())
+        return color_from_name(cs.clone())
+    }
+    .None
+}
+
+// LuaCallbacks converter (StarLuaConverters.cpp:50-59): encode = table of wrapped
+// functions keyed by callback name; reverse conversion always fails.
+priv fn luab_from_callbacks(names: Vec<str>) -> LuabVal {
+    let cur = luab_table_new()
+    let i = 0u64
+    while i < names.len() {
+        let slot = 1000i64 + i.to_i64()
+        let f = luab_ref(6i64, 1i64, slot, slot)
+        let r = luab_table_raw_set(cur.clone(), luab_str(names[i].clone()), f)
+        cur = r.0.clone()
+        i = i + 1u64
+    }
+    cur
+}
+priv fn luab_maybe_to_callbacks(v: LuabVal) -> Option<Vec<str>> {
+    let _ = v.clone()
+    .None
+}
+
+// Typed userdata converter (StarLua.hpp:1910-1926,2052-2099,2150-2194) and the
+// EntityContext payload (StarLuaEntityContext.hpp:8-31). Modeled type ids:
+// 1 = EntityContext, 2 = RpcPromise<Json>. ud_type 0 = no metatable.
+priv fn luab_ud_type_entity_ctx() -> i64 { 1i64 }
+priv fn luab_ud_type_rpc_promise() -> i64 { 2i64 }
+priv struct LuabEntityCtx { entity: i64, caller: i64 }
+priv fn luab_entity_ctx_new(entity: i64, caller: i64) -> LuabEntityCtx { LuabEntityCtx { entity: entity, caller: caller } }
+// callerConnection (StarLuaEntityContext.hpp:12-17): engaged caller -> its originConnection;
+// otherwise ServerConnectionId (0, StarGameTypes.hpp:134).
+priv fn luab_caller_connection(ctx: LuabEntityCtx) -> i64 { if ctx.caller >= 0i64 { ctx.caller } else { 0i64 } }
+priv fn luab_entity_ctx_to_val(ctx: LuabEntityCtx) -> LuabVal {
+    let v = luab_userdata(1i64, ctx.entity, ctx.entity, luab_ud_type_entity_ctx())
+    luab_with_payload(v.clone(), ctx.entity, ctx.caller)
+}
+priv fn luab_val_to_entity_ctx(v: LuabVal) -> Option<LuabEntityCtx> {
+    let x = v.clone()
+    if x.tag == 8i64 && x.ud_type == luab_ud_type_entity_ctx() {
+        return .Some(LuabEntityCtx { entity: x.pa, caller: x.pb })
+    }
+    .None
+}
+// JSON converters and jcont ops (StarLua.cpp:137-207,1351-1579).
+// JSON containers carry a fresh metatable: __typehint (1 array, 2 object), __nils
+// markers (integer marker 0 in the original; only key presence matters here), and
+// __newindex maintenance. Raw writes bypass marker maintenance. Key order: original
+// JsonObject is StringMap = FlatHashMap (hash order, not insertion order); Blood
+// std.json.Value.Object keeps insertion order, so object entries keep first-insertion
+// order with in-place overwrite. Integer entries are sorted ascending (Map<unsigned>).
+
+priv fn luab_u32(n: i64) -> i64 { n & 4294967295i64 }
+
+priv fn luab_json_is_int(v: std.json.Value) -> bool {
+    let ai = v.as_i64()
+    if ai is .Some(n) { return std.json.Value.encode(std.json.Value.from_i64(n)) == std.json.Value.encode(v.clone()) }
+    false
+}
+
+// asInteger (StarLua.cpp:1565-1579): LuaInt direct; LuaFloat only when exactly integral;
+// the string branch is commented out in the original.
+priv fn luab_as_integer(v: LuabVal) -> Option<i64> {
+    let x = v.clone()
+    if x.tag == 2i64 { return .Some(x.i) }
+    if x.tag == 3i64 {
+        if std.f64.is_finite(x.f) == false { return .None }
+        let t = x.f.to_i64()
+        if t.to_f64() == x.f { return .Some(t) }
+        return .None
+    }
+    .None
+}
+
+priv fn luab_json_marker_add(nils: Vec<LuabVal>, key: LuabVal) -> Vec<LuabVal> {
+    let k = luab_key_norm(key.clone())
+    let out = nils.clone()
+    if luab_table_find(out.clone(), k.clone()) < 0i64 { out.push(k.clone()) }
+    out
+}
+priv fn luab_json_marker_remove(nils: Vec<LuabVal>, key: LuabVal) -> Vec<LuabVal> {
+    let k = luab_key_norm(key.clone())
+    let idx = luab_table_find(nils.clone(), k.clone())
+    if idx < 0i64 { return nils.clone() }
+    let out = Vec.new<LuabVal>()
+    let i = 0u64
+    while i < nils.len() {
+        if i != idx.to_u64() { out.push(nils[i].clone()) }
+        i = i + 1u64
+    }
+    out
+}
+// insertJsonMetatable (StarLua.cpp:1351-1373): fresh metatable with a fresh empty
+// __nils table (previous markers are discarded on re-tag) and __typehint 1 or 2.
+priv fn luab_json_mt_attach(v: LuabVal, typehint: i64) -> LuabVal {
+    let t = v.clone()
+    if t.tag != 5i64 { return t.clone() }
+    luab_with_table(t.clone(), t.keys.clone(), t.vals.clone(), Vec.new<LuabVal>(), typehint, true)
+}
+priv fn luab_json_attach_hint(v: LuabVal, hint: i64) -> LuabVal { luab_json_mt_attach(v.clone(), hint) }
+
+// jsonContainerToTable (StarLua.cpp:1376-1401). Throws on non-container Json.
+priv fn luab_json_container_to_table_checked(v: std.json.Value) -> (bool, LuabVal, str) {
+    if v is .List { items } {
+        let t = luab_json_mt_attach(luab_table_new(), 1i64)
+        let cur = t.clone()
+        let nils = Vec.new<LuabVal>()
+        let i = 0u64
+        while i < items.len() {
+            let key = luab_int((i + 1u64).to_i64())
+            if items[i].clone() is .Null {
+                nils = luab_json_marker_add(nils.clone(), key.clone())
+            } else {
+                let r = luab_table_raw_set(cur.clone(), key.clone(), luab_from_json(items[i].clone()))
+                cur = r.0.clone()
+            }
+            i = i + 1u64
+        }
+        let out = luab_with_table(cur.clone(), cur.keys.clone(), cur.vals.clone(), nils, 1i64, true)
+        return (true, out, "".clone())
+    }
+    if v is .Object { keys, values } {
+        let t = luab_json_mt_attach(luab_table_new(), 2i64)
+        let cur = t.clone()
+        let nils = Vec.new<LuabVal>()
+        let i = 0u64
+        while i < keys.len() {
+            let key = luab_str(keys.get(i).clone())
+            if values.get(i).clone() is .Null {
+                nils = luab_json_marker_add(nils.clone(), key.clone())
+            } else {
+                let r = luab_table_raw_set(cur.clone(), key.clone(), luab_from_json(values.get(i).clone()))
+                cur = r.0.clone()
+            }
+            i = i + 1u64
+        }
+        let out = luab_with_table(cur.clone(), cur.keys.clone(), cur.vals.clone(), nils, 2i64, true)
+        return (true, out, "".clone())
+    }
+    (false, luab_nil(), "jsonContainerToTable called on improper json type".clone())
+}
+
+// LuaConverter<Json>::from (StarLua.cpp:139-151).
+priv fn luab_from_json(v: std.json.Value) -> LuabVal {
+    if v is .Null { return luab_nil() }
+    if v is .Number { .. } {
+        if luab_json_is_int(v.clone()) {
+            let ai = v.as_i64()
+            if ai is .Some(n) { return luab_int(n) }
+        }
+        let af = v.as_f64()
+        if af is .Some(x) { return luab_float(x) }
+        return luab_nil()
+    }
+    if v is .Bool { .. } {
+        let bb = v.as_bool()
+        if bb is .Some(b) { return luab_bool(b) }
+        return luab_nil()
+    }
+    if v is .Str { .. } {
+        let ss = v.as_str()
+        if ss is .Some(s) { return luab_str(s) }
+        return luab_nil()
+    }
+    if v is .List { .. } || (v is .Object { .. }) {
+        let r = luab_json_container_to_table_checked(v.clone())
+        if r.0 { return r.1.clone() }
+    }
+    luab_nil()
+}
+
+priv fn luab_jint_find(keys: Vec<i64>, key: i64) -> i64 {
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i] == key { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn luab_jint_set(keys: Vec<i64>, vals: Vec<std.json.Value>, key: i64, val: std.json.Value) -> (Vec<i64>, Vec<std.json.Value>) {
+    let idx = luab_jint_find(keys.clone(), key)
+    if idx >= 0i64 {
+        let nv = vals.clone()
+        nv[idx.to_u64()] = val.clone()
+        return (keys.clone(), nv)
+    }
+    let nk = Vec.new<i64>()
+    let nv2 = Vec.new<std.json.Value>()
+    let inserted = false
+    let i = 0u64
+    while i < keys.len() {
+        if inserted == false && key < keys[i] {
+            nk.push(key); nv2.push(val.clone()); inserted = true
+        }
+        nk.push(keys[i]); nv2.push(vals[i].clone())
+        i = i + 1u64
+    }
+    if inserted == false { nk.push(key); nv2.push(val.clone()) }
+    (nk, nv2)
+}
+priv fn luab_jobj_find(keys: buf<str>, key: str) -> i64 {
+    let i = 0u64
+    while i < keys.len() {
+        if keys.get(i).clone() == key.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn luab_jobj_set(keys: buf<str>, vals: buf<std.json.Value>, key: str, val: std.json.Value) -> (buf<str>, buf<std.json.Value>) {
+    let idx = luab_jobj_find(keys.clone(), key.clone())
+    if idx >= 0i64 {
+        let nv = vals.clone()
+        nv[idx.to_u64()] = val.clone()
+        return (keys.clone(), nv)
+    }
+    let nk = keys.clone()
+    let nv2 = vals.clone()
+    nk.push(key.clone())
+    nv2.push(val.clone())
+    (nk, nv2)
+}
+
+// LuaConverter<Json>::to + tableToJsonContainer (StarLua.cpp:153-173,1403-1471).
+priv fn luab_maybe_to_json_checked(v: LuabVal) -> Option<std.json.Value> {
+    let x = v.clone()
+    if x.tag == 0i64 { return .Some(std.json.Value.Null) }
+    if x.tag == 1i64 { return .Some(std.json.Value.Bool { value: x.b }) }
+    if x.tag == 2i64 { return .Some(std.json.Value.from_i64(x.i)) }
+    if x.tag == 3i64 { return .Some(std.json.Value.from_f64(x.f)) }
+    if x.tag == 4i64 { return .Some(std.json.Value.Str { value: x.s.clone() }) }
+    if x.tag == 5i64 {
+        let r = luab_table_to_json_checked(x.clone())
+        if r.0 { return .Some(r.1.clone()) }
+        return .None
+    }
+    .None
+}
+priv fn luab_maybe_to_json(v: LuabVal) -> Option<std.json.Value> { luab_maybe_to_json_checked(v.clone()) }
+priv fn luab_table_to_json_checked(v: LuabVal) -> (bool, std.json.Value) {
+    let t = v.clone()
+    if t.tag != 5i64 { return (false, std.json.Value.Null) }
+    let int_keys = Vec.new<i64>()
+    let int_vals = Vec.new<std.json.Value>()
+    let skeys: buf<str> = std.buf.new<str>()
+    let svals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let type_hint = if t.has_mt { t.typehint } else { 0i64 }
+    if t.has_mt {
+        let nils = t.nils.clone()
+        let ni = 0u64
+        while ni < nils.len() {
+            let nk = nils[ni].clone()
+            let ai = luab_as_integer(nk.clone())
+            if ai is .Some(n) {
+                let r = luab_jint_set(int_keys.clone(), int_vals.clone(), luab_u32(n), std.json.Value.Null)
+                int_keys = r.0.clone(); int_vals = r.1.clone()
+            } else {
+                let sk = luab_maybe_to_str(nk.clone())
+                if sk is .Some(s) {
+                    let r2 = luab_jobj_set(skeys.clone(), svals.clone(), s.clone(), std.json.Value.Null)
+                    skeys = r2.0.clone(); svals = r2.1.clone()
+                } else { return (false, std.json.Value.Null) }
+            }
+            ni = ni + 1u64
+        }
+    }
+    let keys = t.keys.clone()
+    let vals = t.vals.clone()
+    let i = 0u64
+    while i < keys.len() {
+        let jv = luab_maybe_to_json_checked(vals[i].clone())
+        if jv is .None { return (false, std.json.Value.Null) }
+        let jvv = jv ?? std.json.Value.Null
+        let kk = keys[i].clone()
+        let ai = luab_as_integer(kk.clone())
+        if ai is .Some(n) {
+            let r = luab_jint_set(int_keys.clone(), int_vals.clone(), luab_u32(n), jvv.clone())
+            int_keys = r.0.clone(); int_vals = r.1.clone()
+        } else {
+            let sk = luab_maybe_to_str(kk.clone())
+            if sk is .None { return (false, std.json.Value.Null) }
+            let ss = sk ?? "".clone()
+            let r2 = luab_jobj_set(skeys.clone(), svals.clone(), ss.clone(), jvv.clone())
+            skeys = r2.0.clone(); svals = r2.1.clone()
+        }
+        i = i + 1u64
+    }
+    let nints = int_keys.len().to_i64()
+    let max_key = if int_keys.len() > 0u64 { int_keys[int_keys.len() - 1u64] } else { 0i64 }
+    let interpret_list = skeys.len() == 0u64 && (type_hint == 1i64 || (type_hint != 2i64 && int_keys.len() > 0u64 && max_key == nints))
+    if interpret_list {
+        if int_keys.len() == 0u64 { return (true, std.json.Value.List { items: std.buf.new<std.json.Value>() }) }
+        // Guard for the original's unsigned-underflow / huge-resize boundary (Deferred):
+        // key 0 in list mode and indices above 262144 are unverified unsafe in C++.
+        if max_key <= 0i64 || max_key > 262144i64 { return (false, std.json.Value.Null) }
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let pz = 0u64
+        while pz < max_key.to_u64() { items.push(std.json.Value.Null); pz = pz + 1u64 }
+        let m = 0u64
+        while m < int_keys.len() {
+            let k = int_keys[m]
+            if k <= 0i64 { return (false, std.json.Value.Null) }
+            items[(k - 1i64).to_u64()] = int_vals[m].clone()
+            m = m + 1u64
+        }
+        return (true, std.json.Value.List { items: items })
+    }
+    let m2 = 0u64
+    while m2 < int_keys.len() {
+        let ks = luab_i64_fmt(int_keys[m2])
+        let r3 = luab_jobj_set(skeys.clone(), svals.clone(), ks.clone(), int_vals[m2].clone())
+        skeys = r3.0.clone(); svals = r3.1.clone()
+        m2 = m2 + 1u64
+    }
+    (true, std.json.Value.Object { keys: skeys, values: svals })
+}
+
+// JsonObject / JsonArray converters (StarLua.cpp:175-207): decode via throwing
+// luaTo<Json> (throws LuaConversionException when Json conversion fails; empty
+// opposite container maps to the empty target).
+priv fn luab_maybe_to_json_obj_checked(v: LuabVal, json_type_name: str) -> (bool, std.json.Value, str) {
+    let j = luab_maybe_to_json_checked(v.clone())
+    if j is .None { return (false, std.json.Value.Null, luab_conv_error(json_type_name.clone())) }
+    let jv = j ?? std.json.Value.Null
+    if jv is .Object { .. } { return (true, jv.clone(), "".clone()) }
+    if jv is .List { items } {
+        if items.len() == 0u64 { return (true, std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }, "".clone()) }
+        return (false, std.json.Value.Null, "".clone())
+    }
+    (false, std.json.Value.Null, "".clone())
+}
+priv fn luab_maybe_to_json_arr_checked(v: LuabVal, json_type_name: str) -> (bool, std.json.Value, str) {
+    let j = luab_maybe_to_json_checked(v.clone())
+    if j is .None { return (false, std.json.Value.Null, luab_conv_error(json_type_name.clone())) }
+    let jv = j ?? std.json.Value.Null
+    if jv is .List { .. } { return (true, jv.clone(), "".clone()) }
+    if jv is .Object { keys, values } {
+        if keys.len() == 0u64 { return (true, std.json.Value.List { items: std.buf.new<std.json.Value>() }, "".clone()) }
+        return (false, std.json.Value.Null, "".clone())
+    }
+    (false, std.json.Value.Null, "".clone())
+}
+
+// jarrayCreate / jobjectCreate / jarray / jobject (StarLua.cpp:1473-1498).
+priv fn luab_jarray_create() -> std.json.Value { std.json.Value.List { items: std.buf.new<std.json.Value>() } }
+priv fn luab_jobject_create() -> std.json.Value { std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+priv fn luab_jarray_checked(v: Option<LuabVal>, maybe_type_name: str) -> (bool, LuabVal, str) {
+    if v is .None {
+        let r = luab_json_container_to_table_checked(luab_jarray_create())
+        return (r.0, r.1, r.2)
+    }
+    let x = v ?? luab_nil()
+    if x.clone().tag == 0i64 {
+        let r = luab_json_container_to_table_checked(luab_jarray_create())
+        return (r.0, r.1, r.2)
+    }
+    if x.clone().tag == 5i64 { return (true, luab_json_mt_attach(x.clone(), 1i64), "".clone()) }
+    (false, luab_nil(), luab_conv_error(maybe_type_name.clone()))
+}
+priv fn luab_jobject_checked(v: Option<LuabVal>, maybe_type_name: str) -> (bool, LuabVal, str) {
+    if v is .None {
+        let r = luab_json_container_to_table_checked(luab_jobject_create())
+        return (r.0, r.1, r.2)
+    }
+    let x = v ?? luab_nil()
+    if x.clone().tag == 0i64 {
+        let r = luab_json_container_to_table_checked(luab_jobject_create())
+        return (r.0, r.1, r.2)
+    }
+    if x.clone().tag == 5i64 { return (true, luab_json_mt_attach(x.clone(), 2i64), "".clone()) }
+    (false, luab_nil(), luab_conv_error(maybe_type_name.clone()))
+}
+// jcontRemove (StarLua.cpp:1500-1507): clear __nils marker, then raw set Nil.
+priv fn luab_jremove_checked(v: LuabVal, key: LuabVal) -> (bool, LuabVal, str) {
+    let err = luab_key_error(key.clone())
+    if err.len() > 0u64 { return (false, v.clone(), err) }
+    let t = v.clone()
+    if t.tag != 5i64 { return (false, v.clone(), "attempt to index a non-table value".clone()) }
+    let k = luab_key_norm(key.clone())
+    let nils = if t.has_mt { luab_json_marker_remove(t.nils.clone(), k.clone()) } else { t.nils.clone() }
+    let base = luab_with_table(t.clone(), t.keys.clone(), t.vals.clone(), nils, t.typehint, t.has_mt)
+    let r = luab_table_raw_set(base.clone(), k.clone(), luab_nil())
+    (r.1, r.0.clone(), r.2.clone())
+}
+// jcontSize (StarLua.cpp:1509-1543): hintList when __typehint == 1; any non-integer or
+// negative key (markers and live fields both counted) clears hintList; returns highest
+// index when hintList else total entry count (markers + live fields).
+priv fn luab_jsize(v: LuabVal) -> u64 {
+    let t = v.clone()
+    if t.tag != 5i64 { return 0u64 }
+    let elem_count = 0u64
+    let highest = 0u64
+    let hint_list = t.has_mt && t.typehint == 1i64
+    let hl = hint_list
+    if t.has_mt {
+        let nils = t.nils.clone()
+        let i = 0u64
+        while i < nils.len() {
+            let ai = luab_as_integer(nils[i].clone())
+            if ai is .Some(n) {
+                if n >= 0i64 {
+                    let un = n.to_u64()
+                    if un > highest { highest = un }
+                } else { hl = false }
+            } else { hl = false }
+            elem_count = elem_count + 1u64
+            i = i + 1u64
+        }
+    }
+    let keys = t.keys.clone()
+    let j = 0u64
+    while j < keys.len() {
+        let ai2 = luab_as_integer(keys[j].clone())
+        if ai2 is .Some(n2) {
+            if n2 >= 0i64 {
+                let un2 = n2.to_u64()
+                if un2 > highest { highest = un2 }
+            } else { hl = false }
+        } else { hl = false }
+        elem_count = elem_count + 1u64
+        j = j + 1u64
+    }
+    if hl { highest } else { elem_count }
+}
+// jcontResize (StarLua.cpp:1545-1563): drop markers and live integer fields > target
+// (positive keys only), then table.set(target, table.get(target)) through normal
+// assignment (an absent target gets a __nils marker when the table has a metatable).
+priv fn luab_jresize_checked(v: LuabVal, target: u64) -> (bool, LuabVal, str) {
+    let t = v.clone()
+    if t.tag != 5i64 { return (false, v.clone(), "attempt to index a non-table value".clone()) }
+    let nils = t.nils.clone()
+    let kept_nils = Vec.new<LuabVal>()
+    if t.has_mt {
+        let i = 0u64
+        while i < nils.len() {
+            let k = nils[i].clone()
+            let ai = luab_as_integer(k.clone())
+            let mut_drop = false
+            if ai is .Some(n) { if n > 0i64 && n.to_u64() > target { mut_drop = true } }
+            if mut_drop == false { kept_nils.push(k.clone()) }
+            i = i + 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < nils.len() { kept_nils.push(nils[i].clone()); i = i + 1u64 }
+    }
+    let cur0 = luab_with_table(t.clone(), t.keys.clone(), t.vals.clone(), kept_nils.clone(), t.typehint, t.has_mt)
+    let cur = cur0.clone()
+    let keys = t.keys.clone()
+    let i2 = 0u64
+    while i2 < keys.len() {
+        let k2 = keys[i2].clone()
+        let ai2 = luab_as_integer(k2.clone())
+        let mut_drop2 = false
+        if ai2 is .Some(n2) { if n2 > 0i64 && n2.to_u64() > target { mut_drop2 = true } }
+        if mut_drop2 {
+            let r = luab_table_raw_set(cur.clone(), k2.clone(), luab_nil())
+            cur = r.0.clone()
+        }
+        i2 = i2 + 1u64
+    }
+    let tk = luab_int(target.to_i64())
+    let cur_val = luab_table_get(cur.clone(), tk.clone())
+    let rr = luab_table_set(cur.clone(), tk.clone(), cur_val.clone())
+    (rr.1, rr.0.clone(), rr.2.clone())
+}
+// LuaEntityContext surface: StarLuaEntityContext.hpp:8-31 and the
+// LuaUserDataMethods<EntityContext>::make() registry (StarLuaEntityContext.cpp:22-970).
+// All 96 method names, argument kinds, defaults and return types are ported as a
+// descriptor table; the game queries/mutations behind them are an explicit injected
+// seam (LuabHostReply), so tests verify names, argument conversion, default/nil
+// handling, return conversion and the wrapper-local error texts without a live
+// World/Entity runtime (recon E217 Deferred item 6).
+
+// Argument kinds (conversion rules from StarLua.hpp converters):
+// 1 EntityId/i64, 2 String, 3 Json, 4 Maybe<Json>, 5 Maybe<String>, 6 Maybe<bool>,
+// 7 Maybe<size_t>, 8 bool, 9 LuaVariadic<Json>, 10 LuaVariadic<LuaValue>,
+// 11 size_t, 12 int.
+// Return kinds:
+// 1 bool, 2 EntityId, 3 Json, 4 LuaString, 5 Maybe<String>, 6 Vec2F, 7 RectF,
+// 8 Maybe<Vec2F>, 9 String, 10 Maybe<Json>, 11 Maybe<bool>,
+// 12 LuaNullTermWrapper<Maybe<String>>, 13 RpcPromise<Json>, 14 Maybe<LuaValue>,
+// 15 Maybe<JsonArray>, 16 Maybe<List<JsonArray>>, 17 Maybe<StringList>,
+// 18 Maybe<float>, 19 Maybe<uint8_t>, 20 LuaVariadic<LuaValue>, 21 Maybe<PolyF>,
+// 22 Maybe<RectF>, 23 Maybe<uint64_t>, 24 Maybe<size_t>, 25 List<Vec2I>,
+// 26 Maybe<List<EntityId>>, 27 LuaNullTermWrapper<Maybe<List<Drawable>>> (Deferred E217f),
+// 28 Maybe<PhysicsMovingCollision> (Deferred E217f), 29 size_t, 30 Maybe<int>.
+priv const LUAB_A_I64: i64 = 1i64
+priv const LUAB_A_STR: i64 = 2i64
+priv const LUAB_A_JSON: i64 = 3i64
+priv const LUAB_A_MJSON: i64 = 4i64
+priv const LUAB_A_MSTR: i64 = 5i64
+priv const LUAB_A_MBOOL: i64 = 6i64
+priv const LUAB_A_MSIZE: i64 = 7i64
+priv const LUAB_A_BOOL: i64 = 8i64
+priv const LUAB_A_VJSON: i64 = 9i64
+priv const LUAB_A_VLUA: i64 = 10i64
+priv const LUAB_A_SIZE: i64 = 11i64
+priv const LUAB_A_INT: i64 = 12i64
+priv const LUAB_R_BOOL: i64 = 1i64
+priv const LUAB_R_EID: i64 = 2i64
+priv const LUAB_R_JSON: i64 = 3i64
+priv const LUAB_R_LSTR: i64 = 4i64
+priv const LUAB_R_MSTR: i64 = 5i64
+priv const LUAB_R_VEC2F: i64 = 6i64
+priv const LUAB_R_RECTF: i64 = 7i64
+priv const LUAB_R_MVEC2F: i64 = 8i64
+priv const LUAB_R_STR: i64 = 9i64
+priv const LUAB_R_MJSON: i64 = 10i64
+priv const LUAB_R_MBOOL: i64 = 11i64
+priv const LUAB_R_MSTR_NT: i64 = 12i64
+priv const LUAB_R_RPCP: i64 = 13i64
+priv const LUAB_R_MLUA: i64 = 14i64
+priv const LUAB_R_MJARR: i64 = 15i64
+priv const LUAB_R_MLJARR: i64 = 16i64
+priv const LUAB_R_MSTRLIST: i64 = 17i64
+priv const LUAB_R_MF32: i64 = 18i64
+priv const LUAB_R_MU8: i64 = 19i64
+priv const LUAB_R_VLUA: i64 = 20i64
+priv const LUAB_R_MPOLYF: i64 = 21i64
+priv const LUAB_R_MRECTF: i64 = 22i64
+priv const LUAB_R_MU64: i64 = 23i64
+priv const LUAB_R_MSIZE: i64 = 24i64
+priv const LUAB_R_LVEC2I: i64 = 25i64
+priv const LUAB_R_MLEID: i64 = 26i64
+priv const LUAB_R_MPORTRAIT: i64 = 27i64
+priv const LUAB_R_MCOLLISION: i64 = 28i64
+priv const LUAB_R_SIZE: i64 = 29i64
+priv const LUAB_R_MINT: i64 = 30i64
+
+priv struct LuabMethod { name: str, args: Vec<i64>, ret: i64 }
+priv fn luab_args0() -> Vec<i64> { Vec.new<i64>() }
+priv fn luab_args1(a: i64) -> Vec<i64> { let v = Vec.new<i64>(); v.push(a); v }
+priv fn luab_args2(a: i64, b: i64) -> Vec<i64> { let v = Vec.new<i64>(); v.push(a); v.push(b); v }
+priv fn luab_args3(a: i64, b: i64, c: i64) -> Vec<i64> { let v = Vec.new<i64>(); v.push(a); v.push(b); v.push(c); v }
+priv fn luab_m(name: str, args: Vec<i64>, ret: i64) -> LuabMethod { LuabMethod { name: name.clone(), args: args.clone(), ret: ret } }
+
+priv fn luab_entity_methods() -> Vec<LuabMethod> {
+    let m = Vec.new<LuabMethod>()
+    m.push(luab_m("exists".clone(), luab_args0(), LUAB_R_BOOL))
+    m.push(luab_m("id".clone(), luab_args0(), LUAB_R_EID))
+    m.push(luab_m("canDamage".clone(), luab_args1(LUAB_A_I64), LUAB_R_BOOL))
+    m.push(luab_m("damageTeam".clone(), luab_args0(), LUAB_R_JSON))
+    m.push(luab_m("aggressive".clone(), luab_args0(), LUAB_R_JSON))
+    m.push(luab_m("type".clone(), luab_args0(), LUAB_R_LSTR))
+    m.push(luab_m("typeName".clone(), luab_args0(), LUAB_R_MSTR))
+    m.push(luab_m("position".clone(), luab_args0(), LUAB_R_VEC2F))
+    m.push(luab_m("metaBoundBox".clone(), luab_args0(), LUAB_R_RECTF))
+    m.push(luab_m("velocity".clone(), luab_args0(), LUAB_R_MVEC2F))
+    m.push(luab_m("name".clone(), luab_args0(), LUAB_R_STR))
+    m.push(luab_m("description".clone(), luab_args1(LUAB_A_MSTR), LUAB_R_MSTR))
+    m.push(luab_m("uniqueId".clone(), luab_args0(), LUAB_R_MSTR_NT))
+    m.push(luab_m("getParameter".clone(), luab_args2(LUAB_A_STR, LUAB_A_MJSON), LUAB_R_JSON))
+    m.push(luab_m("sendMessage".clone(), luab_args2(LUAB_A_STR, LUAB_A_VJSON), LUAB_R_RPCP))
+    m.push(luab_m("callScript".clone(), luab_args2(LUAB_A_STR, LUAB_A_VLUA), LUAB_R_MLUA))
+    m.push(luab_m("nametag".clone(), luab_args0(), LUAB_R_MJSON))
+    m.push(luab_m("portrait".clone(), luab_args1(LUAB_A_STR), LUAB_R_MPORTRAIT))
+    m.push(luab_m("health".clone(), luab_args0(), LUAB_R_MVEC2F))
+    m.push(luab_m("isInteractive".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("mouthPosition".clone(), luab_args0(), LUAB_R_MVEC2F))
+    m.push(luab_m("statusProperty".clone(), luab_args2(LUAB_A_STR, LUAB_A_JSON), LUAB_R_MJSON))
+    m.push(luab_m("stat".clone(), luab_args1(LUAB_A_STR), LUAB_R_MF32))
+    m.push(luab_m("statPositive".clone(), luab_args1(LUAB_A_STR), LUAB_R_MBOOL))
+    m.push(luab_m("resourceNames".clone(), luab_args0(), LUAB_R_MSTRLIST))
+    m.push(luab_m("resource".clone(), luab_args1(LUAB_A_STR), LUAB_R_MF32))
+    m.push(luab_m("isResource".clone(), luab_args1(LUAB_A_STR), LUAB_R_MBOOL))
+    m.push(luab_m("resourcePositive".clone(), luab_args1(LUAB_A_STR), LUAB_R_MBOOL))
+    m.push(luab_m("resourceLocked".clone(), luab_args1(LUAB_A_STR), LUAB_R_MBOOL))
+    m.push(luab_m("resourceMax".clone(), luab_args1(LUAB_A_STR), LUAB_R_MF32))
+    m.push(luab_m("resourcePercentage".clone(), luab_args1(LUAB_A_STR), LUAB_R_MF32))
+    m.push(luab_m("getPersistentEffects".clone(), luab_args1(LUAB_A_STR), LUAB_R_MJARR))
+    m.push(luab_m("activeUniqueStatusEffectSummary".clone(), luab_args0(), LUAB_R_MLJARR))
+    m.push(luab_m("uniqueStatusEffectActive".clone(), luab_args1(LUAB_A_STR), LUAB_R_MBOOL))
+    m.push(luab_m("mass".clone(), luab_args0(), LUAB_R_MF32))
+    m.push(luab_m("boundBox".clone(), luab_args0(), LUAB_R_MRECTF))
+    m.push(luab_m("collisionPoly".clone(), luab_args0(), LUAB_R_MPOLYF))
+    m.push(luab_m("collisionBody".clone(), luab_args0(), LUAB_R_MPOLYF))
+    m.push(luab_m("collisionBoundBox".clone(), luab_args0(), LUAB_R_MRECTF))
+    m.push(luab_m("localBoundBox".clone(), luab_args0(), LUAB_R_MRECTF))
+    m.push(luab_m("rotation".clone(), luab_args0(), LUAB_R_MF32))
+    m.push(luab_m("isColliding".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("isNullColliding".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("isCollisionStuck".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("stickingDirection".clone(), luab_args0(), LUAB_R_MF32))
+    m.push(luab_m("liquidPercentage".clone(), luab_args0(), LUAB_R_MF32))
+    m.push(luab_m("liquidId".clone(), luab_args0(), LUAB_R_MU8))
+    m.push(luab_m("onGround".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("zeroG".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("atWorldLimit".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("anchorState".clone(), luab_args0(), LUAB_R_VLUA))
+    m.push(luab_m("baseMovementParameters".clone(), luab_args0(), LUAB_R_MJSON))
+    m.push(luab_m("movementParameters".clone(), luab_args0(), LUAB_R_MJSON))
+    m.push(luab_m("walking".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("running".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("movingDirection".clone(), luab_args0(), LUAB_R_MINT))
+    m.push(luab_m("facingDirection".clone(), luab_args0(), LUAB_R_MINT))
+    m.push(luab_m("crouching".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("flying".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("falling".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("canJump".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("jumping".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("groundMovement".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("liquidMovement".clone(), luab_args0(), LUAB_R_MBOOL))
+    m.push(luab_m("handItem".clone(), luab_args1(LUAB_A_STR), LUAB_R_MSTR))
+    m.push(luab_m("handItemDescriptor".clone(), luab_args1(LUAB_A_STR), LUAB_R_JSON))
+    m.push(luab_m("aimPosition".clone(), luab_args0(), LUAB_R_MVEC2F))
+    m.push(luab_m("species".clone(), luab_args0(), LUAB_R_MSTR))
+    m.push(luab_m("gender".clone(), luab_args0(), LUAB_R_MSTR))
+    m.push(luab_m("currency".clone(), luab_args1(LUAB_A_STR), LUAB_R_MU64))
+    m.push(luab_m("hasCountOfItem".clone(), luab_args2(LUAB_A_JSON, LUAB_A_MBOOL), LUAB_R_MU64))
+    m.push(luab_m("loungingEntities".clone(), luab_args1(LUAB_A_MSIZE), LUAB_R_MLEID))
+    m.push(luab_m("loungeableOccupied".clone(), luab_args1(LUAB_A_MSIZE), LUAB_R_MBOOL))
+    m.push(luab_m("loungeableAnchorCount".clone(), luab_args0(), LUAB_R_MSIZE))
+    m.push(luab_m("objectSpaces".clone(), luab_args0(), LUAB_R_LVEC2I))
+    m.push(luab_m("farmableStage".clone(), luab_args0(), LUAB_R_MINT))
+    m.push(luab_m("containerSize".clone(), luab_args0(), LUAB_R_MINT))
+    m.push(luab_m("containerClose".clone(), luab_args0(), LUAB_R_BOOL))
+    m.push(luab_m("containerOpen".clone(), luab_args0(), LUAB_R_BOOL))
+    m.push(luab_m("containerItems".clone(), luab_args0(), LUAB_R_JSON))
+    m.push(luab_m("containerItemAt".clone(), luab_args1(LUAB_A_SIZE), LUAB_R_JSON))
+    m.push(luab_m("containerConsume".clone(), luab_args1(LUAB_A_JSON), LUAB_R_MBOOL))
+    m.push(luab_m("containerConsumeAt".clone(), luab_args2(LUAB_A_SIZE, LUAB_A_INT), LUAB_R_MBOOL))
+    m.push(luab_m("containerAvailable".clone(), luab_args1(LUAB_A_JSON), LUAB_R_MSIZE))
+    m.push(luab_m("containerTakeAll".clone(), luab_args0(), LUAB_R_JSON))
+    m.push(luab_m("containerTakeAt".clone(), luab_args1(LUAB_A_SIZE), LUAB_R_JSON))
+    m.push(luab_m("containerTakeNumItemsAt".clone(), luab_args2(LUAB_A_SIZE, LUAB_A_INT), LUAB_R_JSON))
+    m.push(luab_m("containerItemsCanFit".clone(), luab_args1(LUAB_A_JSON), LUAB_R_MSIZE))
+    m.push(luab_m("containerItemsFitWhere".clone(), luab_args1(LUAB_A_JSON), LUAB_R_JSON))
+    m.push(luab_m("containerAddItems".clone(), luab_args1(LUAB_A_JSON), LUAB_R_JSON))
+    m.push(luab_m("containerStackItems".clone(), luab_args1(LUAB_A_JSON), LUAB_R_JSON))
+    m.push(luab_m("containerPutItemsAt".clone(), luab_args2(LUAB_A_JSON, LUAB_A_SIZE), LUAB_R_JSON))
+    m.push(luab_m("containerSwapItems".clone(), luab_args3(LUAB_A_JSON, LUAB_A_SIZE, LUAB_A_BOOL), LUAB_R_JSON))
+    m.push(luab_m("containerItemApply".clone(), luab_args2(LUAB_A_JSON, LUAB_A_SIZE), LUAB_R_JSON))
+    m.push(luab_m("movingCollisionCount".clone(), luab_args0(), LUAB_R_SIZE))
+    m.push(luab_m("movingCollision".clone(), luab_args1(LUAB_A_SIZE), LUAB_R_MCOLLISION))
+    m
+}
+priv fn luab_method_find(methods: Vec<LuabMethod>, name: str) -> Option<LuabMethod> {
+    let i = 0u64
+    while i < methods.len() {
+        if methods[i].clone().name == name.clone() { return .Some(methods[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Wrapper-local error texts (StarLuaEntityContext.cpp:168,171,180,533,554).
+priv fn luab_entity_missing_error(entity_id: i64) -> str { "Entity $entity_id does not exist" }
+priv fn luab_entity_hand_error(hand: str) -> str { "Unknown tool hand $hand" }
+priv fn luab_entity_no_interact_error() -> str { "No interact permissions.".clone() }
+priv fn luab_entity_not_in_world_error() -> str { "Entity not in world".clone() }
+
+// Injected host seam: one reply per call. Typed payload fields mirror the C++ return
+// types; absent = Maybe<T> None. val/vals carry raw Lua values (LuaValue, RpcPromise,
+// deferred game converters). j carries Json/List payloads (List<JsonArray> as array of
+// arrays, StringList as array of strings, List<EntityId> as array of ints,
+// List<Vec2I> as array of [x,y] arrays).
+priv struct LuabHostReply {
+    err: str,
+    absent: bool,
+    val: LuabVal,
+    vals: Vec<LuabVal>,
+    j: std.json.Value,
+    b: bool,
+    i: i64,
+    f: f64,
+    s: str,
+    x: f64,
+    y: f64,
+    x2: f64,
+    y2: f64,
+    poly: Vec<LV2>,
+    slot: i64,
+    obj: i64
+}
+priv fn luab_reply_empty() -> LuabHostReply {
+    LuabHostReply { err: "".clone(), absent: false, val: luab_nil(), vals: Vec.new<LuabVal>(), j: std.json.Value.Null, b: false, i: 0i64, f: 0.0, s: "".clone(), x: 0.0, y: 0.0, x2: 0.0, y2: 0.0, poly: Vec.new<LV2>(), slot: 0i64, obj: 0i64 }
+}
+priv fn luab_reply_err(msg: str) -> LuabHostReply {
+    let r = luab_reply_empty()
+    r.err = msg.clone()
+    r
+}
+priv fn luab_reply_bool(v: bool) -> LuabHostReply { let r = luab_reply_empty(); r.b = v; r }
+priv fn luab_reply_i64(v: i64) -> LuabHostReply { let r = luab_reply_empty(); r.i = v; r }
+priv fn luab_reply_f64(v: f64) -> LuabHostReply { let r = luab_reply_empty(); r.f = v; r }
+priv fn luab_reply_str(v: str) -> LuabHostReply { let r = luab_reply_empty(); r.s = v.clone(); r }
+priv fn luab_reply_absent() -> LuabHostReply { let r = luab_reply_empty(); r.absent = true; r }
+priv fn luab_reply_json(v: std.json.Value) -> LuabHostReply { let r = luab_reply_empty(); r.j = v.clone(); r }
+priv fn luab_reply_val(v: LuabVal) -> LuabHostReply { let r = luab_reply_empty(); r.val = v.clone(); r }
+priv fn luab_reply_vals(vs: Vec<LuabVal>) -> LuabHostReply { let r = luab_reply_empty(); r.vals = vs.clone(); r }
+priv fn luab_reply_vec2f(x: f64, y: f64) -> LuabHostReply { let r = luab_reply_empty(); r.x = x; r.y = y; r }
+priv fn luab_reply_rectf(x0: f64, y0: f64, x1: f64, y1: f64) -> LuabHostReply { let r = luab_reply_empty(); r.x = x0; r.y = y0; r.x2 = x1; r.y2 = y1; r }
+priv fn luab_reply_polyf(vs: Vec<LV2>) -> LuabHostReply { let r = luab_reply_empty(); r.poly = vs.clone(); r }
+
+priv fn luab_arg_type_name(kind: i64) -> str {
+    if kind == LUAB_A_I64 { return "EntityId".clone() }
+    if kind == LUAB_A_STR { return "String".clone() }
+    if kind == LUAB_A_JSON { return "Json".clone() }
+    if kind == LUAB_A_MJSON { return "Maybe<Json>".clone() }
+    if kind == LUAB_A_MSTR { return "Maybe<String>".clone() }
+    if kind == LUAB_A_MBOOL { return "Maybe<bool>".clone() }
+    if kind == LUAB_A_MSIZE { return "Maybe<size_t>".clone() }
+    if kind == LUAB_A_BOOL { return "bool".clone() }
+    if kind == LUAB_A_SIZE { return "size_t".clone() }
+    if kind == LUAB_A_INT { return "int".clone() }
+    if kind == LUAB_A_VJSON { return "Json".clone() }
+    if kind == LUAB_A_VLUA { return "LuaValue".clone() }
+    "LuaValue".clone()
+}
+priv fn luab_entity_convert_arg(kind: i64, raw: LuabVal) -> (bool, LuabVal, str) {
+    let r = raw.clone()
+    if kind == LUAB_A_I64 || kind == LUAB_A_SIZE || kind == LUAB_A_INT {
+        let c = luab_maybe_to_i64(r.clone())
+        if c is .Some(n) { return (true, luab_int(n), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    if kind == LUAB_A_STR {
+        let c = luab_maybe_to_str(r.clone())
+        if c is .Some(s) { return (true, luab_str(s), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    if kind == LUAB_A_JSON {
+        let c = luab_maybe_to_json_checked(r.clone())
+        if c is .Some(j) { return (true, luab_from_json(j), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    if kind == LUAB_A_MJSON {
+        if r.clone().tag == 0i64 { return (true, luab_nil(), "".clone()) }
+        let c = luab_maybe_to_json_checked(r.clone())
+        if c is .Some(j) { return (true, luab_from_json(j), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    if kind == LUAB_A_MSTR {
+        if r.clone().tag == 0i64 { return (true, luab_nil(), "".clone()) }
+        let c = luab_maybe_to_str(r.clone())
+        if c is .Some(s) { return (true, luab_str(s), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    if kind == LUAB_A_MBOOL {
+        if r.clone().tag == 0i64 { return (true, luab_nil(), "".clone()) }
+        let c = luab_maybe_to_bool(r.clone())
+        if c is .Some(b) { return (true, luab_bool(b), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    if kind == LUAB_A_MSIZE {
+        if r.clone().tag == 0i64 { return (true, luab_nil(), "".clone()) }
+        let c = luab_maybe_to_i64(r.clone())
+        if c is .Some(n) { return (true, luab_int(n), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    if kind == LUAB_A_BOOL {
+        let c = luab_maybe_to_bool(r.clone())
+        if c is .Some(b) { return (true, luab_bool(b), "".clone()) }
+        return (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+    }
+    (false, luab_nil(), luab_conv_error(luab_arg_type_name(kind.clone())))
+}
+
+priv fn luab_table_from_json_list(j: std.json.Value) -> LuabVal {
+    let t = luab_table_new()
+    let cur = t.clone()
+    if j is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let r = luab_table_raw_set(cur.clone(), luab_int((i + 1u64).to_i64()), luab_from_json(items[i].clone()))
+            cur = r.0.clone()
+            i = i + 1u64
+        }
+    }
+    cur
+}
+priv fn luab_json_vec2i(it: std.json.Value) -> (i64, i64) {
+    let x = 0i64
+    let y = 0i64
+    if it is .List { items } {
+        if items.len() >= 2u64 {
+            let a = items.get(0u64).clone().as_i64()
+            let b = items.get(1u64).clone().as_i64()
+            if a is .Some(av) { x = av }
+            if b is .Some(bv) { y = bv }
+        }
+    }
+    (x, y)
+}
+priv fn luab_table_from_vec2i_list(j: std.json.Value) -> LuabVal {
+    let t = luab_table_new()
+    let cur = t.clone()
+    if j is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let it = items[i].clone()
+            let xy = luab_json_vec2i(it.clone())
+            let r = luab_table_raw_set(cur.clone(), luab_int((i + 1u64).to_i64()), luab_from_vec2i(xy.0, xy.1))
+            cur = r.0.clone()
+            i = i + 1u64
+        }
+    }
+    cur
+}
+priv fn luab_table_from_str_list(j: std.json.Value) -> LuabVal {
+    let t = luab_table_new()
+    let cur = t.clone()
+    if j is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let s = items[i].clone().as_str()
+            let sv = if s is .Some(x) { x } else { "".clone() }
+            let r = luab_table_raw_set(cur.clone(), luab_int((i + 1u64).to_i64()), luab_str(sv))
+            cur = r.0.clone()
+            i = i + 1u64
+        }
+    }
+    cur
+}
+priv fn luab_table_from_i64_list(j: std.json.Value) -> LuabVal {
+    let t = luab_table_new()
+    let cur = t.clone()
+    if j is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            let n = items[i].clone().as_i64()
+            let nv = if n is .Some(x) { x } else { 0i64 }
+            let r = luab_table_raw_set(cur.clone(), luab_int((i + 1u64).to_i64()), luab_int(nv))
+            cur = r.0.clone()
+            i = i + 1u64
+        }
+    }
+    cur
+}
+priv fn luab_rectf_from_reply(reply: LuabHostReply) -> LuabRectF {
+    LuabRectF { mnx: reply.x.to_f32(), mny: reply.y.to_f32(), mxx: reply.x2.to_f32(), mxy: reply.y2.to_f32() }
+}
+// Returns (ok, multiple return values, error text). Wrapped void/scalar returns push
+// one value; anchorState's LuaVariadic<LuaValue> pushes 0..2 values.
+priv fn luab_entity_convert_return(kind: i64, reply: LuabHostReply) -> (bool, Vec<LuabVal>, str) {
+    if reply.err.len() > 0u64 { return (false, Vec.new<LuabVal>(), reply.err.clone()) }
+    let out = Vec.new<LuabVal>()
+    if kind == LUAB_R_BOOL { out.push(luab_bool(reply.b)); return (true, out, "".clone()) }
+    if kind == LUAB_R_EID || kind == LUAB_R_SIZE { out.push(luab_int(reply.i)); return (true, out, "".clone()) }
+    if kind == LUAB_R_JSON { out.push(luab_from_json(reply.j.clone())); return (true, out, "".clone()) }
+    if kind == LUAB_R_LSTR { out.push(luab_str(reply.s.clone())); return (true, out, "".clone()) }
+    if kind == LUAB_R_STR { out.push(luab_str(reply.s.clone())); return (true, out, "".clone()) }
+    if kind == LUAB_R_MSTR || kind == LUAB_R_MSTR_NT {
+        if reply.absent { out.push(luab_nil()) } else {
+            if kind == LUAB_R_MSTR_NT { out.push(luab_str(luab_str_truncate_nul(reply.s.clone()))) }
+            else { out.push(luab_str(reply.s.clone())) }
+        }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_VEC2F {
+        out.push(luab_from_vec2f(LV2 { x: reply.x.to_f32(), y: reply.y.to_f32() }))
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_RECTF { out.push(luab_from_rectf(luab_rectf_from_reply(reply.clone()))); return (true, out, "".clone()) }
+    if kind == LUAB_R_MVEC2F {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_from_vec2f(LV2 { x: reply.x.to_f32(), y: reply.y.to_f32() })) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MJSON {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_from_json(reply.j.clone())) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MBOOL {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_bool(reply.b)) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_RPCP {
+        if reply.val.clone().tag == 8i64 { out.push(reply.val.clone()) } else {
+            out.push(luab_userdata(1i64, reply.slot, reply.obj, luab_ud_type_rpc_promise()))
+        }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MLUA {
+        if reply.absent { out.push(luab_nil()) } else { out.push(reply.val.clone()) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MJARR {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_from_json(reply.j.clone())) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MLJARR {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_table_from_json_list(reply.j.clone())) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MSTRLIST {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_table_from_str_list(reply.j.clone())) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MF32 {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_float(reply.f.to_f32().to_f64())) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MU8 {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_int(reply.i & 255i64)) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_VLUA {
+        let i = 0u64
+        while i < reply.vals.len() { out.push(reply.vals[i].clone()); i = i + 1u64 }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MPOLYF {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_from_polyf(reply.poly.clone())) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MRECTF {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_from_rectf(luab_rectf_from_reply(reply.clone()))) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MU64 || kind == LUAB_R_MSIZE || kind == LUAB_R_MINT {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_int(reply.i)) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_LVEC2I { out.push(luab_table_from_vec2i_list(reply.j.clone())); return (true, out, "".clone()) }
+    if kind == LUAB_R_MLEID {
+        if reply.absent { out.push(luab_nil()) } else { out.push(luab_table_from_i64_list(reply.j.clone())) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MPORTRAIT {
+        // Deferred E217f: Drawable/List<Drawable> game converter not ported yet; host
+        // supplies the already-converted Lua value (nil when absent).
+        if reply.absent { out.push(luab_nil()) } else { out.push(reply.val.clone()) }
+        return (true, out, "".clone())
+    }
+    if kind == LUAB_R_MCOLLISION {
+        // Deferred E217f: PhysicsMovingCollision userdata methods not ported yet.
+        if reply.absent { out.push(luab_nil()) } else { out.push(reply.val.clone()) }
+        return (true, out, "".clone())
+    }
+    (false, Vec.new<LuabVal>(), "Unknown return kind".clone())
+}
+
+priv struct LuabCallRes {
+    ok: bool,
+    found: bool,
+    err: str,
+    method: str,
+    ctx: LuabEntityCtx,
+    args: Vec<LuabVal>,
+    ret: Vec<LuabVal>
+}
+// Dispatches one EntityContext method call: finds the registry entry, converts raw
+// args (missing fixed args become nil before conversion, extras ignored, a final
+// variadic consumes the tail), runs wrapper-local validation (hand name), converts
+// the injected host reply, and returns the Lua-facing result values.
+priv fn luab_entity_dispatch(methods: Vec<LuabMethod>, ctx: LuabEntityCtx, method: str, raw_args: Vec<LuabVal>, reply: LuabHostReply) -> LuabCallRes {
+    let none = LuabCallRes { ok: false, found: false, err: "".clone(), method: method.clone(), ctx: ctx.clone(), args: Vec.new<LuabVal>(), ret: Vec.new<LuabVal>() }
+    let mf = luab_method_find(methods.clone(), method.clone())
+    if mf is .None { return none.clone() }
+    let m = mf ?? LuabMethod { name: method.clone(), args: Vec.new<i64>(), ret: 0i64 }
+    let conv = Vec.new<LuabVal>()
+    let ai = 0u64
+    while ai < m.args.len() {
+        let kind = m.args[ai]
+        if kind == LUAB_A_VJSON || kind == LUAB_A_VLUA {
+            let vi = ai
+            while vi < raw_args.len() {
+                if kind == LUAB_A_VJSON {
+                    let r = luab_entity_convert_arg(LUAB_A_JSON, raw_args[vi].clone())
+                    if r.0 == false { return LuabCallRes { ok: false, found: true, err: r.2.clone(), method: method.clone(), ctx: ctx.clone(), args: conv.clone(), ret: Vec.new<LuabVal>() } }
+                    conv.push(r.1.clone())
+                } else {
+                    conv.push(raw_args[vi].clone())
+                }
+                vi = vi + 1u64
+            }
+            ai = m.args.len()
+        } else {
+            let raw = if ai < raw_args.len() { raw_args[ai].clone() } else { luab_nil() }
+            let r = luab_entity_convert_arg(kind.clone(), raw.clone())
+            if r.0 == false { return LuabCallRes { ok: false, found: true, err: r.2.clone(), method: method.clone(), ctx: ctx.clone(), args: conv.clone(), ret: Vec.new<LuabVal>() } }
+            conv.push(r.1.clone())
+            ai = ai + 1u64
+        }
+    }
+    if method.clone() == "handItem".clone() || method.clone() == "handItemDescriptor".clone() {
+        let h = if conv.len() > 0u64 { conv[0u64].clone().s } else { "".clone() }
+        if h != "primary".clone() && h != "alt".clone() {
+            return LuabCallRes { ok: false, found: true, err: luab_entity_hand_error(h), method: method.clone(), ctx: ctx.clone(), args: conv.clone(), ret: Vec.new<LuabVal>() }
+        }
+    }
+    let rr = luab_entity_convert_return(m.ret, reply.clone())
+    if rr.0 == false {
+        return LuabCallRes { ok: false, found: true, err: rr.2.clone(), method: method.clone(), ctx: ctx.clone(), args: conv.clone(), ret: Vec.new<LuabVal>() }
+    }
+    LuabCallRes { ok: true, found: true, err: "".clone(), method: method.clone(), ctx: ctx.clone(), args: conv.clone(), ret: rr.1.clone() }
+}
+
+// ----- E217a tests: converters + LuaEntityContext surface -----
+// Vectors are derived from the original C++ lines cited in the implementation
+// comments and recon coord/reports/E217-T1--codex-rcn-12--r1.md section 5.
+
+test "bloodbound.E217a scalar converters" {
+    // Bool (StarLua.hpp:753-765): nil/false -> false, everything else -> true.
+    assert (luab_maybe_to_bool(luab_nil()) ?? false) == false
+    assert (luab_maybe_to_bool(luab_bool(false)) ?? true) == false
+    assert (luab_maybe_to_bool(luab_bool(true)) ?? false) == true
+    assert (luab_maybe_to_bool(luab_int(0i64)) ?? false) == true
+    assert (luab_maybe_to_bool(luab_str("".clone())) ?? false) == true
+    assert (luab_maybe_to_bool(luab_table_new()) ?? false) == true
+    // Integers (StarLua.hpp:768-785): float truncates toward zero; string tries
+    // integer parse then float parse; bool rejected.
+    assert luab_maybe_to_i64(luab_float(-3.75)) == .Some(-3i64)
+    assert luab_maybe_to_i64(luab_float(2.5)) == .Some(2i64)
+    assert luab_maybe_to_i64(luab_str("12.75".clone())) == .Some(12i64)
+    assert luab_maybe_to_i64(luab_str("-3.75".clone())) == .Some(-3i64)
+    assert luab_maybe_to_i64(luab_str("42".clone())) == .Some(42i64)
+    assert luab_maybe_to_i64(luab_str("-0".clone())) == .Some(0i64)
+    assert luab_maybe_to_i64(luab_str("42x".clone())) is .None
+    assert luab_maybe_to_i64(luab_str(" 5".clone())) is .None
+    assert luab_maybe_to_i64(luab_str("+5".clone())) is .None
+    assert luab_maybe_to_i64(luab_str("".clone())) is .None
+    assert luab_maybe_to_i64(luab_bool(true)) is .None
+    assert luab_maybe_to_i64(luab_nil()) is .None
+    assert luab_maybe_to_i64(luab_table_new()) is .None
+    // Floats (StarLua.hpp:819-843): float then integer string parse.
+    assert luab_maybe_to_f64(luab_str("2.5".clone())) == .Some(2.5)
+    assert luab_maybe_to_f64(luab_int(7i64)) == .Some(7.0)
+    assert luab_maybe_to_f64(luab_str("1e2".clone())) == .Some(100.0)
+    assert luab_maybe_to_f64(luab_str("42".clone())) == .Some(42.0)
+    assert luab_maybe_to_f64(luab_str("42x".clone())) is .None
+    assert luab_maybe_to_f64(luab_str("+4.5".clone())) is .None
+    assert luab_maybe_to_f64(luab_bool(true)) is .None
+    assert luab_maybe_to_f64(luab_nil()) is .None
+    // Strings (StarLua.hpp:846-911): numbers rendered with fmt::to_string.
+    assert luab_maybe_to_str(luab_str("hi".clone())) == .Some("hi".clone())
+    assert luab_maybe_to_str(luab_int(42i64)) == .Some("42".clone())
+    assert luab_maybe_to_str(luab_int(-7i64)) == .Some("-7".clone())
+    assert luab_maybe_to_str(luab_float(7.0)) == .Some("7".clone())
+    assert luab_maybe_to_str(luab_float(2.5)) == .Some("2.5".clone())
+    assert luab_maybe_to_str(luab_float(0.1)) == .Some("0.1".clone())
+    assert luab_maybe_to_str(luab_float(100.0)) == .Some("100".clone())
+    assert luab_maybe_to_str(luab_float(0.0001)) == .Some("0.0001".clone())
+    assert luab_maybe_to_str(luab_float(0.00001)) == .Some("1e-05".clone())
+    assert luab_maybe_to_str(luab_float(100000000000000000000.0)) == .Some("1e+20".clone())
+    assert luab_maybe_to_str(luab_bool(true)) is .None
+    assert luab_maybe_to_str(luab_nil()) is .None
+    // luaTo<T> failure payload (StarLua.hpp:1952,1959).
+    let e1 = luab_to_i64_checked(luab_str("x".clone()), "int".clone())
+    assert e1.0 == false && e1.2 == "Error converting LuaValue to type 'int'".clone()
+    let e2 = luab_to_str_checked(luab_bool(true), "String".clone())
+    assert e2.0 == false && e2.2 == "Error converting LuaValue to type 'String'".clone()
+    let e3 = luab_to_f64_checked(luab_nil(), "double".clone())
+    assert e3.0 == false && e3.2 == "Error converting LuaValue to type 'double'".clone()
+    // Maybe<Maybe<T>> (StarLua.hpp:951-988).
+    let mi0 = luab_maybe_of_maybe_i64(luab_nil())
+    if mi0 is .Some(inner) { assert inner is .None } else { assert false }
+    let mi1 = luab_maybe_of_maybe_i64(luab_str("42".clone()))
+    if mi1 is .Some(inner) {
+        if inner is .Some(x) { assert x == 42i64 } else { assert false }
+    } else { assert false }
+    assert luab_maybe_of_maybe_i64(luab_bool(true)) is .None
+    assert luab_maybe_of_maybe_str(luab_bool(true)) is .None
+    let mb0 = luab_maybe_of_maybe_bool(luab_nil())
+    if mb0 is .Some(inner) { assert inner is .None } else { assert false }
+}
+
+test "bloodbound.E217a string formatting and nul" {
+    // Sized string bytes 61 00 62 (StarLua.cpp:768-799): preserved by default,
+    // truncated when the null-termination counter is positive.
+    let raw = Vec.new<u8>()
+    raw.push(97u8); raw.push(0u8); raw.push(98u8)
+    let s = std.text.from_utf8_lossy(raw.clone())
+    let sized = luab_str(s.clone())
+    let plain = luab_maybe_to_str(sized.clone())
+    if plain is .Some(x) { assert std.bytes.of_str(x).len() == 3u64 && std.bytes.of_str(x)[1u64] == 0u8 } else { assert false }
+    let trunc = luab_maybe_to_str_n(sized.clone(), true)
+    if trunc is .Some(x) { assert std.bytes.of_str(x).len() == 1u64 && x == "a".clone() } else { assert false }
+    let from_trunc = luab_from_str_n(s.clone(), true)
+    if luab_maybe_to_str(from_trunc) is .Some(x) { assert std.bytes.of_str(x).len() == 1u64 } else { assert false }
+    let from_full = luab_from_str_n(s.clone(), false)
+    if luab_maybe_to_str(from_full) is .Some(x) { assert std.bytes.of_str(x).len() == 3u64 } else { assert false }
+    // C-string parse path stops at NUL (s->ptr()): "4\0x" parses as 4.
+    let raw2 = Vec.new<u8>()
+    raw2.push(52u8); raw2.push(0u8); raw2.push(120u8)
+    let s2 = std.text.from_utf8_lossy(raw2.clone())
+    assert luab_maybe_to_i64(luab_str(s2.clone())) == .Some(4i64)
+    assert luab_maybe_to_f64(luab_str(s2.clone())) == .Some(4.0)
+    // fmt 10.0.2 default double formatting boundaries (format.h:2610-2618,3278-3350).
+    assert luab_maybe_to_str(luab_float(-0.0)) == .Some("-0".clone())
+    assert luab_maybe_to_str(luab_float(1.0)) == .Some("1".clone())
+    assert luab_maybe_to_str(luab_float(-1.0)) == .Some("-1".clone())
+    assert luab_maybe_to_str(luab_float(123.5)) == .Some("123.5".clone())
+    assert luab_maybe_to_str(luab_float(1000000000000000.0)) == .Some("1000000000000000".clone())
+    assert luab_maybe_to_str(luab_float(10000000000000000.0)) == .Some("1e+16".clone())
+    assert luab_maybe_to_str(luab_float(-0.00001)) == .Some("-1e-05".clone())
+    assert luab_maybe_to_str(luab_float(1.7976931348623157e308)) == .Some("1.7976931348623157e+308".clone())
+    assert luab_maybe_to_str(luab_float(1.0 / 0.0)) == .Some("inf".clone())
+    assert luab_maybe_to_str(luab_float(-1.0 / 0.0)) == .Some("-inf".clone())
+    assert luab_maybe_to_str(luab_float(0.0 / 0.0)) == .Some("nan".clone())
+    // fast_float string grammar (fast_float.h:1278-1380,3583-3640): inf/nan accepted.
+    assert luab_maybe_to_f64(luab_str("inf".clone())) == .Some(1.0 / 0.0)
+    assert luab_maybe_to_f64(luab_str("-infinity".clone())) == .Some(-1.0 / 0.0)
+    let nanv = luab_maybe_to_f64(luab_str("nan".clone()))
+    if nanv is .Some(x) { assert x != x } else { assert false }
+    assert luab_maybe_to_i64(luab_str("007".clone())) == .Some(7i64)
+    assert luab_maybe_to_f64(luab_str(".5".clone())) == .Some(0.5)
+    assert luab_maybe_to_f64(luab_str("1.".clone())) == .Some(1.0)
+}
+
+test "bloodbound.E217a geometry converters" {
+    // Vector (StarLuaConverters.hpp:60-78): keys 1..N only, extras ignored, strings convert.
+    let t = luab_table_new()
+    let r1 = luab_table_raw_set(t.clone(), luab_int(1i64), luab_str("2".clone()))
+    let r2 = luab_table_raw_set(r1.0.clone(), luab_int(2i64), luab_int(3i64))
+    let r3 = luab_table_raw_set(r2.0.clone(), luab_int(8i64), luab_int(99i64))
+    let v2 = luab_maybe_to_vec2d(r3.0.clone())
+    if v2 is .Some(p) { assert p.x == 2.0 && p.y == 3.0 } else { assert false }
+    let short = luab_table_new()
+    let sr = luab_table_raw_set(short.clone(), luab_int(1i64), luab_int(2i64))
+    assert luab_maybe_to_vec2d(sr.0.clone()) is .None
+    assert luab_maybe_to_vec2d(lua_str_placeholder()) is .None
+    let enc2 = luab_from_vec2d(V2 { x: 1.5, y: -2.5 })
+    assert enc2.clone().keys.len() == 2u64 && luab_table_get(enc2.clone(), luab_int(1i64)).clone().f == 1.5
+    let enc3 = luab_from_vec3d(V3 { x: 1.0, y: 2.0, z: 3.0 })
+    assert enc3.clone().keys.len() == 3u64 && luab_table_get(enc3.clone(), luab_int(3i64)).clone().f == 3.0
+    // Rect (StarLuaConverters.hpp:104-131): nil <-> null rect; {1,2,3,4,5} -> (1,2)-(3,4).
+    let rn = luab_maybe_to_rectd(luab_nil())
+    if rn is .Some(rr) { assert rect_is_null(rr.clone()) } else { assert false }
+    let rt = luab_table_new()
+    let a1 = luab_table_raw_set(rt.clone(), luab_int(1i64), luab_int(1i64))
+    let a2 = luab_table_raw_set(a1.0.clone(), luab_int(2i64), luab_int(2i64))
+    let a3 = luab_table_raw_set(a2.0.clone(), luab_int(3i64), luab_int(3i64))
+    let a4 = luab_table_raw_set(a3.0.clone(), luab_int(4i64), luab_int(4i64))
+    let a5 = luab_table_raw_set(a4.0.clone(), luab_int(5i64), luab_int(5i64))
+    let rb = luab_maybe_to_rectd(a5.0.clone())
+    if rb is .Some(r) { assert r.mn.x == 1.0 && r.mn.y == 2.0 && r.mx.x == 3.0 && r.mx.y == 4.0 } else { assert false }
+    let r3t = luab_table_new()
+    let b1 = luab_table_raw_set(r3t.clone(), luab_int(1i64), luab_int(1i64))
+    let b2 = luab_table_raw_set(b1.0.clone(), luab_int(2i64), luab_int(2i64))
+    let b3 = luab_table_raw_set(b2.0.clone(), luab_int(3i64), luab_int(3i64))
+    assert luab_maybe_to_rectd(b3.0.clone()) is .None
+    assert luab_from_rectd(rect_null()).clone().tag == 0i64
+    let renc = luab_from_rectd(RectD { mn: V2 { x: 1.0, y: 2.0 }, mx: V2 { x: 3.0, y: 4.0 } })
+    assert renc.clone().keys.len() == 4u64 && luab_table_get(renc.clone(), luab_int(4i64)).clone().f == 4.0
+    assert luab_from_rectf(luab_rectf_null()).clone().tag == 0i64
+    let rf0 = luab_maybe_to_rectf(luab_nil())
+    if rf0 is .Some(x) { assert luab_rectf_is_null(x.clone()) } else { assert false }
+    let rf_enc = luab_from_rectf(LuabRectF { mnx: 1.5f32, mny: 2.5f32, mxx: 3.5f32, mxy: 4.5f32 })
+    let rf_back = luab_maybe_to_rectf(rf_enc.clone())
+    if rf_back is .Some(x) { assert x.mnx == 1.5f32 && x.mxy == 4.5f32 } else { assert false }
+    let mi = luab_from_mat3(mat3_identity())
+    let mb = luab_maybe_to_mat3(mi.clone())
+    if mb is .Some(x) { assert x.m00 == 1.0 && x.m11 == 1.0 && x.m22 == 1.0 && x.m01 == 0.0 } else { assert false }
+    assert luab_maybe_to_mat3(enc2.clone()) is .None
+    // Polygon (StarLuaConverters.hpp:133-144): container converter requires LuaInt keys.
+    let tri = PolyD { verts: vec_v2_3_placeholder() }
+    let pt = luab_from_polyd(tri.clone())
+    let pb = luab_maybe_to_polyd(pt.clone())
+    if pb is .Some(x) { assert x.verts.len() == 3u64 && x.verts[1u64].x == 2.0 } else { assert false }
+    // Negative integer key is accepted (no positivity check), traversal order preserved.
+    let pk = luab_table_new()
+    let k1 = luab_table_raw_set(pk.clone(), luab_int(-1i64), luab_from_vec2d(V2 { x: 5.0, y: 6.0 }))
+    let k2 = luab_table_raw_set(k1.0.clone(), luab_int(9i64), luab_from_vec2d(V2 { x: 7.0, y: 8.0 }))
+    let pkb = luab_maybe_to_polyd(k2.0.clone())
+    if pkb is .Some(x) { assert x.verts.len() == 2u64 && x.verts[0u64].x == 5.0 && x.verts[1u64].x == 7.0 } else { assert false }
+    // Non-integral float key / string key fail the LuaInt key check.
+    let pbad = luab_table_new()
+    let pb1 = luab_table_raw_set(pbad.clone(), luab_float(1.5), luab_from_vec2d(V2 { x: 1.0, y: 2.0 }))
+    assert luab_maybe_to_polyd(pb1.0.clone()) is .None
+    let pbad2 = luab_table_new()
+    let pb2 = luab_table_raw_set(pbad2.clone(), luab_str("x".clone()), luab_from_vec2d(V2 { x: 1.0, y: 2.0 }))
+    assert luab_maybe_to_polyd(pb2.0.clone()) is .None
+    let ln = Line2 { mn: V2 { x: 1.0, y: 2.0 }, mx: V2 { x: 3.0, y: 4.0 } }
+    let lt = luab_from_line2(ln.clone())
+    let lb = luab_maybe_to_line2(lt.clone())
+    if lb is .Some(x) { assert x.mn.x == 1.0 && x.mx.y == 4.0 } else { assert false }
+    assert luab_maybe_to_line2(enc2.clone()) is .None
+    let pr = luab_from_pair(luab_int(7i64), luab_str("a".clone()))
+    let pp = luab_maybe_to_pair_raw(pr.clone())
+    if pp is .Some(x) { assert x.0.clone().i == 7i64 && x.1.clone().s == "a".clone() } else { assert false }
+    let empty = luab_table_new()
+    let ep = luab_maybe_to_pair_raw(empty.clone())
+    if ep is .Some(x) { assert x.0.clone().tag == 0i64 && x.1.clone().tag == 0i64 } else { assert false }
+}
+priv fn lua_str_placeholder() -> LuabVal { luab_str("x".clone()) }
+priv fn vec_v2_3_placeholder() -> Vec<V2> {
+    let v = Vec.new<V2>()
+    v.push(V2 { x: 0.0, y: 0.0 }); v.push(V2 { x: 2.0, y: 0.0 }); v.push(V2 { x: 0.0, y: 2.0 })
+    v
+}
+
+test "bloodbound.E217a variant color callbacks" {
+    // Variant<int,String>: string "1" parses as int (first alternative wins).
+    let vi = luab_maybe_to_var_int_str(luab_str("1".clone()))
+    if vi is .Some(x) { assert x.kind == 0i64 && x.i == 1i64 } else { assert false }
+    let vs = luab_maybe_to_var_int_str(luab_str("foo".clone()))
+    if vs is .Some(x) { assert x.kind == 1i64 && x.s == "foo".clone() } else { assert false }
+    assert luab_maybe_to_var_int_str(luab_bool(true)) is .None
+    let vf = luab_from_var_int_str(LuabVarIntStr { kind: 0i64, i: 5i64, s: "".clone() })
+    assert vf.clone().tag == 2i64 && vf.clone().i == 5i64
+    let vfs = luab_from_var_int_str(LuabVarIntStr { kind: 1i64, i: 0i64, s: "z".clone() })
+    assert vfs.clone().tag == 4i64 && vfs.clone().s == "z".clone()
+    // MVariant<Maybe<int>,String>: nil -> empty; "1" -> Maybe<int>; "foo" -> String.
+    let m0 = luab_maybe_to_mvar_maybe_int_str(luab_nil())
+    if m0 is .Some(x) { assert x.kind == 0i64 } else { assert false }
+    let m1 = luab_maybe_to_mvar_maybe_int_str(luab_str("1".clone()))
+    if m1 is .Some(x) { assert x.kind == 1i64 && x.has && x.i == 1i64 } else { assert false }
+    let m2 = luab_maybe_to_mvar_maybe_int_str(luab_str("foo".clone()))
+    if m2 is .Some(x) { assert x.kind == 2i64 && x.s == "foo".clone() } else { assert false }
+    assert luab_maybe_to_mvar_maybe_int_str(luab_bool(true)) is .None
+    assert luab_from_mvar_maybe_int_str(LuabMVarMaybeIntStr { kind: 0i64, has: false, i: 0i64, s: "".clone() }).clone().tag == 0i64
+    // Color encode (StarLuaConverters.cpp:6-31): opaque omits alpha, byte snap.
+    let red = color_rgba_bytes(255u8, 0u8, 0u8, 255u8)
+    let ct = luab_from_color(red.clone())
+    assert ct.clone().tag == 5i64 && ct.clone().keys.len() == 3u64
+    assert luab_table_get(ct.clone(), luab_int(1i64)).clone().f == 255.0
+    assert luab_table_get(ct.clone(), luab_int(2i64)).clone().f == 0.0
+    let semi = color_rgba_bytes(1u8, 2u8, 3u8, 128u8)
+    let st = luab_from_color(semi.clone())
+    assert st.clone().keys.len() == 4u64 && luab_table_get(st.clone(), luab_int(1i64)).clone().f == 1.0
+    assert luab_table_get(st.clone(), luab_int(4i64)).clone().f == 128.0
+    // Decode table: r,g,b required; missing or nonconvertible alpha defaults to 1.
+    let dec = luab_maybe_to_color(ct.clone())
+    if dec is .Some(c) { assert color_red(c.clone()) == 255u8 && color_alpha(c.clone()) == 255u8 } else { assert false }
+    let bad_alpha = luab_table_new()
+    let q1 = luab_table_raw_set(bad_alpha.clone(), luab_int(1i64), luab_int(255i64))
+    let q2 = luab_table_raw_set(q1.0.clone(), luab_int(2i64), luab_int(0i64))
+    let q3 = luab_table_raw_set(q2.0.clone(), luab_int(3i64), luab_int(0i64))
+    let q4 = luab_table_raw_set(q3.0.clone(), luab_int(4i64), luab_str("x".clone()))
+    let dq = luab_maybe_to_color(q4.0.clone())
+    if dq is .Some(c) { assert color_red(c.clone()) == 255u8 && color_alpha(c.clone()) == 255u8 } else { assert false }
+    let partial = luab_table_new()
+    let p1 = luab_table_raw_set(partial.clone(), luab_int(1i64), luab_int(255i64))
+    let p2 = luab_table_raw_set(p1.0.clone(), luab_int(2i64), luab_int(0i64))
+    assert luab_maybe_to_color(p2.0.clone()) is .None
+    // String parse (StarColor.cpp:221-231): '#'+hex or case-insensitive named color.
+    let cs = luab_maybe_to_color(luab_str("#ff0000".clone()))
+    if cs is .Some(c) { assert color_red(c.clone()) == 255u8 && color_green(c.clone()) == 0u8 && color_alpha(c.clone()) == 255u8 } else { assert false }
+    assert luab_maybe_to_color(luab_str("ff0000".clone())) is .None
+    let cn = luab_maybe_to_color(luab_str("red".clone()))
+    if cn is .Some(c) { assert color_red(c.clone()) == 255u8 && color_green(c.clone()) == 73u8 && color_blue(c.clone()) == 66u8 } else { assert false }
+    let cn2 = luab_maybe_to_color(luab_str("RED".clone()))
+    if cn2 is .Some(c) { assert color_green(c.clone()) == 73u8 } else { assert false }
+    assert luab_maybe_to_color(luab_str("bogus".clone())) is .None
+    assert luab_maybe_to_color(luab_int(5i64)) is .None
+    // LuaCallbacks converter: encode table of functions, reverse always fails.
+    let names = Vec.new<str>()
+    names.push("a".clone()); names.push("b".clone())
+    let cbs = luab_from_callbacks(names.clone())
+    assert cbs.clone().keys.len() == 2u64
+    let fa = luab_table_get(cbs.clone(), luab_str("a".clone()))
+    assert fa.clone().tag == 6i64 && fa.clone().owner == 1i64 && fa.clone().slot == 1000i64
+    assert luab_maybe_to_callbacks(cbs.clone()) is .None
+    assert luab_maybe_to_callbacks(luab_table_new()) is .None
+}
+
+test "bloodbound.E217a json decode encode" {
+    // jsonContainerToTable improper type (StarLua.cpp:1376-1378).
+    let bad = luab_json_container_to_table_checked(std.json.Value.from_i64(5i64))
+    assert bad.0 == false && bad.2 == "jsonContainerToTable called on improper json type".clone()
+    // Decode scalars: Int vs Float subtype preserved.
+    assert luab_from_json(std.json.Value.Null).clone().tag == 0i64
+    let jb = luab_from_json(std.json.Value.Bool { value: true })
+    assert jb.clone().tag == 1i64 && jb.clone().b
+    let ji = luab_from_json(std.json.Value.from_i64(7i64))
+    assert ji.clone().tag == 2i64 && ji.clone().i == 7i64
+    let jf = luab_from_json(std.json.Value.from_f64(2.5))
+    assert jf.clone().tag == 3i64 && jf.clone().f == 2.5
+    let js = luab_from_json(std.json.Value.Str { value: "hi".clone() })
+    assert js.clone().tag == 4i64 && js.clone().s == "hi".clone()
+    // Encode scalars; function/thread/userdata fail.
+    let ej = luab_maybe_to_json(luab_nil())
+    if ej is .Some(v) { assert v is .Null } else { assert false }
+    let ei = luab_maybe_to_json(luab_int(7i64))
+    if ei is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.from_i64(7i64)) } else { assert false }
+    let ef = luab_maybe_to_json(luab_float(2.5))
+    if ef is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.from_f64(2.5)) } else { assert false }
+    let eb = luab_maybe_to_json(luab_bool(false))
+    if eb is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.Bool { value: false }) } else { assert false }
+    let es = luab_maybe_to_json(luab_str("x".clone()))
+    if es is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.Str { value: "x".clone() }) } else { assert false }
+    assert luab_maybe_to_json(luab_ref(6i64, 1i64, 1i64, 1i64)) is .None
+    // [null,7,null] round trip (recon vector 13): hint 1, live key 2, markers 1 and 3.
+    let arr = std.json.Value.parse("[null,7,null]")?
+    let lt = luab_from_json(arr.clone())
+    assert lt.clone().tag == 5i64 && lt.clone().has_mt && lt.clone().typehint == 1i64
+    assert lt.clone().keys.len() == 1u64 && lt.clone().keys[0u64].clone().i == 2i64
+    assert lt.clone().nils.len() == 2u64 && lt.clone().nils[0u64].clone().i == 1i64 && lt.clone().nils[1u64].clone().i == 3i64
+    let back = luab_maybe_to_json(lt.clone())
+    if back is .Some(bv) { assert star_json_equal(bv.clone(), arr.clone()) } else { assert false }
+    // Vector 12: empty unhinted table -> object; array-hinted -> array.
+    let empty = luab_table_new()
+    let eo = luab_maybe_to_json(empty.clone())
+    if eo is .Some(v) {
+        if v is .Object { keys, values } { assert keys.len() == 0u64 } else { assert false }
+    } else { assert false }
+    let eh = luab_json_mt_attach(empty.clone(), 1i64)
+    let eho = luab_maybe_to_json(eh.clone())
+    if eho is .Some(v) {
+        if v is .List { items } { assert items.len() == 0u64 } else { assert false }
+    } else { assert false }
+    // Vector 14: {[3]="x"} unhinted -> {"3":"x"}; array hint -> [null,null,"x"].
+    let t3 = luab_table_new()
+    let t3r = luab_table_raw_set(t3.clone(), luab_int(3i64), luab_str("x".clone()))
+    let o14 = luab_maybe_to_json(t3r.0.clone())
+    if o14 is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("{\"3\":\"x\"}")?) } else { assert false }
+    let t3h = luab_json_mt_attach(t3r.0.clone(), 1i64)
+    let l14 = luab_maybe_to_json(t3h.clone())
+    if l14 is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("[null,null,\"x\"]")?) } else { assert false }
+    // Vector 15: object-hinted {[1]="numeric",["1"]="string"} -> {"1":"numeric"}.
+    let tc = luab_table_new()
+    let c1 = luab_table_raw_set(tc.clone(), luab_int(1i64), luab_str("numeric".clone()))
+    let c2 = luab_table_raw_set(c1.0.clone(), luab_str("1".clone()), luab_str("string".clone()))
+    let tch = luab_json_mt_attach(c2.0.clone(), 2i64)
+    let oc = luab_maybe_to_json(tch.clone())
+    if oc is .Some(v) {
+        assert star_json_equal(v.clone(), std.json.Value.parse("{\"1\":\"numeric\"}")?)
+        if v is .Object { keys, values } { assert keys.len() == 1u64 }
+    } else { assert false }
+    // Fractional float key formats with fmt::to_string (lua_json_test arrayLogic2).
+    let tf = luab_table_new()
+    let f1 = luab_table_raw_set(tf.clone(), luab_int(1i64), luab_str("foo".clone()))
+    let f2 = luab_table_raw_set(f1.0.clone(), luab_float(2.1), luab_str("bar".clone()))
+    let of = luab_maybe_to_json(f2.0.clone())
+    if of is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("{\"1\":\"foo\",\"2.1\":\"bar\"}")?) } else { assert false }
+    // asInteger matrix.
+    assert luab_as_integer(luab_int(5i64)) == .Some(5i64)
+    assert luab_as_integer(luab_float(3.0)) == .Some(3i64)
+    assert luab_as_integer(luab_float(3.5)) is .None
+    assert luab_as_integer(luab_str("3".clone())) is .None
+    assert luab_as_integer(luab_bool(true)) is .None
+    assert luab_as_integer(luab_nil()) is .None
+    // JsonObject / JsonArray cross rules and throwing inner conversion.
+    let jo = luab_maybe_to_json_obj_checked(luab_table_new(), "Json".clone())
+    if jo.0 { assert jo.1 is .Object { .. } } else { assert false }
+    let ja = luab_maybe_to_json_arr_checked(luab_table_new(), "Json".clone())
+    if ja.0 { assert ja.1 is .List { .. } } else { assert false }
+    let nonempty = luab_table_new()
+    let ne = luab_table_raw_set(nonempty.clone(), luab_int(1i64), luab_int(1i64))
+    assert luab_maybe_to_json_arr_checked(ne.0.clone(), "Json".clone()).0
+    let arr_obj = luab_maybe_to_json_obj_checked(ne.0.clone(), "Json".clone())
+    assert arr_obj.0 == false && arr_obj.2 == "".clone()
+    let fnv = luab_ref(6i64, 1i64, 1i64, 1i64)
+    let fn_t = luab_table_new()
+    let fnr = luab_table_raw_set(fn_t.clone(), luab_str("f".clone()), fnv.clone())
+    let fail = luab_maybe_to_json_obj_checked(fnr.0.clone(), "Json".clone())
+    assert fail.0 == false && fail.2 == "Error converting LuaValue to type 'Json'".clone()
+    // jarrayCreate/jobjectCreate return empty Json containers.
+    assert luab_jarray_create() is .List { .. }
+    assert luab_jobject_create() is .Object { .. }
+}
+
+test "bloodbound.E217a json containers jcont" {
+    // jarray / jobject (StarLua.cpp:1481-1498): retag resets __nils to fresh empty.
+    let ja = luab_jarray_checked(.None, "Maybe<LuaTable>".clone())
+    assert ja.0 && ja.1.clone().has_mt && ja.1.clone().typehint == 1i64 && ja.1.clone().keys.len() == 0u64
+    let jb = luab_jobject_checked(.Some(luab_nil()), "Maybe<LuaTable>".clone())
+    assert jb.0 && jb.1.clone().typehint == 2i64
+    let jbad = luab_jarray_checked(.Some(luab_int(5i64)), "Maybe<LuaTable>".clone())
+    assert jbad.0 == false && jbad.2 == "Error converting LuaValue to type 'Maybe<LuaTable>'".clone()
+    let with_marker = luab_json_mt_attach(luab_table_new(), 1i64)
+    let wm1 = luab_table_set(with_marker.clone(), luab_str("a".clone()), luab_nil())
+    assert wm1.1 && wm1.0.clone().nils.len() == 1u64
+    let retagged = luab_json_mt_attach(wm1.0.clone(), 1i64)
+    assert retagged.clone().nils.len() == 0u64
+    // VM key semantics: Int(1) vs Float(1.0) host inequality, one VM key, second wins.
+    assert luab_val_eq(luab_int(1i64), luab_float(1.0)) == false
+    let kt = luab_table_new()
+    let k1 = luab_table_raw_set(kt.clone(), luab_int(1i64), luab_str("first".clone()))
+    let k2 = luab_table_raw_set(k1.0.clone(), luab_float(1.0), luab_str("second".clone()))
+    assert k2.1 && k2.0.clone().keys.len() == 1u64
+    assert k2.0.clone().keys[0u64].clone().tag == 2i64
+    assert luab_table_get(k2.0.clone(), luab_int(1i64)).clone().s == "second".clone()
+    // VM insertion rejects nil and NaN keys.
+    let nilkey = luab_table_raw_set(luab_table_new(), luab_nil(), luab_int(1i64))
+    assert nilkey.1 == false && nilkey.2 == "table index is nil".clone()
+    let nankey = luab_table_raw_set(luab_table_new(), luab_float(0.0 / 0.0), luab_int(1i64))
+    assert nankey.1 == false && nankey.2 == "table index is NaN".clone()
+    // __newindex (StarLua.cpp:1351-1373): absent+nil adds marker; absent+non-nil clears;
+    // existing raw field overwritten with nil deletes without marker; raw writes bypass.
+    let t0 = luab_json_mt_attach(luab_table_new(), 1i64)
+    let s1 = luab_table_set(t0.clone(), luab_str("x".clone()), luab_int(1i64))
+    assert s1.1 && s1.0.clone().nils.len() == 0u64 && s1.0.clone().keys.len() == 1u64
+    let s2 = luab_table_set(s1.0.clone(), luab_str("x".clone()), luab_nil())
+    assert s2.1 && s2.0.clone().keys.len() == 0u64 && s2.0.clone().nils.len() == 0u64
+    let s3 = luab_table_set(s2.0.clone(), luab_str("y".clone()), luab_nil())
+    assert s3.1 && s3.0.clone().nils.len() == 1u64 && s3.0.clone().nils[0u64].clone().s == "y".clone()
+    let s4 = luab_table_set(s3.0.clone(), luab_str("y".clone()), luab_int(2i64))
+    assert s4.1 && s4.0.clone().nils.len() == 0u64 && s4.0.clone().keys.len() == 1u64
+    let raw0 = luab_json_mt_attach(luab_table_new(), 1i64)
+    let raw1 = luab_table_raw_set(raw0.clone(), luab_str("z".clone()), luab_nil())
+    assert raw1.1 && raw1.0.clone().nils.len() == 0u64 && raw1.0.clone().keys.len() == 0u64
+    // jremove: removes both marker and live entry.
+    let obj = std.json.Value.parse("{\"a\":null,\"b\":1}")?
+    let ot = luab_from_json(obj.clone())
+    let rm = luab_jremove_checked(ot.clone(), luab_str("a".clone()))
+    assert rm.0 && rm.1.clone().nils.len() == 0u64
+    let rm_json = luab_maybe_to_json(rm.1.clone())
+    if rm_json is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("{\"b\":1}")?) } else { assert false }
+    let rm2 = luab_jremove_checked(rm.1.clone(), luab_str("b".clone()))
+    assert rm2.0 && rm2.1.clone().keys.len() == 0u64
+    let rm_json2 = luab_maybe_to_json(rm2.1.clone())
+    if rm_json2 is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("{}")?) } else { assert false }
+    // jsize (StarLua.cpp:1509-1543): hintList max index; otherwise markers + live count.
+    let arr = luab_from_json(std.json.Value.parse("[1,null,3]")?)
+    assert luab_jsize(arr.clone()) == 3u64
+    let plain_arr = std.json.Value.parse("[1,2,3,4,5]")?
+    assert luab_jsize(luab_from_json(plain_arr.clone())) == 5u64
+    let unhinted = luab_table_new()
+    let u1 = luab_table_raw_set(unhinted.clone(), luab_int(1i64), luab_int(1i64))
+    let u2 = luab_table_raw_set(u1.0.clone(), luab_int(2i64), luab_int(2i64))
+    assert luab_jsize(u2.0.clone()) == 2u64
+    let obj2 = luab_from_json(std.json.Value.parse("{\"a\":1,\"b\":null}")?)
+    assert luab_jsize(obj2.clone()) == 2u64
+    let badkey = luab_table_new()
+    let bk1 = luab_table_raw_set(badkey.clone(), luab_int(1i64), luab_int(1i64))
+    let bk2 = luab_table_raw_set(bk1.0.clone(), luab_str("x".clone()), luab_int(2i64))
+    assert luab_jsize(luab_json_mt_attach(bk2.0.clone(), 1i64)) == 2u64
+    let negkey = luab_table_new()
+    let nk1 = luab_table_raw_set(negkey.clone(), luab_int(-1i64), luab_int(1i64))
+    assert luab_jsize(luab_json_mt_attach(nk1.0.clone(), 1i64)) == 1u64
+    // jresize (StarLua.cpp:1545-1563): shrink drops > target; grow re-sets target slot
+    // through __newindex (marker at target; list gaps fill with null on encode).
+    let big = luab_from_json(std.json.Value.parse("[1,2,3,4,null,null,8]")?)
+    let shr = luab_jresize_checked(big.clone(), 4u64)
+    assert shr.0
+    let shrj = luab_maybe_to_json(shr.1.clone())
+    if shrj is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("[1,2,3,4]")?) } else { assert false }
+    let grow0 = luab_from_json(std.json.Value.parse("[1,2,3,4]")?)
+    let grow = luab_jresize_checked(grow0.clone(), 6u64)
+    assert grow.0 && grow.1.clone().nils.len() == 1u64 && grow.1.clone().nils[0u64].clone().i == 6i64
+    let growj = luab_maybe_to_json(grow.1.clone())
+    if growj is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("[1,2,3,4,null,null]")?) } else { assert false }
+    let shr2 = luab_jresize_checked(grow0.clone(), 4u64)
+    assert shr2.0
+    let shr2j = luab_maybe_to_json(shr2.1.clone())
+    if shr2j is .Some(v) { assert star_json_equal(v.clone(), std.json.Value.parse("[1,2,3,4]")?) } else { assert false }
+}
+
+test "bloodbound.E217a entity context surface" {
+    let methods = luab_entity_methods()
+    assert methods.len() == 96u64
+    let ex = luab_method_find(methods.clone(), "exists".clone())
+    if ex is .Some(m) { assert m.ret == 1i64 && m.args.len() == 0u64 } else { assert false }
+    let pos = luab_method_find(methods.clone(), "position".clone())
+    if pos is .Some(m) { assert m.ret == 6i64 && m.args.len() == 0u64 } else { assert false }
+    let uid = luab_method_find(methods.clone(), "uniqueId".clone())
+    if uid is .Some(m) { assert m.ret == 12i64 } else { assert false }
+    let sm = luab_method_find(methods.clone(), "sendMessage".clone())
+    if sm is .Some(m) {
+        assert m.ret == 13i64 && m.args.len() == 2u64 && m.args[0u64] == 2i64 && m.args[1u64] == 9i64
+    } else { assert false }
+    let cs = luab_method_find(methods.clone(), "callScript".clone())
+    if cs is .Some(m) {
+        assert m.ret == 14i64 && m.args.len() == 2u64 && m.args[0u64] == 2i64 && m.args[1u64] == 10i64
+    } else { assert false }
+    let sp = luab_method_find(methods.clone(), "statusProperty".clone())
+    if sp is .Some(m) { assert m.ret == 10i64 && m.args[0u64] == 2i64 && m.args[1u64] == 3i64 } else { assert false }
+    let sw = luab_method_find(methods.clone(), "containerSwapItems".clone())
+    if sw is .Some(m) {
+        assert m.ret == 3i64 && m.args.len() == 3u64 && m.args[0u64] == 3i64 && m.args[1u64] == 11i64 && m.args[2u64] == 8i64
+    } else { assert false }
+    let mc = luab_method_find(methods.clone(), "movingCollision".clone())
+    if mc is .Some(m) { assert m.ret == 28i64 && m.args[0u64] == 11i64 } else { assert false }
+    let hc = luab_method_find(methods.clone(), "hasCountOfItem".clone())
+    if hc is .Some(m) { assert m.ret == 23i64 && m.args[1u64] == 6i64 } else { assert false }
+    let le = luab_method_find(methods.clone(), "loungingEntities".clone())
+    if le is .Some(m) { assert m.ret == 26i64 && m.args[0u64] == 7i64 } else { assert false }
+    assert luab_method_find(methods.clone(), "nope".clone()) is .None
+    // EntityContext userdata conversion and callerConnection (StarLuaEntityContext.hpp:12-17).
+    let ctx = luab_entity_ctx_new(42i64, -1i64)
+    let cv = luab_entity_ctx_to_val(ctx.clone())
+    assert cv.clone().tag == 8i64 && cv.clone().ud_type == luab_ud_type_entity_ctx()
+    let back = luab_val_to_entity_ctx(cv.clone())
+    if back is .Some(x) { assert x.entity == 42i64 && x.caller == -1i64 } else { assert false }
+    assert luab_caller_connection(ctx.clone()) == 0i64
+    assert luab_caller_connection(luab_entity_ctx_new(42i64, 7i64)) == 7i64
+    let other_ud = luab_userdata(1i64, 1i64, 1i64, luab_ud_type_rpc_promise())
+    assert luab_val_to_entity_ctx(other_ud.clone()) is .None
+    assert luab_val_to_entity_ctx(luab_table_new()) is .None
+    // Wrapper-local error texts.
+    assert luab_entity_missing_error(42i64) == "Entity 42 does not exist".clone()
+    assert luab_entity_hand_error("left".clone()) == "Unknown tool hand left".clone()
+    assert luab_entity_no_interact_error() == "No interact permissions.".clone()
+    assert luab_entity_not_in_world_error() == "Entity not in world".clone()
+}
+
+test "bloodbound.E217a entity dispatch conversion" {
+    let methods = luab_entity_methods()
+    let ctx = luab_entity_ctx_new(42i64, -1i64)
+    let noargs = Vec.new<LuabVal>()
+    // position() -> Vec2F table of two LuaFloats.
+    let r_pos = luab_entity_dispatch(methods.clone(), ctx.clone(), "position".clone(), noargs.clone(), luab_reply_vec2f(10.5, -2.25))
+    assert r_pos.ok && r_pos.found && r_pos.ret.len() == 1u64
+    let pt = r_pos.ret[0u64].clone()
+    assert pt.clone().tag == 5i64 && luab_table_get(pt.clone(), luab_int(1i64)).clone().f == 10.5
+    assert luab_table_get(pt.clone(), luab_int(2i64)).clone().f == -2.25
+    // Maybe<Vec2F> absent -> nil.
+    let r_vel = luab_entity_dispatch(methods.clone(), ctx.clone(), "velocity".clone(), noargs.clone(), luab_reply_absent())
+    assert r_vel.ok && r_vel.ret.len() == 1u64 && r_vel.ret[0u64].clone().tag == 0i64
+    // name() -> String; type() -> LuaString tag 4.
+    let r_name = luab_entity_dispatch(methods.clone(), ctx.clone(), "name".clone(), noargs.clone(), luab_reply_str("Bob".clone()))
+    assert r_name.ok && r_name.ret[0u64].clone().s == "Bob".clone()
+    let r_type = luab_entity_dispatch(methods.clone(), ctx.clone(), "type".clone(), noargs.clone(), luab_reply_str("monster".clone()))
+    assert r_type.ok && r_type.ret[0u64].clone().tag == 4i64 && r_type.ret[0u64].clone().s == "monster".clone()
+    // description(Maybe<String>): missing -> nil, present -> string, bad -> conversion error.
+    let r_desc0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "description".clone(), noargs.clone(), luab_reply_absent())
+    assert r_desc0.ok && r_desc0.args.len() == 1u64 && r_desc0.args[0u64].clone().tag == 0i64
+    let a1 = Vec.new<LuabVal>()
+    a1.push(luab_str("human".clone()))
+    let r_desc1 = luab_entity_dispatch(methods.clone(), ctx.clone(), "description".clone(), a1.clone(), luab_reply_str("desc".clone()))
+    assert r_desc1.ok && r_desc1.args[0u64].clone().s == "human".clone() && r_desc1.ret[0u64].clone().s == "desc".clone()
+    let a_bad = Vec.new<LuabVal>()
+    a_bad.push(luab_bool(true))
+    let r_desc_bad = luab_entity_dispatch(methods.clone(), ctx.clone(), "description".clone(), a_bad.clone(), luab_reply_empty())
+    assert r_desc_bad.ok == false && r_desc_bad.err == "Error converting LuaValue to type 'Maybe<String>'".clone()
+    // getParameter(String, Maybe<Json>): missing default -> Json Null; present -> Json.
+    let a_gp = Vec.new<LuabVal>()
+    a_gp.push(luab_str("x".clone()))
+    let r_gp0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "getParameter".clone(), a_gp.clone(), luab_reply_json(std.json.Value.from_i64(3i64)))
+    assert r_gp0.ok && r_gp0.args.len() == 2u64 && r_gp0.args[0u64].clone().s == "x".clone() && r_gp0.args[1u64].clone().tag == 0i64
+    assert r_gp0.ret[0u64].clone().tag == 2i64 && r_gp0.ret[0u64].clone().i == 3i64
+    let a_gp2 = Vec.new<LuabVal>()
+    a_gp2.push(luab_str("x".clone())); a_gp2.push(luab_int(5i64))
+    let r_gp1 = luab_entity_dispatch(methods.clone(), ctx.clone(), "getParameter".clone(), a_gp2.clone(), luab_reply_empty())
+    assert r_gp1.ok && r_gp1.args[1u64].clone().tag == 2i64 && r_gp1.args[1u64].clone().i == 5i64
+    let r_gp_bad = luab_entity_dispatch(methods.clone(), ctx.clone(), "getParameter".clone(), noargs.clone(), luab_reply_empty())
+    assert r_gp_bad.ok == false && r_gp_bad.err == "Error converting LuaValue to type 'String'".clone()
+    // sendMessage(String, LuaVariadic<Json>): variadic tail; reply RpcPromise userdata.
+    let a_sm = Vec.new<LuabVal>()
+    a_sm.push(luab_str("msg".clone())); a_sm.push(luab_int(1i64)); a_sm.push(luab_bool(true))
+    let r_sm = luab_entity_dispatch(methods.clone(), ctx.clone(), "sendMessage".clone(), a_sm.clone(), luab_reply_empty())
+    assert r_sm.ok && r_sm.args.len() == 3u64 && r_sm.args[1u64].clone().i == 1i64 && r_sm.args[2u64].clone().b
+    assert r_sm.ret[0u64].clone().tag == 8i64 && r_sm.ret[0u64].clone().ud_type == luab_ud_type_rpc_promise()
+    let r_sm0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "sendMessage".clone(), a_gp.clone(), luab_reply_empty())
+    assert r_sm0.ok && r_sm0.args.len() == 1u64
+    // callScript(String, LuaVariadic<LuaValue>): raw values pass through; Maybe<LuaValue>.
+    let a_cs = Vec.new<LuabVal>()
+    a_cs.push(luab_str("fn".clone())); a_cs.push(luab_int(9i64)); a_cs.push(luab_str("z".clone()))
+    let r_cs = luab_entity_dispatch(methods.clone(), ctx.clone(), "callScript".clone(), a_cs.clone(), luab_reply_val(luab_int(7i64)))
+    assert r_cs.ok && r_cs.args.len() == 3u64 && r_cs.args[2u64].clone().s == "z".clone()
+    assert r_cs.ret[0u64].clone().tag == 2i64 && r_cs.ret[0u64].clone().i == 7i64
+    let r_cs0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "callScript".clone(), a_gp.clone(), luab_reply_absent())
+    assert r_cs0.ok && r_cs0.ret[0u64].clone().tag == 0i64
+    let r_cs_err = luab_entity_dispatch(methods.clone(), ctx.clone(), "callScript".clone(), a_gp.clone(), luab_reply_err(luab_entity_missing_error(42i64)))
+    assert r_cs_err.ok == false && r_cs_err.err == "Entity 42 does not exist".clone()
+    // handItem / handItemDescriptor validate the hand name after String conversion.
+    let a_hand = Vec.new<LuabVal>()
+    a_hand.push(luab_str("primary".clone()))
+    let r_h1 = luab_entity_dispatch(methods.clone(), ctx.clone(), "handItem".clone(), a_hand.clone(), luab_reply_str("pickaxe".clone()))
+    assert r_h1.ok && r_h1.ret[0u64].clone().s == "pickaxe".clone()
+    let a_hand_bad = Vec.new<LuabVal>()
+    a_hand_bad.push(luab_str("left".clone()))
+    let r_h2 = luab_entity_dispatch(methods.clone(), ctx.clone(), "handItem".clone(), a_hand_bad.clone(), luab_reply_empty())
+    assert r_h2.ok == false && r_h2.err == "Unknown tool hand left".clone()
+    let r_h3 = luab_entity_dispatch(methods.clone(), ctx.clone(), "handItem".clone(), noargs.clone(), luab_reply_empty())
+    assert r_h3.ok == false && r_h3.err == "Error converting LuaValue to type 'String'".clone()
+    let a_alt = Vec.new<LuabVal>()
+    a_alt.push(luab_str("alt".clone()))
+    let r_h4 = luab_entity_dispatch(methods.clone(), ctx.clone(), "handItemDescriptor".clone(), a_alt.clone(), luab_reply_json(std.json.Value.parse("{\"name\":\"x\"}")?))
+    assert r_h4.ok && r_h4.ret[0u64].clone().tag == 5i64
+    // statusProperty(String, Json): missing def becomes Json Null (nil canonical).
+    let a_sp = Vec.new<LuabVal>()
+    a_sp.push(luab_str("hp".clone()))
+    let r_sp0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "statusProperty".clone(), a_sp.clone(), luab_reply_absent())
+    assert r_sp0.ok && r_sp0.args.len() == 2u64 && r_sp0.args[1u64].clone().tag == 0i64 && r_sp0.ret[0u64].clone().tag == 0i64
+    // hasCountOfItem(Json, Maybe<bool>): missing exactMatch is absent nil.
+    let a_hc = Vec.new<LuabVal>()
+    let desc = luab_from_json(std.json.Value.parse("{\"name\":\"stone\"}")?)
+    a_hc.push(desc.clone())
+    let r_hc0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "hasCountOfItem".clone(), a_hc.clone(), luab_reply_i64(3i64))
+    assert r_hc0.ok && r_hc0.args.len() == 2u64 && r_hc0.args[1u64].clone().tag == 0i64
+    assert r_hc0.ret[0u64].clone().tag == 2i64 && r_hc0.ret[0u64].clone().i == 3i64
+    let a_hc2 = Vec.new<LuabVal>()
+    a_hc2.push(desc.clone()); a_hc2.push(luab_bool(true))
+    let r_hc1 = luab_entity_dispatch(methods.clone(), ctx.clone(), "hasCountOfItem".clone(), a_hc2.clone(), luab_reply_absent())
+    assert r_hc1.ok && r_hc1.args[1u64].clone().tag == 1i64 && r_hc1.ret[0u64].clone().tag == 0i64
+    // loungingEntities(Maybe<size_t>): missing nil; present int; List<EntityId> return.
+    let r_le0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "loungingEntities".clone(), noargs.clone(), luab_reply_absent())
+    assert r_le0.ok && r_le0.args.len() == 1u64 && r_le0.args[0u64].clone().tag == 0i64
+    let a_le = Vec.new<LuabVal>()
+    a_le.push(luab_int(2i64))
+    let r_le1 = luab_entity_dispatch(methods.clone(), ctx.clone(), "loungingEntities".clone(), a_le.clone(), luab_reply_json(std.json.Value.parse("[1,2,3]")?))
+    assert r_le1.ok && r_le1.args[0u64].clone().i == 2i64
+    let le_tbl = r_le1.ret[0u64].clone()
+    assert le_tbl.clone().tag == 5i64 && le_tbl.clone().keys.len() == 3u64 && luab_table_get(le_tbl.clone(), luab_int(3i64)).clone().i == 3i64
+    // containerSwapItems(Json, size_t, bool): missing bool becomes false (LuaConverter<bool> nil -> false).
+    let a_sw = Vec.new<LuabVal>()
+    a_sw.push(luab_from_json(std.json.Value.parse("[{\"name\":\"stone\"}]")?)); a_sw.push(luab_int(0i64))
+    let r_sw = luab_entity_dispatch(methods.clone(), ctx.clone(), "containerSwapItems".clone(), a_sw.clone(), luab_reply_empty())
+    assert r_sw.ok && r_sw.args.len() == 3u64 && r_sw.args[2u64].clone().tag == 1i64 && r_sw.args[2u64].clone().b == false
+    // containerItemAt(size_t) conversion error; canDamage(EntityId).
+    let a_bad_size = Vec.new<LuabVal>()
+    a_bad_size.push(luab_str("x".clone()))
+    let r_cia = luab_entity_dispatch(methods.clone(), ctx.clone(), "containerItemAt".clone(), a_bad_size.clone(), luab_reply_empty())
+    assert r_cia.ok == false && r_cia.err == "Error converting LuaValue to type 'size_t'".clone()
+    let r_cd = luab_entity_dispatch(methods.clone(), ctx.clone(), "canDamage".clone(), a_le.clone(), luab_reply_bool(true))
+    assert r_cd.ok && r_cd.args[0u64].clone().i == 2i64 && r_cd.ret[0u64].clone().b
+    let r_cd_bad = luab_entity_dispatch(methods.clone(), ctx.clone(), "canDamage".clone(), noargs.clone(), luab_reply_empty())
+    assert r_cd_bad.ok == false && r_cd_bad.err == "Error converting LuaValue to type 'EntityId'".clone()
+    // RectF, PolyF, List<Vec2I>, Maybe<List<JsonArray>>, StringList, LuaVariadic returns.
+    let r_mb = luab_entity_dispatch(methods.clone(), ctx.clone(), "metaBoundBox".clone(), noargs.clone(), luab_reply_rectf(1.0, 2.0, 3.0, 4.0))
+    assert r_mb.ok && luab_table_get(r_mb.ret[0u64].clone(), luab_int(4i64)).clone().f == 4.0
+    let r_mb_null = luab_entity_dispatch(methods.clone(), ctx.clone(), "metaBoundBox".clone(), noargs.clone(), luab_reply_rectf(3.4028234663852886e38, 3.4028234663852886e38, -3.4028234663852886e38, -3.4028234663852886e38))
+    assert r_mb_null.ok && r_mb_null.ret[0u64].clone().tag == 0i64
+    let pv = Vec.new<LV2>()
+    pv.push(LV2 { x: 0.0f32, y: 0.0f32 }); pv.push(LV2 { x: 1.0f32, y: 0.0f32 }); pv.push(LV2 { x: 0.0f32, y: 1.0f32 })
+    let r_cp = luab_entity_dispatch(methods.clone(), ctx.clone(), "collisionPoly".clone(), noargs.clone(), luab_reply_polyf(pv.clone()))
+    assert r_cp.ok && r_cp.ret[0u64].clone().keys.len() == 3u64
+    let r_os = luab_entity_dispatch(methods.clone(), ctx.clone(), "objectSpaces".clone(), noargs.clone(), luab_reply_json(std.json.Value.parse("[[1,2],[3,4]]")?))
+    assert r_os.ok && r_os.ret[0u64].clone().keys.len() == 2u64
+    let sp0 = luab_table_get(r_os.ret[0u64].clone(), luab_int(1i64))
+    assert luab_table_get(sp0.clone(), luab_int(1i64)).clone().i == 1i64 && luab_table_get(sp0.clone(), luab_int(2i64)).clone().i == 2i64
+    let r_sum = luab_entity_dispatch(methods.clone(), ctx.clone(), "activeUniqueStatusEffectSummary".clone(), noargs.clone(), luab_reply_json(std.json.Value.parse("[[\"burn\",2.5],[\"poison\"]]")?))
+    assert r_sum.ok && r_sum.ret[0u64].clone().keys.len() == 2u64
+    let r_rn = luab_entity_dispatch(methods.clone(), ctx.clone(), "resourceNames".clone(), noargs.clone(), luab_reply_json(std.json.Value.parse("[\"health\",\"energy\"]")?))
+    assert r_rn.ok && luab_table_get(r_rn.ret[0u64].clone(), luab_int(2i64)).clone().s == "energy".clone()
+    let two = Vec.new<LuabVal>()
+    two.push(luab_int(5i64)); two.push(luab_int(2i64))
+    let r_as = luab_entity_dispatch(methods.clone(), ctx.clone(), "anchorState".clone(), noargs.clone(), luab_reply_vals(two.clone()))
+    assert r_as.ok && r_as.ret.len() == 2u64 && r_as.ret[0u64].clone().i == 5i64 && r_as.ret[1u64].clone().i == 2i64
+    let r_as0 = luab_entity_dispatch(methods.clone(), ctx.clone(), "anchorState".clone(), noargs.clone(), luab_reply_vals(Vec.new<LuabVal>()))
+    assert r_as0.ok && r_as0.ret.len() == 0u64
+    // liquidId u8 narrowing; uniqueId nullterm truncation; stat float; containerSize Maybe<int>.
+    let r_lid = luab_entity_dispatch(methods.clone(), ctx.clone(), "liquidId".clone(), noargs.clone(), luab_reply_i64(259i64))
+    assert r_lid.ok && r_lid.ret[0u64].clone().tag == 2i64 && r_lid.ret[0u64].clone().i == 3i64
+    let rawu = Vec.new<u8>()
+    rawu.push(97u8); rawu.push(0u8); rawu.push(98u8)
+    let us = std.text.from_utf8_lossy(rawu.clone())
+    let r_uid = luab_entity_dispatch(methods.clone(), ctx.clone(), "uniqueId".clone(), noargs.clone(), luab_reply_str(us.clone()))
+    assert r_uid.ok && luab_maybe_to_str(r_uid.ret[0u64].clone()) == .Some("a".clone())
+    let r_stat = luab_entity_dispatch(methods.clone(), ctx.clone(), "stat".clone(), a_sp.clone(), luab_reply_f64(1.25))
+    assert r_stat.ok && r_stat.ret[0u64].clone().f == 1.25
+    let r_csz = luab_entity_dispatch(methods.clone(), ctx.clone(), "containerSize".clone(), noargs.clone(), luab_reply_i64(10i64))
+    assert r_csz.ok && r_csz.ret[0u64].clone().i == 10i64
+    // Unknown method and host error passthrough.
+    let r_unknown = luab_entity_dispatch(methods.clone(), ctx.clone(), "nope".clone(), noargs.clone(), luab_reply_empty())
+    assert r_unknown.ok == false && r_unknown.found == false
+    let r_hosterr = luab_entity_dispatch(methods.clone(), ctx.clone(), "name".clone(), noargs.clone(), luab_reply_err("boom".clone()))
+    assert r_hosterr.ok == false && r_hosterr.err == "boom".clone()
+}

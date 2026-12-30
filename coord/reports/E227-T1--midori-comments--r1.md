@@ -31,11 +31,19 @@ Every remaining comment line carries at least one of: an original `file:line` / 
 
 ## Gates evidence (identical to original)
 - Command: `bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh "/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe" check|test --engine native <probe> -k 'E227a'`
-- Probe: /tmp/midori/comments/probes/e227 (probe_clean.blood = main.blood + cleaned parts) vs /tmp/midori/comments/orig/e227 (probe.blood = main.blood + original parts).
+- Probe: /tmp/midori/comments/pc/e227/probe.blood (main.blood + cleaned parts) vs /tmp/midori/comments/orig/e227 (probe.blood = main.blood + original parts).
 - Logs: /tmp/midori/comments/logs/{orig,cleaned2}-e227.log
 
 | Run | Result |
 |---|---|
+| orig | === check e227 orig |
+| orig | ok: check |
+| orig | === test e227 orig |
+| orig | ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0 |
+| cleaned2 | === check e227 cleaned |
+| cleaned2 | ok: check |
+| cleaned2 | === test e227 cleaned |
+| cleaned2 | ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0 |
 
 ## Deferred / risks
 - None. Only `//` comment lines were removed; no code, string, test name or assertion changed. The diff is deletions only (no modified lines).
