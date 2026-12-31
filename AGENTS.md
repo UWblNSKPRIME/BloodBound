@@ -6,7 +6,7 @@
 - Never revert other agents' uncommitted changes in this shared checkout; stage only your files.
 - After every edit: `blood test`; at the end of a part: `blood check` + `blood lint` + release build.
 - Gates (all must be green before commit): `blood check main.blood` -> `ok: check`; targeted and full `blood test --engine native main.blood` -> `failed=0`; `blood lint` -> 0 `: error lint` lines (warnings and exit 1 are fine); release build ok; `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` -> exit 0, `OK 102 sources`.
-- Toolchain and cache live on `D:` (`BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-cache'`); install nothing on `C:`; never run two heavy `blood.exe` runs at once.
+- Toolchain and cache live on `D:` (`BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-cache'`; compiler is blood 0.0.28 at `D:\Projects\BloodStarBound\.blood-0.0.28\bin\blood.exe` with its own cache `D:\Projects\BloodStarBound\.blood-0.0.28\cache`, switched 2026-12-31); install nothing on `C:`; never run two heavy `blood.exe` runs at once.
 - A wave closes only after an independent verifier (not the author) returns `ACCEPT`; fix `REJECT` blockers with regression tests, then re-verify.
 - Document divergences honestly: `Deferred`, `Injected`, `Divergence`; reproduce original quirks instead of silently fixing them.
 - New docs, skills, scripts, wiki pages and reports are in English; old Russian wiki/reports stay as evidence.

@@ -46,8 +46,8 @@ Hard rules:
 ## 4. Tools and environment
 
 - Shell: bash on Windows (Git Bash). Export the cache in every shell:
-  `export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-cache'`.
-- Compiler: `"/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe"` (the PowerShell `blood` profile function is optional; direct calls work).
+  `export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-cache'` (the 0.0.28 toolchain uses its own cache `D:\Projects\BloodStarBound\.blood-0.0.28\cache`).
+- Compiler: `"/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe"` (blood 0.0.28, experimental Windows build, switched 2026-12-31; isolated cache `D:\Projects\BloodStarBound\.blood-0.0.28\cache`; the previous 0.0.23 binary at `/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe` stays for reference. The PowerShell `blood` profile function is optional; direct calls work).
 - Commands: `blood check main.blood`; `blood test --engine native main.blood -k '<prefix>'`; `blood test --engine native main.blood`; `blood lint main.blood`; `blood build --release --opt 2 -o bloodbound.exe`; `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820`.
 - `blood lint` exits 1 when warnings exist. Count errors with `grep -c ': error lint' <log>`; the count must be 0.
 - Never run two heavy `blood.exe` runs (`check`, `test`, `lint`, `build`) at the same time on this machine.
