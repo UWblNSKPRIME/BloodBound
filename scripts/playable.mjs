@@ -27,6 +27,13 @@ const SCENARIOS = {
       { id: "profile.clean", kind: "exe", args: ["--check", "--clean", "--steam", STEAM], expect: /OK \d+ sources/ },
       { id: "profile.workshop", kind: "exe", args: ["--workshop", WORKSHOP], expect: /OK \d+ sources[\s\S]*Loaded \/interface\/title\/starbound\.png/ },
       {
+        id: "reference.title-config",
+        kind: "reference",
+        asset: "/interface/windowconfig/title.config",
+        args: ["--json", "/interface/windowconfig/title.config", "--workshop", WORKSHOP],
+        expect: /OK \d+ sources/,
+      },
+      {
         id: "profile.missing-pak",
         kind: "exe",
         args: ["--check", "--clean", "--pak", path.join(RUNS_DIR, "no-such-base.pak"), "--steam", STEAM],
@@ -77,10 +84,22 @@ function stamp(date) {
   return date.toISOString().replace(/[-:]/g, "").replace(/\..*/, "Z");
 }
 
+function referenceDocument(output) {
+  const line = output
+    .split(/\r?\n/)
+    .find((l) => l.startsWith("{") && l.trim().endsWith("}"));
+  if (!line) return null;
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
 function runCheck(check, runDir, timeoutMs) {
   const logFile = path.join(runDir, "logs", `${check.id}.log`);
   const started = Date.now();
-  const r = check.kind === "blood" ? blood(check.args, logFile, timeoutMs) : exe(check.args, timeoutMs);
+  const r = check.kind === "exe" || check.kind === "reference" ? exe(check.args, timeoutMs) : blood(check.args, logFile, timeoutMs);
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
   writeFileSync(logFile, output);
   const exitCode = r.status ?? (r.error ? 1 : 0);
@@ -99,6 +118,21 @@ function runCheck(check, runDir, timeoutMs) {
     expected: check.expectNonZero ? "non-zero exit and diagnostic" : check.expect ? String(check.expect) : `<=${check.maxErrors ?? 0} ${check.errorLines ?? ""}`.trim(),
     actual: check.errorLines ? `${errorLines} ${check.errorLines}` : output.trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 300),
   };
+  if (check.kind === "reference") {
+    const doc = referenceDocument(output);
+    const line = output.split(/\r?\n/).find((l) => l.startsWith("{") && l.trim().endsWith("}")) ?? "";
+    writeFileSync(path.join(runDir, "references", `${check.asset.replace(/[^a-z0-9.]/gi, "_")}.json`), line);
+    result.reference = {
+      asset: check.asset,
+      parsed: Boolean(doc),
+      bytes: Buffer.byteLength(line),
+      sha256: createHash("sha256").update(line).digest("hex"),
+      command: `${path.basename(EXE)} ${check.args.join(" ")}`,
+    };
+    if (!doc) ok = false;
+    result.ok = ok;
+    result.actual = doc ? `json ${result.reference.bytes} B sha256 ${result.reference.sha256.slice(0, 16)}…` : "no JSON document in output";
+  }
   if (check.kind === "blood" && check.id === "gate.tests") {
     const m = /executed=(\d+) passed=(\d+) failed=(\d+)/.exec(output);
     if (m) result.counts = { executed: Number(m[1]), passed: Number(m[2]), failed: Number(m[3]) };
@@ -111,6 +145,7 @@ function baseline(opts) {
   const runId = `${stamp(startedAt)}-${opts.seed}`;
   const runDir = path.join(opts.out || RUNS_DIR, runId);
   mkdirSync(path.join(runDir, "logs"), { recursive: true });
+  mkdirSync(path.join(runDir, "references"), { recursive: true });
 
   const scenario = SCENARIOS.baseline;
   const manifest = {
@@ -149,8 +184,10 @@ function baseline(opts) {
     process.stdout.write(`${results.at(-1).ok ? "ok  " : results.at(-1).skipped ? "skip" : "FAIL"} ${check.id}\n`);
   }
 
+  const references = Object.fromEntries(results.filter((r) => r.reference).map((r) => [r.reference.asset, r.reference]));
   const manifestAfter = {
     ...manifest,
+    references,
     finishedAt: new Date().toISOString(),
     outputs: { exeAfter: sha256(EXE), exeBytes: existsSync(EXE) ? statSync(EXE).size : null },
   };

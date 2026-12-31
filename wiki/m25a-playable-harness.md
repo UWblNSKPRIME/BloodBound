@@ -20,12 +20,13 @@ Plan: `docs/playable-release-plan.md` §P0. Harness: `scripts/playable.mjs` — 
 | `profile.clean` | `bloodbound.exe --check --clean --steam D:/Steam/...` | exit 0, `OK N sources` (2 sources, no workshop, no auto mods) |
 | `profile.workshop` | `bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` | exit 0, `OK 102 sources` + `Loaded /interface/title/starbound.png`; the source list is captured into `manifest.json` |
 | `profile.missing-pak` | `bloodbound.exe --check --clean --pak <absent>.pak` | non-zero exit and `BloodBound error - Missing …` (failure is diagnosed, no earlier success carried over) |
+| `reference.title-config` | `bloodbound.exe --json /interface/windowconfig/title.config --workshop …` | exit 0, one JSON document; its sha256 and byte length go into `manifest.json` → `references` and the document itself into `references/` (P0b: asset after patches) |
 
 Every run records: run id, scenario revision, seed, timestamps, environment (bun, platform, blood binary and cache, steam and workshop dirs), hashes of `main.blood` (lines + sha256), `package.blood`, `workspace.blood`, `coord/tasks.json`, `coord/status-board.md`, exe before and after, and the ordered source manifest from the workshop profile.
 
 ## First recorded run (2026-12-31, seed 42)
 
-Run `20261231T195748Z-42`: all 7 checks pass. `main.blood` 152 327 lines, sha256 `4de15227…`; full suite 671/671; lint 0 error lines; exe rebuilt `3184d02c…` (1 036 288 bytes); workshop profile 102 sources.
+Run `20261231T200355Z-42` (8 checks, with the reference): `title.config` after patches = 1 844 B, sha256 `af878ccb4b6fe558…`; command to repeat: `bloodbound.exe --json /interface/windowconfig/title.config --workshop D:/Steam/steamapps/workshop/content/211820`. Earlier run `20261231T195748Z-42` (7 checks) passed as well. `main.blood` 152 327 lines, sha256 `4de15227…`; full suite 671/671; lint 0 error lines; exe rebuilt `3184d02c…` (1 036 288 bytes); workshop profile 102 sources.
 
 ## Environment overrides
 
