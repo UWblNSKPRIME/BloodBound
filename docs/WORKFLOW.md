@@ -22,7 +22,7 @@ Reproducibly port one OpenStarbound C++ module into Blood with proof of parity, 
 | Reports | `BloodBound\coord\reports\` |
 | Dashboard | `BloodBound\coord\dashboard\`, `http://localhost:7317` |
 | Scratch / temp | `C:\Users\freska\AppData\Local\Temp\opencode\...` and `~/.capy/work/` |
-| Blood compiler cache | `D:\Projects\BloodStarBound\.blood-cache` (outside git; never commit) |
+| Blood compiler cache | `D:\Projects\BloodStarBound\.blood-0.0.28\cache` (outside git; never commit) |
 
 ## 3. Roles and write rights
 
@@ -46,8 +46,8 @@ Hard rules:
 ## 4. Tools and environment
 
 - Shell: bash on Windows (Git Bash). Export the cache in every shell:
-  `export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-cache'` (the 0.0.28 toolchain uses its own cache `D:\Projects\BloodStarBound\.blood-0.0.28\cache`).
-- Compiler: `"/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe"` (blood 0.0.28, experimental Windows build, switched 2026-12-31; isolated cache `D:\Projects\BloodStarBound\.blood-0.0.28\cache`; the previous 0.0.23 binary at `/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe` stays for reference. The PowerShell `blood` profile function is optional; direct calls work).
+  `export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.28\cache'`.
+- Compiler: `"/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe"` (blood 0.0.28, switched 2026-12-31; the previous 0.0.23 binary at `/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe` stays for reference only).
 - Commands: `blood check main.blood`; `blood test --engine native main.blood -k '<prefix>'`; `blood test --engine native main.blood`; `blood lint main.blood`; `blood build --release --opt 2 -o bloodbound.exe`; `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820`.
 - `blood lint` exits 1 when warnings exist. Count errors with `grep -c ': error lint' <log>`; the count must be 0.
 - Never run two heavy `blood.exe` runs (`check`, `test`, `lint`, `build`) at the same time on this machine.
@@ -182,26 +182,13 @@ A module is closed only when all hold:
 
 ## 9. State invariants and the workflow checker
 
-`bun scripts/check-workflow.mjs` validates the repository state (exit 0 clean, exit 1 with `rule-id` messages otherwise; `--root <dir>` checks another copy):
+`bun scripts/check-workflow.mjs` validates the repository state (exit 0 clean, exit 1 with `error <rule-id>: <message>` otherwise; `--root <dir>` checks another copy; `--json` prints a machine-readable report). The rules live in the script; each error message names the fix.
 
-- `tasks-json`: valid JSON, unique ids, required fields, status vocabulary, deps resolve to tasks or `external_done`.
-- `artifact-missing`, `artifact-empty`: every path-like artifact of a task (`coord/`, `wiki/`, `docs/`, `.agents/`, `scripts/`) exists and non-empty markdown is non-empty.
-- `tasks-head`: `tasks.json` `head` is an ancestor of git `HEAD`.
-- `action-log`: every line is valid JSON with `ts` and `action`; rows newer than the cutover (`2026-12-29T00:00:00Z`) also carry `agent_id`, `task_id`, a canonical `action`, `status` in the vocabulary and a non-empty `result`.
-- `reports`: every file in `coord/reports/` is non-empty (names not matching `<task>--<agent>--rN.md` warn).
-- `agents-json`: parses and lists agents with `agent_id`, `role`, `status`.
-- `status-board`: exists and is non-empty.
-- `dashboard`: the embedded snapshot counters match coord files (tasks total/done, reports count, wiki count, action-log length) and its recorded `head` is an ancestor of git `HEAD`.
-- `docs`: `docs/GOALS.md`, `docs/PRINCIPLES.md`, `docs/WORKFLOW.md` exist; `docs/decisions.tsv` has the 6-column header and every row has 6 cells with an ISO timestamp.
-- `skills`: every `.agents/skills/<name>/SKILL.md` has frontmatter `name` and `description`; `verify-bloodbound` feature links resolve.
-- `hygiene`: no committed `.blood` files besides `main.blood`, `package.blood`, `workspace.blood` and `pkg/`.
-- `pipeline-pointer`: root `PIPELINE.md`, if present, mentions `docs/WORKFLOW.md`.
-
-Warnings (printed, exit stays 0): legacy action-log rows before the cutover without canonical fields; `done` tasks without `commit`; `done` tasks without a verifier report in `artifacts`; report names off the `<task>--<agent>--rN.md` pattern.
+Warnings print `warning <rule-id>` and keep exit 0; they do not block.
 
 The git pre-commit hook `.githooks/pre-commit` runs the checker and blocks commits on errors. Install it once per clone: `bash scripts/install-hooks.sh` (sets `git config core.hooksPath .githooks`). `--no-verify` is allowed only in an emergency and must be recorded in `coord/action-log.jsonl`.
 
-Self-test: `bun scripts/test-check-workflow.mjs` copies the checked files (including `.git`) to a temp dir, requires exit 0 on the clean copy, then seeds 22 violations (tasks, action log, reports, agents, status board, dashboard drift, decisions, docs, skills, pipeline pointer, stray `.blood`) and requires each one to fail with its rule id.
+Self-test: `bun scripts/test-check-workflow.mjs` copies the checked files (including `.git`) to a temp dir, requires exit 0 on the clean copy, then seeds one violation per rule and requires each one to fail with its rule id.
 
 ## 10. Constraints
 
@@ -236,29 +223,7 @@ If IMP: patch proposal + tests; ORC moves code into main.blood.
 Format: report per template; heartbeat/status every 10–30 minutes; on a blocker stop and report, do not guess.
 ```
 
-## 12. Loop pseudocode
-
-```text
-for task in topological_order(deps):
-    require deps_done and clean_tree
-    claim(task)
-    if contract_incomplete: recon(task) -> report
-    draft = implement_in_sandbox(contract)          # parts by prefix for large waves
-    targeted_tests(draft) or fix(draft)
-    integrate(draft)                                # ORC only
-    gate = check + targeted + full + lint0 + release + preview
-    if gate red: record; fix; continue
-    commit_code; push                               # pre-commit hook runs check-workflow
-    write_wiki; update_coord; build_dashboard; validate_dashboard
-    append decisions.tsv row for significant decisions
-    verdict = verify_independently(task, rN)
-    if verdict == ACCEPT:
-        close_task; commit_coord; push
-    else:
-        record_reject; rN += 1; goto draft_with_counterexamples
-```
-
-## 13. Lessons from the log
+## 12. Lessons from the log
 
 Real incidents that shaped the rules above (see `coord/action-log.jsonl` and `coord/reports/`):
 
@@ -271,13 +236,3 @@ Real incidents that shaped the rules above (see `coord/action-log.jsonl` and `co
 - **Paused/stopped subagents keep their snapshot**: on resume, tell them the new `HEAD`/SHA256; re-verify instead of reusing stale verdicts.
 - **Scratch probes fail with several `.blood` files** in the workspace directory; keep exactly one.
 - **Legacy action-log rows are heterogeneous**; the checker enforces canonical fields only for rows after the cutover.
-
-## 14. Where things live
-
-- `AGENTS.md` — the short always-loaded contract.
-- `docs/WORKFLOW.md` — this file: process, gates, invariants, checker, lessons.
-- `docs/GOALS.md` — measurable goals (G1–G9; main goals G1 mod compatibility, G2 multiplayer); `docs/PRINCIPLES.md` — decision principles (P1–P8).
-- `docs/decisions.tsv` + `scripts/log.sh` — decision log (`show-me-your-work`).
-- `.agents/skills/verify-bloodbound/` — verification skill, `doctor.sh`, `dash-check.mjs`, feature map `features/`.
-- `.agents/skills/` — `create-verification-skill`, `maintain-verification-skill`, `project-goals`, `design-principles`, `show-me-your-work`, `blast-radius`, `benchmark-checklist`, `perf-evidence-report`, `recall`, `sharpen`.
-- `scripts/check-workflow.mjs`, `scripts/test-check-workflow.mjs`, `.githooks/pre-commit`, `scripts/install-hooks.sh` — state invariants and their self-test.

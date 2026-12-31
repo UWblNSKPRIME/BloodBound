@@ -274,6 +274,45 @@ if (gitOk) {
   }
 }
 
+// 11. agent contract budget and toolchain paths
+const AGENTS_BUDGET = 2400;
+if (exists("AGENTS.md")) {
+  const size = statSync(P("AGENTS.md")).size;
+  if (size > AGENTS_BUDGET) err("agents-budget", `AGENTS.md is ${size} bytes (budget ${AGENTS_BUDGET}); move detail into docs/WORKFLOW.md or a .agents/skills/ SKILL.md`);
+}
+const ACTIVE_BLOOD = "/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe";
+const STALE_TOOLCHAIN = /RobloxExternal App|blood-runtime[\\/]bin[\\/]blood\.exe/;
+const TOOLCHAIN_FILES = [
+  "AGENTS.md",
+  "README.md",
+  "docs/WORKFLOW.md",
+  ".agents/skills/verify-bloodbound/SKILL.md",
+  ".agents/skills/verify-bloodbound/features/README.md",
+  ".agents/skills/verify-bloodbound/features/gates-and-tests.md",
+  ".agents/skills/verify-bloodbound/features/verification-scripts.md",
+  ".agents/skills/verify-bloodbound/scripts/lib.sh",
+  ".agents/skills/verify-bloodbound/scripts/doctor.sh",
+];
+for (const f of TOOLCHAIN_FILES) {
+  if (!exists(f)) continue;
+  readText(f).split(/\r?\n/).forEach((line, i) => {
+    if (STALE_TOOLCHAIN.test(line) && !/previous|reference|stays/i.test(line)) err("toolchain", `${f}:${i + 1} names the previous compiler; use ${ACTIVE_BLOOD} (docs/WORKFLOW.md §4)`);
+  });
+}
+for (const f of [".agents/skills/verify-bloodbound/scripts/lib.sh", ".agents/skills/verify-bloodbound/scripts/doctor.sh"]) {
+  if (!exists(f)) continue;
+  if (!readText(f).includes(ACTIVE_BLOOD)) err("toolchain", `${f} does not default to the active compiler ${ACTIVE_BLOOD} (docs/WORKFLOW.md §4)`);
+}
+
+// 12. verify-bloodbound SKILL.md script table
+if (exists(".agents/skills/verify-bloodbound/SKILL.md")) {
+  readText(".agents/skills/verify-bloodbound/SKILL.md").split(/\r?\n/).forEach((line, i) => {
+    const m = line.match(/^\|\s*`scripts\/([^`]+)`\s*\|/);
+    if (!m) return;
+    if (!exists(".agents/skills/verify-bloodbound/scripts/" + m[1]) && !exists("scripts", m[1])) err("skill-scripts", `.agents/skills/verify-bloodbound/SKILL.md:${i + 1} lists scripts/${m[1]}, which does not exist`);
+  });
+}
+
 const out = {
   root,
   head: gitHead,

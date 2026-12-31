@@ -8,30 +8,9 @@ original OpenStarbound C++ tree (read-only, not part of this repo).
 
 Drop-in compatibility means the same public names, data format, operation order
 and float semantics. Generic optimizations come only from algorithm invariants,
-with no assumptions about a specific scene or input (the `blood-dropin-opt`
-skill). Where the original has a quirk, the port reproduces it and names the
-divergence (`Deferred`, `Injected`, `Divergence`) instead of fixing it silently.
-
-## Current state
-
-Recorded on 2026-12-31. Regenerate each number with the command in parentheses.
-
-- Task cards in `coord/tasks.json`: 35 of 39 are `done`. Open: `E216-T1` (Lua VM
-  and StarLua core), `E218-T1` (runtime I/O and asset layer), `E220-T1`
-  (entities and AI) and `E223-T1` (world generation and layout) are
-  `in_progress`.
-- `main.blood`: 138,157 lines and 597 `test` blocks (`wc -l main.blood`;
-  `grep -c '^test ' main.blood`).
-- `wiki/`: 291 files, one page per ported module plus the plan
-  (`ls wiki | wc -l`).
-- `coord/reports/`: 156 recon, implementation and verification reports
-  (`ls coord/reports | wc -l`).
-- Toolchain: blood 0.0.28 (`<path to blood 0.0.28>`), switched on 2026-12-31
-  (commit `96234ae`). The earlier blood 0.0.23 binary stays on the machine for
-  reference.
-- Last recorded gates on 0.0.28: `ok: check`, 591/591 native tests, 0
-  `: error lint` lines, release build ok, preview `OK 102 sources`. The current
-  run is in `coord/status-board.md`.
+with no assumptions about a specific scene or input. Where the original has a
+quirk, the port reproduces it and names the divergence (`Deferred`, `Injected`,
+`Divergence`) instead of fixing it silently.
 
 ## Build, test, run
 
@@ -39,20 +18,14 @@ Run these commands from the repo root in Git Bash.
 
 ```bash
 cd <this repo>
-export BLOOD_CACHE_DIR=<cache directory outside the repo>
-BLOOD=<path to blood 0.0.28>
+export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.28\cache'
+BLOOD='/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe'
 ```
 
-`BLOOD_CACHE_DIR` is the Blood compiler cache directory. Keep it outside git:
-the repository ignores no build cache, and the cache can grow large. The
-optional PowerShell `blood` profile function sets the variable for you when it
-is configured. A direct `blood.exe` call or `powershell -NoProfile` skips the
-profile function, so export `BLOOD_CACHE_DIR` yourself in every shell.
-
-Keep the toolchain and the caches on the data drive, outside the repository.
-Install nothing on the system drive. The 0.0.28 toolchain can use its own cache
-directory next to the toolchain. Run one heavy `blood.exe` command (`check`,
-`test`, `lint`, `build`) at a time.
+Keep the toolchain and caches on the data drive, outside the repository.
+Install nothing on the system drive. Export `BLOOD_CACHE_DIR` in every shell:
+a direct `blood.exe` call or `powershell -NoProfile` skips the profile function.
+Run one heavy `blood.exe` command (`check`, `test`, `lint`, `build`) at a time.
 
 | Gate | Command | Expect |
 |---|---|---|
@@ -85,7 +58,7 @@ all of them and fails.
 | `coord/` | `tasks.json`, `agents.json`, `status-board.md`, `action-log.jsonl`, `reports/`, `dashboard/` |
 | `docs/` | `GOALS.md`, `PRINCIPLES.md`, `WORKFLOW.md`, `decisions.tsv` |
 | `scripts/` | `check-workflow.mjs`, `test-check-workflow.mjs`, `log.sh`, `install-hooks.sh` |
-| `.agents/skills/` | project skills: `verify-bloodbound`, `formal-verify-movement-tick`, `statechart-e220h`, `blast-radius`, `benchmark-checklist`, `perf-evidence-report`, `project-goals`, `design-principles`, `show-me-your-work`, `create-verification-skill`, `maintain-verification-skill`, `recall`, `sharpen` |
+| `.agents/skills/` | project skills; read `.agents/skills/<name>/SKILL.md` before the matching work |
 | `.githooks/` | `pre-commit` runs `scripts/check-workflow.mjs` |
 | `AGENTS.md` | the short agent contract; read it first |
 | `PIPELINE.md` | pointer to `docs/WORKFLOW.md` for older links |
@@ -93,37 +66,16 @@ all of them and fails.
 
 ## How the workflow works
 
-Five roles, each with one write right (details in `docs/WORKFLOW.md` §3):
+Roles, write rights, the wave loop, gates and the definition of done live in
+`docs/WORKFLOW.md`. ORC is the only writer of `main.blood`, `wiki/`, `coord/`
+and git; every other agent writes in a sandbox, in parts, or in its own report.
+A wave closes only after an independent verifier returns `ACCEPT`.
 
-- **ORC** (orchestrator) assigns tasks, integrates code, runs the gates, and owns
-  `main.blood`, `wiki/`, `coord/` and git. It is the only writer of `main.blood`.
-- **RCN** reads the original and records the contract, edge cases and
-  independent vectors in its own report.
-- **IMP** writes code and tests in a sandbox or a parts file, never in the main
-  checkout, and hands a patch proposal to ORC.
-- **VER** checks the port against the original, recomputes vectors on its own,
-  and returns `ACCEPT` or `REJECT`. The implementation author is never the only
-  verifier.
-- **DASH** maintains `coord/dashboard/`.
-
-A wave moves through one loop: ORC claims the task card and records one writer
-for the code; RCN recon when the contract is incomplete; IMP drafts code and
-tests in its sandbox against the exact original `file:line` ranges; ORC
-integrates the parts into `main.blood` and runs all five gates; ORC commits the
-code, writes the wiki page and updates `coord/` and the dashboard; an
-independent verifier returns `ACCEPT` or `REJECT`. A `REJECT` adds a
-counterexample, a fix commit and a regression test, then a new verification
-round. A wave closes only after `ACCEPT`.
-
-Every claim about the original cites the `file:line` that was read. An undefined
-original symbol is never invented: it becomes `Deferred` or an explicit
-`Injected` seam, and the port reproduces original quirks.
-
-Instrumentation around the loop:
+## Instrumentation
 
 ```bash
 bun scripts/check-workflow.mjs                       # state invariants; exit 0 clean, exit 1 with rule ids
-bun scripts/test-check-workflow.mjs                  # self-test of the checker (seeds 22 violations)
+bun scripts/test-check-workflow.mjs                  # self-test of the checker
 bash scripts/install-hooks.sh                        # run the checker from the git pre-commit hook
 bash scripts/log.sh docs/decisions.tsv <phase> <decision> <why> <evidence> <result>
 bun coord/dashboard/serve.mjs                        # dashboard at http://127.0.0.1:7317
@@ -142,12 +94,11 @@ bun .agents/skills/verify-bloodbound/scripts/dash-check.mjs coord/dashboard/inde
 - `wiki/00-plan-modules.md` — modules M00–M25, porting order and current status.
 - `wiki/m##-*.md` — per-module semantics with original references, line maps,
   deferred and injected items, tests and verdict history.
-- `coord/tasks.json` — the task registry (`E###-T#`, status, deps, acceptance).
-- `coord/status-board.md` — the human-readable projection of the current state.
-- `coord/reports/` — every recon, implementation and verification report.
+- `coord/tasks.json` — the task registry; `coord/status-board.md` — the current
+  state; `coord/reports/` — recon, implementation and verification reports;
+  `coord/action-log.jsonl` — the append-only history of claims, verdicts and
+  commits.
 - `coord/dashboard/` — the progress dashboard (`serve.mjs`, `build.mjs`).
 - `docs/decisions.tsv` — the decision log, appended through `scripts/log.sh`.
 - `.agents/skills/verify-bloodbound/SKILL.md` — how to verify the repo;
   `scripts/doctor.sh` runs first.
-- `coord/action-log.jsonl` — the append-only history of claims, verdicts and
-  commits.

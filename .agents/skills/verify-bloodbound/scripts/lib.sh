@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO="${BLOODBOUND_REPO:-/d/Projects/BloodStarBound/BloodBound}"
-BLOOD="${BLOOD_EXE:-/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe}"
+BLOOD="${BLOOD_EXE:-/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe}"
 BLOOD_RUN="${BLOOD_RUN:-/c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh}"
 ORIGINAL="${ORIGINAL_CPP:-/d/Projects/BloodStarBound/OpenStarbound/source}"
 WORKSHOP="${BLOODBOUND_WORKSHOP:-D:/Steam/steamapps/workshop/content/211820}"

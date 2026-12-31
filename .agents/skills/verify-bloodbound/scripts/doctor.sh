@@ -4,10 +4,10 @@
 set -euo pipefail
 
 REPO="${BLOODBOUND_REPO:-/d/Projects/BloodStarBound/BloodBound}"
-BLOOD="${BLOOD_EXE:-/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe}"
+BLOOD="${BLOOD_EXE:-/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe}"
 BLOOD_RUN="${BLOOD_RUN:-/c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh}"
 ORIGINAL="${ORIGINAL_CPP:-/d/Projects/BloodStarBound/OpenStarbound/source}"
-export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-D:\\Projects\\BloodStarBound\\.blood-cache}"
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-D:\Projects\BloodStarBound\.blood-0.0.28\cache}"
 
 cd "$REPO"
 echo "repo: $REPO"

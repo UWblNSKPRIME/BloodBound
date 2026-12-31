@@ -32,7 +32,7 @@ Preconditions:
 - **Contract oracle.** `bash .agents/skills/verify-bloodbound/scripts/contract-oracle.sh`. It prints the compiled oracle line, the first vectors, `generated N assertions`, the `blood test ... -k 'bloodbound.E232v oracle'` result and `VERDICT: PASS`.
 - **Smoke.** `bash .agents/skills/verify-bloodbound/scripts/smoke.sh`. It prints `preview: exit=0 sources=102`, the `OK ... sources` line, title config/image lines, `workflow check: exit=0 ...` and `VERDICT: PASS`. Add `--check` to also run `blood check main.blood`.
 - **Benchmarks.** `bash .agents/skills/verify-bloodbound/scripts/bench-parsers.sh 10`. It prints the `blood bench` table with `bench_v232_json_parse`, `bench_v232_png_roundtrip`, `bench_v232_zstd_raw_frame`, `bench_v232_shell_tokenize` rows (median/p95 ns per iteration) and `VERDICT: PASS`.
-- **Probe only.** `bash .agents/skills/verify-bloodbound/scripts/build-probe.sh /tmp/vb-probe .agents/skills/verify-bloodbound/templates/prop-tests.txt` prints the probe dir; then `cd /tmp/vb-probe && bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh "/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe" check probe.blood`.
+- **Probe only.** `bash .agents/skills/verify-bloodbound/scripts/build-probe.sh /tmp/vb-probe .agents/skills/verify-bloodbound/templates/prop-tests.txt` prints the probe dir; then `cd /tmp/vb-probe && bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh "/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe" check probe.blood`.
 
 ## Gotchas
 

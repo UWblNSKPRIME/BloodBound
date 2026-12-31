@@ -234,6 +234,26 @@ const mutations = [
       } catch {}
     },
   },
+  {
+    name: "AGENTS.md over the always-on budget",
+    rule: "agents-budget",
+    apply: () => write("AGENTS.md", read("AGENTS.md") + "\n" + "x".repeat(2400) + "\n"),
+  },
+  {
+    name: "stale compiler path in agent docs",
+    rule: "toolchain",
+    apply: () => write("README.md", read("README.md") + '\n`/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe`\n'),
+  },
+  {
+    name: "verify script defaults to the previous compiler",
+    rule: "toolchain",
+    apply: () => write(".agents/skills/verify-bloodbound/scripts/lib.sh", read(".agents/skills/verify-bloodbound/scripts/lib.sh").replaceAll(".blood-0.0.28/bin/blood.exe", "RobloxExternal App/blood-runtime/bin/blood.exe")),
+  },
+  {
+    name: "verify skill lists a missing script",
+    rule: "skill-scripts",
+    apply: () => write(".agents/skills/verify-bloodbound/SKILL.md", read(".agents/skills/verify-bloodbound/SKILL.md") + "\n| `scripts/ghost.sh` | missing | `bash scripts/ghost.sh` |\n"),
+  },
 ];
 
 let failures = 0;

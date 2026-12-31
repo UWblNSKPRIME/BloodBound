@@ -10,9 +10,9 @@ BloodBound is a Blood port of OpenStarbound. Its user-facing surfaces are (1) th
 ## Baseline preconditions
 
 - Repository: `D:\Projects\BloodStarBound\BloodBound` (git branch `main`). Original C++ is read-only at `D:\Projects\BloodStarBound\OpenStarbound\source`; never edit it.
-- Toolchain: `"/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe"` (0.0.23).
+- Toolchain: `"/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe"` (0.0.28).
 - Heavy runs: always wrap through the machine-wide lock:
-  `bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh "/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe" <args...>`
+  `bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh "/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe" <args...>`
   (3 parallel slots, one cache per slot; never bypass; never use the shared `.blood-cache` from worker threads).
 - Assets: `D:/Steam/steamapps/workshop/content/211820` for the preview surface.
 - Bun runs `coord/dashboard/build.mjs` and `scripts/check-workflow.mjs`; Node, Python 3 and g++ (MSYS2) are available for helper scripts.
