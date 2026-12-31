@@ -42,7 +42,15 @@ const SCENARIOS = {
       },
     ],
   },
-  title: { command: "title", revision: 0, checks: [] },
+  title: {
+    command: "title",
+    revision: 1,
+    checks: [
+      { id: "entry.noargs", kind: "exe", args: [], expect: /windowed launch is not wired yet \(P1a-2\)/, expectNonZero: true },
+      { id: "entry.help", kind: "exe", args: ["--help"], expect: /--workshop DIR/ },
+      { id: "entry.preview", kind: "exe", args: ["--check", "--workshop", WORKSHOP], expect: /OK \d+ sources/ },
+    ],
+  },
   session: { command: "session", revision: 0, checks: [] },
   enter: { command: "enter", revision: 0, checks: [] },
   release: { command: "release", revision: 0, checks: [] },
@@ -140,17 +148,18 @@ function runCheck(check, runDir, timeoutMs) {
   return result;
 }
 
-function baseline(opts) {
+function runScenario(name, opts) {
   const startedAt = new Date();
   const runId = `${stamp(startedAt)}-${opts.seed}`;
   const runDir = path.join(opts.out || RUNS_DIR, runId);
   mkdirSync(path.join(runDir, "logs"), { recursive: true });
   mkdirSync(path.join(runDir, "references"), { recursive: true });
 
-  const scenario = SCENARIOS.baseline;
+  const scenario = SCENARIOS[name];
   const manifest = {
     runId,
     scenario: scenario.command,
+    name,
     scenarioRevision: scenario.revision,
     startedAt: startedAt.toISOString(),
     seed: opts.seed,
@@ -202,7 +211,7 @@ function baseline(opts) {
   const failed = results.filter((r) => r && r.ok === false);
   const skipped = results.filter((r) => r && r.skipped);
   const report = [
-    `# Playable baseline run ${runId}`,
+    `# Playable ${name} run ${runId}`,
     "",
     `- scenario: baseline r${scenario.revision}; seed ${opts.seed}`,
     `- started: ${manifestAfter.startedAt}; finished: ${manifestAfter.finishedAt}`,
@@ -219,7 +228,7 @@ function baseline(opts) {
   writeFileSync(path.join(runDir, "report.md"), report);
 
   console.log(`run dir: ${runDir}`);
-  console.log(failed.length ? `baseline FAIL: ${failed.map((r) => r.id).join(", ")}` : "baseline PASS");
+  console.log(failed.length ? `${name} FAIL: ${failed.map((r) => r.id).join(", ")}` : `${name} PASS`);
   return failed.length ? 1 : 0;
 }
 
@@ -254,5 +263,5 @@ if (!(command in SCENARIOS)) {
   usage();
   process.exit(64);
 }
-if (command === "baseline") process.exit(baseline(opts));
-process.exit(notYet(command));
+if (SCENARIOS[command].checks.length === 0) process.exit(notYet(command));
+process.exit(runScenario(command, opts));

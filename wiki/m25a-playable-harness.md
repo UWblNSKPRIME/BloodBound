@@ -7,7 +7,8 @@ Plan: `docs/playable-release-plan.md` §P0. Harness: `scripts/playable.mjs` — 
 `bun scripts/playable.mjs <baseline|title|session|enter|release> [--seed N] [--out DIR] [--skip-gates] [--timeout-ms N]`
 
 - `baseline` (scenario r1) runs the P0a checks in order and writes `manifest.json`, `results.json`, `report.md` and `logs/<check>.log`.
-- `title`, `session`, `enter`, `release` are honest stubs: they exit 2 with `сценарий ещё не создан` until their phase creates them.
+- `title` (scenario r1): `entry.noargs` (windowed launch diagnostic, exit 2 until P1a-2), `entry.help`, `entry.preview` (`--check --workshop …`).
+- `session`, `enter`, `release` are honest stubs: they exit 2 with `сценарий ещё не создан` until their phase creates them.
 
 ## Baseline checks (P0a)
 
