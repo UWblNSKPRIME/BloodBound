@@ -1,6 +1,7 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { PLAN_SEED, buildRoadmap } from "./plan.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const BLOODBOUND_ROOT = path.resolve(here, "..", "..");
@@ -160,6 +161,27 @@ export async function collectData(root = BLOODBOUND_ROOT) {
   const waitingCount = queued.length - readyCount;
   const nextSteps = parseNextSteps(statusRaw);
 
+  // Playable-release roadmap: coord/plan.json (ORC) + coord/playable-evidence.jsonl, falling back to the seed draft.
+  const planPath = path.join(coord, "plan.json");
+  const planRaw = await readText(planPath, null);
+  let plan = null, planSource = "seed (coord/plan.json ещё не создан)", planError = null;
+  if (planRaw != null) {
+    try {
+      plan = JSON.parse(planRaw);
+      planSource = "coord/plan.json";
+    } catch (e) {
+      planSource = "coord/plan.json";
+      planError = "coord/plan.json не разбирается: " + e.message;
+    }
+  } else {
+    plan = PLAN_SEED;
+  }
+  const evidencePath = plan && typeof plan.evidenceIndex === "string" ? path.join(root, plan.evidenceIndex) : path.join(coord, "playable-evidence.jsonl");
+  let evidenceText = "";
+  try { evidenceText = await readFile(evidencePath, "utf8"); } catch {}
+  const roadmap = buildRoadmap({ plan, planSource, planError, evidenceText });
+  const sbUpdated = /Обновлено \(UTC\)\s*(\S+)/.exec(statusRaw || "");
+
   // Plan derived from the task registry: active waves, ready todo waves and waves flagged as awaiting independent verification.
   const pendingVerRe = /(awaiting independent verification|independent verification pending|verification pending|ждёт независимой проверки|ожидает независимой проверки)/i;
   const pendingVerification = [];
@@ -237,6 +259,9 @@ export async function collectData(root = BLOODBOUND_ROOT) {
     externalDone,
     nextSteps,
     derivedPlan,
+    roadmap,
+    statusBoardUpdatedAt: sbUpdated ? sbUpdated[1] : null,
+    testSource: { path: "coord/status-board.md", updatedAt: sbUpdated ? sbUpdated[1] : null },
     counters: { ...counts, stages: stages.length, stagesDone: stages.filter((s) => s.status === "done").length, stagesActive: stages.filter((s) => s.status === "active").length, wiki: wiki.length, reports: reports.length, log: log.length, activeAgents: agents.filter((a) => a.status === "active").length, totalAgents: agents.length, queued: queued.length, ready: readyCount, waiting: waitingCount, capyAgents: capyAgents.total, capyAgentsActive: capyAgents.active, capyAgentsQueued: capyAgents.queued },
     active, blocked, stages,
     agents: agents.map((a) => ({ ...a })),

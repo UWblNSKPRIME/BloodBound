@@ -175,7 +175,63 @@ input.search:focus{border-color:var(--accent)}
 .md th{background:#0f1720;color:#bcd0e3}
 details summary{cursor:pointer;color:var(--accent);font-size:13px;outline:none}
 footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:space-between}
-@media (max-width:620px){.wrap{padding:12px 10px 30px}.cols{grid-template-columns:1fr}.tile .tv{font-size:22px}.fitem{grid-template-columns:52px 1fr}.stages{grid-template-columns:repeat(auto-fill,minmax(96px,1fr))}.panel{padding:12px 12px}.tiles{gap:8px}}
+.hero{background:linear-gradient(180deg,rgba(88,166,255,.13),rgba(88,166,255,.02)),var(--panel);border:1px solid rgba(88,166,255,.45);border-radius:14px;padding:16px 18px;margin-bottom:14px}
+.hero h1{font-size:22px;margin:0}
+.hero .hbuild{display:flex;gap:8px 12px;flex-wrap:wrap;align-items:center;color:var(--muted);font-size:12.5px}
+.hero .hbuild b{color:var(--text)}
+.hero .today{font-size:15px;margin:10px 0 4px;color:#eef5fc;overflow-wrap:anywhere}
+.hero .today b{color:var(--accent);text-transform:uppercase;font-size:11.5px;letter-spacing:.6px;margin-right:8px}
+.hero-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin-top:10px}
+.hcard{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0}
+.hcard .hl{font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted)}
+.hcard .hv{font-size:14px;font-weight:600;margin:3px 0;overflow-wrap:anywhere}
+.hcard .hs{font-size:12px;color:#b6c3d0;overflow-wrap:anywhere}
+.hcard.next{border-color:rgba(88,166,255,.55);background:linear-gradient(180deg,rgba(88,166,255,.10),var(--panel2))}
+.hcard details{margin-top:6px}
+.hcard details summary{font-size:12px}
+.hcard pre.cmd{white-space:pre-wrap;word-break:break-all}
+details.port{margin-top:16px;border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:0}
+details.port>summary{cursor:pointer;padding:12px 16px;font-weight:600;color:#bcd0e3;list-style:none}
+details.port>summary::-webkit-details-marker{display:none}
+details.port>summary::before{content:"▸ ";color:var(--accent)}
+details.port[open]>summary::before{content:"▾ "}
+details.port>.portbody{padding:0 16px 14px}
+.phase{border:1px solid var(--line);border-radius:10px;background:var(--panel2);margin-bottom:8px;overflow:hidden}
+.phase>summary{cursor:pointer;padding:9px 12px;display:flex;gap:8px 12px;flex-wrap:wrap;align-items:baseline;list-style:none}
+.phase>summary::-webkit-details-marker{display:none}
+.phase .pid{font-weight:700;color:var(--accent);font-family:ui-monospace,Consolas,monospace}
+.phase .ptit{font-weight:600;flex:1 1 240px;min-width:0}
+.phase .pmeta{color:var(--muted);font-size:12px}
+.phase .pbody{padding:0 12px 12px;border-top:1px dashed var(--line2);font-size:12.5px;color:#c4d0dc}
+.phase .pbody p{margin:6px 0}
+.phase .chk{border-top:1px solid var(--line);padding:7px 0;margin-top:4px}
+.phase .chk .ch{display:flex;gap:6px 8px;align-items:baseline;flex-wrap:wrap}
+.phase .chk .cid{font-family:ui-monospace,Consolas,monospace;font-weight:650;color:var(--accent)}
+.phase .chk .cexp{color:#dbe7f3;margin:2px 0;overflow-wrap:anywhere}
+.phase .chk .cdet{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.phase .chk .creasons{color:#ffb3ad;font-size:12px;margin-top:2px;overflow-wrap:anywhere}
+.pst{font-size:11px;border-radius:999px;padding:1px 8px;border:1px solid var(--line2);white-space:nowrap}
+.pst-pass,.pst-done{color:#9be3a7;border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.1)}
+.pst-failed,.pst-blocked{color:#ffb3ad;border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.1)}
+.pst-review{color:#d9c2ff;border-color:rgba(188,140,255,.5);background:rgba(188,140,255,.1)}
+.pst-ready,.pst-progress,.pst-waiting,.pst-stale{color:#f0c96b;border-color:rgba(210,153,34,.5);background:rgba(210,153,34,.1)}
+.pst-open{color:var(--muted)}
+.pst-observed{color:#9be3a7;border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.1)}
+.pst-model{color:#9ecbff;border-color:rgba(88,166,255,.45);background:rgba(88,166,255,.08)}
+.pst-recon{color:#d9c2ff;border-color:rgba(188,140,255,.4);background:rgba(188,140,255,.08)}
+.pst-deferred{color:var(--muted)}
+.pst-unknown{color:#ffb3ad;border-color:rgba(248,81,73,.4);background:rgba(248,81,73,.08)}
+.cap-row{display:grid;grid-template-columns:190px 110px 1fr;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);font-size:12.5px}
+.cap-row:last-child{border-bottom:none}
+.cap-row .cname{font-weight:600}
+.cap-row .csrc{color:var(--muted);font-size:11.5px;overflow-wrap:anywhere;margin-top:2px}
+.defs{display:flex;flex-direction:column}
+.defrow{padding:7px 0;border-bottom:1px solid var(--line)}
+.defrow:last-child{border-bottom:none}
+.defrow .dh{display:flex;gap:6px 8px;align-items:baseline;flex-wrap:wrap}
+.defrow .did{font-weight:650;font-family:ui-monospace,Consolas,monospace;color:var(--accent)}
+.defrow .chips{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
+@media (max-width:620px){.wrap{padding:12px 10px 30px}.cols{grid-template-columns:1fr}.tile .tv{font-size:22px}.fitem{grid-template-columns:52px 1fr}.stages{grid-template-columns:repeat(auto-fill,minmax(96px,1fr))}.panel{padding:12px 12px}.tiles{gap:8px}.cap-row{grid-template-columns:1fr}.hero{padding:12px}.phase>summary{padding:8px 10px}.hero-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -185,10 +241,34 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
   <div class="meta" id="headmeta"></div>
 </header>
 <main>
+  <section class="hero" id="firstscreen"></section>
+  <section class="panel" id="roadmappanel">
+    <h2>Путь к игре <span class="muted small" id="roadmapsub"></span></h2>
+    <div id="roadmap"></div>
+  </section>
+  <div class="cols">
+    <section class="panel" id="defpanel">
+      <h2>Приёмка D1–D7 <span class="muted small" id="defsub"></span></h2>
+      <div class="defs" id="defs"></div>
+      <h2 style="margin-top:12px">Решения владельца <span class="muted small">ожидают ввода</span></h2>
+      <div class="list" id="decisions"></div>
+    </section>
+    <section class="panel" id="cappanel">
+      <h2>Что работает в сборке <span class="muted small" id="capsub"></span></h2>
+      <div id="caps"></div>
+    </section>
+  </div>
+  <section class="panel" id="gatepanel">
+    <h2>Цели G1 / G2 / G3 <span class="muted small">отдельные цели вне D-строк</span></h2>
+    <div class="defs" id="gates"></div>
+  </section>
+  <details class="port" id="portdetails">
+    <summary id="portsummary">Порт по модулям (справочно)</summary>
+    <div class="portbody">
   <section class="tiles" id="tiles"></section>
   <section class="alerts" id="alerts"></section>
   <section class="panel next" id="planpanel" hidden>
-    <h2>Текущий шаг <span class="muted small">из coord/tasks.json</span></h2>
+    <h2>Работы по модулям <span class="muted small">очередь из coord/tasks.json</span></h2>
     <div id="planbody"></div>
   </section>
   <section class="panel orcnotes" id="nextpanel" hidden>
@@ -246,6 +326,8 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     <h2>Status board</h2>
     <details id="sbdetails"><summary>показать полный текст status-board.md</summary><div class="md" id="statusboard"></div></details>
   </section>
+    </div>
+  </details>
 </main>
 <footer>
   <span id="footleft"></span>
@@ -256,7 +338,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
 <script>
 (function(){
   var DATA = JSON.parse(document.getElementById("snapshot").textContent);
-  var state = { filter: "all", stage: null, wikiQ: "", open: {} };
+  var state = { filter: "all", stage: null, wikiQ: "", open: {}, openPhase: {} };
   var NL = String.fromCharCode(10), CR = String.fromCharCode(13);
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === '"' ? "&quot;" : "&#39;"; }); }
@@ -339,6 +421,140 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     return out.join("");
   }
 
+  function phaseLabel(s){ return s === "done" ? "пройдена" : s === "failed" ? "провал" : s === "blocked" ? "блокер" : s === "progress" ? "в работе" : s === "waiting" ? "ждёт" : "готова"; }
+  function phaseIcon(s){ return s === "done" ? "✓" : s === "failed" ? "✕" : s === "blocked" ? "⛔" : s === "progress" ? "▶" : s === "waiting" ? "⏳" : "○"; }
+  function stateLabelRoadmap(s){ return s === "pass" ? "пройден" : s === "failed" ? "провален" : s === "blocked" ? "блокер" : s === "waiting" ? "ждёт зависимостей" : s === "stale" ? "доказательство устарело" : s === "review" ? "ждёт независимой проверки" : "не начат"; }
+  function stateIcon(s){ return s === "pass" ? "✓" : s === "failed" ? "✕" : s === "blocked" ? "⛔" : s === "review" ? "◎" : s === "waiting" ? "⏳" : "○"; }
+  function capLabel(s){ return s === "observed" ? "наблюдение" : s === "model" ? "модель" : s === "recon" ? "разведка" : s === "deferred" ? "отложено" : "неизвестно"; }
+  function gateLabel(gate, kind){
+    if(kind === "g1"){
+      if(!gate || (!gate.frozenMods && gate.frozenMods !== 0)) return "Набор не зафиксирован";
+      return "моды " + (gate.modsPassed ?? "?") + "/" + gate.frozenMods + " · сценарии " + (gate.scenariosPassed ?? "?") + "/" + (gate.mandatoryScenarios ?? "?");
+    }
+    if(kind === "g2"){
+      if(!gate) return "Нет подтверждённого сеанса";
+      var parts = [];
+      if(gate.connect != null) parts.push("2 процесса " + (gate.connect ? "✓" : "—"));
+      if(gate.shared != null) parts.push("3 процесса " + (gate.shared ? "✓" : "—"));
+      if(gate.reconnect != null) parts.push("переподключение " + (gate.reconnect ? "✓" : "—"));
+      if(gate.modded != null) parts.push("моды " + (gate.modded ? "✓" : "—"));
+      return parts.join(" · ") || "Нет подтверждённого сеанса";
+    }
+    if(!gate || gate.verified == null) return "Не завершён";
+    return (gate.verified ?? 0) + "/" + (gate.total ?? 39) + " проверено";
+  }
+  function renderFirstScreen(){
+    var r = DATA.roadmap || {}, g = DATA.git || {}, c = DATA.counters || {}, el = $("firstscreen");
+    if(!r.available){
+      el.innerHTML = '<div class="hbuild"><h1>BloodBound</h1></div><div class="today"><b>План</b>' + esc((r.diagnostics || []).join("; ") || "План ещё не подключён") + '</div>';
+      return;
+    }
+    if(!r.valid){
+      el.innerHTML = '<div class="hbuild"><h1>BloodBound</h1></div><div class="today"><b>План</b>Файл плана не прошёл проверку — работа с релизом приостановлена</div><div class="hs">' + esc((r.diagnostics || []).join("; ")) + '</div>';
+      return;
+    }
+    var b = r.developmentBuild;
+    var buildTxt = b && b.id ? ('Сборка <b class="mono">' + esc(b.id) + '</b>' + (b.bound ? ' · исходник связан' : ' · связь с исходником не подтверждена')) : ('HEAD <b class="mono">' + esc((g.head || {}).short || "—") + '</b> · связь с исходником не подтверждена');
+    var todayTxt = r.today || "—";
+    var next = r.nextAction;
+    var nextHtml = next
+      ? '<div class="hv"><span class="mono">' + esc(next.checkId) + '</span> · ' + esc(tr(next.expect, 110)) + '</div>' +
+        '<div class="hs">владелец: <b>' + esc(next.owner || "—") + '</b> · ' + esc(stateIcon(next.state) + " " + stateLabelRoadmap(next.state)) +
+        (next.missingProfiles && next.missingProfiles.length ? ' · нет профилей: ' + esc(next.missingProfiles.join(", ")) : '') +
+        (next.missingArtifacts && next.missingArtifacts.length ? ' · нет артефактов: ' + esc(next.missingArtifacts.join(", ")) : '') + '</div>' +
+        (next.reasons && next.reasons.length ? '<div class="hs">' + esc(next.reasons.join(" · ")) + '</div>' : '') +
+        '<details><summary>Что проверить</summary>' +
+        (next.command ? '<pre class="cmd"><code>' + esc((next.command.argv || []).join(" ")) + '</code>' + (next.command.available ? '' : ' · сценарий ещё не создан') + '</pre>' : '') +
+        '<div class="hs">ожидание: ' + esc(next.expect) + '</div>' +
+        '<div class="hs">доказательства: ' + esc((next.proof || []).join(", ") || "—") + '</div>' +
+        (r.alternatives && r.alternatives.length ? '<div class="hs">параллельно доступно: ' + esc(r.alternatives.map(function(a){ return a.checkId; }).join(", ")) + '</div>' : '') +
+        '</details>'
+      : '<div class="hv">нет доступных критериев</div><div class="hs">все критерии либо пройдены, либо заблокированы</div>';
+    var ms = r.milestones || {};
+    var demo = null;
+    ["P1", "P4", "P8"].forEach(function(id){ if(!demo && ms[id] && !ms[id].passed) demo = ms[id]; });
+    var demoHtml = demo ? ('<div class="hv">' + esc(demo.id) + ' · ' + esc(demo.title) + '</div><div class="hs">состояние: ' + esc(phaseIcon(r.phases.filter(function(p){ return p.id === demo.id; })[0].state) + " " + phaseLabel(r.phases.filter(function(p){ return p.id === demo.id; })[0].state)) + '</div>') : '<div class="hv">все демо пройдены</div>';
+    var firstGame = r.phases.filter(function(p){ return p.id === "P4"; })[0];
+    var passedMilestones = ["P1", "P4", "P8"].filter(function(id){ return ms[id] && ms[id].passed; });
+    var defs = r.definitions || [], defsPass = defs.filter(function(d){ return d.state === "pass"; }).length;
+    var cards = [];
+    cards.push('<div class="hcard"><div class="hl">Ближайшее демо</div>' + demoHtml + '</div>');
+    cards.push('<div class="hcard next"><div class="hl">Следующий шаг</div>' + nextHtml + '</div>');
+    cards.push('<div class="hcard"><div class="hl">Первая игра · P4</div><div class="hv">' + esc(firstGame ? firstGame.title : "P4") + '</div><div class="hs">' + esc(firstGame ? phaseIcon(firstGame.state) + " " + phaseLabel(firstGame.state) : "—") + '</div></div>');
+    cards.push('<div class="hcard"><div class="hl">Моды G1</div><div class="hv">' + esc(gateLabel((r.gates || {}).g1, "g1")) + '</div><div class="hs">утверждённый набор модов и сценариев</div></div>');
+    cards.push('<div class="hcard"><div class="hl">Сеть G2</div><div class="hv">' + esc(gateLabel((r.gates || {}).g2, "g2")) + '</div><div class="hs">два процесса · три процесса · переподключение</div></div>');
+    cards.push('<div class="hcard"><div class="hl">Релиз</div><div class="hv">' + esc((r.release || {}).label || "—") + '</div><div class="hs">' + esc((r.release || {}).detail || "") + '</div></div>');
+    cards.push('<div class="hcard"><div class="hl">Приёмка D1–D7</div><div class="hv">' + defsPass + ' / ' + defs.length + '</div><div class="hs">' + (r.candidate ? 'кандидат выбран' : 'ожидает сборку') + (passedMilestones.length ? ' · демо пройдены: ' + esc(passedMilestones.join(", ")) : '') + '</div></div>');
+    cards.push('<div class="hcard"><div class="hl">Отдельно</div><div class="hv">Порт модулей ' + (c.done || 0) + '/' + (c.total || 0) + '</div><div class="hs">G3: ' + esc(gateLabel((r.gates || {}).g3, "g3")) + '</div></div>');
+    var srcNote = r.source === "coord/plan.json" ? 'coord/plan.json' : 'черновой seed (coord/plan.json ещё не создан)';
+    el.innerHTML = '<div class="hbuild"><h1>BloodBound</h1><span>' + buildTxt + '</span><span>план <b class="mono">' + esc(r.planId || "—") + '</b> · ' + esc(srcNote) + (r.scopeApproved ? ' · объём утверждён' : ' · объём не утверждён') + '</span></div>' +
+      '<div class="today"><b>Сегодня</b>' + esc(todayTxt) + (r.todayRef ? ' <span class="muted small">(' + rawLink(r.todayRef, r.todayRef, r.todayRef) + ')</span>' : '') + '</div>' +
+      '<div class="hero-grid">' + cards.join("") + '</div>';
+  }
+  function renderRoadmap(){
+    var r = DATA.roadmap || {}, wrap = $("roadmap");
+    if(!r.available || !r.valid){
+      $("roadmapsub").textContent = r.available ? "(план не прошёл проверку)" : "(план не подключён)";
+      wrap.innerHTML = '<div class="empty">' + esc((r.diagnostics || []).join("; ") || "План ещё не подключён") + '</div>';
+      return;
+    }
+    var tasksById = {};
+    (DATA.stages || []).forEach(function(s){ s.tasks.forEach(function(t){ tasksById[t.id] = t; }); });
+    $("roadmapsub").innerHTML = "(" + esc(r.planId) + " · " + esc(r.source) + ")";
+    wrap.innerHTML = r.phases.map(function(p){
+      var met = p.requires.length ? p.requires.join(", ") : "—";
+      var est = p.estimateWaves ? (p.estimateWaves.min + "–" + p.estimateWaves.max + (p.estimateWaves.openEnded ? "+" : "")) : "—";
+      var open = !!state.openPhase[p.id];
+      var checksHtml = p.checks.map(function(ch){
+        var bits = [];
+        bits.push('<div class="ch"><span class="cid">' + esc(ch.id) + '</span><span class="pst pst-' + esc(ch.state) + '">' + esc(stateIcon(ch.state) + " " + stateLabelRoadmap(ch.state)) + '</span><span class="muted small">' + esc(ch.kind) + (ch.owner ? ' · ' + esc(ch.owner) : '') + '</span></div>');
+        bits.push('<div class="cexp">' + esc(ch.expect) + '</div>');
+        bits.push('<div class="cdet">профили: ' + esc((ch.profiles || []).join(", ")) + ' · доказательства: ' + esc((ch.proof || []).join(", ")) + '</div>');
+        if(ch.run) bits.push('<div class="cdet">прогон ' + esc(ch.run.id) + ' (' + esc(ch.run.profile) + '): ' + esc(ch.run.result) + (ch.run.at ? ' · ' + esc(full(ch.run.at)) : '') + (ch.run.actual != null ? ' · факт: ' + esc(String(ch.run.actual)) : '') + '</div>');
+        if(ch.verdict) bits.push('<div class="cdet">вердикт ' + esc(ch.verdict.verdict) + ' · ' + esc(ch.verdict.verifierId || "") + (ch.verdict.reportRef ? ' · ' + rawLink(ch.verdict.reportRef, ch.verdict.reportRef, ch.verdict.reportRef) : '') + '</div>');
+        if(ch.reasons && ch.reasons.length) bits.push('<div class="creasons">' + esc(ch.reasons.join(" · ")) + '</div>');
+        return '<div class="chk">' + bits.join("") + '</div>';
+      }).join("");
+      var taskChips = p.taskIds.map(function(id){
+        var t = tasksById[id];
+        return t ? '<span class="dep ' + (t.status === "done" ? "ok" : "wait") + '" title="' + esc((t.title || "") + " (" + t.status + ")") + '">' + esc(id) + '</span>' : '<span class="dep wait" title="нет в реестре задач">' + esc(id) + '</span>';
+      }).join(" ");
+      return '<details class="phase st-' + esc(p.state) + '" data-phase="' + esc(p.id) + '"' + (open ? " open" : "") + '>' +
+        '<summary><span class="pid">' + esc(p.id) + '</span><span class="ptit">' + esc(p.title) + '</span><span class="pst pst-' + esc(p.state) + '">' + esc(phaseIcon(p.state) + " " + phaseLabel(p.state)) + '</span><span class="pmeta">критерии ' + p.checksPassed + '/' + p.checksTotal + ' · волн ' + esc(est) + ' · требует: ' + esc(met) + '</span></summary>' +
+        '<div class="pbody"><p><b>Результат игрока:</b> ' + esc(p.outcome || "—") + '</p>' +
+        '<p class="muted">Риск: ' + esc(p.risk || "—") + '</p>' +
+        (p.command ? '<p class="muted">Проверка: <code>' + esc((p.command.argv || []).join(" ")) + '</code>' + (p.command.available ? '' : ' · сценарий ещё не создан') + '</p>' : '') +
+        '<p class="muted">Задачи: ' + (taskChips || "—") + '</p>' + checksHtml + '</div></details>';
+    }).join("");
+  }
+  function renderDefinitions(){
+    var r = DATA.roadmap || {}, defs = r.definitions || [];
+    $("defsub").textContent = "(" + defs.filter(function(d){ return d.state === "pass"; }).length + " из " + defs.length + " пройдено)";
+    $("defs").innerHTML = defs.map(function(d){
+      var chips = d.checkStates.map(function(c){ return '<span class="pst pst-' + esc(c.state) + '" title="' + esc(stateLabelRoadmap(c.state)) + '">' + esc(c.id) + '</span>'; }).join("");
+      return '<div class="defrow"><div class="dh"><span class="did">' + esc(d.id) + '</span><span class="muted small">' + esc(d.label) + '</span><span class="pst pst-' + esc(d.state) + '">' + esc(stateIcon(d.state) + " " + stateLabelRoadmap(d.state)) + '</span></div><div class="chips">' + chips + '</div>' +
+        (d.missing.length ? '<div class="muted small" style="margin-top:3px">не пройдено: ' + esc(d.missing.join(", ")) + '</div>' : '') + '</div>';
+    }).join("") || '<div class="empty">определений нет</div>';
+    var dec = r.decisions || [];
+    $("decisions").innerHTML = dec.length ? dec.map(function(x){
+      return '<div class="row"><div class="rx"><b class="mono">' + esc(x.id) + '</b> ' + esc(x.text || "") + '<div class="rsub">до: ' + esc(x.dueBefore || "—") + (x.affectedChecks && x.affectedChecks.length ? ' · затрагивает ' + esc(x.affectedChecks.join(", ")) : '') + '</div></div><span class="pill p-in_progress">ожидает</span></div>';
+    }).join("") : '<div class="empty">нет открытых решений владельца</div>';
+  }
+  function renderCapabilities(){
+    var r = DATA.roadmap || {}, caps = r.capabilities || [];
+    $("capsub").textContent = "(" + caps.length + ")";
+    $("caps").innerHTML = caps.map(function(c){
+      return '<div class="cap-row"><div class="cname">' + esc(c.label || c.id) + '</div><div><span class="pst pst-' + esc(c.state || "unknown") + '">' + esc(capLabel(c.state)) + '</span></div><div>' + esc(c.note || "") + '<div class="csrc">' + esc(c.source || "") + '</div></div></div>';
+    }).join("") || '<div class="empty">данных о возможностях нет</div>';
+  }
+  function renderGates(){
+    var r = DATA.roadmap || {}, g = r.gates || {}, c = DATA.counters || {};
+    var rows = [];
+    rows.push('<div class="defrow"><div class="dh"><span class="did">G1</span><span class="muted small">моды работают в игре</span></div><div class="hs" style="margin-top:4px">' + esc(gateLabel(g.g1, "g1")) + '</div></div>');
+    rows.push('<div class="defrow"><div class="dh"><span class="did">G2</span><span class="muted small">совместная игра без расхождения</span></div><div class="hs" style="margin-top:4px">' + esc(gateLabel(g.g2, "g2")) + '</div></div>');
+    rows.push('<div class="defrow"><div class="dh"><span class="did">G3</span><span class="muted small">аудит 39 исходных карточек</span></div><div class="hs" style="margin-top:4px">' + esc(gateLabel(g.g3, "g3")) + ' · реестр задач: ' + (c.done || 0) + '/' + (c.total || 0) + ' done</div></div>');
+    $("gates").innerHTML = rows.join("");
+  }
   function renderHead(){
     var g = DATA.git || {}, c = DATA.counters || {}, h = g.head;
     var chips = [];
@@ -361,8 +577,8 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     var tiles = [];
     tiles.push(tile("Задачи", (c.done || 0) + '<small>/' + (c.total || 0) + '</small>', "в работе " + wip + " · в очереди " + (c.todo || 0) + (c.ready != null ? " · готовы " + (c.ready || 0) + ", ждут deps " + (c.waiting || 0) : ""), c.total ? c.done / c.total * 100 : 0, null, true));
     tiles.push(tile("Этапы", (c.stagesDone || 0) + '<small>/' + (c.stages || 0) + '</small>', "активных " + (c.stagesActive || 0), c.stages ? c.stagesDone / c.stages * 100 : 0, null, true));
-    if(t) tiles.push(tile("Тесты native", t.passed + '<small>/' + t.total + '</small>', "gate: check · lint · release", t.total ? t.passed / t.total * 100 : 0, t.passed === t.total ? "ok" : "amber", t.passed === t.total));
-    else tiles.push(tile("Тесты native", "—", "см. status-board", null));
+    if(t) tiles.push(tile("Тесты native", t.passed + '<small>/' + t.total + '</small>', "по coord/status-board.md" + (DATA.statusBoardUpdatedAt ? " · " + esc(full(DATA.statusBoardUpdatedAt)) : ""), t.total ? t.passed / t.total * 100 : 0, t.passed === t.total ? "ok" : "amber", t.passed === t.total));
+    else tiles.push(tile("Тесты native", "—", "по coord/status-board.md — нет строки тестов", null));
     tiles.push(tile("Вики", c.wiki, "страниц · растёт с каждым модулем", null, "accent"));
     tiles.push(tile("Отчёты агентов", c.reports, "recon · verify · imp", null));
     tiles.push(tile("Агенты", (c.activeAgents || 0) + '<small>/' + (c.totalAgents || 0) + '</small>', "активны сейчас" + (staleAg ? " · heartbeat устарел: " + staleAg : ""), c.totalAgents ? c.activeAgents / c.totalAgents * 100 : 0, staleAg ? "amber" : null));
@@ -553,7 +769,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
     $("footleft").textContent = "снимок собран: " + full(DATA.generatedAt) + " · этапы " + ((DATA.counters || {}).stagesDone || 0) + "/" + ((DATA.counters || {}).stages || 0) + " · Wiki: wiki/00-plan-modules.md";
   }
   function renderAll(){
-    renderHead(); renderTiles(); renderAlerts(); renderPlan(); renderNext(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderCapyAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
+    renderHead(); renderFirstScreen(); renderRoadmap(); renderDefinitions(); renderCapabilities(); renderGates(); renderTiles(); renderAlerts(); renderPlan(); renderNext(); renderStages(); renderTasks(); renderActive(); renderAgents(); renderCapyAgents(); renderLog(); renderCommits(); renderReports(); renderWiki(); renderStatus(); renderFoot();
     var d = $("livedot"); if(d) d.className = "dot" + (activeAlerts().length ? " red" : ((DATA.counters || {}).activeAgents ? " amber" : ""));
   }
   document.addEventListener("click", function(e){
@@ -566,6 +782,7 @@ footer{color:var(--muted);font-size:12px;padding:8px 2px 0;display:flex;flex-wra
   });
   $("wikisearch").addEventListener("input", function(e){ state.wikiQ = e.target.value; renderWiki(); });
   $("sbdetails").addEventListener("toggle", renderStatus);
+  document.addEventListener("toggle", function(e){ var d = e.target; if(d && d.getAttribute && d.getAttribute("data-phase")){ state.openPhase[d.getAttribute("data-phase")] = d.open; } }, true);
   var refreshTimer = null;
   function setLive(ok){
     var chip = $("livechip"); if(!chip) return;
