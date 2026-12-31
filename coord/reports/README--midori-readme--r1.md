@@ -4,15 +4,16 @@
 
 ## What changed
 
-- Rewrote `README.md` from 32 lines to 156 lines.
-- Kept: the REA method description and link, the "byte-for-byte parity" chain, the drop-in compatibility definition (same public names, data format, operation order, float semantics), the generic-optimization rule with the `blood-dropin-opt` skill, both original paths (read-only original and the asset-free copy), and the cache / profile notes.
+- Rewrote `README.md` from 32 lines to 153 lines.
+- Owner corrections applied: the REA method sentence and link are gone; the opening now says plainly that BloodBound is a rewrite of OpenStarbound into Blood, focused on mod support and multiplayer. No local disk paths are printed anywhere: the original is "the original OpenStarbound C++ tree (read-only, not part of this repo)", the command block uses `cd <this repo>`, `BLOOD=<path to blood 0.0.28>` and `export BLOOD_CACHE_DIR=<cache directory outside the repo>`, and the preview uses `--workshop <workshop/content/211820>`.
+- Kept: the drop-in compatibility definition (same public names, data format, operation order, float semantics), the generic-optimization rule with the `blood-dropin-opt` skill, and the divergence policy (`Deferred`, `Injected`, `Divergence`).
 - Added: what BloodBound is, current state with regenerate commands, build/test/run gates, repository layout, the workflow (roles and wave loop), instrumentation commands, and a details index.
 
 ## Structure of the new README
 
-1. Title and description: what BloodBound is, the original paths, drop-in compatibility and divergence policy.
+1. Title and description: what BloodBound is, what it is checked against, drop-in compatibility and divergence policy.
 2. `## Current state`: task counts and open cards, line and test-block counts, wiki and report counts, toolchain, last recorded gates.
-3. `## Build, test, run`: environment setup, cache rules, the five gates in a table, preview flags, scratch-probe rule.
+3. `## Build, test, run`: environment setup with placeholders, cache rules, the five gates in a table, preview flags, scratch-probe rule.
 4. `## Repository layout`: a path table for every top-level entry.
 5. `## How the workflow works`: the five roles, the wave loop, the cite-the-original rules, and the instrumentation commands.
 6. `## Where to find the details`: a pointer list to AGENTS.md, docs/, wiki/00-plan-modules.md, coord/, skills, decision log.
@@ -21,11 +22,11 @@
 
 | Claim | Source | Result |
 |---|---|---|
-| `main.blood` size | `wc -l main.blood` | 138,224 lines |
+| `main.blood` size | `wc -l main.blood` | 138,157 lines (re-read 2026-12-31; working tree is being updated by other threads) |
 | Test blocks | `grep -c '^test ' main.blood` | 597 |
-| Wiki files | `ls wiki \| wc -l` | 290 |
-| Reports | `ls coord/reports \| wc -l` | 153 |
-| Tasks 34/39 done, open cards | `coord/tasks.json` via node | done 34, in_progress 4 (E216-T1, E218-T1, E220-T1, E223-T1), todo 1 (E232-T2) |
+| Wiki files | `ls wiki \| wc -l` | 291 |
+| Reports | `ls coord/reports \| wc -l` | 156 |
+| Tasks 35/39 done, open cards | `coord/tasks.json` via node | done 35, in_progress 4 (E216-T1, E218-T1, E220-T1, E223-T1) |
 | Toolchain state | `AGENTS.md:9`, `docs/WORKFLOW.md:49-50`, `coord/status-board.md:13`, `git log` | switched to blood 0.0.28 on 2026-12-31 (commit `96234ae`); 0.0.23 binary still present for reference |
 | 0.0.28 binary exists | `ls /d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe` | present |
 | 0.0.23 binary exists | `ls "/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe"` | present |

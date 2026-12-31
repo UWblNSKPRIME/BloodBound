@@ -28,8 +28,15 @@ Sandbox wave IMP midori-imp-e216f (report `coord/reports/E216-T1--midori-imp-e21
 
 `main.blood` after the append: 138 224 lines, SHA-256 `1522661523c8cf469a9093fb51238498f096c71f1ee9d22bd6909f1e62ad414a`; `bloodbound.exe` SHA-256 `17a9ced8af2e934f61fd292c66817af3ce561df6948ef8413b2cf30de996515b`.
 
-## Open follow-up
+## Rewiring (E216-T1 r4)
 
-The appended code is additive: the older `live53_*` / `live_lua53_patch` / `live_json` (main.blood 64226–64900, and the live patch path at 135298) are still wired into the runtime. Rewiring those callers onto `lua53x_*` / `live_lua53_patch_v2` / `live_json_v2` (threading the global `RandSrc` state) is the next ORC step and stays deferred with E216-T1.
+The runtime callers now use the E216f code (`main.blood` after r4: 137 750 lines):
 
-Known non-blocking edge (from the ver-drafts report): `r:randUInt(math.mininteger)` on the 2^63 bound traps `integer_overflow` in `live53_i64` instead of returning `7288627453833743185`; the original accepts it. Not fixed here.
+- `live_lua53_patch` (`main.blood:64275`) delegates to `live_lua53_patch_v2`; `live_json` (`main.blood:64422`) delegates to `live_json_v2` with one shared global `RandSrc` seeded from `live_global_seed(seconds)` (`main.blood:64271`).
+- Superseded v1 definitions removed: `live53_prelude`, `live53_host`, `live53_script`.
+- Test failure-branch debug writes use relative file names instead of an absolute `C:/Users/...` path.
+- Gates after rewiring: check ok, `bloodbound.E216` 13/13, full 597/597, lint 0 errors, release ok, preview `OK 102 sources` exit 0. Report `coord/reports/E216-T1--orc-impl--r4.md`.
+
+## Known non-blocking edge
+
+`r:randUInt(math.mininteger)` on the 2^63 bound traps `integer_overflow` instead of returning `7288627453833743185`; the original accepts it. Not fixed.

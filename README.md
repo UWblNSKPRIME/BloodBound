@@ -1,15 +1,10 @@
 # BloodBound
 
-A rewrite of OpenStarbound into the Blood language using the REA method
-(Reverse Engineer Anything, https://github.com/morluto/rea) adapted to source
-code: inventory the original -> trace dependencies -> port with byte-for-byte
-parity -> tests -> a separate commit + a wiki page.
+BloodBound is a rewrite of OpenStarbound into the Blood language, focused on
+mod support (Starbound and OpenStarbound mods keep working) and multiplayer.
 
-The program is one Blood file, `main.blood`. The original C++ is the only source
-of truth and is never edited:
-
-- `D:\Projects\BloodStarBound\OpenStarbound\source` — the original, read-only
-- `D:\Projects\BloodStarBound\starbound-no-packed-assets\source` — asset-free copy of the same tree
+The program is one Blood file, `main.blood`. The port is checked against the
+original OpenStarbound C++ tree (read-only, not part of this repo).
 
 Drop-in compatibility means the same public names, data format, operation order
 and float semantics. Generic optimizations come only from algorithm invariants,
@@ -21,19 +16,18 @@ divergence (`Deferred`, `Injected`, `Divergence`) instead of fixing it silently.
 
 Recorded on 2026-12-31. Regenerate each number with the command in parentheses.
 
-- Task cards in `coord/tasks.json`: 34 of 39 are `done`. Open: `E216-T1` (Lua VM
+- Task cards in `coord/tasks.json`: 35 of 39 are `done`. Open: `E216-T1` (Lua VM
   and StarLua core), `E218-T1` (runtime I/O and asset layer), `E220-T1`
   (entities and AI) and `E223-T1` (world generation and layout) are
-  `in_progress`; `E232-T2` (final release build) is `todo`.
-- `main.blood`: 138,224 lines and 597 `test` blocks (`wc -l main.blood`;
+  `in_progress`.
+- `main.blood`: 138,157 lines and 597 `test` blocks (`wc -l main.blood`;
   `grep -c '^test ' main.blood`).
-- `wiki/`: 290 files, one page per ported module plus the plan
+- `wiki/`: 291 files, one page per ported module plus the plan
   (`ls wiki | wc -l`).
-- `coord/reports/`: 153 recon, implementation and verification reports
+- `coord/reports/`: 156 recon, implementation and verification reports
   (`ls coord/reports | wc -l`).
-- Toolchain: blood 0.0.28 at `D:\Projects\BloodStarBound\.blood-0.0.28\bin\blood.exe`,
-  switched on 2026-12-31 (commit `96234ae`). The earlier blood 0.0.23 binary
-  stays at `/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe` for
+- Toolchain: blood 0.0.28 (`<path to blood 0.0.28>`), switched on 2026-12-31
+  (commit `96234ae`). The earlier blood 0.0.23 binary stays on the machine for
   reference.
 - Last recorded gates on 0.0.28: `ok: check`, 591/591 native tests, 0
   `: error lint` lines, release build ok, preview `OK 102 sources`. The current
@@ -41,21 +35,24 @@ Recorded on 2026-12-31. Regenerate each number with the command in parentheses.
 
 ## Build, test, run
 
-Run these commands from `BloodBound/` in Git Bash.
+Run these commands from the repo root in Git Bash.
 
 ```bash
-cd /d/Projects/BloodStarBound/BloodBound
-export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-cache'
-BLOOD="/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe"
+cd <this repo>
+export BLOOD_CACHE_DIR=<cache directory outside the repo>
+BLOOD=<path to blood 0.0.28>
 ```
 
-The 0.0.28 toolchain keeps its own cache in
-`D:\Projects\BloodStarBound\.blood-0.0.28\cache`. The shared `.blood-cache` on
-`D:` belongs to the older 0.0.23 binary and the optional PowerShell `blood`
-profile function. A direct `blood.exe` call or `powershell -NoProfile` skips the
-profile function, so export `BLOOD_CACHE_DIR` yourself. Install nothing on `C:`:
-the toolchain and the caches live on `D:`. Run one heavy `blood.exe` command
-(`check`, `test`, `lint`, `build`) at a time.
+`BLOOD_CACHE_DIR` is the Blood compiler cache directory. Keep it outside git:
+the repository ignores no build cache, and the cache can grow large. The
+optional PowerShell `blood` profile function sets the variable for you when it
+is configured. A direct `blood.exe` call or `powershell -NoProfile` skips the
+profile function, so export `BLOOD_CACHE_DIR` yourself in every shell.
+
+Keep the toolchain and the caches on the data drive, outside the repository.
+Install nothing on the system drive. The 0.0.28 toolchain can use its own cache
+directory next to the toolchain. Run one heavy `blood.exe` command (`check`,
+`test`, `lint`, `build`) at a time.
 
 | Gate | Command | Expect |
 |---|---|---|
@@ -64,7 +61,7 @@ the toolchain and the caches live on `D:`. Run one heavy `blood.exe` command
 | One module | `$BLOOD test --engine native main.blood -k '<prefix>'` | the tests that match `<prefix>` pass |
 | Lint | `$BLOOD lint main.blood` | 0 lines with `: error lint`. Warnings are expected, and the command exits 1 when any exist |
 | Release build | `$BLOOD build --release --opt 2 -o bloodbound.exe` | `ok: built bloodbound.main -> bloodbound.exe` |
-| Preview | `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820` | exit 0 and `OK 102 sources` |
+| Preview | `./bloodbound.exe --workshop <workshop/content/211820>` | exit 0 and `OK 102 sources` |
 
 `bloodbound.exe` is git-ignored. `./bloodbound.exe --help` lists the preview
 options (`--check`, `--steam`, `--pak`, `--opensb`, `--mods`, `--steam-mods`,
@@ -72,8 +69,8 @@ options (`--check`, `--steam`, `--pak`, `--opensb`, `--mods`, `--steam-mods`,
 
 A scratch probe directory holds exactly one `.blood` file at its root
 (`probe.blood`) plus `package.blood`, `workspace.blood` and `pkg/` copied from
-`BloodBound`. With more than one `.blood` file, the workspace picks up all of
-them and fails.
+the repository root. With more than one `.blood` file, the workspace picks up
+all of them and fails.
 
 ## Repository layout
 
