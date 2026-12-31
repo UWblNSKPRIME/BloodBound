@@ -46,7 +46,7 @@ const SCENARIOS = {
     command: "title",
     revision: 1,
     checks: [
-      { id: "entry.noargs", kind: "exe", args: [], expect: /windowed launch is not wired yet \(P1a-2\)/, expectNonZero: true },
+      { id: "entry.noargs", kind: "exe", args: [], expect: /SDL_CreateWindow failed/, expectNonZero: true },
       { id: "entry.help", kind: "exe", args: ["--help"], expect: /--workshop DIR/ },
       { id: "entry.preview", kind: "exe", args: ["--check", "--workshop", WORKSHOP], expect: /OK \d+ sources/ },
     ],
@@ -68,15 +68,17 @@ function blood(args, logFile, timeout) {
   const argv = useWrapper ? [BLOOD_RUN, ...inner] : args;
   return spawnSync(cmd, argv, {
     cwd: ROOT,
-    env: { ...process.env, BLOOD_CACHE_DIR: BLOOD_CACHE },
+    env: { ...process.env, ...HEADLESS_ENV, BLOOD_CACHE_DIR: BLOOD_CACHE },
     encoding: "utf8",
     timeout,
     maxBuffer: 128 * 1024 * 1024,
   });
 }
 
-function exe(args, timeout) {
-  return spawnSync(EXE, args, { cwd: ROOT, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024 });
+const HEADLESS_ENV = { SDL_VIDEODRIVER: "dummy", SDL_AUDIODRIVER: "dummy" };
+
+function exe(args, timeout, env) {
+  return spawnSync(EXE, args, { cwd: ROOT, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024, env: { ...process.env, ...HEADLESS_ENV, ...(env ?? {}) } });
 }
 
 function parseSources(text) {
@@ -107,7 +109,7 @@ function referenceDocument(output) {
 function runCheck(check, runDir, timeoutMs) {
   const logFile = path.join(runDir, "logs", `${check.id}.log`);
   const started = Date.now();
-  const r = check.kind === "exe" || check.kind === "reference" ? exe(check.args, timeoutMs) : blood(check.args, logFile, timeoutMs);
+  const r = check.kind === "exe" || check.kind === "reference" ? exe(check.args, timeoutMs, check.env) : blood(check.args, logFile, timeoutMs);
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
   writeFileSync(logFile, output);
   const exitCode = r.status ?? (r.error ? 1 : 0);

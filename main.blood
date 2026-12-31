@@ -6676,13 +6676,11 @@ test "M17c descriptor and itemconfig" {
 }
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.len() == 0u64 { return windowed_launch()? }
+    if args.len() == 0u64 { return provide { Sdl3, Win32Gl } { windowed_launch()? } }
     provide { Lua53 } { live_args(args)? }
 }
-priv fn windowed_launch() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("BloodBound: windowed launch is not wired yet (P1a-2); use --help for the preview CLI
-")?
-    2u8
+priv fn windowed_launch() -> u8 needs { std.sys.Host, Sdl3, Win32Gl } fails { std.sys.IoError } {
+    p1a2_windowed_launch()?
 }
 
 
@@ -152332,5 +152330,1502 @@ test "bloodbound.E218c live json stays fast with a large directory index" {
         }
         let _ = e218c_rm(dir.clone())
     }
+}
+
+// ----- P1a-2: dynamic SDL3 loader, window + GL context bring-up, Win32/WGL fallback -----
+// Policy: wiki/m23g-window-gpu-backend.md (SDL3.dll search exe dir -> PATH -> Steam dir,
+// else Win32/WGL). SDL call order: application/StarMainApplication_sdl.cpp:481-605
+// (Init VIDEO -> CreateWindow flags OPENGL|RESIZABLE|HIGH_PIXEL_DENSITY -> GL 4.6..3.1
+// forward-compatible core probe -> Swap -> destroy), window defaults :1343-1345 (800x600,
+// "Starbound"). C ABI shim: vendor/sdl3/sdl3_shim.c (sdl3_* loader/SDL wrappers,
+// p1a2_wgl_* Win32/WGL fallback); loader policy, diagnostics and GL probe stay in blood.
+// Exit codes: 0 ok, 2 SDL3.dll unavailable, 3 symbols missing, 4 SDL_Init(VIDEO) failed,
+// 5 SDL_CreateWindow failed, 6 GL context failed, 7 SwapWindow failed.
+
+extern service Sdl3 {
+    fn exe_dir() -> std.ffi.CStr = "sdl3_exe_dir"
+    fn open(path: std.ffi.CStr) -> u64 = "sdl3_open"
+    fn close(handle: u64) = "sdl3_close"
+    fn resolve(handle: u64) -> i32 = "sdl3_resolve"
+    fn missing() -> std.ffi.CStr = "sdl3_missing"
+    fn loaded_path() -> std.ffi.CStr = "sdl3_loaded_path"
+    fn open_error() -> std.ffi.CStr = "sdl3_open_error"
+    fn init_video() -> i32 = "sdl3_init_video"
+    fn quit() = "sdl3_quit"
+    fn video_driver() -> std.ffi.CStr = "sdl3_video_driver"
+    fn create_window(title: std.ffi.CStr, width: i32, height: i32, flags: u64) -> u64 = "sdl3_create_window"
+    fn destroy_window(win: u64) = "sdl3_destroy_window"
+    fn gl_set_attribute(attr: i32, value: i32) -> i32 = "sdl3_gl_set_attribute"
+    fn gl_create_context(win: u64) -> u64 = "sdl3_gl_create_context"
+    fn gl_make_current(win: u64, ctx: u64) -> i32 = "sdl3_gl_make_current"
+    fn gl_set_swap_interval(interval: i32) -> i32 = "sdl3_gl_set_swap_interval"
+    fn gl_swap_window(win: u64) -> i32 = "sdl3_gl_swap_window"
+    fn gl_destroy_context(ctx: u64) = "sdl3_gl_destroy_context"
+    fn get_error() -> std.ffi.CStr = "sdl3_get_error"
+    fn env_equals(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "sdl3_env_equals"
+}
+
+extern service Win32Gl {
+    fn open(title: std.ffi.CStr, width: i32, height: i32) -> i32 = "p1a2_wgl_open"
+    fn major() -> i32 = "p1a2_wgl_major"
+    fn minor() -> i32 = "p1a2_wgl_minor"
+    fn swap() -> i32 = "p1a2_wgl_swap"
+    fn destroy() = "p1a2_wgl_destroy"
+    fn last_error() -> std.ffi.CStr = "p1a2_wgl_error"
+}
+
+pub const P1A2_DLL_NAME: str = "SDL3.dll"
+pub const P1A2_STEAM_DIR: str = "D:\\Steam"
+pub const P1A2_TITLE: str = "Starbound"
+pub const P1A2_WIDTH: i64 = 800i64
+pub const P1A2_HEIGHT: i64 = 600i64
+pub const P1A2_WINDOW_FLAGS: u64 = 0x2022u64
+pub const P1A2_EXIT_UNAVAILABLE: u8 = 2u8
+pub const P1A2_EXIT_SYMBOLS: u8 = 3u8
+pub const P1A2_EXIT_INIT: u8 = 4u8
+pub const P1A2_EXIT_WINDOW: u8 = 5u8
+pub const P1A2_EXIT_CONTEXT: u8 = 6u8
+pub const P1A2_EXIT_SWAP: u8 = 7u8
+
+pub struct P1a2Config {
+    title: str,
+    width: i64,
+    height: i64,
+    exe_dir: str,
+    path_env: str,
+    steam_dir: str,
+    allow_wgl: bool
+}
+
+pub struct P1a2Outcome {
+    code: u8,
+    backend: i64,
+    loaded_kind: str,
+    loaded_path: str,
+    video_driver: str,
+    gl_major: i64,
+    gl_minor: i64,
+    message: str
+}
+
+priv fn p1a2_strip_quotes(s: str) -> str {
+    let n = s.len()
+    if n >= 2u64 && starts_with_str(s.clone(), "\"".clone()) && ends_with_str(s.clone(), "\"".clone()) {
+        return slice_str(s.clone(), 1u64, n - 1u64)
+    }
+    s.clone()
+}
+
+priv fn p1a2_trim(s: str) -> str {
+    let b = bytes_of_str(s.clone())
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8) { lo = lo + 1u64 }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8) { hi = hi - 1u64 }
+    slice_str(s.clone(), lo, hi)
+}
+
+priv fn p1a2_dll_path(dir: str) -> str {
+    let d = p1a2_trim(p1a2_strip_quotes(dir.clone()))
+    if d.len() == 0u64 { return "".clone() }
+    if ends_with_str(d.clone(), "\\".clone()) || ends_with_str(d.clone(), "/".clone()) {
+        return apath_cat(d.clone(), P1A2_DLL_NAME.clone())
+    }
+    apath_cat3(d.clone(), "\\".clone(), P1A2_DLL_NAME.clone())
+}
+
+pub fn p1a2_env_is_dummy(driver_env: str) -> bool { driver_env == "dummy".clone() }
+
+pub fn p1a2_search_candidates(exe_dir: str, path_env: str, steam_dir: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let exe = p1a2_dll_path(exe_dir.clone())
+    if exe.len() > 0u64 { out.push(("exe".clone(), exe.clone())) }
+    let b = bytes_of_str(path_env.clone())
+    let start = 0u64
+    let i = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == 59u8 {
+            let part = p1a2_dll_path(slice_str(path_env.clone(), start, i))
+            if part.len() > 0u64 { out.push(("path".clone(), part.clone())) }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let steam = p1a2_dll_path(steam_dir.clone())
+    if steam.len() > 0u64 { out.push(("steam".clone(), steam.clone())) }
+    out
+}
+
+priv fn p1a2_describe(cands: Vec<(str, str)>) -> str {
+    let s = "".clone()
+    let i = 0u64
+    while i < cands.len() {
+        if i > 0u64 { s.push(", ".clone()) }
+        s.push(cands[i].0.clone())
+        s.push("=".clone())
+        s.push(cands[i].1.clone())
+        i = i + 1u64
+    }
+    if s.len() == 0u64 { return "(none)".clone() }
+    s
+}
+
+priv fn p1a2_gl_version_at(i: i64) -> (i32, i32) {
+    if i == 0i64 { return (4i32, 6i32) }
+    if i == 1i64 { return (4i32, 5i32) }
+    if i == 2i64 { return (4i32, 4i32) }
+    if i == 3i64 { return (4i32, 3i32) }
+    if i == 4i64 { return (4i32, 2i32) }
+    if i == 5i64 { return (4i32, 1i32) }
+    if i == 6i64 { return (4i32, 0i32) }
+    if i == 7i64 { return (3i32, 3i32) }
+    if i == 8i64 { return (3i32, 2i32) }
+    (3i32, 1i32)
+}
+
+priv fn p1a2_open_candidate(path: str) -> u64 needs { Sdl3 } {
+    let r: std.Result<u64, std.Malformed> = try { .Ok(provide { std.mem.Arena } { Sdl3.open(std.ffi.CStr.from_str(path.clone())?) }) } catch { e => .Err(e) }
+    if r is .Ok(h) { return h }
+    0u64
+}
+
+priv fn p1a2_sdl_create_window(title: str, width: i32, height: i32, flags: u64) -> u64 needs { Sdl3 } {
+    let r: std.Result<u64, std.Malformed> = try { .Ok(provide { std.mem.Arena } { Sdl3.create_window(std.ffi.CStr.from_str(title.clone())?, width, height, flags) }) } catch { e => .Err(e) }
+    if r is .Ok(h) { return h }
+    0u64
+}
+
+priv fn p1a2_wgl_try(title: str, width: i32, height: i32) -> i32 needs { Win32Gl } {
+    let r: std.Result<i32, std.Malformed> = try { .Ok(provide { std.mem.Arena } { Win32Gl.open(std.ffi.CStr.from_str(title.clone())?, width, height) }) } catch { e => .Err(e) }
+    if r is .Ok(rc) { return rc }
+    2i32
+}
+
+priv fn p1a2_fail(code: u8, message: str) -> P1a2Outcome {
+    P1a2Outcome {
+        code: code,
+        backend: 0i64,
+        loaded_kind: "".clone(),
+        loaded_path: "".clone(),
+        video_driver: "".clone(),
+        gl_major: 0i64,
+        gl_minor: 0i64,
+        message: message.clone()
+    }
+}
+
+priv fn p1a2_prefixed(head: str, tail: str) -> str {
+    let s = head.clone()
+    s.push(tail.clone())
+    s
+}
+
+priv fn p1a2_no_sdl3(cfg: P1a2Config, cands: Vec<(str, str)>) -> P1a2Outcome needs { Win32Gl } {
+    let searched = p1a2_describe(cands.clone())
+    if cfg.allow_wgl {
+        let rc = p1a2_wgl_try(cfg.title.clone(), cfg.width.to_i32(), cfg.height.to_i32())
+        if rc == 0i32 {
+            let _ = provide { Win32Gl } { Win32Gl.swap() }
+            let maj = provide { Win32Gl } { Win32Gl.major() }
+            let min = provide { Win32Gl } { Win32Gl.minor() }
+            provide { Win32Gl } { Win32Gl.destroy() }
+            let m = "BloodBound: windowed launch via Win32/WGL fallback (SDL3.dll not found; GL ".clone()
+            m.push(num_i64_str(maj.to_i64()))
+            m.push(".".clone())
+            m.push(num_i64_str(min.to_i64()))
+            m.push(")".clone())
+            return P1a2Outcome {
+                code: 0u8,
+                backend: 2i64,
+                loaded_kind: "".clone(),
+                loaded_path: "".clone(),
+                video_driver: "win32_wgl".clone(),
+                gl_major: maj.to_i64(),
+                gl_minor: min.to_i64(),
+                message: m
+            }
+        }
+        let werr = provide { Win32Gl } { Win32Gl.last_error().to_str() ?? "".clone() }
+        provide { Win32Gl } { Win32Gl.destroy() }
+        let m = "BloodBound: could not load SDL3.dll (searched: ".clone()
+        m.push(searched.clone())
+        m.push("); Win32/WGL fallback failed rc=".clone())
+        m.push(num_i64_str(rc.to_i64()))
+        m.push(" ".clone())
+        m.push(werr.clone())
+        return p1a2_fail(P1A2_EXIT_UNAVAILABLE, m)
+    }
+    let m = "BloodBound: could not load SDL3.dll (searched: ".clone()
+    m.push(searched.clone())
+    m.push(")".clone())
+    p1a2_fail(P1A2_EXIT_UNAVAILABLE, m)
+}
+
+pub fn p1a2_bringup(cfg: P1a2Config) -> P1a2Outcome needs { Sdl3, Win32Gl } {
+    let cands = p1a2_search_candidates(cfg.exe_dir.clone(), cfg.path_env.clone(), cfg.steam_dir.clone())
+    let i = 0u64
+    let handle = 0u64
+    let kind = "".clone()
+    let path = "".clone()
+    while i < cands.len() {
+        let c = cands[i].clone()
+        let h = p1a2_open_candidate(c.1.clone())
+        if h != 0u64 {
+            handle = h
+            kind = c.0.clone()
+            path = c.1.clone()
+            break
+        }
+        i = i + 1u64
+    }
+    if handle == 0u64 {
+        return p1a2_no_sdl3(cfg.clone(), cands.clone())
+    }
+    let loaded_path = provide { Sdl3 } { Sdl3.loaded_path().to_str() ?? path.clone() }
+    let missing_n = provide { Sdl3 } { Sdl3.resolve(handle) }
+    if missing_n != 0i32 {
+        let missing = provide { Sdl3 } { Sdl3.missing().to_str() ?? "(unknown)".clone() }
+        provide { Sdl3 } { Sdl3.close(handle) }
+        let m = "BloodBound: SDL3 symbols missing from ".clone()
+        m.push(loaded_path.clone())
+        m.push(": ".clone())
+        m.push(missing.clone())
+        return P1a2Outcome {
+            code: P1A2_EXIT_SYMBOLS,
+            backend: 1i64,
+            loaded_kind: kind.clone(),
+            loaded_path: loaded_path.clone(),
+            video_driver: "".clone(),
+            gl_major: 0i64,
+            gl_minor: 0i64,
+            message: m
+        }
+    }
+    let init_ok = provide { Sdl3 } { Sdl3.init_video() }
+    if init_ok == 0i32 {
+        let err = provide { Sdl3 } { Sdl3.get_error().to_str() ?? "(no message)".clone() }
+        provide { Sdl3 } { Sdl3.close(handle) }
+        let m = "BloodBound: SDL_Init(SDL_INIT_VIDEO) failed: ".clone()
+        m.push(err.clone())
+        return P1a2Outcome {
+            code: P1A2_EXIT_INIT,
+            backend: 1i64,
+            loaded_kind: kind.clone(),
+            loaded_path: loaded_path.clone(),
+            video_driver: "".clone(),
+            gl_major: 0i64,
+            gl_minor: 0i64,
+            message: m
+        }
+    }
+    let driver = provide { Sdl3 } { Sdl3.video_driver().to_str() ?? "".clone() }
+    let win = p1a2_sdl_create_window(cfg.title.clone(), cfg.width.to_i32(), cfg.height.to_i32(), P1A2_WINDOW_FLAGS)
+    if win == 0u64 {
+        let err = provide { Sdl3 } { Sdl3.get_error().to_str() ?? "(no message)".clone() }
+        provide { Sdl3 } { Sdl3.quit() }
+        provide { Sdl3 } { Sdl3.close(handle) }
+        let m = "BloodBound: SDL_CreateWindow failed: ".clone()
+        m.push(err.clone())
+        return P1a2Outcome {
+            code: P1A2_EXIT_WINDOW,
+            backend: 1i64,
+            loaded_kind: kind.clone(),
+            loaded_path: loaded_path.clone(),
+            video_driver: driver.clone(),
+            gl_major: 0i64,
+            gl_minor: 0i64,
+            message: m
+        }
+    }
+    let attempt = 0i64
+    let ctx = 0u64
+    let gl_major = 0i64
+    let gl_minor = 0i64
+    while attempt < 10i64 {
+        let v = p1a2_gl_version_at(attempt)
+        let _ = provide { Sdl3 } { Sdl3.gl_set_attribute(19i32, 2i32) }
+        let _ = provide { Sdl3 } { Sdl3.gl_set_attribute(20i32, 1i32) }
+        let _ = provide { Sdl3 } { Sdl3.gl_set_attribute(17i32, v.0) }
+        let _ = provide { Sdl3 } { Sdl3.gl_set_attribute(18i32, v.1) }
+        let c = provide { Sdl3 } { Sdl3.gl_create_context(win) }
+        attempt = attempt + 1i64
+        if c != 0u64 {
+            ctx = c
+            gl_major = v.0.to_i64()
+            gl_minor = v.1.to_i64()
+            break
+        }
+    }
+    if ctx == 0u64 {
+        let err = provide { Sdl3 } { Sdl3.get_error().to_str() ?? "(no message)".clone() }
+        provide { Sdl3 } { Sdl3.destroy_window(win) }
+        provide { Sdl3 } { Sdl3.quit() }
+        provide { Sdl3 } { Sdl3.close(handle) }
+        let m = "BloodBound: SDL_GL_CreateContext failed after ".clone()
+        m.push(num_i64_str(attempt))
+        m.push(" attempts: ".clone())
+        m.push(err.clone())
+        return P1a2Outcome {
+            code: P1A2_EXIT_CONTEXT,
+            backend: 1i64,
+            loaded_kind: kind.clone(),
+            loaded_path: loaded_path.clone(),
+            video_driver: driver.clone(),
+            gl_major: 0i64,
+            gl_minor: 0i64,
+            message: m
+        }
+    }
+    let _ = provide { Sdl3 } { Sdl3.gl_make_current(win, ctx) }
+    let _ = provide { Sdl3 } { Sdl3.gl_set_swap_interval(1i32) }
+    let swapped = provide { Sdl3 } { Sdl3.gl_swap_window(win) }
+    let swap_err = provide { Sdl3 } { Sdl3.get_error().to_str() ?? "".clone() }
+    provide { Sdl3 } { Sdl3.gl_destroy_context(ctx) }
+    provide { Sdl3 } { Sdl3.destroy_window(win) }
+    provide { Sdl3 } { Sdl3.quit() }
+    provide { Sdl3 } { Sdl3.close(handle) }
+    if swapped == 0i32 {
+        let m = "BloodBound: SDL_GL_SwapWindow failed: ".clone()
+        m.push(swap_err.clone())
+        return P1a2Outcome {
+            code: P1A2_EXIT_SWAP,
+            backend: 1i64,
+            loaded_kind: kind.clone(),
+            loaded_path: loaded_path.clone(),
+            video_driver: driver.clone(),
+            gl_major: gl_major.clone(),
+            gl_minor: gl_minor.clone(),
+            message: m
+        }
+    }
+    let m = "BloodBound: SDL3 windowed launch ok (driver=".clone()
+    m.push(driver.clone())
+    m.push(", GL ".clone())
+    m.push(num_i64_str(gl_major))
+    m.push(".".clone())
+    m.push(num_i64_str(gl_minor))
+    m.push(")".clone())
+    P1a2Outcome {
+        code: 0u8,
+        backend: 1i64,
+        loaded_kind: kind.clone(),
+        loaded_path: loaded_path.clone(),
+        video_driver: driver.clone(),
+        gl_major: gl_major.clone(),
+        gl_minor: gl_minor.clone(),
+        message: m
+    }
+}
+
+pub fn p1a2_launch_config() -> P1a2Config needs { Sdl3, std.sys.Env } {
+    let exe_dir = provide { Sdl3 } { Sdl3.exe_dir().to_str() ?? "".clone() }
+    let path_env = std.sys.Env.var_non_empty("PATH".clone()) ?? "".clone()
+    P1a2Config {
+        title: P1A2_TITLE.clone(),
+        width: P1A2_WIDTH,
+        height: P1A2_HEIGHT,
+        exe_dir: exe_dir.clone(),
+        path_env: path_env.clone(),
+        steam_dir: P1A2_STEAM_DIR.clone(),
+        allow_wgl: true
+    }
+}
+
+pub fn p1a2_windowed_launch() -> u8 needs { std.sys.Host, Sdl3, Win32Gl } fails { std.sys.IoError } {
+    let out = p1a2_bringup(p1a2_launch_config())
+    std.sys.Stdio.write_out(out.message.clone())?
+    std.sys.Stdio.write_out("\n".clone())?
+    out.code
+}
+test "P1a2 search candidate order and path normalization" {
+    let c = p1a2_search_candidates("C:\\Game\\".clone(), "C:\\a;\"C:\\b c\"; ;C:\\d/".clone(), "D:\\Steam".clone())
+    assert c.len() == 5u64
+    assert c[0].0 == "exe".clone() && c[0].1 == "C:\\Game\\SDL3.dll".clone()
+    assert c[1].0 == "path".clone() && c[1].1 == "C:\\a\\SDL3.dll".clone()
+    assert c[2].0 == "path".clone() && c[2].1 == "C:\\b c\\SDL3.dll".clone()
+    assert c[3].0 == "path".clone() && c[3].1 == "C:\\d/SDL3.dll".clone()
+    assert c[4].0 == "steam".clone() && c[4].1 == "D:\\Steam\\SDL3.dll".clone()
+    let e = p1a2_search_candidates("".clone(), "".clone(), "".clone())
+    assert e.len() == 0u64
+    let d = p1a2_search_candidates("C:\\Game".clone(), "".clone(), "D:/Steam/".clone())
+    assert d.len() == 2u64
+    assert d[0].1 == "C:\\Game\\SDL3.dll".clone()
+    assert d[1].1 == "D:/Steam/SDL3.dll".clone()
+    assert p1a2_env_is_dummy("dummy".clone()) && !p1a2_env_is_dummy("windows".clone())
+}
+
+test "P1a2 missing SDL3 diagnostic names searched candidates" {
+    let cfg = P1a2Config {
+        title: P1A2_TITLE.clone(),
+        width: P1A2_WIDTH,
+        height: P1A2_HEIGHT,
+        exe_dir: "Z:\\nope\\exe".clone(),
+        path_env: "Z:\\nope\\path".clone(),
+        steam_dir: "Z:\\nope\\steam".clone(),
+        allow_wgl: false
+    }
+    let out = provide { Sdl3, Win32Gl } { p1a2_bringup(cfg.clone()) }
+    assert out.code == P1A2_EXIT_UNAVAILABLE
+    assert out.backend == 0i64
+    assert out.loaded_kind.len() == 0u64
+    assert out.loaded_path.len() == 0u64
+    assert contains_str(out.message.clone(), "could not load SDL3.dll".clone())
+    assert contains_str(out.message.clone(), "exe=Z:\\nope\\exe\\SDL3.dll".clone())
+    assert contains_str(out.message.clone(), "path=Z:\\nope\\path\\SDL3.dll".clone())
+    assert contains_str(out.message.clone(), "steam=Z:\\nope\\steam\\SDL3.dll".clone())
+}
+
+test "P1a2 live SDL3 load bind init under dummy driver" {
+    if provide { Sdl3 } { Sdl3.env_equals(c"SDL_VIDEODRIVER", c"dummy") } == 0i32 { return }
+    let cfg = P1a2Config {
+        title: P1A2_TITLE.clone(),
+        width: P1A2_WIDTH,
+        height: P1A2_HEIGHT,
+        exe_dir: "Z:\\nope\\exe".clone(),
+        path_env: "".clone(),
+        steam_dir: P1A2_STEAM_DIR.clone(),
+        allow_wgl: false
+    }
+    let out = provide { Sdl3, Win32Gl } { p1a2_bringup(cfg.clone()) }
+    if out.code != P1A2_EXIT_UNAVAILABLE {
+        assert out.backend == 1i64
+        assert out.loaded_kind == "steam".clone()
+        assert ends_with_str(out.loaded_path.clone(), "SDL3.dll".clone())
+        assert p1a2_env_is_dummy(out.video_driver.clone())
+        assert out.code == P1A2_EXIT_WINDOW
+        assert out.gl_major == 0i64
+        assert contains_str(out.message.clone(), "SDL_CreateWindow failed".clone())
+    }
+}
+
+test "P1a2 resolve reports missing symbols for a foreign DLL" {
+    let h = provide { Sdl3 } { Sdl3.open(c"C:\\Windows\\System32\\kernel32.dll") }
+    assert h != 0u64
+    let n = provide { Sdl3 } { Sdl3.resolve(h) }
+    assert n > 0i32
+    let miss = provide { Sdl3 } { Sdl3.missing().to_str() ?? "".clone() }
+    assert contains_str(miss.clone(), "SDL_Init".clone())
+    assert contains_str(miss.clone(), "SDL_CreateWindow".clone())
+    provide { Sdl3 } { Sdl3.close(h) }
+    let bad = provide { Sdl3 } { Sdl3.open(c"Z:\\nope\\SDL3.dll") }
+    assert bad == 0u64
+    let e = provide { Sdl3 } { Sdl3.open_error().to_str() ?? "".clone() }
+    assert contains_str(e.clone(), "GetLastError=".clone())
+}
+
+test "P1a2 win32 wgl fallback path" {
+    if provide { Sdl3 } { Sdl3.env_equals(c"P1A2_LIVE_WGL", c"1") } == 0i32 { return }
+    let cfg = P1a2Config {
+        title: P1A2_TITLE.clone(),
+        width: P1A2_WIDTH,
+        height: P1A2_HEIGHT,
+        exe_dir: "Z:\\nope\\exe".clone(),
+        path_env: "".clone(),
+        steam_dir: "Z:\\nope\\steam".clone(),
+        allow_wgl: true
+    }
+    let out = provide { Sdl3, Win32Gl } { p1a2_bringup(cfg.clone()) }
+    if out.code == 0u8 {
+        assert out.backend == 2i64
+        assert out.video_driver == "win32_wgl".clone()
+        assert contains_str(out.message.clone(), "Win32/WGL fallback".clone())
+    } else {
+        assert out.code == P1A2_EXIT_UNAVAILABLE
+        assert contains_str(out.message.clone(), "Win32/WGL fallback failed rc=".clone())
+    }
+}
+
+// ----- P1a-3: window event / update / present loop over the SDL3 adapter seam -----
+// Source of truth: application/StarMainApplication_sdl.cpp (run 706-797, cleanup 701-704,
+// processEvents 1074-1160, destructor 646-664, runMainApplication 1362-1378, key/mouse/axis
+// maps 112-440), application/StarApplication.hpp:52-79. Reuses E226 window semantics
+// (window_mode_name main.blood:4739, wnd_is_focused main.blood:131610, wnd_mode_from_flags
+// main.blood:131613), E157 input events (InputEv, inev_* main.blood:39913+) and M04at tickers
+// (tickm_*, app_steps_behind main.blood:4734). Seam: the SDL3 adapter (P1a-2) translates
+// SDL_Event onto P13Ev and the loop consumes it; no display or SDL call is made here.
+// Injected: SDL_PollEvent batch per frame, ImGui WantCapture* flags per frame, GetWindowFlags
+// outcome on mode events, SDL_OpenGamepad/GetGamepadName outcome (gname empty = open failed).
+// Divergence: the frame record is a flat P13Rect list (model application scene); P1a-4 drives
+// the E12r RdRenderer from the same rect list through p13_rect_to_rd_quad. Deferred: platform
+// services update, signal handler, audio callback thread, real sleep (recorded, not slept).
+
+priv const P13_EV_OTHER: i64 = 0i64
+priv const P13_EV_QUIT: i64 = 1i64
+priv const P13_EV_WINDOW_RESIZED: i64 = 2i64
+priv const P13_EV_WINDOW_PIXEL_SIZE_CHANGED: i64 = 3i64
+priv const P13_EV_WINDOW_MAXIMIZED: i64 = 4i64
+priv const P13_EV_WINDOW_RESTORED: i64 = 5i64
+priv const P13_EV_WINDOW_DISPLAY_SCALE_CHANGED: i64 = 6i64
+priv const P13_EV_WINDOW_FOCUS_GAINED: i64 = 7i64
+priv const P13_EV_WINDOW_FOCUS_LOST: i64 = 8i64
+priv const P13_EV_KEY_DOWN: i64 = 10i64
+priv const P13_EV_KEY_UP: i64 = 11i64
+priv const P13_EV_TEXT_INPUT: i64 = 12i64
+priv const P13_EV_MOUSE_MOTION: i64 = 13i64
+priv const P13_EV_MOUSE_BUTTON_DOWN: i64 = 14i64
+priv const P13_EV_MOUSE_BUTTON_UP: i64 = 15i64
+priv const P13_EV_MOUSE_WHEEL: i64 = 16i64
+priv const P13_EV_GAMEPAD_AXIS_MOTION: i64 = 17i64
+priv const P13_EV_GAMEPAD_BUTTON_DOWN: i64 = 18i64
+priv const P13_EV_GAMEPAD_BUTTON_UP: i64 = 19i64
+priv const P13_EV_GAMEPAD_ADDED: i64 = 20i64
+priv const P13_EV_GAMEPAD_REMOVED: i64 = 21i64
+
+// SDL3 keycode / scancode constants needed by the key maps (SDL3 SDL_keycode.h, SDL_scancode.h).
+priv const P13_SDLK_BACKSPACE: i64 = 8i64
+priv const P13_SDLK_TAB: i64 = 9i64
+priv const P13_SDLK_RETURN: i64 = 13i64
+priv const P13_SDLK_ESCAPE: i64 = 27i64
+priv const P13_SDLK_SPACE: i64 = 32i64
+priv const P13_SDLK_DELETE: i64 = 127i64
+priv const P13_SDLK_RIGHT: i64 = 0x4000004Fi64
+priv const P13_SDLK_LEFT: i64 = 0x40000050i64
+priv const P13_SDLK_DOWN: i64 = 0x40000051i64
+priv const P13_SDLK_UP: i64 = 0x40000052i64
+priv const P13_SDLK_F1: i64 = 0x4000003Ai64
+priv const P13_SDLK_F12: i64 = 0x40000045i64
+
+priv const P13_BUTTON_LEFT: i64 = 1i64
+priv const P13_BUTTON_MIDDLE: i64 = 2i64
+priv const P13_BUTTON_RIGHT: i64 = 3i64
+priv const P13_BUTTON_X1: i64 = 4i64
+
+priv const P13_KEY_BACKSPACE: i64 = 0i64
+priv const P13_KEY_TAB: i64 = 1i64
+priv const P13_KEY_RETURN: i64 = 3i64
+priv const P13_KEY_ESCAPE: i64 = 4i64
+priv const P13_KEY_SPACE: i64 = 5i64
+priv const P13_KEY_DELETE: i64 = 69i64
+priv const P13_KEY_UP: i64 = 87i64
+priv const P13_KEY_DOWN: i64 = 88i64
+priv const P13_KEY_RIGHT: i64 = 89i64
+priv const P13_KEY_LEFT: i64 = 90i64
+priv const P13_KEY_F1: i64 = 96i64
+
+priv const P13_MOUSE_LEFT: i64 = 0i64
+priv const P13_MOUSE_MIDDLE: i64 = 1i64
+priv const P13_MOUSE_RIGHT: i64 = 2i64
+priv const P13_MOUSE_FOURTH: i64 = 3i64
+priv const P13_MOUSE_FIFTH: i64 = 4i64
+
+priv const P13_INPUT_KEY_DOWN: i64 = 0i64
+priv const P13_INPUT_KEY_UP: i64 = 1i64
+priv const P13_INPUT_TEXT: i64 = 2i64
+priv const P13_INPUT_MOUSE_MOVE: i64 = 3i64
+priv const P13_INPUT_MOUSE_DOWN: i64 = 4i64
+priv const P13_INPUT_MOUSE_UP: i64 = 5i64
+priv const P13_INPUT_MOUSE_WHEEL: i64 = 6i64
+priv const P13_INPUT_AXIS: i64 = 7i64
+priv const P13_INPUT_PAD_DOWN: i64 = 8i64
+priv const P13_INPUT_PAD_UP: i64 = 9i64
+
+priv struct P13Ev {
+    kind: i64,
+    d1: i64,
+    d2: i64,
+    sym: i64,
+    scan: i64,
+    mod: i64,
+    repeat: bool,
+    text: str,
+    x: f64,
+    y: f64,
+    xrel: f64,
+    yrel: f64,
+    button: i64,
+    wheel_y: f64,
+    wheel_mx: f64,
+    wheel_my: f64,
+    which: i64,
+    axis: i64,
+    axis_val: f64,
+    flags: i64,
+    scale: f64,
+    gname: str
+}
+
+priv fn p13_ev_base(kind: i64) -> P13Ev {
+    P13Ev {
+        kind: kind.clone(), d1: 0i64, d2: 0i64, sym: 0i64, scan: 0i64, mod: 0i64, repeat: false, text: "".clone(),
+        x: 0.0, y: 0.0, xrel: 0.0, yrel: 0.0, button: 0i64, wheel_y: 0.0, wheel_mx: 0.0, wheel_my: 0.0,
+        which: 0i64, axis: 0i64, axis_val: 0.0, flags: 0i64, scale: 1.0, gname: "".clone()
+    }
+}
+priv fn p13_ev_quit() -> P13Ev { p13_ev_base(P13_EV_QUIT) }
+priv fn p13_ev_resized(w: i64, h: i64) -> P13Ev { let e = p13_ev_base(P13_EV_WINDOW_RESIZED); e.d1 = w.clone(); e.d2 = h.clone(); e }
+priv fn p13_ev_pixel_size(w: i64, h: i64) -> P13Ev { let e = p13_ev_base(P13_EV_WINDOW_PIXEL_SIZE_CHANGED); e.d1 = w.clone(); e.d2 = h.clone(); e }
+priv fn p13_ev_maximized(flags: i64) -> P13Ev { let e = p13_ev_base(P13_EV_WINDOW_MAXIMIZED); e.flags = flags.clone(); e }
+priv fn p13_ev_restored(flags: i64) -> P13Ev { let e = p13_ev_base(P13_EV_WINDOW_RESTORED); e.flags = flags.clone(); e }
+priv fn p13_ev_scale_changed(scale: f64) -> P13Ev { let e = p13_ev_base(P13_EV_WINDOW_DISPLAY_SCALE_CHANGED); e.scale = scale.clone(); e }
+priv fn p13_ev_focus_gained() -> P13Ev { p13_ev_base(P13_EV_WINDOW_FOCUS_GAINED) }
+priv fn p13_ev_focus_lost() -> P13Ev { p13_ev_base(P13_EV_WINDOW_FOCUS_LOST) }
+priv fn p13_ev_key_down(sym: i64, scan: i64, mod: i64, repeat: bool) -> P13Ev {
+    let e = p13_ev_base(P13_EV_KEY_DOWN); e.sym = sym.clone(); e.scan = scan.clone(); e.mod = mod.clone(); e.repeat = repeat.clone(); e
+}
+priv fn p13_ev_key_up(sym: i64, scan: i64) -> P13Ev { let e = p13_ev_base(P13_EV_KEY_UP); e.sym = sym.clone(); e.scan = scan.clone(); e }
+priv fn p13_ev_text(text: str) -> P13Ev { let e = p13_ev_base(P13_EV_TEXT_INPUT); e.text = text.clone(); e }
+priv fn p13_ev_motion(x: f64, y: f64, xrel: f64, yrel: f64) -> P13Ev {
+    let e = p13_ev_base(P13_EV_MOUSE_MOTION); e.x = x.clone(); e.y = y.clone(); e.xrel = xrel.clone(); e.yrel = yrel.clone(); e
+}
+priv fn p13_ev_mouse_down(button: i64, x: f64, y: f64) -> P13Ev {
+    let e = p13_ev_base(P13_EV_MOUSE_BUTTON_DOWN); e.button = button.clone(); e.x = x.clone(); e.y = y.clone(); e
+}
+priv fn p13_ev_mouse_up(button: i64, x: f64, y: f64) -> P13Ev {
+    let e = p13_ev_base(P13_EV_MOUSE_BUTTON_UP); e.button = button.clone(); e.x = x.clone(); e.y = y.clone(); e
+}
+priv fn p13_ev_wheel(wheel_y: f64, mx: f64, my: f64) -> P13Ev {
+    let e = p13_ev_base(P13_EV_MOUSE_WHEEL); e.wheel_y = wheel_y.clone(); e.wheel_mx = mx.clone(); e.wheel_my = my.clone(); e
+}
+priv fn p13_ev_gpad_axis(which: i64, axis: i64, value: i64) -> P13Ev {
+    let e = p13_ev_base(P13_EV_GAMEPAD_AXIS_MOTION); e.which = which.clone(); e.axis = axis.clone(); e.axis_val = value.clone().to_f64() / 32768.0; e
+}
+priv fn p13_ev_gpad_down(which: i64, button: i64) -> P13Ev {
+    let e = p13_ev_base(P13_EV_GAMEPAD_BUTTON_DOWN); e.which = which.clone(); e.button = button.clone(); e
+}
+priv fn p13_ev_gpad_up(which: i64, button: i64) -> P13Ev {
+    let e = p13_ev_base(P13_EV_GAMEPAD_BUTTON_UP); e.which = which.clone(); e.button = button.clone(); e
+}
+priv fn p13_ev_gpad_added(which: i64, name: str) -> P13Ev {
+    let e = p13_ev_base(P13_EV_GAMEPAD_ADDED); e.which = which.clone(); e.gname = name.clone(); e
+}
+priv fn p13_ev_gpad_removed(which: i64, name: str) -> P13Ev {
+    let e = p13_ev_base(P13_EV_GAMEPAD_REMOVED); e.which = which.clone(); e.gname = name.clone(); e
+}
+
+priv struct P13Io { want_capture_keyboard: bool, want_text_input: bool, want_capture_mouse: bool }
+priv fn p13_io_new() -> P13Io { P13Io { want_capture_keyboard: false, want_text_input: false, want_capture_mouse: false } }
+priv fn p13_io_set(kb: bool, text: bool, mouse: bool) -> P13Io {
+    P13Io { want_capture_keyboard: kb.clone(), want_text_input: text.clone(), want_capture_mouse: mouse.clone() }
+}
+
+// keyFromSdlKeyCode (StarMainApplication_sdl.cpp:112-258): subset A-Z, 0-9, navigation, F1-F12.
+priv fn p13_key_from_sym(sym: i64) -> Option<i64> {
+    if sym >= 97i64 && sym <= 122i64 { return .Some(43i64 + (sym.clone() - 97i64)) }
+    if sym >= 48i64 && sym <= 57i64 { return .Some(20i64 + (sym.clone() - 48i64)) }
+    if sym == P13_SDLK_BACKSPACE { return .Some(P13_KEY_BACKSPACE) }
+    if sym == P13_SDLK_TAB { return .Some(P13_KEY_TAB) }
+    if sym == P13_SDLK_RETURN { return .Some(P13_KEY_RETURN) }
+    if sym == P13_SDLK_ESCAPE { return .Some(P13_KEY_ESCAPE) }
+    if sym == P13_SDLK_SPACE { return .Some(P13_KEY_SPACE) }
+    if sym == P13_SDLK_DELETE { return .Some(P13_KEY_DELETE) }
+    if sym == P13_SDLK_UP { return .Some(P13_KEY_UP) }
+    if sym == P13_SDLK_DOWN { return .Some(P13_KEY_DOWN) }
+    if sym == P13_SDLK_RIGHT { return .Some(P13_KEY_RIGHT) }
+    if sym == P13_SDLK_LEFT { return .Some(P13_KEY_LEFT) }
+    if sym >= P13_SDLK_F1 && sym <= P13_SDLK_F12 { return .Some(P13_KEY_F1 + (sym.clone() - P13_SDLK_F1)) }
+    .None
+}
+
+// keyFromSdlScancode (StarMainApplication_sdl.cpp:259-386): USB HID usage codes.
+priv fn p13_key_from_scan(scan: i64) -> Option<i64> {
+    if scan >= 4i64 && scan <= 29i64 { return .Some(43i64 + (scan.clone() - 4i64)) }
+    if scan >= 30i64 && scan <= 39i64 {
+        let d = (scan.clone() - 30i64 + 1i64) % 10i64
+        return .Some(20i64 + d)
+    }
+    if scan == 40i64 { return .Some(P13_KEY_RETURN) }
+    if scan == 41i64 { return .Some(P13_KEY_ESCAPE) }
+    if scan == 42i64 { return .Some(P13_KEY_BACKSPACE) }
+    if scan == 43i64 { return .Some(P13_KEY_TAB) }
+    if scan == 44i64 { return .Some(P13_KEY_SPACE) }
+    if scan == 76i64 { return .Some(P13_KEY_DELETE) }
+    if scan == 82i64 { return .Some(P13_KEY_UP) }
+    if scan == 81i64 { return .Some(P13_KEY_DOWN) }
+    if scan == 79i64 { return .Some(P13_KEY_RIGHT) }
+    if scan == 80i64 { return .Some(P13_KEY_LEFT) }
+    if scan >= 58i64 && scan <= 69i64 { return .Some(P13_KEY_F1 + (scan.clone() - 58i64)) }
+    .None
+}
+
+priv fn p13_key_lookup(sym: i64, scan: i64) -> Option<i64> {
+    let k = p13_key_from_sym(sym.clone())
+    if k is .Some(v) { return .Some(v) }
+    p13_key_from_scan(scan.clone())
+}
+
+// keyModsFromSdlKeyMods (StarMainApplication_sdl.cpp:388-390): static_cast<KeyMod>(mod).
+priv fn p13_key_mods(mod: i64) -> i64 { mod.clone() }
+
+// mouseButtonFromSdlMouseButton (StarMainApplication_sdl.cpp:392-400): unknown defaults to Fifth.
+priv fn p13_mouse_button(button: i64) -> i64 {
+    if button == P13_BUTTON_LEFT { return P13_MOUSE_LEFT }
+    if button == P13_BUTTON_MIDDLE { return P13_MOUSE_MIDDLE }
+    if button == P13_BUTTON_RIGHT { return P13_MOUSE_RIGHT }
+    if button == P13_BUTTON_X1 { return P13_MOUSE_FOURTH }
+    P13_MOUSE_FIFTH
+}
+
+// controllerAxisFromSdlControllerAxis (StarMainApplication_sdl.cpp:402-412).
+priv fn p13_controller_axis(axis: i64) -> i64 {
+    if axis >= 0i64 && axis <= 5i64 { return axis.clone() }
+    6i64
+}
+
+// controllerButtonFromSdlControllerButton (StarMainApplication_sdl.cpp:414-440).
+priv fn p13_controller_button(button: i64) -> i64 {
+    if button >= 0i64 && button <= 20i64 { return button.clone() }
+    255i64
+}
+
+priv struct P13Rect { x: i64, y: i64, w: i64, h: i64, color: i64 }
+priv fn p13_rect(x: i64, y: i64, w: i64, h: i64, color: i64) -> P13Rect {
+    P13Rect { x: x.clone(), y: y.clone(), w: w.clone(), h: h.clone(), color: color.clone() }
+}
+priv fn p13_rect_eq(a: P13Rect, b: P13Rect) -> bool {
+    a.x.clone() == b.x.clone() && a.y.clone() == b.y.clone() && a.w.clone() == b.w.clone() && a.h.clone() == b.h.clone() && a.color.clone() == b.color.clone()
+}
+
+priv struct P13Size { w: i64, h: i64 }
+priv fn p13_size(w: i64, h: i64) -> P13Size { P13Size { w: w.clone(), h: h.clone() } }
+priv struct P13WindowChange { mode: i64, w: i64, h: i64 }
+priv struct P13Controller { id: i64, name: str }
+priv struct P13Frame {
+    index: u64,
+    prims: Vec<P13Rect>,
+    updates: i64,
+    update_rate: f64,
+    render_rate: f64,
+    swapped: bool,
+    spare_ms: i64,
+    inputs: i64
+}
+
+priv struct P13Loop {
+    win_w: i64,
+    win_h: i64,
+    mode: i64,
+    focused: bool,
+    display_scale: f64,
+    max_frame_skip: i64,
+    renderer_w: i64,
+    renderer_h: i64,
+    update_ticker: TickmAp,
+    render_ticker: TickmMon,
+    update_rate: f64,
+    render_rate: f64,
+    frame: u64,
+    updates_total: u64,
+    quit_requested: bool,
+    quit: bool,
+    sel: i64,
+    mx: i64,
+    my: i64,
+    mdown: bool,
+    label: str,
+    keys_down: Vec<i64>,
+    logs: Vec<str>,
+    input_log: Vec<InputEv>,
+    window_changes: Vec<P13WindowChange>,
+    renderer_resizes: Vec<P13Size>,
+    controllers: Vec<P13Controller>,
+    resources: Vec<str>,
+    released: Vec<str>,
+    shutdown_calls: u64,
+    update_calls: u64,
+    render_calls: u64,
+    swaps: u64,
+    input_calls: u64,
+    cursor_visible: bool,
+    sleep_total_ms: i64
+}
+
+priv fn p13_state_new(now: f64) -> P13Loop {
+    let res = Vec.new<str>()
+    res.push("window".clone())
+    res.push("gl_context".clone())
+    res.push("audio_output".clone())
+    res.push("renderer".clone())
+    res.push("cursor_cache".clone())
+    res.push("application".clone())
+    P13Loop {
+        win_w: 800i64, win_h: 600i64, mode: 0i64, focused: true, display_scale: 1.0,
+        max_frame_skip: 5i64, renderer_w: 800i64, renderer_h: 600i64,
+        update_ticker: tickm_ap_new(60.0, 1.0, now.clone()),
+        render_ticker: tickm_new(1.0, now.clone()),
+        update_rate: 0.0, render_rate: 0.0,
+        frame: 0u64, updates_total: 0u64, quit_requested: false, quit: false,
+        sel: 0i64, mx: 500i64, my: 500i64, mdown: false, label: "".clone(),
+        keys_down: Vec.new<i64>(),
+        logs: Vec.new<str>(), input_log: Vec.new<InputEv>(),
+        window_changes: Vec.new<P13WindowChange>(), renderer_resizes: Vec.new<P13Size>(),
+        controllers: Vec.new<P13Controller>(),
+        resources: res.clone(), released: Vec.new<str>(),
+        shutdown_calls: 0u64, update_calls: 0u64, render_calls: 0u64, swaps: 0u64, input_calls: 0u64,
+        cursor_visible: true, sleep_total_ms: 0i64
+    }
+}
+
+priv fn p13_state_default() -> P13Loop { p13_state_new(0.0) }
+
+priv struct P13Adapter {
+    batches: Vec<Vec<P13Ev>>,
+    ios: Vec<P13Io>,
+    times: Vec<f64>,
+    max_frames: i64,
+    interrupt_at: i64
+}
+priv fn p13_adapter_new() -> P13Adapter {
+    P13Adapter { batches: Vec.new<Vec<P13Ev>>(), ios: Vec.new<P13Io>(), times: Vec.new<f64>(), max_frames: 64i64, interrupt_at: -1i64 }
+}
+priv fn p13_adapter_frame(s0: P13Adapter, evs: Vec<P13Ev>) -> P13Adapter {
+    let a = s0.clone()
+    a.batches.push(evs.clone())
+    a
+}
+priv fn p13_adapter_io(s0: P13Adapter, io: P13Io) -> P13Adapter {
+    let a = s0.clone()
+    a.ios.push(io.clone())
+    a
+}
+priv fn p13_adapter_time(s0: P13Adapter, t: f64) -> P13Adapter {
+    let a = s0.clone()
+    a.times.push(t.clone())
+    a
+}
+priv fn p13_adapter_max(s0: P13Adapter, n: i64) -> P13Adapter {
+    let a = s0.clone()
+    a.max_frames = n.clone()
+    a
+}
+priv fn p13_adapter_interrupt(s0: P13Adapter, frame: i64) -> P13Adapter {
+    let a = s0.clone()
+    a.interrupt_at = frame.clone()
+    a
+}
+
+priv fn p13_has_str(v: Vec<str>, x: str) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i].clone() == x.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn p13_without_str(v: Vec<str>, x: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < v.len() {
+        if v[i].clone() != x.clone() { out.push(v[i].clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p13_release(s0: P13Loop, name: str) -> P13Loop {
+    let s = s0.clone()
+    if p13_has_str(s.resources.clone(), name.clone()) {
+        s.resources = p13_without_str(s.resources.clone(), name.clone())
+        s.released.push(name.clone())
+    }
+    s
+}
+
+priv fn p13_controller_index(cs: Vec<P13Controller>, id: i64) -> i64 {
+    let i = 0u64
+    while i < cs.len() {
+        if cs[i].clone().id.clone() == id.clone() { return i.clone().to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn p13_controllers_without(cs: Vec<P13Controller>, id: i64) -> Vec<P13Controller> {
+    let out = Vec.new<P13Controller>()
+    let i = 0u64
+    while i < cs.len() {
+        if cs[i].clone().id.clone() != id.clone() { out.push(cs[i].clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p13_log_device(action: str, name: str) -> str {
+    let o = "Controller device '".clone()
+    o.push(name.clone())
+    o.push("' ".clone())
+    o.push(action.clone())
+    o.clone()
+}
+
+// processEvents (StarMainApplication_sdl.cpp:1074-1160): returns the input events of one frame.
+priv fn p13_process_events(s0: P13Loop, evs: Vec<P13Ev>, io: P13Io) -> (P13Loop, Vec<InputEv>) {
+    let s = s0.clone()
+    let out = Vec.new<InputEv>()
+    let i = 0u64
+    while i < evs.len() {
+        let ev = evs[i].clone()
+        let has = false
+        let sev = inev_new(0i64)
+        if ev.kind.clone() == P13_EV_WINDOW_MAXIMIZED || ev.kind.clone() == P13_EV_WINDOW_RESTORED {
+            let m = wnd_mode_from_flags(ev.flags.clone())
+            s.mode = m.clone()
+            s.window_changes.push(P13WindowChange { mode: m.clone(), w: s.win_w.clone(), h: s.win_h.clone() })
+        } else if ev.kind.clone() == P13_EV_WINDOW_RESIZED || ev.kind.clone() == P13_EV_WINDOW_PIXEL_SIZE_CHANGED {
+            s.win_w = ev.d1.clone()
+            s.win_h = ev.d2.clone()
+            s.renderer_w = ev.d1.clone()
+            s.renderer_h = ev.d2.clone()
+            s.renderer_resizes.push(p13_size(ev.d1.clone(), ev.d2.clone()))
+            s.window_changes.push(P13WindowChange { mode: s.mode.clone(), w: s.win_w.clone(), h: s.win_h.clone() })
+        } else if ev.kind.clone() == P13_EV_WINDOW_DISPLAY_SCALE_CHANGED {
+            s.display_scale = ev.scale.clone()
+        } else if ev.kind.clone() == P13_EV_WINDOW_FOCUS_GAINED {
+            s.focused = true
+        } else if ev.kind.clone() == P13_EV_WINDOW_FOCUS_LOST {
+            s.focused = false
+            s.keys_down = Vec.new<i64>()
+        } else if ev.kind.clone() == P13_EV_KEY_DOWN && (io.want_capture_keyboard.clone() == false || io.want_text_input.clone() == false) {
+            if ev.repeat.clone() == false {
+                let k = p13_key_lookup(ev.sym.clone(), ev.scan.clone())
+                if k is .Some(kk) {
+                    sev = inev_key_down(kk.clone(), p13_key_mods(ev.mod.clone()))
+                    has = true
+                }
+            }
+        } else if ev.kind.clone() == P13_EV_KEY_UP {
+            let k = p13_key_lookup(ev.sym.clone(), ev.scan.clone())
+            if k is .Some(kk) {
+                sev = inev_key_up(kk.clone())
+                has = true
+            }
+        } else if ev.kind.clone() == P13_EV_TEXT_INPUT && io.want_text_input.clone() == false {
+            sev = inev_text(ev.text.clone())
+            has = true
+        } else if ev.kind.clone() == P13_EV_MOUSE_MOTION {
+            sev = inev_mouse_move(ev.xrel.clone(), -ev.yrel.clone(), ev.x.clone(), s.win_h.clone().to_f64() - ev.y.clone())
+            has = true
+        } else if ev.kind.clone() == P13_EV_MOUSE_BUTTON_DOWN && io.want_capture_mouse.clone() == false {
+            sev = inev_mouse_button(P13_INPUT_MOUSE_DOWN, p13_mouse_button(ev.button.clone()), ev.x.clone(), s.win_h.clone().to_f64() - ev.y.clone())
+            has = true
+        } else if ev.kind.clone() == P13_EV_MOUSE_BUTTON_UP && io.want_capture_mouse.clone() == false {
+            sev = inev_mouse_button(P13_INPUT_MOUSE_UP, p13_mouse_button(ev.button.clone()), ev.x.clone(), s.win_h.clone().to_f64() - ev.y.clone())
+            has = true
+        } else if ev.kind.clone() == P13_EV_MOUSE_WHEEL && io.want_capture_mouse.clone() == false {
+            let w = if ev.wheel_y.clone() < 0.0 { 1i64 } else { 0i64 }
+            sev = inev_mouse_wheel(w, ev.wheel_mx.clone(), s.win_h.clone().to_f64() - ev.wheel_my.clone())
+            has = true
+        } else if ev.kind.clone() == P13_EV_GAMEPAD_AXIS_MOTION {
+            sev = inev_controller_axis(ev.which.clone(), p13_controller_axis(ev.axis.clone()), ev.axis_val.clone())
+            has = true
+        } else if ev.kind.clone() == P13_EV_GAMEPAD_BUTTON_DOWN {
+            sev = inev_controller_button(P13_INPUT_PAD_DOWN, ev.which.clone(), p13_controller_button(ev.button.clone()))
+            has = true
+        } else if ev.kind.clone() == P13_EV_GAMEPAD_BUTTON_UP {
+            sev = inev_controller_button(P13_INPUT_PAD_UP, ev.which.clone(), p13_controller_button(ev.button.clone()))
+            has = true
+        } else if ev.kind.clone() == P13_EV_GAMEPAD_ADDED {
+            if ev.gname.len() > 0u64 {
+                let idx = p13_controller_index(s.controllers.clone(), ev.which.clone())
+                let c = P13Controller { id: ev.which.clone(), name: ev.gname.clone() }
+                let out2 = p13_controllers_without(s.controllers.clone(), ev.which.clone())
+                out2.push(c.clone())
+                s.controllers = out2.clone()
+                if p13_has_str(s.resources.clone(), "controllers".clone()) == false { s.resources.push("controllers".clone()) }
+                s.logs.push(p13_log_device("added".clone(), ev.gname.clone()))
+            }
+        } else if ev.kind.clone() == P13_EV_GAMEPAD_REMOVED {
+            let idx = p13_controller_index(s.controllers.clone(), ev.which.clone())
+            if idx >= 0i64 {
+                let nm = s.controllers[idx.to_u64()].clone().name.clone()
+                s.controllers = p13_controllers_without(s.controllers.clone(), ev.which.clone())
+                s.logs.push(p13_log_device("removed".clone(), nm.clone()))
+            }
+        } else if ev.kind.clone() == P13_EV_QUIT {
+            s.quit_requested = true
+        }
+        if has.clone() { out.push(sev.clone()) }
+        i = i + 1u64
+    }
+    (s.clone(), out.clone())
+}
+
+priv fn p13_key_pressed(keys: Vec<i64>, k: i64) -> bool {
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i].clone() == k.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn p13_keys_without(keys: Vec<i64>, k: i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i].clone() != k.clone() { out.push(keys[i].clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+// Model application input handler: scene reacts to the delivered InputEvent stream.
+priv fn p13_app_input(s0: P13Loop, ev: InputEv) -> P13Loop {
+    let s = s0.clone()
+    if ev.kind.clone() == P13_INPUT_KEY_DOWN {
+        if p13_key_pressed(s.keys_down.clone(), ev.key.clone()) == false { s.keys_down.push(ev.key.clone()) }
+        if ev.key.clone() == P13_KEY_RIGHT && s.sel.clone() < 4i64 { s.sel = s.sel.clone() + 1i64 }
+        if ev.key.clone() == P13_KEY_LEFT && s.sel.clone() > 0i64 { s.sel = s.sel.clone() - 1i64 }
+    } else if ev.kind.clone() == P13_INPUT_KEY_UP {
+        s.keys_down = p13_keys_without(s.keys_down.clone(), ev.key.clone())
+    } else if ev.kind.clone() == P13_INPUT_TEXT {
+        if s.label.len() < 8u64 { s.label.push(ev.text.clone()) }
+    } else if ev.kind.clone() == P13_INPUT_MOUSE_MOVE {
+        s.mx = ev.x.clone().to_i64()
+        s.my = ev.y.clone().to_i64()
+    } else if ev.kind.clone() == P13_INPUT_MOUSE_DOWN {
+        s.mdown = true
+        s.mx = ev.x.clone().to_i64()
+        s.my = ev.y.clone().to_i64()
+    } else if ev.kind.clone() == P13_INPUT_MOUSE_UP {
+        s.mdown = false
+    }
+    s
+}
+
+priv fn p13_scene_rects(s: P13Loop) -> Vec<P13Rect> {
+    let out = Vec.new<P13Rect>()
+    out.push(p13_rect(0i64, 0i64, s.win_w.clone(), s.win_h.clone(), 1i64))
+    if s.focused.clone() == false { out.push(p13_rect(0i64, 0i64, s.win_w.clone(), s.win_h.clone(), 9i64)) }
+    out.push(p13_rect(100i64 + s.sel.clone() * 60i64, 200i64, 40i64, 40i64, 2i64))
+    let pc = if s.mdown.clone() { 6i64 } else { 3i64 }
+    out.push(p13_rect(s.mx.clone() - 4i64, s.my.clone() - 4i64, 8i64, 8i64, pc.clone()))
+    if s.keys_down.len() > 0u64 { out.push(p13_rect(300i64 + s.keys_down[0u64].clone() * 3i64, 300i64, 12i64, 12i64, 4i64)) }
+    if s.label.len() > 0u64 { out.push(p13_rect(10i64, s.win_h.clone() - 24i64, s.label.len().to_i64() * 8i64, 16i64, 5i64)) }
+    out.clone()
+}
+
+priv fn p13_frame_has(f: P13Frame, r: P13Rect) -> bool {
+    let i = 0u64
+    while i < f.prims.len() {
+        if p13_rect_eq(f.prims[i].clone(), r.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// p13_run_frame performs one iteration of run() 706-797: pump events, update, render, swap.
+priv fn p13_run_frame(s0: P13Loop, ad: P13Adapter, fi: u64, now: f64, t0: f64, fi_f: f64) -> (P13Loop, P13Frame) {
+    let s = s0.clone()
+    let io = if fi < ad.ios.len() { ad.ios[fi].clone() } else { p13_io_new() }
+    let evs = if fi < ad.batches.len() { ad.batches[fi].clone() } else { Vec.new<P13Ev>() }
+    let pe = p13_process_events(s.clone(), evs.clone(), io.clone())
+    s = pe.0.clone()
+    let inputs = 0i64
+    let j = 0u64
+    while j < pe.1.len() {
+        let ev = pe.1[j].clone()
+        s.input_calls = s.input_calls.clone() + 1u64
+        s.input_log.push(ev.clone())
+        s = p13_app_input(s.clone(), ev.clone())
+        inputs = inputs + 1i64
+        j = j + 1u64
+    }
+    let behind = tickm_ap_ticks_behind(s.update_ticker.clone(), now.clone())
+    let nupd = app_steps_behind(behind.clone(), s.max_frame_skip.clone())
+    let u = 0i64
+    while u < nupd.clone() {
+        s.update_calls = s.update_calls.clone() + 1u64
+        s.updates_total = s.updates_total.clone() + 1u64
+        let rt = tickm_ap_tick(s.update_ticker.clone(), 1.0, now.clone())
+        s.update_ticker = rt.0.clone()
+        s.update_rate = rt.1.clone()
+        u = u + 1i64
+    }
+    s.render_calls = s.render_calls.clone() + 1u64
+    let prims = p13_scene_rects(s.clone())
+    s.swaps = s.swaps.clone() + 1u64
+    let rr = tickm_tick(s.render_ticker.clone(), 1.0, now.clone())
+    s.render_ticker = rr.0.clone()
+    s.render_rate = rr.1.clone()
+    if s.quit_requested.clone() { s.logs.push("Application: quit requested".clone()) }
+    if ad.interrupt_at.clone() >= 0i64 && ad.interrupt_at.clone() == fi.clone().to_i64() {
+        s.logs.push("Application: Interrupt caught".clone())
+    }
+    let quit_now = s.quit_requested.clone() || (ad.interrupt_at.clone() >= 0i64 && ad.interrupt_at.clone() == fi.clone().to_i64())
+    if quit_now.clone() { s.logs.push("Application: quitting...".clone()) }
+    s.quit = quit_now.clone()
+    let spare = std.f64.round(tickm_ap_spare_time(s.update_ticker.clone(), now.clone()) * 1000.0).to_i64()
+    let slept = 0i64
+    if quit_now.clone() == false && spare.clone() > 0i64 { slept = spare.clone() }
+    s.sleep_total_ms = s.sleep_total_ms.clone() + slept.clone()
+    let frame = P13Frame {
+        index: fi.clone(), prims: prims.clone(), updates: nupd.clone(), update_rate: s.update_rate.clone(),
+        render_rate: s.render_rate.clone(), swapped: true, spare_ms: slept.clone(), inputs: inputs.clone()
+    }
+    s.frame = s.frame.clone() + 1u64
+    (s.clone(), frame.clone())
+}
+
+priv fn p13_teardown(s0: P13Loop) -> P13Loop {
+    let s = s0.clone()
+    s.logs.push("Application: shutdown...".clone())
+    s.shutdown_calls = s.shutdown_calls.clone() + 1u64
+    s = p13_release(s.clone(), "audio_output".clone())
+    s = p13_release(s.clone(), "controllers".clone())
+    if s.controllers.len() > 0u64 { s.controllers = Vec.new<P13Controller>() }
+    s = p13_release(s.clone(), "cursor_cache".clone())
+    s = p13_release(s.clone(), "application".clone())
+    s = p13_release(s.clone(), "renderer".clone())
+    s = p13_release(s.clone(), "gl_context".clone())
+    s = p13_release(s.clone(), "window".clone())
+    s.logs.push("Application: stopped gracefully".clone())
+    s.clone()
+}
+
+// p13_loop_run drives run() 706-797 plus the teardown of 646-664, 1362-1378.
+priv fn p13_loop_run(state0: P13Loop, ad: P13Adapter) -> (P13Loop, Vec<P13Frame>) {
+    let s = state0.clone()
+    let frames = Vec.new<P13Frame>()
+    let t0: f64 = if ad.times.len() > 0u64 { ad.times[0u64].clone() } else { 0.0 }
+    s.update_ticker = tickm_ap_reset(s.update_ticker.clone(), t0.clone())
+    s.render_ticker = tickm_reset(s.render_ticker.clone(), t0.clone())
+    let fi = 0u64
+    let fi_f: f64 = 0.0
+    let running = true
+    while fi < ad.max_frames.clone().to_u64() && running.clone() {
+        let now = if fi < ad.times.len() { ad.times[fi].clone() } else { t0.clone() + fi_f.clone() / 60.0 }
+        let rf = p13_run_frame(s.clone(), ad.clone(), fi.clone(), now.clone(), t0.clone(), fi_f.clone())
+        s = rf.0.clone()
+        frames.push(rf.1.clone())
+        if s.quit.clone() { running = false }
+        fi = fi + 1u64
+        fi_f = fi_f + 1.0
+    }
+    s = p13_teardown(s.clone())
+    (s.clone(), frames.clone())
+}
+
+// runMainApplication (StarMainApplication_sdl.cpp:1362-1378): graceful stop is exit 0.
+priv fn p13_exit_code(s: P13Loop) -> u8 {
+    if s.quit.clone() { return 0u8 }
+    1u8
+}
+
+priv struct P13Box { x0: i64, y0: i64, x1: i64, y1: i64 }
+priv fn p13_box_empty() -> P13Box { P13Box { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 } }
+priv fn p13_box_contains(b: P13Box, x0: i64, y0: i64, x1: i64, y1: i64) -> bool {
+    b.x0.clone() <= x0.clone() && b.y0.clone() <= y0.clone() && b.x1.clone() >= x1.clone() && b.y1.clone() >= y1.clone()
+}
+
+priv struct P13Acc { has: bool, x0: i64, y0: i64, x1: i64, y1: i64 }
+priv fn p13_acc_add(a0: P13Acc, r: P13Rect) -> P13Acc {
+    let a = a0.clone()
+    let rx0 = r.x.clone()
+    let ry0 = r.y.clone()
+    let rx1 = r.x.clone() + r.w.clone()
+    let ry1 = r.y.clone() + r.h.clone()
+    if a.has.clone() == false {
+        a.has = true; a.x0 = rx0.clone(); a.y0 = ry0.clone(); a.x1 = rx1.clone(); a.y1 = ry1.clone()
+    } else {
+        if rx0.clone() < a.x0.clone() { a.x0 = rx0.clone() }
+        if ry0.clone() < a.y0.clone() { a.y0 = ry0.clone() }
+        if rx1.clone() > a.x1.clone() { a.x1 = rx1.clone() }
+        if ry1.clone() > a.y1.clone() { a.y1 = ry1.clone() }
+    }
+    a.clone()
+}
+
+// p13_frame_diff: bounding box of every rect present in exactly one of the two frames.
+priv fn p13_frame_diff(a: P13Frame, b: P13Frame) -> Option<P13Box> {
+    let acc = P13Acc { has: false, x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }
+    let i = 0u64
+    while i < a.prims.len() {
+        if p13_frame_has(b.clone(), a.prims[i].clone()) == false { acc = p13_acc_add(acc.clone(), a.prims[i].clone()) }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < b.prims.len() {
+        if p13_frame_has(a.clone(), b.prims[j].clone()) == false { acc = p13_acc_add(acc.clone(), b.prims[j].clone()) }
+        j = j + 1u64
+    }
+    if acc.has.clone() == false { return .None }
+    .Some(P13Box { x0: acc.x0.clone(), y0: acc.y0.clone(), x1: acc.x1.clone(), y1: acc.y1.clone() })
+}
+
+// Renderer bridge: the same rect list feeds the E12r recording renderer (P1a-4 seam).
+priv fn p13_rect_to_rd_quad(r: P13Rect) -> RdQuad {
+    let c = (r.color.clone() * 20i64).to_u8()
+    rd_quad_rect(rd_rectf(r.x.clone().to_f32(), r.y.clone().to_f32(), (r.x.clone() + r.w.clone()).to_f32(), (r.y.clone() + r.h.clone()).to_f32()),
+        (c.clone(), c.clone(), c.clone(), 255u8), 0.0f32)
+}
+priv fn p13_render_to_rd(r0: RdRenderer, rects: Vec<P13Rect>) -> RdRenderer {
+    let r = r0.clone()
+    let i = 0u64
+    while i < rects.len() {
+        r = rd_renderer_render(r.clone(), rd_prim_quad(p13_rect_to_rd_quad(rects[i].clone())))
+        i = i + 1u64
+    }
+    r.clone()
+}
+// ----- P1a-3 tests: event / update / present loop over the SDL3 adapter seam -----
+// Vectors derived from application/StarMainApplication_sdl.cpp: run 706-797,
+// processEvents 1074-1160, key/mouse maps 112-440; input kinds from E157 main.blood:39913+.
+
+priv fn p13_empty_str() -> str { "".clone() }
+priv fn p13_test_evs(a: Vec<P13Ev>, b: Vec<P13Ev>) -> Vec<P13Ev> {
+    let out = a.clone()
+    let i = 0u64
+    while i < b.len() {
+        out.push(b[i].clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p13_test_one(a: P13Ev) -> Vec<P13Ev> {
+    let out = Vec.new<P13Ev>()
+    out.push(a.clone())
+    out.clone()
+}
+priv fn p13_test_empty() -> Vec<P13Ev> { Vec.new<P13Ev>() }
+
+test "bloodbound.P1a3 key and mouse event pump" {
+    assert p13_key_from_sym(97i64) is .Some(43i64)
+    assert p13_key_from_sym(122i64) is .Some(68i64)
+    assert p13_key_from_sym(48i64) is .Some(20i64)
+    assert p13_key_from_sym(P13_SDLK_ESCAPE) is .Some(P13_KEY_ESCAPE)
+    assert p13_key_from_sym(P13_SDLK_RIGHT) is .Some(P13_KEY_RIGHT)
+    assert p13_key_from_sym(P13_SDLK_F12) is .Some(107i64)
+    assert p13_key_from_sym(7i64) is .None
+    assert p13_key_from_scan(4i64) is .Some(43i64)
+    assert p13_key_from_scan(29i64) is .Some(68i64)
+    assert p13_key_from_scan(30i64) is .Some(21i64)
+    assert p13_key_from_scan(39i64) is .Some(20i64)
+    assert p13_key_from_scan(79i64) is .Some(P13_KEY_RIGHT)
+    assert p13_key_from_scan(82i64) is .Some(P13_KEY_UP)
+    assert p13_key_from_scan(58i64) is .Some(P13_KEY_F1)
+    assert p13_key_from_scan(99i64) is .None
+    assert p13_key_lookup(100i64, 7i64) is .Some(46i64)
+    assert p13_key_lookup(0i64, 7i64) is .Some(46i64)
+    assert p13_key_lookup(0i64, 0i64) is .None
+    assert p13_key_mods(65i64) == 65i64
+    assert p13_mouse_button(1i64) == P13_MOUSE_LEFT
+    assert p13_mouse_button(2i64) == P13_MOUSE_MIDDLE
+    assert p13_mouse_button(3i64) == P13_MOUSE_RIGHT
+    assert p13_mouse_button(4i64) == P13_MOUSE_FOURTH
+    assert p13_mouse_button(5i64) == P13_MOUSE_FIFTH
+    assert p13_mouse_button(99i64) == P13_MOUSE_FIFTH
+    assert p13_controller_axis(5i64) == 5i64 && p13_controller_axis(6i64) == 6i64
+    assert p13_controller_button(20i64) == 20i64 && p13_controller_button(21i64) == 255i64
+
+    let s0 = p13_state_default()
+    let io = p13_io_new()
+    let evs = Vec.new<P13Ev>()
+    evs.push(p13_ev_key_down(100i64, 7i64, 1i64, false))
+    evs.push(p13_ev_key_down(100i64, 7i64, 1i64, true))
+    evs.push(p13_ev_key_down(0i64, 7i64, 0i64, false))
+    evs.push(p13_ev_key_up(0i64, 7i64))
+    evs.push(p13_ev_text("hi".clone()))
+    evs.push(p13_ev_motion(100.0, 50.0, 3.0, -4.0))
+    evs.push(p13_ev_mouse_down(1i64, 20.0, 10.0))
+    evs.push(p13_ev_mouse_up(3i64, 20.0, 10.0))
+    evs.push(p13_ev_wheel(-1.0, 10.0, 20.0))
+    evs.push(p13_ev_wheel(1.0, 10.0, 20.0))
+    evs.push(p13_ev_gpad_axis(0i64, 1i64, 16384i64))
+    evs.push(p13_ev_gpad_down(0i64, 0i64))
+    evs.push(p13_ev_gpad_up(0i64, 0i64))
+    let r = p13_process_events(s0.clone(), evs.clone(), io.clone())
+    assert r.1.len() == 12u64
+    assert r.1[0].clone().kind == P13_INPUT_KEY_DOWN && r.1[0].clone().key == 46i64 && r.1[0].clone().mods == 1i64
+    assert r.1[1].clone().kind == P13_INPUT_KEY_DOWN && r.1[1].clone().key == 46i64
+    assert r.1[2].clone().kind == P13_INPUT_KEY_UP && r.1[2].clone().key == 46i64
+    assert r.1[3].clone().kind == P13_INPUT_TEXT && r.1[3].clone().text == "hi"
+    assert r.1[4].clone().kind == P13_INPUT_MOUSE_MOVE && r.1[4].clone().dx == 3.0 && r.1[4].clone().dy == 4.0
+    assert r.1[4].clone().x == 100.0 && r.1[4].clone().y == 550.0
+    assert r.1[5].clone().kind == P13_INPUT_MOUSE_DOWN && r.1[5].clone().button == P13_MOUSE_LEFT && r.1[5].clone().y == 590.0
+    assert r.1[6].clone().kind == P13_INPUT_MOUSE_UP && r.1[6].clone().button == P13_MOUSE_RIGHT && r.1[6].clone().y == 590.0
+    assert r.1[7].clone().kind == P13_INPUT_MOUSE_WHEEL && r.1[7].clone().wheel == 1i64 && r.1[7].clone().y == 580.0
+    assert r.1[8].clone().kind == P13_INPUT_MOUSE_WHEEL && r.1[8].clone().wheel == 0i64
+    assert r.1[9].clone().kind == P13_INPUT_AXIS && r.1[9].clone().controller == 0i64 && r.1[9].clone().axis == 1i64 && r.1[9].clone().axis_value == 0.5
+    assert r.1[10].clone().kind == P13_INPUT_PAD_DOWN && r.1[10].clone().cbutton == 0i64
+    assert r.1[11].clone().kind == P13_INPUT_PAD_UP && r.1[11].clone().cbutton == 0i64
+    assert s0.clone().win_w == 800i64 && r.0.clone().win_w == 800i64
+
+    let full = p13_io_set(true, true, true)
+    let g = p13_process_events(s0.clone(), evs.clone(), full.clone())
+    assert g.1.len() == 5u64
+    assert g.1[0].clone().kind == P13_INPUT_KEY_UP
+    assert g.1[1].clone().kind == P13_INPUT_MOUSE_MOVE
+    assert g.1[2].clone().kind == P13_INPUT_AXIS
+    assert g.1[3].clone().kind == P13_INPUT_PAD_DOWN
+    assert g.1[4].clone().kind == P13_INPUT_PAD_UP
+
+    let kb_only = p13_io_set(true, false, false)
+    let h = p13_process_events(s0.clone(), evs.clone(), kb_only.clone())
+    assert h.1.len() == 12u64
+    assert h.1[0].clone().kind == P13_INPUT_KEY_DOWN && h.1[3].clone().kind == P13_INPUT_TEXT
+}
+
+test "bloodbound.P1a3 resize focus and mode events" {
+    let s0 = p13_state_default()
+    assert s0.clone().win_w == 800i64 && s0.clone().win_h == 600i64 && s0.clone().mode == 0i64 && s0.clone().focused
+    let r1 = p13_process_events(s0.clone(), p13_test_one(p13_ev_resized(1024i64, 768i64)), p13_io_new())
+    assert r1.0.clone().win_w == 1024i64 && r1.0.clone().win_h == 768i64
+    assert r1.0.clone().renderer_w == 1024i64 && r1.0.clone().renderer_h == 768i64
+    assert r1.0.clone().renderer_resizes.len() == 1u64 && r1.0.clone().renderer_resizes[0u64].clone().w == 1024i64
+    assert r1.0.clone().window_changes.len() == 1u64 && r1.0.clone().window_changes[0u64].clone().mode == 0i64
+    assert r1.0.clone().window_changes[0u64].clone().w == 1024i64
+
+    let r2 = p13_process_events(r1.0.clone(), p13_test_one(p13_ev_pixel_size(2048i64, 1536i64)), p13_io_new())
+    assert r2.0.clone().win_w == 2048i64 && r2.0.clone().renderer_w == 2048i64
+    let r3 = p13_process_events(r2.0.clone(), p13_test_one(p13_ev_maximized(0x80i64 + 0x200i64)), p13_io_new())
+    assert r3.0.clone().mode == 1i64 && window_mode_name(r3.0.clone().mode) == "Maximized"
+    assert r3.0.clone().window_changes[2u64].clone().mode == 1i64 && r3.0.clone().window_changes[2u64].clone().w == 2048i64
+    let r4 = p13_process_events(r3.0.clone(), p13_test_one(p13_ev_restored(0x10i64)), p13_io_new())
+    assert r4.0.clone().mode == 3i64 && window_mode_name(r4.0.clone().mode) == "Borderless"
+    let r5 = p13_process_events(r4.0.clone(), p13_test_one(p13_ev_restored(0i64)), p13_io_new())
+    assert r5.0.clone().mode == 0i64
+    let r6 = p13_process_events(r5.0.clone(), p13_test_one(p13_ev_scale_changed(1.5)), p13_io_new())
+    assert r6.0.clone().display_scale == 1.5
+
+    let down = p13_process_events(r6.0.clone(), p13_test_one(p13_ev_key_down(97i64, 4i64, 0i64, false)), p13_io_new())
+    let held = p13_app_input(down.0.clone(), down.1[0u64].clone())
+    assert held.clone().keys_down.len() == 1u64 && held.clone().keys_down[0u64] == 43i64
+    let lost = p13_process_events(held.clone(), p13_test_one(p13_ev_focus_lost()), p13_io_new())
+    assert lost.0.clone().focused == false && lost.0.clone().keys_down.len() == 0u64
+    let gained = p13_process_events(lost.0.clone(), p13_test_one(p13_ev_focus_gained()), p13_io_new())
+    assert gained.0.clone().focused && held.clone().focused
+}
+
+test "bloodbound.P1a3 frame loop diff before after input" {
+    let ad0 = p13_adapter_new()
+    let ad1 = p13_adapter_frame(ad0.clone(), p13_test_empty())
+    let ad2 = p13_adapter_frame(ad1.clone(), p13_test_empty())
+    let ad3 = p13_adapter_frame(ad2.clone(), p13_test_one(p13_ev_key_down(P13_SDLK_RIGHT, 79i64, 0i64, false)))
+    let ad4 = p13_adapter_frame(ad3.clone(), p13_test_one(p13_ev_key_up(P13_SDLK_RIGHT, 79i64)))
+    let ad5 = p13_adapter_frame(ad4.clone(), p13_test_one(p13_ev_quit()))
+    let r = p13_loop_run(p13_state_default(), ad5.clone())
+    let fs = r.1.clone()
+    assert fs.len() == 5u64 && fs[0u64].clone().index == 0u64 && fs[4u64].clone().index == 4u64
+    assert r.0.clone().frame == 5u64 && r.0.clone().quit && r.0.clone().updates_total >= 5u64
+
+    let d01 = p13_frame_diff(fs[0u64].clone(), fs[1u64].clone())
+    assert d01 is .None
+    let d12 = p13_frame_diff(fs[1u64].clone(), fs[2u64].clone())
+    assert d12 is .Some(_)
+    let b12 = d12 ?? p13_box_empty()
+    let marker_old = p13_rect(100i64, 200i64, 40i64, 40i64, 2i64)
+    let marker_new = p13_rect(160i64, 200i64, 40i64, 40i64, 2i64)
+    let press = p13_rect(567i64, 300i64, 12i64, 12i64, 4i64)
+    assert p13_frame_has(fs[1u64].clone(), marker_old.clone()) && p13_frame_has(fs[2u64].clone(), marker_new.clone())
+    assert p13_frame_has(fs[2u64].clone(), marker_old.clone()) == false
+    assert p13_frame_has(fs[1u64].clone(), press.clone()) == false && p13_frame_has(fs[2u64].clone(), press.clone())
+    assert b12.x0 == 100i64 && b12.y0 == 200i64 && b12.x1 == 579i64 && b12.y1 == 312i64
+    assert p13_box_contains(b12.clone(), 160i64, 200i64, 200i64, 240i64)
+    assert b12.x1 < 800i64 && fs[2u64].clone().inputs == 1i64
+    assert r.0.clone().input_log.len() == 2u64 && r.0.clone().input_calls == 2u64
+
+    let d23 = p13_frame_diff(fs[2u64].clone(), fs[3u64].clone())
+    assert d23 is .Some(_)
+    let b23 = d23 ?? p13_box_empty()
+    assert b23.x0 == 567i64 && b23.y0 == 300i64 && b23.x1 == 579i64 && b23.y1 == 312i64
+    let d34 = p13_frame_diff(fs[3u64].clone(), fs[4u64].clone())
+    assert d34 is .None
+
+    let am0 = p13_adapter_new()
+    let am1 = p13_adapter_frame(am0.clone(), p13_test_empty())
+    let am2 = p13_adapter_frame(am1.clone(), p13_test_one(p13_ev_motion(600.0, 100.0, 100.0, 0.0)))
+    let am3 = p13_adapter_frame(am2.clone(), p13_test_one(p13_ev_quit()))
+    let rm = p13_loop_run(p13_state_default(), am3.clone())
+    let fm = rm.1.clone()
+    assert fm.len() == 3u64
+    let dm = p13_frame_diff(fm[0u64].clone(), fm[1u64].clone())
+    assert dm is .Some(_)
+    let bm = dm ?? p13_box_empty()
+    assert p13_frame_has(fm[0u64].clone(), p13_rect(496i64, 496i64, 8i64, 8i64, 3i64))
+    assert p13_frame_has(fm[1u64].clone(), p13_rect(596i64, 496i64, 8i64, 8i64, 3i64))
+    assert bm.x0 == 496i64 && bm.y0 == 496i64 && bm.x1 == 604i64 && bm.y1 == 504i64
+
+    let ar0 = p13_adapter_new()
+    let ar1 = p13_adapter_frame(ar0.clone(), p13_test_empty())
+    let ar2 = p13_adapter_frame(ar1.clone(), p13_test_one(p13_ev_resized(1024i64, 768i64)))
+    let ar3 = p13_adapter_frame(ar2.clone(), p13_test_one(p13_ev_quit()))
+    let rr = p13_loop_run(p13_state_default(), ar3.clone())
+    let fr = rr.1.clone()
+    let dr = p13_frame_diff(fr[0u64].clone(), fr[1u64].clone())
+    assert dr is .Some(_)
+    let br = dr ?? p13_box_empty()
+    assert br.x0 == 0i64 && br.y0 == 0i64 && br.x1 == 1024i64 && br.y1 == 768i64
+    assert p13_frame_has(fr[1u64].clone(), p13_rect(0i64, 0i64, 1024i64, 768i64, 1i64))
+}
+
+test "bloodbound.P1a3 close quit teardown and exit code" {
+    let ad0 = p13_adapter_new()
+    let ev0 = Vec.new<P13Ev>()
+    ev0.push(p13_ev_gpad_added(0i64, "Pad One".clone()))
+    ev0.push(p13_ev_key_down(97i64, 4i64, 0i64, false))
+    let ad1 = p13_adapter_frame(ad0.clone(), ev0.clone())
+    let ad2 = p13_adapter_frame(ad1.clone(), p13_test_one(p13_ev_quit()))
+    let r = p13_loop_run(p13_state_default(), ad2.clone())
+    let s = r.0.clone()
+    assert r.1.clone().len() == 2u64
+    assert s.logs[0u64] == "Controller device 'Pad One' added"
+    assert s.logs[1u64] == "Application: quit requested"
+    assert s.logs[2u64] == "Application: quitting..."
+    assert s.logs[3u64] == "Application: shutdown..."
+    assert s.logs[4u64] == "Application: stopped gracefully"
+    assert s.shutdown_calls == 1u64 && p13_exit_code(s.clone()) == 0u8
+    assert s.resources.len() == 0u64
+    assert s.released.len() == 7u64
+    assert s.released[0u64] == "audio_output" && s.released[1u64] == "controllers"
+    assert s.released[2u64] == "cursor_cache" && s.released[3u64] == "application"
+    assert s.released[4u64] == "renderer" && s.released[5u64] == "gl_context" && s.released[6u64] == "window"
+    assert s.controllers.len() == 0u64 && s.update_calls == s.updates_total
+    assert r.1[1u64].clone().updates >= 1i64 && r.1[1u64].clone().swapped
+
+    let g = p13_process_events(p13_state_default(), p13_test_evs(p13_test_one(p13_ev_gpad_added(3i64, "X".clone())), p13_test_one(p13_ev_gpad_removed(3i64, "X".clone()))), p13_io_new())
+    assert g.0.clone().logs.len() == 2u64
+    assert g.0.clone().logs[0u64] == "Controller device 'X' added" && g.0.clone().logs[1u64] == "Controller device 'X' removed"
+    assert g.0.clone().controllers.len() == 0u64
+    let g2 = p13_process_events(p13_state_default(), p13_test_one(p13_ev_gpad_added(1i64, p13_empty_str())), p13_io_new())
+    assert g2.0.clone().logs.len() == 0u64 && g2.0.clone().controllers.len() == 0u64
+
+    let c0 = p13_adapter_new()
+    let c1 = p13_adapter_frame(c0.clone(), p13_test_empty())
+    let c2 = p13_adapter_max(c1.clone(), 2i64)
+    let rc = p13_loop_run(p13_state_default(), c2.clone())
+    assert rc.1.clone().len() == 2u64 && rc.0.clone().quit == false
+    assert p13_exit_code(rc.0.clone()) == 1u8 && rc.0.clone().shutdown_calls == 1u64
+    assert rc.0.clone().released.len() == 6u64 && rc.0.clone().resources.len() == 0u64
+}
+
+test "bloodbound.P1a3 frame skip cadence interrupt and renderer bridge" {
+    let s = p13_state_default()
+    s.max_frame_skip = 0i64
+    let a0 = p13_adapter_new()
+    let a1 = p13_adapter_frame(a0.clone(), p13_test_empty())
+    let a2 = p13_adapter_time(a1.clone(), 0.0)
+    let a3 = p13_adapter_time(a2.clone(), 0.2)
+    let a4 = p13_adapter_frame(a3.clone(), p13_test_one(p13_ev_quit()))
+    let rc = p13_loop_run(s.clone(), a4.clone())
+    assert rc.1.clone().len() == 2u64 && rc.1[0u64].clone().updates == 1i64 && rc.1[1u64].clone().updates == 1i64
+
+    let b0 = p13_adapter_new()
+    let b1 = p13_adapter_time(b0.clone(), 0.0)
+    let b2 = p13_adapter_time(b1.clone(), 0.2)
+    let b3 = p13_adapter_frame(b2.clone(), p13_test_empty())
+    let b4 = p13_adapter_frame(b3.clone(), p13_test_one(p13_ev_quit()))
+    let rb = p13_loop_run(p13_state_default(), b4.clone())
+    assert rb.1.clone().len() == 2u64 && rb.1[0u64].clone().updates == 6i64 && rb.1[1u64].clone().updates == 6i64
+    assert rb.1[0u64].clone().update_rate > 0.0 && rb.1[0u64].clone().render_rate > 0.0
+    assert rb.1[0u64].clone().spare_ms >= 0i64
+
+    let i0 = p13_adapter_new()
+    let i1 = p13_adapter_frame(i0.clone(), p13_test_empty())
+    let i2 = p13_adapter_interrupt(i1.clone(), 1i64)
+    let i3 = p13_adapter_max(i2.clone(), 5i64)
+    let ri = p13_loop_run(p13_state_default(), i3.clone())
+    assert ri.1.clone().len() == 2u64 && ri.0.clone().quit && p13_exit_code(ri.0.clone()) == 0u8
+    assert ri.0.clone().logs.len() == 4u64 && ri.0.clone().logs[0u64] == "Application: Interrupt caught" && ri.0.clone().logs[1u64] == "Application: quitting..."
+    assert ri.0.clone().logs[2u64] == "Application: shutdown..." && ri.0.clone().logs[3u64] == "Application: stopped gracefully"
+
+    let st = p13_state_default()
+    let rects = p13_scene_rects(st.clone())
+    assert rects.len() == 3u64
+    let r0 = rd_renderer_new("gl".clone(), 800u64, 600u64)
+    let r1 = p13_render_to_rd(r0.clone(), rects.clone())
+    assert rd_renderer_immediate(r1.clone()).len() == 3u64
+    let r2 = rd_renderer_flush_immediate(r1.clone())
+    let tape = rd_renderer_tape(r2.clone())
+    assert tape.len() == 1u64 && tape[0u64].clone().primitives.len() == 3u64
+    assert tape[0u64].clone().primitives[0u64].clone().kind == RD_PRIM_QUAD
+    assert tape[0u64].clone().primitives[0u64].clone().quad.a.clone().screen.x == 0.0f32
+    assert tape[0u64].clone().primitives[0u64].clone().quad.c.clone().screen.x == 800.0f32
+    assert p13_rect_eq(rects[1u64].clone(), p13_rect(100i64, 200i64, 40i64, 40i64, 2i64))
 }
 

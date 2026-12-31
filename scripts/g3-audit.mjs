@@ -8,17 +8,25 @@ const ROOT = path.resolve(import.meta.dir, "..");
 const tasks = JSON.parse(readFileSync(path.join(ROOT, "coord", "tasks.json"), "utf8")).tasks;
 const reports = readdirSync(path.join(ROOT, "coord", "reports"));
 
+function reportRound(name) {
+  const m = /--r(\d+)\.md$/.exec(name);
+  return m ? Number(m[1]) : 0;
+}
+
 function verdictOf(taskId) {
   const hits = reports.filter((f) => f.startsWith(`${taskId}--`) && /ver/i.test(f));
   if (!hits.length) return { verdict: "no verifier report", reports: [] };
-  const verdicts = hits.map((f) => {
+  const ordered = [...hits].sort((a, b) => reportRound(a) - reportRound(b) || a.localeCompare(b));
+  const of = (f) => {
     const text = readFileSync(path.join(ROOT, "coord", "reports", f), "utf8");
     const head = text.split(/\r?\n/).slice(0, 6).join(" ");
     const m = /Verdict[^A-Za-z]{0,4}(ACCEPT|REJECT|GATE PASS|PASS|FAIL)/i.exec(head);
     return m ? m[1].toUpperCase() : "unstated";
-  });
-  const final = verdicts.includes("REJECT") ? "REJECT" : verdicts.includes("ACCEPT") ? "ACCEPT" : verdicts.at(-1);
-  return { verdict: final, reports: hits };
+  };
+  const verdicts = ordered.map(of);
+  const last = verdicts.at(-1);
+  const final = last === "UNSTATED" ? (verdicts.includes("ACCEPT") ? "ACCEPT" : verdicts.includes("REJECT") ? "REJECT" : last) : last;
+  return { verdict: final, reports: ordered, rounds: ordered.map(reportRound) };
 }
 
 const lines = [
