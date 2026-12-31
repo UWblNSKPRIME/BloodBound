@@ -1,16 +1,16 @@
 # BloodBound — status board
 
-Обновлено (UTC) 2026-12-31T08:15:00Z
-Ветка main, HEAD 88e229f + коммит перехода на blood 0.0.28 (E218 deferred слой интегрирован; E227a интегрирован; карточки E217/E221/E222/E224/E225/E226/E227 закрыты; E219-T1 закрыт ACCEPT; E220h интегрирован r13; E220g закрыт ACCEPT).
+Обновлено (UTC) 2026-12-31T08:35:00Z
+Ветка main, HEAD 96234ae (переход на blood 0.0.28 закоммичен; E216f слой парити Lua 5.3 интегрирован как добавка, 597/597;E218 deferred слой интегрирован; E227a интегрирован; карточки E217/E221/E222/E224/E225/E226/E227 закрыты; E219-T1 закрыт ACCEPT; E220h интегрирован r13; E220g закрыт ACCEPT).
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
 - blood check main.blood -> ok.
-- blood test --engine native main.blood → **498/498** (439 + 3 E216p lua53 + 56 E220g). Targeted bloodbound.E220g 56/56 (items/ToolUser 19, Humanoid/Species 20, Npc/NpcDatabase 16, r2 blocker regressions 1). Targeted bloodbound.E220f 46/46 (impl1 22, impl2 8, impl3 9, impl4 7); targeted bloodbound.E220e 21/21; targeted bloodbound.E220 94/94.
+- blood test --engine native main.blood → **597/597** (failed=0). Targeted bloodbound.E216f 6/6. Targeted bloodbound.E220g 56/56. Targeted bloodbound.E220g 56/56 (items/ToolUser 19, Humanoid/Species 20, Npc/NpcDatabase 16, r2 blocker regressions 1). Targeted bloodbound.E220f 46/46 (impl1 22, impl2 8, impl3 9, impl4 7); targeted bloodbound.E220e 21/21; targeted bloodbound.E220 94/94.
 - VM/native targeted E204+E207 -> 2/2 each.
-- blood lint main.blood -> 0 errors (0 строк `: error lint`; 32 463 warning/advice, exit 1 из-за предупреждений).
+- blood lint main.blood -> 0 errors (0 строк `: error lint`; 36 852 warnings, exit 1 из-за предупреждений).
 - blood build --release --opt 2 -o bloodbound.exe (blood 0.0.28) -> ok (bloodbound.exe 854 528 байт; SHA256 `17a9ced8af2e934f61fd292c66817af3ce561df6948ef8413b2cf30de996515b`; в .gitignore).
-- **Тулчейн переключён на blood 0.0.28 (2026-12-31)**: `D:\Projects\BloodStarBound\.blood-0.0.28\bin\blood.exe`, изолированный кэш `D:\Projects\BloodStarBound\.blood-0.0.28\cache`; гейты 0.0.28 на main.blood 136 090 строк: check ok, full 591/591, lint 0 ошибок, release ok, preview OK 102 sources.
+- **Тулчейн переключён на blood 0.0.28 (2026-12-31)**: `D:\Projects\BloodStarBound\.blood-0.0.28\bin\blood.exe`, изолированный кэш `D:\Projects\BloodStarBound\.blood-0.0.28\cache`; гейты 0.0.28 на main.blood 138 224 строк: check ok, full 597/597, lint 0 ошибок, release ok, preview OK 102 sources.
 - bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820 -> OK 102 sources, Loaded /interface/title/starbound.png, exit 0.
 
 ## Активные задачи (claimed / in_progress)
