@@ -63457,7 +63457,8 @@ priv struct LiveIndex {
     path: str,
     meta: str,
     count: i64,
-    entries: std.Map<str, (u64, u64)>
+    entries: std.Map<str, (u64, u64)>,
+    fd_raw: i32 = -1i32
 }
 
 priv fn live_empty(path: str) -> LiveIndex {
@@ -63794,9 +63795,10 @@ priv fn live_open(paths: Vec<str>, mut assets: LiveAssets) -> str needs { std.sy
                 let .Some(raw) = (try std.sys.Fs.read_text(file)).ok() else { return "Cannot read $file" }
                 entry.meta = move raw
             }
+            entry.entries = e218c_live_dir_entries(path.clone())
             assets.sources.push(move entry)
         } else {
-            let pair = live_index(path)
+            let pair = e218c_live_open_pak(path)
             if pair.1 != "" { return "$path - ${pair.1}" }
             assets.sources.push(move pair.0)
         }
@@ -63813,7 +63815,7 @@ priv fn live_open(paths: Vec<str>, mut assets: LiveAssets) -> str needs { std.sy
 priv fn live_local(assets: LiveAssets, index: u64, query: str) -> (Vec<u8>, str) needs { std.sys.Host } {
     if !live_safe(query) { return ([], "Invalid asset path") }
     let path = assets.sources[index].path.clone()
-    if !assets.dirs[index] { return live_read(assets.sources[index], query) }
+    if !assets.dirs[index] { return e218c_live_local_pak(assets.sources[index], query) }
     let file = "$path$query"
     if !live_exists(file) { return ([], "Asset not found") }
     let .Some(st) = (try std.sys.Fs.stat(file)).ok() else { return ([], "Cannot stat $file") }
@@ -64350,8 +64352,10 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53 } fails { st
     if query != "" { std.sys.Stdio.write_out(std.json.Value.encode(doc.0))?; std.sys.Stdio.write_out("\n")? }
     let n = assets.order.len()
     std.sys.Stdio.write_out("OK $n sources, resolved $target\n")?
-    if check { return 0u8 }
-    live_present(assets, doc.0)?
+    if check { e218c_live_close(assets); return 0u8 }
+    let shown = live_present(assets, doc.0)?
+    e218c_live_close(assets)
+    shown
 }
 
 priv fn live_json(assets: LiveAssets, query: str, seconds: i64) -> (std.json.Value, str) needs { std.sys.Host, Lua53 } {
@@ -134497,7 +134501,7 @@ priv fn pord_check_patch_array(doc: std.json.Value, patches: buf<std.json.Value>
 // Assets::applyJsonPatches (StarAssets.cpp:1187-1222) in registration order.
 // Lua patch bodies run through the existing live_lua53_patch host; a missing real patch file is
 // skipped like the directory-source IOException path, synthetic .patchlist names fail the asset.
-priv fn pord_apply_json(reg: PordReg, target: str, doc: std.json.Value, seconds: i64, assets: LiveAssets, ref_ok: fn(str) -> bool) -> (std.json.Value, str) needs { std.sys.Host, Lua53 } {
+priv fn pord_apply_json(reg: PordReg, target: str, doc: std.json.Value, seconds: i64, assets: LiveAssets, refs: E218cRefs) -> (std.json.Value, str) needs { std.sys.Host, std.sys.Fs, Lua53 } {
     if pord_entry_at(reg.clone(), target.clone()) < 0i64 { return (doc.clone(), "No such asset $target".clone()) }
     let key = pord_ascii_lower(target.clone())
     let result = doc.clone()
@@ -134532,7 +134536,7 @@ priv fn pord_apply_json(reg: PordReg, target: str, doc: std.json.Value, seconds:
                     pj = q ?? std.json.Value.Null
                 }
                 if pj is .List { items } {
-                    let checked = pord_check_patch_array(result.clone(), items.clone(), ref_ok)
+                    let checked = match refs { .Pred(f) => pord_check_patch_array(result.clone(), items.clone(), f), .Live(a) => e218c_check_patch_array_live(result.clone(), items.clone(), a.clone()) }
                     if checked.1 { result = checked.0.clone() }
                 } else if pj is .Object { .. } {
                     result = live_merge(result.clone(), pj.clone())
@@ -135192,7 +135196,7 @@ test "bloodbound.E218 pord apply json order patchlist and lua" {
     let assets = LiveAssets { sources: [], order: [], dirs: [], names: [] }
     provide { std.sys.Host } {
         provide { Lua53 } {
-            let out = pord_apply_json(reg.clone(), "/doc.json".clone(), base.clone(), 5i64, assets.clone(), e218_ref_ok)
+            let out = pord_apply_json(reg.clone(), "/doc.json".clone(), base.clone(), 5i64, assets.clone(), E218cRefs.Pred(e218_ref_ok))
             assert out.1 == ""
             assert star_json_opt_query_int(out.0.clone(), "a") == .Some(15i64)
             assert star_json_opt_query(out.0.clone(), "b") is .None
@@ -135211,7 +135215,7 @@ test "bloodbound.E218 pord apply json order patchlist and lua" {
     let doc = std.json.Value.parse("{\"a\":1}")?
     provide { std.sys.Host } {
         provide { Lua53 } {
-            let out = pord_apply_json(rbl.0.clone(), "/d.json".clone(), doc.clone(), 0i64, assets.clone(), e218_ref_ok)
+            let out = pord_apply_json(rbl.0.clone(), "/d.json".clone(), doc.clone(), 0i64, assets.clone(), E218cRefs.Pred(e218_ref_ok))
             assert out.1 != "" && star_json_opt_query_int(out.0.clone(), "a") == .Some(1i64)
         }
     }
@@ -135222,7 +135226,7 @@ test "bloodbound.E218 pord apply json order patchlist and lua" {
     assert rsyn.1 == ""
     provide { std.sys.Host } {
         provide { Lua53 } {
-            let out = pord_apply_json(rsyn.0.clone(), "/d.json".clone(), doc.clone(), 0i64, assets.clone(), e218_ref_ok)
+            let out = pord_apply_json(rsyn.0.clone(), "/d.json".clone(), doc.clone(), 0i64, assets.clone(), E218cRefs.Pred(e218_ref_ok))
             assert out.1 == "Cannot parse json file: /d.json"
             assert star_json_opt_query_int(out.0.clone(), "a") == .Some(1i64)
         }
@@ -137262,46 +137266,8 @@ priv fn live_lua53_patch_v2(doc: std.json.Value, path: str, source: [u8], second
 // skip (StarAssets.cpp:1184-1187), object-only merge and ignored non-object
 // patches (StarAssets.cpp:1208-1212).
 priv fn live_json_v2(assets: LiveAssets, query: str, seconds: i64, mut global: RandSrc, depth: u64) -> (std.json.Value, str) needs { std.sys.Host, Lua53 } {
-    if depth > 32u64 { return (.Null, "Asset json recursion limit exceeded $query") }
-    let raw = live_asset(assets.clone(), query.clone())
-    if raw.1 != "" {
-        if raw.1 == "Asset not found $query" { return (.Null, "No such asset '$query'") }
-        return (.Null, raw.1.clone())
-    }
-    let .Some(base) = star_json_parse_json(bytes_to_str(raw.0)) else { return (.Null, "Invalid JSON $query") }
-    let out = base.clone()
-    let seen = false
-    let suffixes = vec_str2(".patch", ".patch.lua")
-    for j in 0u64..10u64 { suffixes.push(".patch$j") }
-    for k in 0u64..assets.order.len() {
-        let ix = assets.order[k].to_u64()
-        if !seen { seen = live_local(assets.clone(), ix, query.clone()).1 == "" }
-        if seen {
-            for j in 0u64..suffixes.len() {
-                let suffix = suffixes[j].clone()
-                let file = "$query$suffix"
-                let patch = live_local(assets.clone(), ix, file)
-                if patch.1 == "Asset not found" { continue }
-                if patch.1 != "" { continue }
-                let name = assets.names[ix].clone()
-                if suffix == ".patch.lua" {
-                    let r = lua53x_patch_run(out.clone(), query.clone(), patch.0.view_of(), seconds, assets.clone(), mut global, depth + 1u64)
-                    if r.0 is .Some(value) { out = value.clone() }
-                    if r.0 is .None { return (.Null, "$name $file - ${r.1}") }
-                } else {
-                    let .Some(value) = star_json_parse_json(bytes_to_str(patch.0)) else { return (.Null, "Invalid patch $name $file") }
-                    if value is .List { .. } {
-                        let refs = lua53x_load_refs(assets.clone(), value.clone(), seconds, mut global, depth)
-                        let pr = lua53x_check_patch_array(out.clone(), value, refs)
-                        if pr.1 { out = pr.0.clone() }
-                    } else if value is .Object { .. } {
-                        out = live_merge(out.clone(), value)
-                    }
-                }
-            }
-        }
-    }
-    (move out, "")
+    let _ = global
+    e218c_live_json(assets, query, seconds, depth)
 }
 
 
@@ -151837,3 +151803,525 @@ test "bloodbound.E223b player start" {
     let ps5 = wlt_find_player_start(t5.clone(), rs_new(7u64))
     assert ps5.2 == "No such key in Json::get(\"playerStartSearchTries\")"
 }
+// ===== E218c (midori-imp-e218c) r1: live asset load path through the E218 asset layer =====
+// Originals (relative to OpenStarbound/source):
+//   base/StarAssets.cpp:327-424 (Assets::addSource patch registration, runLoadScripts)
+//   base/StarAssets.cpp:1114-1152,1187-1222 (checkPatchArray, applyJsonPatches)
+//   base/StarPackedAssetSource.cpp:71-86,96-167 (descriptor kept open for the source lifetime,
+//     reads through the handle)
+// Wiring applied in main.blood (exact old/new text in coord/reports/E218-T1--midori-imp-e218c--r1.md):
+//   LiveIndex gets `fd_raw: i32 = -1i32`; live_open -> e218c_live_open_pak; live_local ->
+//   e218c_live_local_pak; live_json_v2 -> e218c_live_json; live_args closes with e218c_live_close;
+//   pord_apply_json takes E218cRefs instead of the ref_ok fn pointer.
+
+// Patch-array reference check injected into pord_apply_json: `.Pred` is the port test predicate,
+// `.Live` resolves references against the live asset layer (the `fn(str) -> bool` form cannot
+// carry LiveAssets because blood stored fn types cannot capture).
+priv enum E218cRefs { Pred(fn(str) -> bool), Live(LiveAssets) }
+
+// Descriptor lifetime (StarPackedAssetSource.cpp:71-86,96-167): LiveAssets is copied by value all
+// over the live path, so the open handle cannot live in it as a linear std.os.Fd. The raw handle is
+// stored instead; reads rebuild a PakhIndex view over it and release ownership without closing.
+priv fn e218c_pakh_raw(move h: PakhIndex) -> (str, i64, std.Map<str, (u64, u64)>, i32) {
+    let raw = std.os.into_raw(move h.fd)
+    (h.meta.clone(), h.count, h.entries.clone(), raw)
+}
+
+priv fn e218c_live_open_pak(path: str) -> (LiveIndex, str) needs { std.sys.Fs } {
+    let r: std.Result<(Option<PakhIndex>, str), std.sys.IoError> = try { .Ok(pakh_open(path.clone(), true)?) } catch { e => .Err(e) }
+    match r {
+        .Ok((.Some(h), _)) => {
+            let got = e218c_pakh_raw(move h)
+            (LiveIndex { path: path.clone(), meta: got.0.clone(), count: got.1, entries: got.2.clone(), fd_raw: got.3 }, "")
+        },
+        .Ok((.None, msg)) => (live_empty(path.clone()), msg.clone()),
+        .Err(_) => (live_empty(path.clone()), "Cannot read SBAsset6 file".clone())
+    }
+}
+
+priv fn e218c_pakh_view(ix: LiveIndex) -> PakhIndex {
+    PakhIndex { path: ix.path.clone(), meta: ix.meta.clone(), count: ix.count, entries: ix.entries.clone(), fd: std.os.from_raw(ix.fd_raw), file_len: 0u64 }
+}
+
+priv fn e218c_live_local_pak(ix: LiveIndex, query: str) -> (Vec<u8>, str) needs { std.sys.Fs } {
+    if ix.fd_raw < 0i32 { return (Vec.new<u8>(), "Asset not found".clone()) }
+    if ix.entries.lookup_str(std.text.ascii_lower_str(query.clone())) is .None { return (Vec.new<u8>(), "Asset not found".clone()) }
+    let view = e218c_pakh_view(ix)
+    let r = pakh_read(view, query)
+    let _ = std.os.into_raw(move view.fd)
+    r
+}
+
+priv fn e218c_live_close(assets: LiveAssets) needs { std.sys.Fs } {
+    let k = 0u64
+    while k < assets.sources.len() {
+        if assets.sources[k].fd_raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(assets.sources[k].fd_raw)) }
+        k += 1u64
+    }
+}
+
+priv fn e218c_live_patch_suffixes() -> Vec<str> {
+    let out = vec_str2(".patch".clone(), ".patch.lua".clone())
+    let j = 0u64
+    while j < 10u64 { out.push(".patch$j".clone()); j += 1u64 }
+    out
+}
+
+// The .patchlist file set of one source, read from the index built at open time (pak index keys
+// or the directory listing filled in live_open) — never re-walked per live_json call.
+priv fn e218c_live_patchlists(assets: LiveAssets, ix: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let keys = std.Map.keys_view(assets.sources[ix].entries)
+    let i = 0u64
+    while i < keys.len() {
+        if wsd_ci_ends(keys[i].clone(), ".patchlist".clone()) { out.push(keys[i].clone()) }
+        i += 1u64
+    }
+    out
+}
+
+// DirectoryAssetSource listing (StarDirectoryAssetSource.cpp:25-61) as index keys for a directory
+// source, built once by live_open.
+priv fn e218c_live_dir_entries(base: str) -> std.Map<str, (u64, u64)> needs { std.sys.Fs } {
+    let m = std.Map.new<str, (u64, u64)>()
+    let rels = Vec.new<str>()
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(wsd_dir_walk(base.clone(), "/".clone(), mut rels)?) } catch { e => .Err(e) }
+    if r is .Err(_) { return m }
+    let i = 0u64
+    while i < rels.len() {
+        m.insert(std.text.ascii_lower_str(rels[i].clone()), (0u64, 0u64))
+        i += 1u64
+    }
+    m
+}
+
+// Files a source contributes to the registry for one target: the target, its .patch/.patch.lua/
+// .patch0..9 candidates, the metadata load scripts and every .patchlist file with the patch files
+// it lists (StarAssets.cpp:331-371). Other files cannot touch the target descriptor.
+priv fn e218c_live_source_files(assets: LiveAssets, ix: u64, query: str, scripts: Vec<str>) -> Vec<PordFile> needs { std.sys.Host, std.sys.Fs } {
+    let names = Vec.new<str>()
+    names.push(query.clone())
+    let sufs = e218c_live_patch_suffixes()
+    let s = 0u64
+    while s < sufs.len() { names.push(apath_cat(query.clone(), sufs[s].clone())); s += 1u64 }
+    let g = 0u64
+    while g < scripts.len() { names.push(scripts[g].clone()); g += 1u64 }
+    let lists = e218c_live_patchlists(assets, ix)
+    let l = 0u64
+    while l < lists.len() {
+        names.push(lists[l].clone())
+        let got = live_local(assets, ix, lists[l].clone())
+        if got.1 == "" {
+            let parsed = pord_parse_patchlist(bytes_to_str(got.0.clone()))
+            let k = 0u64
+            while k < parsed.0.len() {
+                let items = parsed.0[k].patches.clone()
+                let m = 0u64
+                while m < items.len() {
+                    if items[m] is .Str { value } { names.push(value.clone()) }
+                    m += 1u64
+                }
+                k += 1u64
+            }
+        }
+        l += 1u64
+    }
+    let sorted = apath_sort_strs(names)
+    let files = Vec.new<PordFile>()
+    let last = ""
+    let f = 0u64
+    while f < sorted.len() {
+        if sorted[f].clone() != last.clone() {
+            let got = live_local(assets, ix, sorted[f].clone())
+            if got.1 == "" {
+                files.push(PordFile { path: sorted[f].clone(), data: got.0.clone() })
+                last = sorted[f].clone()
+            }
+        }
+        f += 1u64
+    }
+    files
+}
+
+priv fn e218c_live_meta_scripts(meta: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let doc = star_json_parse(meta.clone()) ?? std.json.Value.Null
+    if (doc is .Object { .. }) == false { return out }
+    let sv_o = star_json_get_key(doc.clone(), "scripts".clone())
+    if sv_o is .None { return out }
+    let sv = sv_o ?? std.json.Value.Null
+    if (sv is .Object { .. }) == false { return out }
+    let groups = vec_str2("onLoad".clone(), "postLoad".clone())
+    let g = 0u64
+    while g < groups.len() {
+        let gv_o = star_json_get_key(sv.clone(), groups[g].clone())
+        if gv_o is .Some(gv) {
+            if gv is .List { items } {
+                let i = 0u64
+                while i < items.len() {
+                    if star_json_opt_string(items[i].clone()) is .Some(p) { out.push(p.clone()) }
+                    i += 1u64
+                }
+            }
+        }
+        g += 1u64
+    }
+    out
+}
+
+
+// Sources in overlay order, each registered through pord_add_source.
+priv fn e218c_live_pord_reg(assets: LiveAssets, query: str) -> (PordReg, str) needs { std.sys.Host, std.sys.Fs } {
+    let reg = pord_new()
+    let k = 0u64
+    while k < assets.order.len() {
+        let ix = assets.order[k].to_u64()
+        let scripts = e218c_live_meta_scripts(assets.sources[ix].meta.clone())
+        let files = e218c_live_source_files(assets, ix, query.clone(), scripts.clone())
+        let added = pord_add_source(reg.clone(), assets.sources[ix].path.clone(), assets.sources[ix].meta.clone(), files)
+        reg = added.0.clone()
+        if added.1 != "" { return (reg, added.1.clone()) }
+        k += 1u64
+    }
+    (reg, "")
+}
+
+// Load-script phase seam (StarAssets.cpp:395-424): the plan is built by pord_plan_loads, execution
+// stays deferred because the live Lua host does not expose the assets.add/patch/erase bindings that
+// register a run's memory source.
+priv struct E218cLiveLoads { plan: Vec<PordLoadCall>, error: str, executed: bool }
+priv fn e218c_live_loads(reg: PordReg) -> E218cLiveLoads {
+    let r = pord_plan_loads(reg.sources.clone())
+    E218cLiveLoads { plan: r.0.clone(), error: r.1.clone(), executed: false }
+}
+
+// Reference assets in a patch array (StarAssets.cpp:1149-1155): only loadability matters,
+// patch_apply_op ignores externalRef. Live reads the raw asset; patched reference bodies are not
+// re-read here (Divergence: readJson would apply the reference's own patches).
+priv fn e218c_live_ref_ok(assets: LiveAssets, path: str) -> bool needs { std.sys.Host, std.sys.Fs } {
+    let split = lua53x_split_subpath(path.clone())
+    let base = split.0.clone()
+    let sub = split.1.clone()
+    if !live_safe(base.clone()) { return false }
+    let raw = live_asset(assets.clone(), base.clone())
+    if raw.1 != "" { return false }
+    let .Some(v) = star_json_parse_json(bytes_to_str(raw.0)) else { return false }
+    if sub == "" { return true }
+    let segs = jp_parse_query(sub.clone())
+    if segs is .None { return false }
+    jp_find(v.clone(), segs ?? Vec.new<str>()) is .Some(_)
+}
+
+priv fn e218c_check_patch_array_live(doc: std.json.Value, patches: buf<std.json.Value>, assets: LiveAssets) -> (std.json.Value, bool, str) needs { std.sys.Host, std.sys.Fs } {
+    let cur = doc.clone()
+    let i = 0u64
+    while i < patches.len() {
+        let p = patches[i].clone()
+        if p is .List { items } {
+            let sub = e218c_check_patch_array_live(cur.clone(), items.clone(), assets.clone())
+            if sub.1 { cur = sub.0.clone() }
+        } else if p is .Object { .. } {
+            let r = patch_apply_op(cur.clone(), p.clone())
+            if r is .None { return (doc.clone(), false, "patch operation failed".clone()) }
+            cur = r ?? std.json.Value.Null
+        } else if p is .Str { value } {
+            if e218c_live_ref_ok(assets.clone(), value.clone()) == false {
+                return (doc.clone(), false, apath_cat("Unable to load reference asset: ".clone(), value.clone()))
+            }
+        } else {
+            return (doc.clone(), false, "Patch data is wrong type".clone())
+        }
+        i += 1u64
+    }
+    (cur, true, "")
+}
+
+priv fn e218c_live_json(assets: LiveAssets, query: str, seconds: i64, depth: u64) -> (std.json.Value, str) needs { std.sys.Host, std.sys.Fs, Lua53 } {
+    if depth > 32u64 { return (.Null, "Asset json recursion limit exceeded $query") }
+    let raw = live_asset(assets.clone(), query.clone())
+    if raw.1 != "" {
+        if raw.1 == "Asset not found $query" { return (.Null, "No such asset '$query'") }
+        return (.Null, raw.1.clone())
+    }
+    let .Some(base) = star_json_parse_json(bytes_to_str(raw.0)) else { return (.Null, "Invalid JSON $query") }
+    let built = e218c_live_pord_reg(assets.clone(), query.clone())
+    if built.1 != "" { return (.Null, built.1.clone()) }
+    let _ = e218c_live_loads(built.0.clone())
+    let applied = pord_apply_json(built.0.clone(), query.clone(), base, seconds, assets.clone(), E218cRefs.Live(assets.clone()))
+    if applied.1 != "" { return (.Null, applied.1.clone()) }
+    (applied.0.clone(), "")
+}
+// ===== E218c (midori-imp-e218c) r1 tests =====
+
+priv fn e218c_pk_str(b: Vec<u8>, s: str) -> Vec<u8> {
+    let bs = bytes_of_str(s.clone())
+    let o = b.clone()
+    o.push(bs.len().to_u8())
+    let i = 0u64
+    while i < bs.len() { o.push(bs[i]); i += 1u64 }
+    o
+}
+
+// VLQ metadata: {"name":"<name>"}
+priv fn e218c_pak_meta1(name: str) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push(1u8)
+    b = e218c_pk_str(b, "name".clone())
+    b.push(5u8)
+    e218c_pk_str(b, name.clone())
+}
+
+priv fn e218c_pak_m(meta: Vec<u8>, entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    let i = 0u64
+    while i < 8u64 { b.push(bytes_of_str("SBAsset6".clone())[i]); i += 1u64 }
+    b = e218_be64(b, 0u64)
+    let offs = Vec.new<u64>()
+    let lens = Vec.new<u64>()
+    let j = 0u64
+    while j < entries.len() {
+        offs.push(b.len())
+        lens.push(entries[j].1.len())
+        b.push_bytes(entries[j].1.view_of())
+        j += 1u64
+    }
+    let idx_off = b.len()
+    let ib = bytes_of_str("INDEX".clone())
+    let k = 0u64
+    while k < 5u64 { b.push(ib[k]); k += 1u64 }
+    b.push_bytes(meta.view_of())
+    b.push(entries.len().to_u8())
+    let e = 0u64
+    while e < entries.len() {
+        let pb = bytes_of_str(entries[e].0.clone())
+        b.push(pb.len().to_u8())
+        b.push_bytes(pb.view_of())
+        b = e218_be64(b, offs[e])
+        b = e218_be64(b, lens[e])
+        e += 1u64
+    }
+    e218_put_be64(mut b, 8u64, idx_off)
+    b
+}
+
+priv fn e218c_e(path: str, text: str) -> (str, Vec<u8>) {
+    (path.clone(), bytes_of_str(text.clone()))
+}
+
+priv fn e218c_blank_assets() -> LiveAssets {
+    LiveAssets { sources: [], dirs: [], names: [], order: [] }
+}
+
+priv fn e218c_rm(dir: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove_tree(dir.clone())?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+
+// Pak sources open through PakhIndex (pakh_open) and live_json runs the pord patch planner:
+// addSource registers the .patch of the base pak and the .patch.lua of the second pak in overlay
+// order, pord_apply_json applies them in registration order.
+test "bloodbound.E218c live json applies pord patch plan from pak sources" {
+    provide { std.sys.Host } {
+        let dir = "_e218c_a"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let base_e = Vec.new<(str, Vec<u8>)>()
+        base_e.push(e218c_e("/doc.json".clone(), "{\"a\":1,\"list\":[1,2]}".clone()))
+        base_e.push(e218c_e("/doc.json.patch".clone(), "{\"a\":2}".clone()))
+        base_e.push(e218c_e("/untouched.json".clone(), "{\"v\":1}".clone()))
+        let mod_e = Vec.new<(str, Vec<u8>)>()
+        mod_e.push(e218c_e("/doc.json.patch.lua".clone(), "function patch(t,p) t.b=t.a+1; return t end".clone()))
+        std.sys.Fs.write("$dir/base.pak", e218c_pak_m(e218c_pak_meta1("base".clone()), base_e))?
+        std.sys.Fs.write("$dir/mod.pak", e218c_pak_m(e218c_pak_meta1("mod".clone()), mod_e))?
+        let paths = vec_str2("$dir/base.pak".clone(), "$dir/mod.pak".clone())
+        let assets = e218c_blank_assets()
+        let issue = live_open(paths, mut assets)
+        assert issue == ""
+        assert assets.order.len() == 2u64 && assets.order[0] == 0i64 && assets.order[1] == 1i64
+        assert assets.sources[0].fd_raw >= 0i32 && assets.sources[1].fd_raw >= 0i32
+        provide { Lua53 } {
+            let g = rs_new(1u64)
+            let r = live_json_v2(assets.clone(), "/doc.json".clone(), 5i64, mut g, 0u64)
+            assert r.1 == ""
+            assert star_json_opt_query_int(r.0.clone(), "a") == .Some(2i64)
+            assert star_json_opt_query_int(r.0.clone(), "b") == .Some(3i64)
+            assert star_json_opt_query_int(r.0.clone(), "list[1]") == .Some(2i64)
+            let g2 = rs_new(1u64)
+            let e = live_json_v2(assets.clone(), "/untouched.json".clone(), 5i64, mut g2, 0u64)
+            assert e.1 == "" && star_json_opt_query_int(e.0.clone(), "v") == .Some(1i64)
+            let g3 = rs_new(1u64)
+            let miss = live_json_v2(assets.clone(), "/missing.file".clone(), 5i64, mut g3, 0u64)
+            assert miss.1 == "No such asset '/missing.file'"
+            let p = live_asset(assets.clone(), "/doc.json.patch".clone())
+            assert p.1 == "" && bytes_to_str(p.0.clone()) == "{\"a\":2}"
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+// The open descriptor is owned by LiveAssets: replacing the pak file on disk does not change what an
+// already opened LiveAssets reads; a freshly opened one reads the new bytes.
+test "bloodbound.E218c live_open keeps the pak descriptor across replacement" {
+    provide { std.sys.Host } {
+        let dir = "_e218c_b"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let old_e = Vec.new<(str, Vec<u8>)>()
+        old_e.push(e218c_e("/doc.json".clone(), "{\"a\":1}".clone()))
+        let new_e = Vec.new<(str, Vec<u8>)>()
+        new_e.push(e218c_e("/doc.json".clone(), "{\"a\":9}".clone()))
+        std.sys.Fs.write("$dir/p.pak", e218c_pak_m(e218c_pak_meta1("base".clone()), old_e))?
+        let paths = vec_str1("$dir/p.pak".clone())
+        let first = e218c_blank_assets()
+        assert live_open(paths.clone(), mut first) == ""
+        std.sys.Fs.write("$dir/p.pak", e218c_pak_m(e218c_pak_meta1("base".clone()), new_e))?
+        let got = live_asset(first.clone(), "/doc.json".clone())
+        assert got.1 == "" && bytes_to_str(got.0.clone()) == "{\"a\":1}"
+        let miss = live_asset(first.clone(), "/nope.json".clone())
+        assert miss.1 == "Asset not found /nope.json"
+        let second = e218c_blank_assets()
+        assert live_open(paths, mut second) == ""
+        let got2 = live_asset(second.clone(), "/doc.json".clone())
+        assert got2.1 == "" && bytes_to_str(got2.0.clone()) == "{\"a\":9}"
+        e218c_live_close(first)
+        e218c_live_close(second)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+// .patchlist registration and patch-array string refs go through the live ref check: an existing
+// reference is loaded, a missing reference aborts that array and leaves the document unchanged.
+test "bloodbound.E218c live json patchlist and patch array refs" {
+    provide { std.sys.Host } {
+        let dir = "_e218c_c"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let entries = Vec.new<(str, Vec<u8>)>()
+        entries.push(e218c_e("/doc.json".clone(), "{\"a\":1}".clone()))
+        entries.push(e218c_e("/doc.json.patch".clone(), "[\"/ref.json\",{\"op\":\"add\",\"path\":\"/ref\",\"value\":true}]".clone()))
+        entries.push(e218c_e("/doc.json.patchlist".clone(), "[{\"patches\":[\"/p1.patch\"],\"paths\":[\"/doc.json\"]}]".clone()))
+        entries.push(e218c_e("/ref.json".clone(), "{\"z\":1}".clone()))
+        entries.push(e218c_e("/p1.patch".clone(), "{\"p1\":1}".clone()))
+        entries.push(e218c_e("/doc2.json".clone(), "{\"a\":1}".clone()))
+        entries.push(e218c_e("/doc2.json.patch".clone(), "[\"/gone.json\",{\"op\":\"add\",\"path\":\"/ref\",\"value\":true}]".clone()))
+        std.sys.Fs.write("$dir/p.pak", e218c_pak_m(e218c_pak_meta1("base".clone()), entries))?
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1("$dir/p.pak".clone()), mut assets) == ""
+        provide { Lua53 } {
+            let g = rs_new(1u64)
+            let r = live_json_v2(assets.clone(), "/doc.json".clone(), 5i64, mut g, 0u64)
+            assert r.1 == ""
+            assert star_json_opt_query_int(r.0.clone(), "a") == .Some(1i64)
+            assert star_json_opt_query_int(r.0.clone(), "p1") == .Some(1i64)
+            assert star_json_opt_query_bool(r.0.clone(), "ref") == .Some(true)
+            let g2 = rs_new(1u64)
+            let r2 = live_json_v2(assets.clone(), "/doc2.json".clone(), 5i64, mut g2, 0u64)
+            assert r2.1 == ""
+            assert star_json_opt_query_int(r2.0.clone(), "a") == .Some(1i64)
+            assert star_json_opt_query(r2.0.clone(), "ref") is .None
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+// Directory sources still read from the filesystem; the pord registry lists them through the
+// directory index and computes the load plan (execution stays deferred: executed=false).
+test "bloodbound.E218c live json directory source and load plan seam" {
+    provide { std.sys.Host } {
+        let dir = "_e218c_d"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write("$dir/_metadata", bytes_of_str("{\"name\":\"dir\",\"scripts\":{\"onLoad\":[\"/on.lua\"]}}".clone()))?
+        std.sys.Fs.write("$dir/x.json", bytes_of_str("{\"a\":1}".clone()))?
+        std.sys.Fs.write("$dir/x.json.patch", bytes_of_str("{\"a\":5}".clone()))?
+        std.sys.Fs.write("$dir/on.lua", bytes_of_str("-- load".clone()))?
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        assert assets.dirs[0] && assets.sources[0].fd_raw < 0i32
+        provide { Lua53 } {
+            let g = rs_new(1u64)
+            let r = live_json_v2(assets.clone(), "/x.json".clone(), 5i64, mut g, 0u64)
+            assert r.1 == ""
+            assert star_json_opt_query_int(r.0.clone(), "a") == .Some(5i64)
+        }
+        let built = e218c_live_pord_reg(assets.clone(), "/x.json".clone())
+        assert built.1 == ""
+        let plan = e218c_live_loads(built.0.clone())
+        assert plan.error == ""
+        assert plan.executed == false
+        assert plan.plan.len() == 1u64
+        assert plan.plan[0].group == "onLoad" && plan.plan[0].memory_path == "$dir::onLoad"
+        assert plan.plan[0].scripts.len() == 1u64 && plan.plan[0].scripts[0] == "/on.lua"
+        assert plan.plan[0].memory_name == "\"dir\"::onLoad"
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+// Directory sources index their listing once in live_open; a .patchlist in the directory is still
+// registered for its target.
+test "bloodbound.E218c directory source patchlist is indexed at open" {
+    provide { std.sys.Host } {
+        let dir = "_e218c_e"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write("$dir/_metadata", bytes_of_str("{\"name\":\"dir\"}".clone()))?
+        std.sys.Fs.write("$dir/x.json", bytes_of_str("{\"a\":1}".clone()))?
+        std.sys.Fs.write("$dir/x.json.patchlist", bytes_of_str("[{\"patches\":[\"/p1.patch\"],\"paths\":[\"/x.json\"]}]".clone()))?
+        std.sys.Fs.write("$dir/p1.patch", bytes_of_str("{\"p1\":1}".clone()))?
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        assert assets.sources[0].entries.len() == 4u64
+        assert assets.sources[0].entries.lookup_str("/x.json.patchlist".clone()) is .Some(_)
+        provide { Lua53 } {
+            let g = rs_new(1u64)
+            let r = live_json_v2(assets.clone(), "/x.json".clone(), 5i64, mut g, 0u64)
+            assert r.1 == ""
+            assert star_json_opt_query_int(r.0.clone(), "p1") == .Some(1i64)
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+// The patchlist lookup scans the index carried by the source, so a directory source with a large
+// index stays fast: the walk happens once in live_open, not per live_json call.
+test "bloodbound.E218c live json stays fast with a large directory index" {
+    provide { std.sys.Host } {
+        let dir = "_e218c_f"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write("$dir/x.json", bytes_of_str("{\"a\":1}".clone()))?
+        std.sys.Fs.write("$dir/x.json.patch", bytes_of_str("{\"a\":2}".clone()))?
+        let big = std.Map.new<str, (u64, u64)>()
+        let i = 0u64
+        while i < 12000u64 {
+            big.insert(std.text.ascii_lower_str(apath_cat3("/noise".clone(), num_i64_str(i.to_i64()), ".txt".clone())), (0u64, 0u64))
+            i += 1u64
+        }
+        big.insert("/x.json".clone(), (0u64, 0u64))
+        big.insert("/x.json.patch".clone(), (0u64, 0u64))
+        let sources = Vec.new<LiveIndex>()
+        sources.push(LiveIndex { path: dir.clone(), meta: "{\"name\":\"dir\"}".clone(), count: 0i64, entries: big.clone() })
+        let order = Vec.new<i64>()
+        order.push(0i64)
+        let dirs = Vec.new<bool>()
+        dirs.push(true)
+        let names = Vec.new<str>()
+        names.push("dir".clone())
+        let assets = LiveAssets { sources: move sources, order: move order, dirs: move dirs, names: move names }
+        provide { Lua53 } {
+            let t0 = std.sys.Clock.wall().ns
+            let g = rs_new(1u64)
+            let r = live_json_v2(assets.clone(), "/x.json".clone(), 5i64, mut g, 0u64)
+            let dt = std.sys.Clock.wall().ns - t0
+            assert r.1 == ""
+            assert star_json_opt_query_int(r.0.clone(), "a") == .Some(2i64)
+            assert dt < 1000000000i64
+        }
+        let _ = e218c_rm(dir.clone())
+    }
+}
+

@@ -1,10 +1,17 @@
 # E218-T1 — midori-imp-e218c — r1 (live load path through the E218 asset layer)
 
 **IMP sandbox draft, not integrated.** `main.blood` was not edited (no git). Parts for ORC:
-`/tmp/midori/e218c/parts/impl1.blood` (246 lines) + `/tmp/midori/e218c/parts/tests1.blood`
-(208 lines). Probe with the wiring applied: `/tmp/midori/e218c/probe/probe.blood` (152 258 lines),
-rebuilt by `bash /tmp/midori/e218c/make_probe.sh` from the current `main.blood` (152 095 lines,
-`c617a2b` / r3 state) plus both parts plus the six wiring edits below.
+`/tmp/midori/e218c/parts/impl1.blood` (248 lines) + `/tmp/midori/e218c/parts/tests1.blood`
+(273 lines). Probe with the wiring applied: `/tmp/midori/e218c/probe/probe.blood` (152 326 lines),
+rebuilt by `bash /tmp/midori/e218c/make_probe.sh` from the current `main.blood` (151 839 lines,
+`d3a740c` state) plus both parts plus the seven wiring edits below.
+
+r2 of this draft (after `coord/reports/E218-T1--orc-impl--r4.md`): the `.patchlist` lookup no longer
+walks a directory source per `live_json` call. `live_open` fills a directory source's
+`LiveIndex.entries` once (`e218c_live_dir_entries`, unsorted `wsd_dir_walk`), and
+`e218c_live_patchlists` reads `.patchlist` names from that index for both pak and directory
+sources. Two regression tests added (directory `.patchlist` still registered; a 12 000-entry
+directory index resolves in < 1 s).
 
 Closes the two open items of `coord/reports/E218-T1--orc-impl--r2.md` ("Deferred (still open)") and
 `wiki/m05t-asset-layer-deferred.md`; supersedes the rejected r1 delivery described in
@@ -18,9 +25,10 @@ Closes the two open items of `coord/reports/E218-T1--orc-impl--r2.md` ("Deferred
      (`e218c_live_pord_reg` → `e218c_live_source_files`). For one target a source contributes only
      the files that can touch its descriptor: the target, its `.patch`/`.patch.lua`/`.patch0..9`
      candidates (`e218c_live_patch_suffixes`), the metadata `scripts.onLoad/postLoad` paths
-     (`e218c_live_meta_scripts`) and every `.patchlist` file (`e218c_live_patchlists`) plus the
-     patch files that list names. Each name is probed through `live_local`, deduplicated, sorted by
-     name (`apath_sort_strs`) and handed to `pord_add_source`;
+     (`e218c_live_meta_scripts`) and every `.patchlist` file (`e218c_live_patchlists`, read from the
+     source index — pak keys or the directory listing built once in `live_open`) plus the patch
+     files that list names. Each name is probed through `live_local`, deduplicated, sorted by name
+     (`apath_sort_strs`) and handed to `pord_add_source`;
    - computes the load-script phase with `pord_plan_loads` and keeps the seam explicit:
      `e218c_live_loads` returns `E218cLiveLoads { plan, error, executed: false }` (execution needs
      the `assets.add/patch/erase` bindings the live Lua host does not expose);
@@ -36,6 +44,8 @@ Closes the two open items of `coord/reports/E218-T1--orc-impl--r2.md` ("Deferred
      before) and reads through `pakh_read` on a `PakhIndex` view rebuilt from the raw handle
      (`e218c_pakh_view`), then releases ownership without closing (`into_raw(move view.fd)`).
    - `e218c_live_close(assets)` closes every open descriptor (`live_args` calls it on exit).
+   - `live_open` fills a directory source's `LiveIndex.entries` with the directory listing
+     (`e218c_live_dir_entries`, `wsd_dir_walk`) so `.patchlist` discovery never re-walks the tree.
    - The linear `std.os.Fd` cannot live inside `LiveAssets` (the value is cloned across the live
      path; `.clone()` on a struct with a linear field is rejected by blood), so the raw handle is
      stored instead — the descriptor still opens at `live_open` and closes at `e218c_live_close`.
@@ -58,9 +68,11 @@ Closes the two open items of `coord/reports/E218-T1--orc-impl--r2.md` ("Deferred
    The three E218 test call sites pass `E218cRefs.Pred(e218_ref_ok)`.
 6. `live_args`: close the descriptors — `if check { e218c_live_close(assets); return 0u8 }` and
    `let shown = live_present(assets, doc.0)?; e218c_live_close(assets); shown`.
+7. `live_open` directory branch: `entry.entries = e218c_live_dir_entries(path.clone())` before
+   `assets.sources.push(move entry)`.
 
 New symbols: 23 (`e218c_*` fns + `E218cRefs`, `E218cLiveLoads`), 0 collisions with `main.blood`;
-4 new tests, 0 duplicate titles. `std.sys.Fs` is in the `needs` row of `e218c_live_open_pak`,
+6 new tests, 0 duplicate titles. `std.sys.Fs` is in the `needs` row of `e218c_live_open_pak`,
 `e218c_live_local_pak`, `e218c_live_dir_paths`, `e218c_live_pord_reg`, `e218c_live_source_files`,
 `e218c_live_patchlists`, `e218c_live_ref_ok`, `e218c_check_patch_array_live`, `e218c_live_json`,
 `e218c_live_close` and the test helper `e218c_rm`; every E218c test body is wrapped in
@@ -70,10 +82,11 @@ New symbols: 23 (`e218c_*` fns + `E218cRefs`, `E218cLiveLoads`), 0 collisions wi
 
 | Gate | Result |
 |---|---|
-| `blood check probe.blood` | `ok: check`, exit 0 (`logs/check-probe-7.log`) |
-| `blood test --engine native probe.blood -k 'bloodbound.E218'` | `picked=22 executed=22 passed=22 failed=0 refused=0`, exit 0 |
-| `blood test --engine native probe.blood -k 'bloodbound.E218c'` | `picked=4 executed=4 passed=4 failed=0 refused=0`, exit 0 (`logs/test-e218c-5.log`) |
-| full `blood test --engine native probe.blood` | `picked=669 executed=669 passed=669 failed=0 skipped=0 refused=0`, exit 0 (`logs/test-full-2.log`; 665 base + 4 new) |
+| `blood check probe.blood` | `ok: check`, exit 0 (`logs/check-probe-8.log`) |
+| `blood test --engine native probe.blood -k 'bloodbound.E218'` | `picked=24 executed=24 passed=24 failed=0 refused=0`, exit 0 |
+| `blood test --engine native probe.blood -k 'bloodbound.E218c'` | `picked=6 executed=6 passed=6 failed=0 refused=0`, exit 0 (`logs/test-e218c-6.log`) |
+| `blood test --engine native probe.blood -k '…E216f lua53x assets base methods and json pipeline'` | `picked=1 passed=1`, 12 s wall including compile (`logs/test-e216f-1.log`; was ~41 s / 30 s timeout before the index change) |
+| full `blood test --engine native probe.blood` | `picked=671 executed=671 passed=671 failed=0 skipped=0 refused=0`, exit 0 (`logs/test-full-3.log`; 665 base + 6 new) |
 | `blood build --release --opt 2 -o bb-probe.exe probe.blood` | `ok: built bloodbound.main -> bb-probe.exe` |
 | `bb-probe.exe --check --workshop D:/Steam/steamapps/workshop/content/211820` | exit 0, `OK 102 sources, resolved /interface/windowconfig/title.config`; `diff` vs the pre-change baseline (`logs/check-before.txt`) **empty** (102 source lines, same order, same resolved title config) |
 | `bb-probe.exe --json /interface/windowconfig/title.config --workshop …` | exit 0; `diff` vs pre-change baseline (`logs/json-before.txt`) **empty** (patched title config byte-identical) |
@@ -89,6 +102,10 @@ New tests (tests1.blood, `bloodbound.E218c`):
   existing reference (`/ref.json`) is loaded, a missing one (`/gone.json`) aborts that array.
 - `live json directory source and load plan seam` — directory source read + `e218c_live_loads`
   returns the `pord_plan_loads` plan (`dir::onLoad`, name `"dir"::onLoad`, `executed=false`).
+- `directory source patchlist is indexed at open` — `live_open` fills `entries` (4 files) and a
+  `.patchlist` in the directory still registers `/p1.patch` for `/x.json`.
+- `live json stays fast with a large directory index` — a directory source carrying a 12 002-entry
+  index resolves `/x.json` (and its `.patch`) in under one second (wall clock measured in-test).
 
 Reproduce for ORC:
 ```bash
@@ -125,11 +142,15 @@ cd /d/Projects/BloodStarBound/BloodBound && /tmp/midori/e218c/probe/bb-probe.exe
   ~290k files of the 102 sources (pord's `pord_entry_at` is a linear scan and the workshop set has
   ~55k patch files, so a full registry is O(n²) and reads minutes of data). Registration outcomes
   for the target are identical: `pord_add_source` only consults that target's descriptor.
+- **Directory patchlist set is the open-time snapshot.** A `.patchlist` file added to a directory
+  source after `live_open` is not seen until the next `live_open` (the original rescans on read;
+  the trade is that `live_json` never walks the tree). Directory index keys are lowercased, so the
+  patchlist path is read back case-insensitively (Windows filesystem).
 - **Descriptors leak on the `live_args` error path** (missing base doc etc.); the process exits
   immediately there.
 
 ## 4. Next step
 
-ORC appends `parts/impl1.blood` then `parts/tests1.blood` to `main.blood`, applies the six wiring
+ORC appends `parts/impl1.blood` then `parts/tests1.blood` to `main.blood`, applies the seven wiring
 edits (or runs `make_probe.sh`'s replacements on `main.blood`), re-runs the gates above and closes
 E218-T1.
