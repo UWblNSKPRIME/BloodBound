@@ -79,7 +79,8 @@ Left out (not verified by this check):
 
 ## Coverage record and sync commit
 
-- Last confirmed against `main.blood` SHA256 `02d7d459e968901de180dcf9c44a026178920333763ba293f0cc1d027f93d9f7` (worktree at HEAD `dabb316`; the E219d block last changed in commit `81cb45a`), result 532/532 pass, exit 0.
+- Last confirmed (2026-12-31 maintenance audit) against `main.blood` SHA256 `0e7bdedbf79b8d4edaeffc9337c23c86e47bbe301e11a334dd9ef7c79d827ef7` (worktree at HEAD `db25684`, 134585 lines; the E219d block is byte-identical to commit `81cb45a`, every commit `81cb45a..db25684` only appends lines after it), result 532/532 pass, exit 0; `--break-b1` fails 119/532 as before.
+- Earlier confirmations: `02d7d459e968901de180dcf9c44a026178920333763ba293f0cc1d027f93d9f7` at HEAD `dabb316` (2026-12-30).
 - Move this sync point forward only after re-running `check.sh` and confirming the 532 cases still describe the code at the new `main.blood` (function names, scene/state struct fields, and the fixed bound line in `scripts/check.sh --break-b1`).
 - Line numbers drift with each integration; the table above is from the verified snapshot. Locate functions by name: `grep -n "priv fn mv_limit_f32\|priv fn move_tick_master_snapshot" main.blood`.
 

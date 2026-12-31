@@ -38,3 +38,11 @@ Windows-resolvable one for Node.
   reconnect break `NoUpdateWithoutCreate` and `Convergence`.
 - The Blood E220h WIP still lacks the `removeClient`/`clearWorld` reconnection path; the model shows
   what must be cleared (client map, server tracking, queued packets).
+- Integration check (2026-12-31, `main.blood` at HEAD `db25684`, E220h landed in `6d31704`): the
+  integrated `wsv_*`/`wcl_*` core still has no `removeClient`/`clearWorld` equivalent (no
+  `wsv_remove_client`/`wcl_clear*` function), so the model's `Reconnect` action describes the
+  original C++ API, not yet Blood code. `EntDelta` carries only `entity_id` and `delta` (no wire
+  version; `StarWorldClient.cpp:981-989` also applies deltas blindly), so nothing in the protocol
+  rejects a stale or out-of-order delta; the fault counterexamples remain real risks. The Blood
+  client's `wcl_handle_entity_update_set` scans existing entities and silently drops a delta for an
+  unknown id, which matches the C++ `forAllEntities` loop and the model's `DeliverUpdate` branch.

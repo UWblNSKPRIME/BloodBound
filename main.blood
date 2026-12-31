@@ -134583,3 +134583,1508 @@ test "bloodbound.E227a fake output sink" {
     let sdestroy3 = sta_sink_destroy(sdestroy2.clone())
     assert sdestroy3.log.len() == 5u64
 }
+
+// ===== E218-T1 (midori-imp-e218) r1: deferred asset-layer parts =====
+// Originals (relative to OpenStarbound/source):
+//   base/StarImage.cpp:25-119 (readPng, libpng transforms, bottom-up rows)
+//   base/StarPackedAssetSource.cpp:71-86,92-94,96-167 (constructor keeps m_packedFile)
+//   game/StarRoot.cpp:603-745 (scanForAssetSources), client/StarClientApplication.cpp:866-886 (subscribed dirs)
+//   base/StarDirectoryAssetSource.cpp:7-94 (metadata ignore patterns, sorted index)
+//   base/StarAssets.cpp:327-424 (addSource patch registration, load scripts), :1187-1222 (applyJsonPatches)
+
+// ---- (a) PNG Adam7 + distinct limit/format outcomes (StarImage.cpp:25-119) ----
+// Port limits below are defensive additions (not in libpng/original): input 64 MiB,
+// side 32768, area 16777216, inflate 67141632 (same constants as live_png at main.blood:64913-64928).
+priv const APNG_OK: i64 = 0
+priv const APNG_FORMAT: i64 = 1
+priv const APNG_LIMIT: i64 = 2
+priv const APNG_MAX_INPUT: u64 = 67108864u64
+priv const APNG_MAX_DIM: u64 = 32768u64
+priv const APNG_MAX_AREA: u64 = 16777216u64
+priv const APNG_MAX_INFLATE: u64 = 67141632u64
+priv struct ApngResult { status: i64, msg: str, image: Option<StarImage> }
+
+priv fn apng_fail(status: i64, msg: str) -> ApngResult {
+    ApngResult { status: status, msg: msg.clone(), image: .None }
+}
+priv fn apng_ok(move img: StarImage) -> ApngResult {
+    ApngResult { status: APNG_OK, msg: "", image: .Some(move img) }
+}
+priv fn apng_be32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32) | (data[off + 1u64].to_u32() << 16u32) | (data[off + 2u64].to_u32() << 8u32) | data[off + 3u64].to_u32()
+}
+// libpng Adam7 pass geometry (png.h / pngrutil.c): x_offset, y_offset, x_step, y_step.
+priv fn apng_x0(p: u64) -> u64 { if p == 0u64 { 0u64 } else if p == 1u64 { 4u64 } else if p == 2u64 { 0u64 } else if p == 3u64 { 2u64 } else if p == 4u64 { 0u64 } else if p == 5u64 { 1u64 } else { 0u64 } }
+priv fn apng_y0(p: u64) -> u64 { if p == 0u64 { 0u64 } else if p == 1u64 { 0u64 } else if p == 2u64 { 4u64 } else if p == 3u64 { 0u64 } else if p == 4u64 { 2u64 } else if p == 5u64 { 0u64 } else { 1u64 } }
+priv fn apng_dx(p: u64) -> u64 { if p == 0u64 { 8u64 } else if p == 1u64 { 8u64 } else if p == 2u64 { 4u64 } else if p == 3u64 { 4u64 } else if p == 4u64 { 2u64 } else if p == 5u64 { 2u64 } else { 1u64 } }
+priv fn apng_dy(p: u64) -> u64 { if p == 0u64 { 8u64 } else if p == 1u64 { 8u64 } else if p == 2u64 { 8u64 } else if p == 3u64 { 4u64 } else if p == 4u64 { 4u64 } else if p == 5u64 { 2u64 } else { 2u64 } }
+priv fn apng_pass_dim(size: u64, off: u64, step: u64) -> u64 {
+    if size <= off { return 0u64 }
+    (size - off + step - 1u64) / step
+}
+// libpng reports a bad signature as ImageException("File {} is not a png image!"), and
+// any libpng error during read_info/read_image as "Internal error reading png." (StarImage.cpp:29-30,51-54).
+priv fn apng_decode(data: [u8], name: str) -> ApngResult {
+    let n = data.len()
+    if n > APNG_MAX_INPUT { return apng_fail(APNG_LIMIT, "PNG input exceeds 67108864 bytes") }
+    let not_png = apath_cat3("File ".clone(), name.clone(), " is not a png image!".clone())
+    if n < 8u64 { return apng_fail(APNG_FORMAT, not_png.clone()) }
+    if data[0u64] != 137u8 || data[1u64] != 80u8 || data[2u64] != 78u8 || data[3u64] != 71u8 || data[4u64] != 13u8 || data[5u64] != 10u8 || data[6u64] != 26u8 || data[7u64] != 10u8 {
+        return apng_fail(APNG_FORMAT, not_png.clone())
+    }
+    let bad = "Internal error reading png.".clone()
+    if n < 33u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    if apng_be32(data, 8u64) != 13u32 || data[12u64..16u64] != std.bytes.of_str("IHDR") { return apng_fail(APNG_FORMAT, bad.clone()) }
+    if std.hash.crc32(data[12u64..29u64]) != apng_be32(data, 29u64) { return apng_fail(APNG_FORMAT, bad.clone()) }
+    let w = apng_be32(data, 16u64).to_u64()
+    let h = apng_be32(data, 20u64).to_u64()
+    if w == 0u64 || h == 0u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    if w > APNG_MAX_DIM || h > APNG_MAX_DIM { return apng_fail(APNG_LIMIT, "PNG dimensions exceed 32768".clone()) }
+    if w * h > APNG_MAX_AREA { return apng_fail(APNG_LIMIT, "PNG area exceeds 16777216 pixels".clone()) }
+    let bd = data[24u64].to_u64()
+    let ct = data[25u64].to_u64()
+    let comp = data[26u64]
+    let filt = data[27u64]
+    let interlace = data[28u64].to_u64()
+    if comp != 0u8 || filt != 0u8 || interlace > 1u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    let channels = 0u64
+    if ct == 0u64 {
+        channels = 1u64
+        if bd != 1u64 && bd != 2u64 && bd != 4u64 && bd != 8u64 && bd != 16u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    } else if ct == 2u64 {
+        channels = 3u64
+        if bd != 8u64 && bd != 16u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    } else if ct == 3u64 {
+        channels = 1u64
+        if bd != 1u64 && bd != 2u64 && bd != 4u64 && bd != 8u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    } else if ct == 4u64 {
+        channels = 2u64
+        if bd != 8u64 && bd != 16u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    } else if ct == 6u64 {
+        channels = 4u64
+        if bd != 8u64 && bd != 16u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    } else {
+        return apng_fail(APNG_FORMAT, bad.clone())
+    }
+    let idat = Vec.new<u8>()
+    let plte = Vec.new<u8>()
+    let trns = Vec.new<u8>()
+    let off = 8u64
+    let ended = false
+    let stream = false
+    let closed = false
+    while off + 12u64 <= n {
+        let clen = apng_be32(data, off).to_u64()
+        let start = off + 8u64
+        let stop = start + clen
+        if stop + 4u64 > n { return apng_fail(APNG_FORMAT, bad.clone()) }
+        let tag = apng_be32(data, off + 4u64)
+        let critical = (data[off + 4u64] & 32u8) == 0u8
+        if stream && tag != 0x49444154u32 { closed = true }
+        if std.hash.crc32(data[off + 4u64..stop]) != apng_be32(data, stop) {
+            if critical { return apng_fail(APNG_FORMAT, bad.clone()) }
+        } else if tag == 0x49444154u32 {
+            if closed || (ct == 3u64 && plte.len() == 0u64) { return apng_fail(APNG_FORMAT, bad.clone()) }
+            stream = true
+            idat.push_bytes(data[start..stop])
+        } else if tag == 0x504c5445u32 {
+            if stream || plte.len() > 0u64 || clen == 0u64 || clen > 768u64 || clen % 3u64 != 0u64 || ct == 0u64 || ct == 4u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+            if ct == 3u64 && clen > 3u64 * (1u64 << bd) { return apng_fail(APNG_FORMAT, bad.clone()) }
+            plte.push_bytes(data[start..stop])
+        } else if tag == 0x74524e53u32 {
+            if stream || trns.len() > 0u64 || clen == 0u64 || ct == 4u64 || ct == 6u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+            if (ct == 3u64 && clen > plte.len() / 3u64) || (ct == 0u64 && clen != 2u64) || (ct == 2u64 && clen != 6u64) { return apng_fail(APNG_FORMAT, bad.clone()) }
+            trns.push_bytes(data[start..stop])
+        } else if tag == 0x49454e44u32 {
+            if clen != 0u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+            ended = true
+            break
+        } else if critical && off != 8u64 {
+            return apng_fail(APNG_FORMAT, bad.clone())
+        }
+        off = stop + 4u64
+    }
+    if !ended || idat.len() == 0u64 { return apng_fail(APNG_FORMAT, bad.clone()) }
+    let pf: i64 = if ct == 4u64 || ct == 6u64 || trns.len() > 0u64 { 1i64 } else { 0i64 }
+    let out_ch = if pf == 1i64 { 4u64 } else { 3u64 }
+    let bpp = if channels * bd >= 8u64 { (channels * bd + 7u64) / 8u64 } else { 1u64 }
+    let np = if interlace == 1u64 { 7u64 } else { 1u64 }
+    let expected = 0u64
+    let p = 0u64
+    while p < np {
+        let x0 = if interlace == 1u64 { apng_x0(p) } else { 0u64 }
+        let y0 = if interlace == 1u64 { apng_y0(p) } else { 0u64 }
+        let dx = if interlace == 1u64 { apng_dx(p) } else { 1u64 }
+        let dy = if interlace == 1u64 { apng_dy(p) } else { 1u64 }
+        let pw = apng_pass_dim(w, x0, dx)
+        let ph = apng_pass_dim(h, y0, dy)
+        if pw > 0u64 && ph > 0u64 {
+            let row_bytes = (pw * channels * bd + 7u64) / 8u64
+            let need = (row_bytes + 1u64) * ph
+            if need > APNG_MAX_INFLATE || expected > APNG_MAX_INFLATE - need {
+                return apng_fail(APNG_LIMIT, "PNG inflated size exceeds 67141632 bytes".clone())
+            }
+            expected += need
+        }
+        p += 1u64
+    }
+    let options = std.compress.deflate.Options { max_out: expected, size_hint: expected }
+    let raw_res = try std.compress.deflate.inflate_zlib(idat.view_of(), options)
+    let raw = match raw_res { .Ok(v) => v, .Err(e) => return apng_fail(APNG_FORMAT, bad.clone()) }
+    if raw.len() != expected { return apng_fail(APNG_FORMAT, bad.clone()) }
+    let out: Vec<u8> = Vec.filled<u8>(w * out_ch * h, 0u8)
+    let cursor = 0u64
+    p = 0u64
+    while p < np {
+        let x0 = if interlace == 1u64 { apng_x0(p) } else { 0u64 }
+        let y0 = if interlace == 1u64 { apng_y0(p) } else { 0u64 }
+        let dx = if interlace == 1u64 { apng_dx(p) } else { 1u64 }
+        let dy = if interlace == 1u64 { apng_dy(p) } else { 1u64 }
+        let pw = apng_pass_dim(w, x0, dx)
+        let ph = apng_pass_dim(h, y0, dy)
+        if pw > 0u64 && ph > 0u64 {
+            let row_bytes = (pw * channels * bd + 7u64) / 8u64
+            let pass_len = (row_bytes + 1u64) * ph
+            let pass_raw = raw.slice(cursor, cursor + pass_len)
+            cursor += pass_len
+            let rec_o = png_unfilter_stride(pass_raw, pw, ph, bpp, row_bytes)
+            if rec_o is .None { return apng_fail(APNG_FORMAT, bad.clone()) }
+            let rec = rec_o ?? Vec.new<u8>()
+            let pixels = Vec.new<u8>()
+            if bd == 8u64 && (ct == 6u64 || (ct == 2u64 && pf == 0i64)) {
+                pixels = rec.clone()
+            } else {
+                let exp_o = png_expand_pixels(rec.clone(), pw, ph, bd, ct, plte.clone(), trns.clone(), pf)
+                if exp_o is .None { return apng_fail(APNG_FORMAT, bad.clone()) }
+                pixels = exp_o ?? Vec.new<u8>()
+            }
+            if pixels.len() != pw * ph * out_ch { return apng_fail(APNG_FORMAT, bad.clone()) }
+            let py = 0u64
+            while py < ph {
+                let dst_y = y0 + py * dy
+                let dst_row = h - 1u64 - dst_y
+                let px = 0u64
+                while px < pw {
+                    let dst_x = x0 + px * dx
+                    let si = (py * pw + px) * out_ch
+                    let di = dst_row * w * out_ch + dst_x * out_ch
+                    let c = 0u64
+                    while c < out_ch {
+                        out[di + c] = pixels[si + c]
+                        c += 1u64
+                    }
+                    px += 1u64
+                }
+                py += 1u64
+            }
+        }
+        p += 1u64
+    }
+    let img = StarImage { w: w, h: h, pf: pf, data: out, fdata: Vec.new<f32>() }
+    apng_ok(move img)
+}
+
+// ---- (b) pak descriptor lifetime (StarPackedAssetSource.cpp:71-86,96-167) ----
+// Original keeps FilePtr m_packedFile open for the source lifetime; reads use the handle
+// (readFullAbsolute), so replacing the path never changes what an open index reads.
+// Port struct owns the open std.os.Fd (linear) and is closed explicitly by pakh_close.
+priv struct PakhIndex {
+    path: str,
+    meta: str,
+    count: i64,
+    entries: std.Map<str, (u64, u64)>,
+    fd: std.os.Fd,
+    file_len: u64
+}
+priv fn pakh_open_fail(move fd: std.os.Fd, msg: str) -> (Option<PakhIndex>, str) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+    (.None, msg.clone())
+}
+priv fn pakh_fd_stat(fd: std.os.Fd) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let r: std.Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat_fd(fd)?) } catch { e => .Err(e) }
+    if r is .Ok(v) { return .Some(v.clone()) }
+    .None
+}
+priv fn pakh_fd_read(fd: std.os.Fd, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read_exact_at(fd, at, len)?) } catch { e => .Err(e) }
+    if r is .Ok(v) { return .Some(v.clone()) }
+    .None
+}
+priv fn pakh_open(path: str, keep: bool) -> (Option<PakhIndex>, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let st_o = pakh_fd_stat(fd)
+    let .Some(st) = st_o else { return pakh_open_fail(move fd, "Cannot read SBAsset6 file".clone()) }
+    if st.len < 23u64 { return pakh_open_fail(move fd, "Truncated SBAsset6 file".clone()) }
+    let head_o = pakh_fd_read(fd, 0u64, 16u64)
+    let .Some(head) = head_o else { return pakh_open_fail(move fd, "Cannot read SBAsset6 file".clone()) }
+    if head.view_of()[0u64..8u64] != std.bytes.of_str("SBAsset6") { return pakh_open_fail(move fd, "Packed assets file format unrecognized!".clone()) }
+    let index = lp_be64(head.view_of(), 8u64)
+    if index < 16u64 || index > st.len - 7u64 || st.len - index > 134217728u64 {
+        return pakh_open_fail(move fd, "Invalid SBAsset6 index offset or size".clone())
+    }
+    let bytes_o = pakh_fd_read(fd, index, st.len - index)
+    let .Some(bytes) = bytes_o else { return pakh_open_fail(move fd, "Cannot read SBAsset6 file".clone()) }
+    if lp_index(bytes.view_of(), index, path.clone(), keep) is .Some(entry) {
+        return (.Some(PakhIndex { path: path.clone(), meta: entry.meta.clone(), count: entry.count.clone(), entries: entry.entries.clone(), fd: fd, file_len: st.len.clone() }), "")
+    }
+    pakh_open_fail(move fd, "Malformed SBAsset6 index".clone())
+}
+priv fn pakh_close(move h: PakhIndex) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move h.fd)
+}
+priv fn pakh_find(h: PakhIndex, query: str) -> Option<(u64, u64)> {
+    h.entries.lookup_str(std.text.ascii_lower_str(query.clone()))
+}
+priv fn pakh_read(h: PakhIndex, query: str) -> (Vec<u8>, str) needs { std.sys.Fs } {
+    let found = h.entries.lookup_str(std.text.ascii_lower_str(query.clone()))
+    if found is .Some(span) {
+        if span.1 > 268435456u64 { return (Vec.new<u8>(), "Asset exceeds 256 MiB".clone()) }
+        let r: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read_exact_at(h.fd, span.0, span.1)?) } catch { e => .Err(e) }
+        if r is .Ok(bytes) { return (bytes, "") }
+        return (Vec.new<u8>(), "Cannot read SBAsset6 asset".clone())
+    }
+    (Vec.new<u8>(), apath_cat3("Requested file '".clone(), query.clone(), "' does not exist in the packed assets file".clone()))
+}
+
+// ---- (c) Root directory scan / workshop discovery / directory index ----
+// game/StarRoot.cpp:615-621 skips names beginning with '.' or '_', treats directories
+// and case-sensitive ".pak" files as sources; :670-673 skips missing directories and
+// sorts File::dirList entries. client/StarClientApplication.cpp:873-879 adds every
+// subscribed contentDownloadDirectory in subscription order; missing dirs are skipped.
+priv fn wsd_ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+priv fn wsd_hidden(name: str) -> bool {
+    starts_with_str(name.clone(), ".".clone()) || starts_with_str(name.clone(), "_".clone())
+}
+priv fn wsd_ci_eq(a: str, b: str) -> bool {
+    let ab = bytes_of_str(a.clone())
+    let bb = bytes_of_str(b.clone())
+    if ab.len() != bb.len() { return false }
+    let i = 0u64
+    while i < ab.len() {
+        if wsd_ascii_lower_byte(ab[i]) != wsd_ascii_lower_byte(bb[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+priv fn wsd_ci_ends(s: str, suf: str) -> bool {
+    let sb = bytes_of_str(s.clone())
+    let fb = bytes_of_str(suf.clone())
+    if fb.len() > sb.len() { return false }
+    let start = sb.len() - fb.len()
+    let i = 0u64
+    while i < fb.len() {
+        if wsd_ascii_lower_byte(sb[start + i]) != wsd_ascii_lower_byte(fb[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+priv fn wsd_ci_contains(s: str, sub: str) -> bool {
+    let sb = bytes_of_str(s.clone())
+    let fb = bytes_of_str(sub.clone())
+    if fb.len() == 0u64 { return true }
+    if fb.len() > sb.len() { return false }
+    let i = 0u64
+    while i + fb.len() <= sb.len() {
+        let j = 0u64
+        let ok = true
+        while j < fb.len() {
+            if wsd_ascii_lower_byte(sb[i + j]) != wsd_ascii_lower_byte(fb[j]) { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+priv fn wsd_sort_entries(entries: Vec<(str, bool)>) -> Vec<(str, bool)> {
+    let out = Vec.new<(str, bool)>()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let res = Vec.new<(str, bool)>()
+        let placed = false
+        let j = 0u64
+        while j < out.len() {
+            if placed == false && apath_str_cmp(e.0.clone(), out[j].0.clone()) < 0i64 {
+                res.push(e.clone())
+                placed = true
+            }
+            res.push(out[j].clone())
+            j += 1u64
+        }
+        if placed == false { res.push(e.clone()) }
+        out = res
+        i += 1u64
+    }
+    out
+}
+// Root::scanForAssetSources per-directory scan: returns (source paths, hidden names, ignored files).
+priv fn wsd_scan_entries(dir: str, entries: Vec<(str, bool)>) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let sorted = wsd_sort_entries(entries)
+    let paths = Vec.new<str>()
+    let hidden = Vec.new<str>()
+    let ignored = Vec.new<str>()
+    let i = 0u64
+    while i < sorted.len() {
+        let name = sorted[i].0.clone()
+        let is_dir = sorted[i].1.clone()
+        if wsd_hidden(name.clone()) {
+            hidden.push(name.clone())
+        } else if is_dir {
+            paths.push(apath_cat3(dir.clone(), "/".clone(), name.clone()))
+        } else if ends_with_str(name.clone(), ".pak".clone()) {
+            paths.push(apath_cat3(dir.clone(), "/".clone(), name.clone()))
+        } else {
+            ignored.push(name.clone())
+        }
+        i += 1u64
+    }
+    (paths, hidden, ignored)
+}
+// Pure subscription mapping: ordered subscribed ids, availability flags (contentDownloadDirectory != None).
+priv fn wsd_workshop_items(root: str, subscribed: Vec<str>, available: Vec<bool>) -> (Vec<str>, Vec<str>) {
+    let dirs = Vec.new<str>()
+    let missing = Vec.new<str>()
+    let i = 0u64
+    while i < subscribed.len() {
+        let id = subscribed[i].clone()
+        if i < available.len() && available[i] {
+            dirs.push(apath_cat3(root.clone(), "/".clone(), id.clone()))
+        } else {
+            missing.push(id.clone())
+        }
+        i += 1u64
+    }
+    (dirs, missing)
+}
+priv fn wsd_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(path)?) } catch { e => .Err(e) }
+    let d = false
+    if r is .Ok(st) { d = st.kind is .Dir }
+    d
+}
+priv fn wsd_dir_entries(dir: str) -> (Vec<(str, bool)>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wsd_is_dir(dir.clone()) == false { return (Vec.new<(str, bool)>(), false) }
+    let children = std.sys.Fs.list(dir.clone())?
+    let entries = Vec.new<(str, bool)>()
+    let i = 0u64
+    while i < children.len() {
+        let name = children[i].name.clone()
+        let isd = false
+        if children[i].kind is .Dir { isd = true }
+        else if children[i].kind is .File { isd = false }
+        else { isd = wsd_is_dir(apath_cat3(dir.clone(), "/".clone(), name.clone())) }
+        entries.push((name.clone(), isd))
+        i += 1u64
+    }
+    (entries, true)
+}
+priv fn wsd_scan_dir(dir: str, mut paths: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let de = wsd_dir_entries(dir.clone())?
+    if de.1 == false { return false }
+    let scanned = wsd_scan_entries(dir.clone(), de.0)
+    let i = 0u64
+    while i < scanned.0.len() {
+        paths.push(scanned.0[i].clone())
+        i += 1u64
+    }
+    true
+}
+priv fn wsd_scan_workshop(root: str, subscribed: Vec<str>, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = 0u64
+    while i < subscribed.len() {
+        let dir = apath_cat3(root.clone(), "/".clone(), subscribed[i].clone())
+        if wsd_is_dir(dir.clone()) { let _ = wsd_scan_dir(dir, mut paths)? }
+        i += 1u64
+    }
+}
+// Root order: configured assetDirectories (skipping missing) -> m_modDirectories (UGC/workshop
+// subscribed item dirs, each scanned for children) -> manual assetSources (StarRoot.cpp:666-686,389-395).
+priv fn wsd_collect(configured: Vec<str>, workshop_root: str, subscribed: Vec<str>, manual: Vec<str>, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = 0u64
+    while i < configured.len() {
+        let dir = configured[i].clone()
+        if wsd_is_dir(dir.clone()) { let _ = wsd_scan_dir(dir, mut paths)? }
+        i += 1u64
+    }
+    if workshop_root != "" && subscribed.len() > 0u64 { wsd_scan_workshop(workshop_root, subscribed, mut paths)? }
+    let j = 0u64
+    while j < manual.len() {
+        let path = manual[j].clone()
+        let name = filem_basename(path.clone())
+        if wsd_hidden(name.clone()) == false {
+            if wsd_is_dir(path.clone()) { paths.push(path.clone()) }
+            else if ends_with_str(path.clone(), ".pak".clone()) { paths.push(path.clone()) }
+        }
+        j += 1u64
+    }
+}
+// DirectoryAssetSource index: recursive real paths, sorted; root /_metadata and /.metadata
+// ignored case-insensitively (StarDirectoryAssetSource.cpp:25-31,74-94; regexMatch partial,
+// case-insensitive at StarString.cpp:727-734). Lookup is case-insensitive and returns the
+// exact stored spelling so /_metadata and case tricks cannot bypass the index.
+priv struct WsdDirIndex { base: str, paths: Vec<str>, lower: std.Map<str, str> }
+priv fn wsd_dir_ignored(asset_path: str) -> bool {
+    wsd_ci_eq(asset_path.clone(), "/_metadata".clone()) || wsd_ci_eq(asset_path.clone(), "/.metadata".clone())
+}
+priv fn wsd_dir_index_build(base: str, rel_paths: Vec<str>) -> WsdDirIndex {
+    let kept = Vec.new<str>()
+    let i = 0u64
+    while i < rel_paths.len() {
+        let rel = rel_paths[i].clone()
+        let full = if starts_with_str(rel.clone(), "/".clone()) { rel.clone() } else { apath_cat("/".clone(), rel.clone()) }
+        if wsd_dir_ignored(full.clone()) == false { kept.push(full.clone()) }
+        i += 1u64
+    }
+    let sorted = apath_sort_strs(kept.clone())
+    let lower = std.Map.new<str, str>()
+    let j = 0u64
+    while j < sorted.len() {
+        let key = std.text.ascii_lower_str(sorted[j].clone())
+        lower.insert(move key, sorted[j].clone())
+        j += 1u64
+    }
+    WsdDirIndex { base: base.clone(), paths: sorted, lower: lower }
+}
+priv fn wsd_dir_index_lookup(idx: WsdDirIndex, query: str) -> Option<str> {
+    idx.lower.lookup_str(std.text.ascii_lower_str(query.clone()))
+}
+priv fn wsd_dir_walk(base: str, asset_dir: str, mut rels: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fs_dir = if asset_dir == "/".clone() { base.clone() } else { apath_cat3(base.clone(), "/".clone(), apath_slice(asset_dir.clone(), 1i64, asset_dir.len().to_i64())) }
+    let children = std.sys.Fs.list(fs_dir.clone())?
+    let i = 0u64
+    while i < children.len() {
+        let name = children[i].name.clone()
+        let ap = apath_cat(asset_dir.clone(), name.clone())
+        let isd = false
+        if children[i].kind is .Dir { isd = true }
+        else if children[i].kind is .File { isd = false }
+        else { isd = wsd_is_dir(apath_cat3(fs_dir.clone(), "/".clone(), name.clone())) }
+        if isd {
+            let _ = wsd_dir_walk(base.clone(), apath_cat(ap.clone(), "/".clone()), mut rels)?
+        } else {
+            rels.push(ap.clone())
+        }
+        i += 1u64
+    }
+}
+priv fn wsd_dir_index_fs(base: str) -> (WsdDirIndex, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wsd_is_dir(base.clone()) == false { return (wsd_dir_index_build(base.clone(), Vec.new<str>()), "Missing directory $base") }
+    let rels = Vec.new<str>()
+    let _ = wsd_dir_walk(base.clone(), "/".clone(), mut rels)?
+    (wsd_dir_index_build(base.clone(), rels), "")
+}
+
+// base/StarAssets.cpp:149-150,327-424,1187-1222.
+priv struct PordFile { path: str, data: Vec<u8> }
+priv struct PordSource { path: str, meta: str, files: Vec<PordFile> }
+priv struct PordEntry { key: str, source_name: str, source: i64 }
+priv struct PordPatch { target_key: str, patch: str, source: i64, synthetic: bool }
+priv struct PordReg { entries: Vec<PordEntry>, patches: Vec<PordPatch>, sources: Vec<PordSource> }
+priv struct PordListTarget { target: str, pair_index: u64, patches: buf<std.json.Value> }
+priv struct PordLoadCall { group: str, source_index: i64, source_path: str, memory_path: str, memory_name: str, scripts: Vec<str> }
+priv struct PordLoadOutcome { added: Vec<PordFile>, lua_error: str, fatal_error: str }
+
+priv fn pord_new() -> PordReg {
+    PordReg { entries: Vec.new<PordEntry>(), patches: Vec.new<PordPatch>(), sources: Vec.new<PordSource>() }
+}
+priv fn pord_ascii_lower(s: str) -> str { std.text.ascii_lower_str(s.clone()) }
+priv fn pord_entry_at(reg: PordReg, path: str) -> i64 {
+    let key = pord_ascii_lower(path.clone())
+    let i = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].key == key { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+priv fn pord_patch_names(reg: PordReg, target: str) -> Vec<str> {
+    let key = pord_ascii_lower(target.clone())
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < reg.patches.len() {
+        if reg.patches[i].target_key == key { out.push(reg.patches[i].patch.clone()) }
+        i += 1u64
+    }
+    out
+}
+priv fn pord_source_of_path(reg: PordReg, path: str) -> i64 {
+    let i = 0u64
+    while i < reg.sources.len() {
+        let j = 0u64
+        while j < reg.sources[i].files.len() {
+            if reg.sources[i].files[j].path == path { return i.to_i64() }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    -1i64
+}
+priv fn pord_file_bytes(reg: PordReg, source_idx: i64, path: str) -> Option<Vec<u8>> {
+    if source_idx < 0i64 || source_idx.to_u64() >= reg.sources.len() { return .None }
+    let files = reg.sources[source_idx.to_u64()].files.clone()
+    let i = 0u64
+    while i < files.len() {
+        if files[i].path == path { return .Some(files[i].data.clone()) }
+        i += 1u64
+    }
+    .None
+}
+priv fn pord_list_items(v: std.json.Value) -> Option<buf<std.json.Value>> {
+    if v is .List { items } { return .Some(items.clone()) }
+    .None
+}
+priv fn pord_parse_patchlist(text: str) -> (Vec<PordListTarget>, str) {
+    let out = Vec.new<PordListTarget>()
+    let doc_o = star_json_parse_json(text.clone())
+    if doc_o is .None { return (out, "Malformed patchlist JSON".clone()) }
+    let doc = doc_o ?? std.json.Value.Null
+    if doc is .List { items } {
+        let root_items = items.clone()
+        let k = 0u64
+        while k < root_items.len() {
+            let pair = root_items[k].clone()
+            if (pair is .Object { .. }) == false { return (out, "Patchlist entry is not an object".clone()) }
+            let patches_o = star_json_get_key(pair.clone(), "patches".clone())
+            if patches_o is .None { return (out, "Patchlist entry missing patches".clone()) }
+            let patches = patches_o ?? std.json.Value.Null
+            let pi_o = pord_list_items(patches.clone())
+            if pi_o is .None { return (out, "Patchlist patches is not an array".clone()) }
+            let patch_items = pi_o ?? std.buf.new<std.json.Value>()
+            let paths_o = star_json_get_key(pair.clone(), "paths".clone())
+            if paths_o is .None { return (out, "Patchlist entry missing paths".clone()) }
+            let paths = paths_o ?? std.json.Value.Null
+            let path_o = pord_list_items(paths.clone())
+            if path_o is .None { return (out, "Patchlist paths is not an array".clone()) }
+            let path_items = path_o ?? std.buf.new<std.json.Value>()
+            let j = 0u64
+            while j < path_items.len() {
+                let pv = path_items[j].clone()
+                let .Some(target) = star_json_opt_string(pv.clone()) else { return (out, "Patchlist path is not a string".clone()) }
+                out.push(PordListTarget { target: target.clone(), pair_index: k.clone(), patches: patch_items.clone() })
+                j += 1u64
+            }
+            k += 1u64
+        }
+    } else {
+        return (out, "Patchlist root is not an array".clone())
+    }
+    (out, "")
+}
+// Models Assets::addSource (StarAssets.cpp:327-394): patch files register against targets that
+// already exist in the case-insensitive descriptor map before the current file's descriptor is set.
+priv fn pord_add_source(reg0: PordReg, source_path: str, meta: str, files: Vec<PordFile>) -> (PordReg, str) {
+    let reg = reg0.clone()
+    let src_idx = reg.sources.len().to_i64()
+    let f = 0u64
+    while f < files.len() {
+        let filename = files[f].path.clone()
+        if wsd_ci_contains(filename.clone(), ".patch".clone()) {
+            if wsd_ci_ends(filename.clone(), ".patch".clone()) {
+                let target = apath_slice(filename.clone(), 0i64, filename.len().to_i64() - 6i64)
+                if pord_entry_at(reg.clone(), target.clone()) >= 0i64 {
+                    reg.patches.push(PordPatch { target_key: pord_ascii_lower(target.clone()), patch: filename.clone(), source: src_idx.clone(), synthetic: false })
+                }
+            } else if wsd_ci_ends(filename.clone(), ".patch.lua".clone()) {
+                let target = apath_slice(filename.clone(), 0i64, filename.len().to_i64() - 10i64)
+                if pord_entry_at(reg.clone(), target.clone()) >= 0i64 {
+                    reg.patches.push(PordPatch { target_key: pord_ascii_lower(target.clone()), patch: filename.clone(), source: src_idx.clone(), synthetic: false })
+                }
+            } else if wsd_ci_ends(filename.clone(), ".patchlist".clone()) {
+                let list_r = pord_parse_patchlist(bytes_to_str(files[f].data.clone()))
+                if list_r.1 != "" { return (reg0.clone(), list_r.1.clone()) }
+                let pairs = list_r.0
+                let k = 0u64
+                while k < pairs.len() {
+                    let target = pairs[k].target.clone()
+                    if pord_entry_at(reg.clone(), target.clone()) >= 0i64 {
+                        let patches = pairs[k].patches.clone()
+                        let i = 0u64
+                        while i < patches.len() {
+                            let pv = patches[i].clone()
+                            if pv is .Str { value } {
+                                reg.patches.push(PordPatch { target_key: pord_ascii_lower(target.clone()), patch: value.clone(), source: src_idx.clone(), synthetic: false })
+                            } else {
+                                let nm = filename.clone()
+                                nm.push(":[".clone())
+                                nm.push(num_i64_str(pairs[k].pair_index.to_i64()))
+                                nm.push("].patches[".clone())
+                                nm.push(num_i64_str(i.to_i64()))
+                                nm.push("]".clone())
+                                reg.patches.push(PordPatch { target_key: pord_ascii_lower(target.clone()), patch: nm.clone(), source: src_idx.clone(), synthetic: true })
+                            }
+                            i += 1u64
+                        }
+                    }
+                    k += 1u64
+                }
+            } else {
+                let i = 0u64
+                while i < 10u64 {
+                    let suffix = ".patch$i".clone()
+                    if wsd_ci_ends(filename.clone(), suffix.clone()) {
+                        let target = apath_slice(filename.clone(), 0i64, filename.len().to_i64() - 7i64)
+                        if pord_entry_at(reg.clone(), target.clone()) >= 0i64 {
+                            reg.patches.push(PordPatch { target_key: pord_ascii_lower(target.clone()), patch: filename.clone(), source: src_idx.clone(), synthetic: false })
+                        }
+                        break
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        let at = pord_entry_at(reg.clone(), filename.clone())
+        if at >= 0i64 {
+            let idx = at.to_u64()
+            reg.entries[idx].source_name = filename.clone()
+            reg.entries[idx].source = src_idx.clone()
+        } else {
+            reg.entries.push(PordEntry { key: pord_ascii_lower(filename.clone()), source_name: filename.clone(), source: src_idx.clone() })
+        }
+        f += 1u64
+    }
+    reg.sources.push(PordSource { path: source_path.clone(), meta: meta.clone(), files: files.clone() })
+    (reg, "")
+}
+// Assets::checkPatchArray (StarAssets.cpp:1114-1152): nested arrays recurse and failures inside
+// them are caught; object ops / string refs / wrong types abort the enclosing array call.
+priv fn pord_check_patch_array(doc: std.json.Value, patches: buf<std.json.Value>, ref_ok: fn(str) -> bool) -> (std.json.Value, bool, str) {
+    let cur = doc.clone()
+    let i = 0u64
+    while i < patches.len() {
+        let p = patches[i].clone()
+        if p is .List { items } {
+            let sub = pord_check_patch_array(cur.clone(), items.clone(), ref_ok)
+            if sub.1 { cur = sub.0.clone() }
+        } else if p is .Object { .. } {
+            let r = patch_apply_op(cur.clone(), p.clone())
+            if r is .None { return (doc.clone(), false, "patch operation failed".clone()) }
+            cur = r ?? std.json.Value.Null
+        } else if p is .Str { value } {
+            if ref_ok(value.clone()) == false { return (doc.clone(), false, apath_cat("Unable to load reference asset: ".clone(), value.clone())) }
+        } else {
+            return (doc.clone(), false, "Patch data is wrong type".clone())
+        }
+        i += 1u64
+    }
+    (cur, true, "")
+}
+// Assets::applyJsonPatches (StarAssets.cpp:1187-1222) in registration order.
+// Lua patch bodies run through the existing live_lua53_patch host; a missing real patch file is
+// skipped like the directory-source IOException path, synthetic .patchlist names fail the asset.
+priv fn pord_apply_json(reg: PordReg, target: str, doc: std.json.Value, seconds: i64, assets: LiveAssets, ref_ok: fn(str) -> bool) -> (std.json.Value, str) needs { std.sys.Host, Lua53 } {
+    if pord_entry_at(reg.clone(), target.clone()) < 0i64 { return (doc.clone(), "No such asset $target".clone()) }
+    let key = pord_ascii_lower(target.clone())
+    let result = doc.clone()
+    let i = 0u64
+    while i < reg.patches.len() {
+        if reg.patches[i].target_key == key {
+            let patch_name = reg.patches[i].patch.clone()
+            let src = reg.patches[i].source.clone()
+            if reg.patches[i].synthetic {
+                return (doc.clone(), "Cannot parse json file: $target".clone())
+            }
+            let ap = apath_split(patch_name.clone())
+            let base = ap.base.clone()
+            let bytes_o = pord_file_bytes(reg.clone(), src, base.clone())
+            if bytes_o is .None {
+                i += 1u64
+                continue
+            }
+            let bytes = bytes_o ?? Vec.new<u8>()
+            if ends_with_str(base.clone(), ".lua".clone()) {
+                let out: std.Result<std.json.Value, lua.Error> = try { .Ok(live_lua53_patch(result.clone(), target.clone(), bytes.view_of(), seconds, assets)?) } catch { e => .Err(e) }
+                if out is .Err(_) { return (doc.clone(), "Cannot parse json file: $target".clone()) }
+                let rv = match out { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+                result = rv.clone()
+            } else {
+                let pj_o = star_json_parse_json(bytes_to_str(bytes.clone()))
+                if pj_o is .None { return (doc.clone(), "Cannot parse json patch file: $base".clone()) }
+                let pj = pj_o ?? std.json.Value.Null
+                if ap.sub is .Some(sub) {
+                    let q = star_json_query(pj.clone(), sub.clone())
+                    if q is .None { return (doc.clone(), "Cannot parse json patch file: $base".clone()) }
+                    pj = q ?? std.json.Value.Null
+                }
+                if pj is .List { items } {
+                    let checked = pord_check_patch_array(result.clone(), items.clone(), ref_ok)
+                    if checked.1 { result = checked.0.clone() }
+                } else if pj is .Object { .. } {
+                    result = live_merge(result.clone(), pj.clone())
+                }
+            }
+        }
+        i += 1u64
+    }
+    (result, "")
+}
+// runLoadScripts metadata selection (StarAssets.cpp:395-407) + original strf("{}::{}", Json, group)
+// formatting: Json streaming emits JSON representation, so a string name is quoted (StarJson.cpp:877-879,
+// StarJson.hpp:375). Returns None when the group is absent/null; error on non-array group or non-string path.
+priv fn pord_meta_name_repr(meta: str, source_path: str) -> str {
+    let doc = star_json_parse(meta.clone()) ?? std.json.Value.Null
+    if doc is .Object { .. } {
+        let nv = star_json_get_key(doc.clone(), "name".clone())
+        if nv is .Some(v) { return std.json.Value.encode(v.clone()) }
+    }
+    let bv = std.json.Value.Str { value: filem_basename(source_path.clone()) }
+    std.json.Value.encode(bv)
+}
+priv fn pord_scripts_for(source_path: str, meta: str, group: str, files: Vec<PordFile>) -> (Option<PordLoadCall>, str) {
+    let doc = star_json_parse(meta.clone()) ?? std.json.Value.Null
+    if (doc is .Object { .. }) == false { return (.None, "") }
+    let scripts = star_json_get_key(doc.clone(), "scripts".clone())
+    if scripts is .None { return (.None, "") }
+    let sv = scripts ?? std.json.Value.Null
+    if (sv is .Object { .. }) == false { return (.None, "metadata scripts is not an object".clone()) }
+    let g = star_json_get_key(sv.clone(), group.clone())
+    if g is .None { return (.None, "") }
+    let gv = g ?? std.json.Value.Null
+    if gv is .Null { return (.None, "") }
+    if gv is .List { items } {
+        let paths = Vec.new<str>()
+        let i = 0u64
+        while i < items.len() {
+            let .Some(p) = star_json_opt_string(items[i].clone()) else { return (.None, "script path is not a string".clone()) }
+            let found = false
+            let j = 0u64
+            while j < files.len() {
+                if files[j].path == p { found = true; break }
+                j += 1u64
+            }
+            if found == false { return (.None, "Requested file '$p' does not exist".clone()) }
+            paths.push(p.clone())
+            i += 1u64
+        }
+        let name_repr = pord_meta_name_repr(meta.clone(), source_path.clone())
+        let call = PordLoadCall {
+            group: group.clone(),
+            source_index: 0i64,
+            source_path: source_path.clone(),
+            memory_path: apath_cat3(source_path.clone(), "::".clone(), group.clone()),
+            memory_name: apath_cat3(name_repr.clone(), "::".clone(), group.clone()),
+            scripts: paths
+        }
+        return (.Some(call), "")
+    }
+    (.None, "script group is not an array".clone())
+}
+// Phase order: for each source addSource then onLoad; after all sources, postLoad for each in order.
+priv fn pord_plan_loads(sources: Vec<PordSource>) -> (Vec<PordLoadCall>, str) {
+    let calls = Vec.new<PordLoadCall>()
+    let i = 0u64
+    while i < sources.len() {
+        let r = pord_scripts_for(sources[i].path.clone(), sources[i].meta.clone(), "onLoad".clone(), sources[i].files.clone())
+        if r.1 != "" { return (calls, r.1.clone()) }
+        if r.0 is .Some(c0) {
+            let cc = c0.clone()
+            cc.source_index = i.to_i64()
+            calls.push(cc)
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < sources.len() {
+        let r = pord_scripts_for(sources[j].path.clone(), sources[j].meta.clone(), "postLoad".clone(), sources[j].files.clone())
+        if r.1 != "" { return (calls, r.1.clone()) }
+        if r.0 is .Some(c0) {
+            let cc = c0.clone()
+            cc.source_index = j.to_i64()
+            calls.push(cc)
+        }
+        j += 1u64
+    }
+    (calls, "")
+}
+priv fn pord_memory_meta(memory_name: str) -> str {
+    let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    vals.push(std.json.Value.Str { value: memory_name.clone() })
+    let keys: buf<str> = std.buf.new<str>()
+    keys.push("name".clone())
+    let obj = std.json.Value.Object { keys: keys, values: vals }
+    std.json.Value.encode(obj)
+}
+priv fn pord_exec_call(reg0: PordReg, call: PordLoadCall, files: Vec<PordFile>, run: fn(PordLoadCall, Vec<PordFile>) -> PordLoadOutcome) -> (PordReg, str) {
+    let script_files = Vec.new<PordFile>()
+    let i = 0u64
+    while i < call.scripts.len() {
+        let p = call.scripts[i].clone()
+        let j = 0u64
+        while j < files.len() {
+            if files[j].path == p { script_files.push(files[j].clone()); break }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let outcome = run(call.clone(), script_files)
+    if outcome.fatal_error != "" { return (reg0.clone(), outcome.fatal_error.clone()) }
+    if outcome.added.len() > 0u64 {
+        let meta = pord_memory_meta(call.memory_name.clone())
+        let added = pord_add_source(reg0.clone(), call.memory_path.clone(), meta, outcome.added.clone())
+        if added.1 != "" { return (reg0.clone(), added.1.clone()) }
+        return (added.0.clone(), "")
+    }
+    (reg0.clone(), "")
+}
+// Injected-seam executor: the callback returns the files a Lua load script added (assets.add),
+// lua_error for a caught LuaException (logged, files added before it still register), or
+// fatal_error for uncaught errors (missing script/JsonException).
+priv fn pord_run(reg0: PordReg, sources: Vec<PordSource>, run: fn(PordLoadCall, Vec<PordFile>) -> PordLoadOutcome) -> (PordReg, str) {
+    let reg = reg0.clone()
+    let i = 0u64
+    while i < sources.len() {
+        let added = pord_add_source(reg.clone(), sources[i].path.clone(), sources[i].meta.clone(), sources[i].files.clone())
+        if added.1 != "" { return (reg, added.1.clone()) }
+        reg = added.0.clone()
+        let call_r = pord_scripts_for(sources[i].path.clone(), sources[i].meta.clone(), "onLoad".clone(), sources[i].files.clone())
+        if call_r.1 != "" { return (reg, call_r.1.clone()) }
+        if call_r.0 is .Some(c0) {
+            let cc = c0.clone()
+            cc.source_index = i.to_i64()
+            let ex = pord_exec_call(reg.clone(), cc, sources[i].files.clone(), run)
+            if ex.1 != "" { return (reg, ex.1.clone()) }
+            reg = ex.0.clone()
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < sources.len() {
+        let call_r = pord_scripts_for(sources[j].path.clone(), sources[j].meta.clone(), "postLoad".clone(), sources[j].files.clone())
+        if call_r.1 != "" { return (reg, call_r.1.clone()) }
+        if call_r.0 is .Some(c0) {
+            let cc = c0.clone()
+            cc.source_index = j.to_i64()
+            let ex = pord_exec_call(reg.clone(), cc, sources[j].files.clone(), run)
+            if ex.1 != "" { return (reg, ex.1.clone()) }
+            reg = ex.0.clone()
+        }
+        j += 1u64
+    }
+    (reg, "")
+}
+// Assets "assets.patch" callback for a target already in m_files (StarAssets.cpp:283-310):
+// append to the descriptor's patchSources using the newFiles source or the patch asset's source.
+priv fn pord_attach_patch(reg0: PordReg, target: str, patch_path: str, memory_source: i64) -> (PordReg, bool) {
+    let reg = reg0.clone()
+    if pord_entry_at(reg.clone(), target.clone()) < 0i64 { return (reg0.clone(), false) }
+    let src = pord_source_of_path(reg.clone(), patch_path.clone())
+    let use_src = if src >= 0i64 { src } else if memory_source >= 0i64 { memory_source } else { -1i64 }
+    if use_src < 0i64 { return (reg0.clone(), false) }
+    reg.patches.push(PordPatch { target_key: pord_ascii_lower(target.clone()), patch: patch_path.clone(), source: use_src.clone(), synthetic: false })
+    (reg, true)
+}
+// Assets "assets.erase" callback: removes descriptor and its accumulated patch list.
+priv fn pord_erase(reg0: PordReg, path: str) -> (PordReg, bool) {
+    let at = pord_entry_at(reg0.clone(), path.clone())
+    if at < 0i64 { return (reg0.clone(), false) }
+    let idx = at.to_u64()
+    let key = pord_ascii_lower(path.clone())
+    let out = PordReg { entries: Vec.new<PordEntry>(), patches: Vec.new<PordPatch>(), sources: reg0.sources.clone() }
+    let i = 0u64
+    while i < reg0.entries.len() {
+        if i != idx { out.entries.push(reg0.entries[i].clone()) }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < reg0.patches.len() {
+        if reg0.patches[j].target_key != key { out.patches.push(reg0.patches[j].clone()) }
+        j += 1u64
+    }
+    (out, true)
+}
+
+
+priv fn e218_be64(v: Vec<u8>, x: u64) -> Vec<u8> {
+    let o = v.clone()
+    o.push(((x >> 56u64) & 255u64).to_u8())
+    o.push(((x >> 48u64) & 255u64).to_u8())
+    o.push(((x >> 40u64) & 255u64).to_u8())
+    o.push(((x >> 32u64) & 255u64).to_u8())
+    o.push(((x >> 24u64) & 255u64).to_u8())
+    o.push(((x >> 16u64) & 255u64).to_u8())
+    o.push(((x >> 8u64) & 255u64).to_u8())
+    o.push((x & 255u64).to_u8())
+    o
+}
+priv fn e218_put_be64(mut v: Vec<u8>, at: u64, x: u64) {
+    v[at] = ((x >> 56u64) & 255u64).to_u8()
+    v[at + 1u64] = ((x >> 48u64) & 255u64).to_u8()
+    v[at + 2u64] = ((x >> 40u64) & 255u64).to_u8()
+    v[at + 3u64] = ((x >> 32u64) & 255u64).to_u8()
+    v[at + 4u64] = ((x >> 24u64) & 255u64).to_u8()
+    v[at + 5u64] = ((x >> 16u64) & 255u64).to_u8()
+    v[at + 6u64] = ((x >> 8u64) & 255u64).to_u8()
+    v[at + 7u64] = (x & 255u64).to_u8()
+}
+// Minimal SBAsset6 writer: empty metadata object (VLQ count 0), entries in index order.
+priv fn e218_pak(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    let i = 0u64
+    while i < 8u64 { b.push(bytes_of_str("SBAsset6".clone())[i]); i += 1u64 }
+    b = e218_be64(b, 0u64)
+    let offs = Vec.new<u64>()
+    let lens = Vec.new<u64>()
+    let j = 0u64
+    while j < entries.len() {
+        offs.push(b.len())
+        lens.push(entries[j].1.len())
+        b.push_bytes(entries[j].1.view_of())
+        j += 1u64
+    }
+    let idx_off = b.len()
+    let ib = bytes_of_str("INDEX".clone())
+    let k = 0u64
+    while k < 5u64 { b.push(ib[k]); k += 1u64 }
+    b.push(0u8)
+    b.push(entries.len().to_u8())
+    let e = 0u64
+    while e < entries.len() {
+        let pb = bytes_of_str(entries[e].0.clone())
+        b.push(pb.len().to_u8())
+        b.push_bytes(pb.view_of())
+        b = e218_be64(b, offs[e])
+        b = e218_be64(b, lens[e])
+        e += 1u64
+    }
+    e218_put_be64(mut b, 8u64, idx_off)
+    b
+}
+priv fn e218_pak_entry(path: str, text: str) -> (str, Vec<u8>) {
+    (path.clone(), bytes_of_str(text.clone()))
+}
+priv fn e218_pakh_error_run(move r: (Option<PakhIndex>, str), expected: str) -> bool needs { std.sys.Fs } {
+    match r {
+        (.Some(h), _) => { pakh_close(move h); false }
+        (.None, msg) => msg == expected
+    }
+}
+priv fn e218_pakh_error(path: str, expected: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = pakh_open(path.clone(), true)?
+    e218_pakh_error_run(r, expected)
+}
+priv fn e218_pakh_old_check(move h: PakhIndex, p: str, pb: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer pakh_close(move h)
+    let r1 = pakh_read(h, "/a")
+    if r1.1 != "" || bytes_to_str(r1.0.clone()) != "AAAA" { return false }
+    std.sys.Fs.write(p.clone(), pb.clone())?
+    let r2 = pakh_read(h, "/A")
+    if r2.1 != "" || bytes_to_str(r2.0.clone()) != "AAAA" { return false }
+    let r_old = pakh_read(h, "/only")
+    if r_old.1 != "" || bytes_to_str(r_old.0.clone()) != "OLD!" { return false }
+    let r4 = pakh_read(h, "/missing")
+    if r4.1 != "Requested file '/missing' does not exist in the packed assets file" { return false }
+    true
+}
+priv fn e218_pakh_new_check(move h: PakhIndex) -> bool needs { std.sys.Fs } {
+    defer pakh_close(move h)
+    let r3 = pakh_read(h, "/a")
+    if r3.1 != "" || bytes_to_str(r3.0.clone()) != "BBBB" { return false }
+    let r_new = pakh_read(h, "/ONLY")
+    r_new.1 == "" && bytes_to_str(r_new.0.clone()) == "NEW!"
+}
+priv fn e218_pakh_collision_body(move h: PakhIndex) -> bool needs { std.sys.Fs } {
+    defer pakh_close(move h)
+    let r = pakh_read(h, "/A")
+    r.1 == "" && bytes_to_str(r.0.clone()) == "second"
+}
+priv fn e218_pakh_replace_case(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = "$dir/pak1.pak"
+    let ea = Vec.new<(str, Vec<u8>)>()
+    ea.push(e218_pak_entry("/a", "AAAA"))
+    ea.push(e218_pak_entry("/only", "OLD!"))
+    let eb = Vec.new<(str, Vec<u8>)>()
+    eb.push(e218_pak_entry("/a", "BBBB"))
+    eb.push(e218_pak_entry("/only", "NEW!"))
+    let pa = e218_pak(ea)
+    let pb = e218_pak(eb)
+    std.sys.Fs.write(p.clone(), pa.clone())?
+    let o1 = pakh_open(p.clone(), true)?
+    let ok1 = match o1 {
+        (.Some(h), _) => e218_pakh_old_check(move h, p.clone(), pb.clone())?,
+        (.None, _) => false
+    }
+    if ok1 == false { return false }
+    let o2 = pakh_open(p.clone(), true)?
+    match o2 {
+        (.Some(h), _) => e218_pakh_new_check(move h),
+        (.None, _) => false
+    }
+}
+priv fn e218_pakh_collision(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = "$dir/case.pak"
+    let es = Vec.new<(str, Vec<u8>)>()
+    es.push(e218_pak_entry("/A", "first"))
+    es.push(e218_pak_entry("/a", "second"))
+    let bytes = e218_pak(es)
+    std.sys.Fs.write(p.clone(), bytes.clone())?
+    let opened = pakh_open(p.clone(), true)?
+    match opened {
+        (.Some(h), _) => e218_pakh_collision_body(move h),
+        (.None, _) => false
+    }
+}
+priv fn e218_wsd_is_sorted(paths: Vec<str>) -> bool {
+    let i = 1u64
+    while i < paths.len() {
+        if apath_str_cmp(paths[i - 1u64].clone(), paths[i].clone()) > 0i64 { return false }
+        i += 1u64
+    }
+    true
+}
+priv fn e218_wsd_make_tree(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/mods/AlphaDir")?
+    std.sys.Fs.make_dir_all("$dir/mods/_hidden_dir")?
+    std.sys.Fs.make_dir_all("$dir/workshop/100/SubMod")?
+    std.sys.Fs.make_dir_all("$dir/workshop/100/_skip")?
+    std.sys.Fs.make_dir_all("$dir/workshop/300")?
+    std.sys.Fs.make_dir_all("$dir/manual/manDir")?
+    std.sys.Fs.write("$dir/mods/_metadata", bytes_of_str("{}".clone()))?
+    std.sys.Fs.write("$dir/mods/.metadata", bytes_of_str("{}".clone()))?
+    std.sys.Fs.write("$dir/mods/AlphaDir/_metadata", bytes_of_str("{}".clone()))?
+    std.sys.Fs.write("$dir/mods/AlphaDir/x.txt", bytes_of_str("x".clone()))?
+    std.sys.Fs.write("$dir/mods/beta.pak", bytes_of_str("p".clone()))?
+    std.sys.Fs.write("$dir/mods/_hidden_dir/x", bytes_of_str("h".clone()))?
+    std.sys.Fs.write("$dir/mods/.dot.pak", bytes_of_str("d".clone()))?
+    std.sys.Fs.write("$dir/mods/note.txt", bytes_of_str("n".clone()))?
+    std.sys.Fs.write("$dir/mods/gamma.PAK", bytes_of_str("g".clone()))?
+    std.sys.Fs.write("$dir/workshop/100/SubMod/_metadata", bytes_of_str("{}".clone()))?
+    std.sys.Fs.write("$dir/workshop/100/contents.pak", bytes_of_str("c".clone()))?
+    std.sys.Fs.write("$dir/workshop/100/other.pak", bytes_of_str("o".clone()))?
+    std.sys.Fs.write("$dir/workshop/100/_skip/x", bytes_of_str("s".clone()))?
+    std.sys.Fs.write("$dir/workshop/300/contents.pak", bytes_of_str("3".clone()))?
+    std.sys.Fs.write("$dir/manual/man.pak", bytes_of_str("m".clone()))?
+    std.sys.Fs.write("$dir/manual/manDir/_metadata", bytes_of_str("{}".clone()))?
+    std.sys.Fs.write("$dir/manual/_skip.pak", bytes_of_str("k".clone()))?
+    true
+}
+priv fn e218_pord_file(path: str, text: str) -> PordFile {
+    PordFile { path: path.clone(), data: bytes_of_str(text.clone()) }
+}
+priv fn e218_pord_source(path: str, meta: str, files: Vec<PordFile>) -> PordSource {
+    PordSource { path: path.clone(), meta: meta.clone(), files: files.clone() }
+}
+priv fn e218_ref_ok(path: str) -> bool { path == "/present.json".clone() }
+priv fn e218_run_scripts(call: PordLoadCall, files: Vec<PordFile>) -> PordLoadOutcome {
+    let added = Vec.new<PordFile>()
+    let lua_err = ""
+    let fatal = ""
+    if call.memory_path == "base::onLoad".clone() {
+        added.push(e218_pord_file("/added.txt", "ON".clone()))
+    } else if call.memory_path == "base::postLoad".clone() {
+        added.push(e218_pord_file("/added.txt", "POST".clone()))
+        added.push(e218_pord_file("/doc.json.patch", "{\"late\":1}".clone()))
+    } else if call.memory_path == "mod::postLoad".clone() {
+        added.push(e218_pord_file("/partial.txt", "P".clone()))
+        lua_err = "boom".clone()
+    } else if call.memory_path == "fatal::postLoad".clone() {
+        fatal = "fatal script".clone()
+    }
+    PordLoadOutcome { added: added, lua_error: lua_err, fatal_error: fatal }
+}
+priv fn e218_load_vectors() -> (Vec<str>, Vec<str>) {
+    let names = Vec.new<str>()
+    names.push("adam7_rgba8_5x5".clone())
+    names.push("adam7_rgb8_3x3".clone())
+    names.push("adam7_pal4_trns_4x4".clone())
+    names.push("adam7_gray1_10x10".clone())
+    names.push("adam7_gray16_3x3".clone())
+    names.push("noninter_rgba8_2x2".clone())
+    let hexes = Vec.new<str>()
+    hexes.push("89504e470d0a1a0a0000000d4948445200000005000000050806000001fa681673000000624944415478da63600002c62926575c98744a64961c58f1e105b3975496120b88c72066c51794105251b22aefd13446555e5341901413481484994de20c5a0cb46cac58b865d93541d2c89841315cb4da2dc5ab27bbb07eee84ba2debb676bfdc0f0050f71eb38dd860c00000000049454e44ae426082".clone())
+    hexes.push("89504e470d0a1a0a0000000d4948445200000003000000030802000001ae4d127e000000284944415478da63606060605c6023c2a451b1e5c49613cc01725c2c402683884d544a54ca968a3c008b6209c513a5bb040000000049454e44ae426082".clone())
+    hexes.push("89504e470d0a1a0a0000000d49484452000000040000000404030000012cd8b3db00000030504c54450a141e28323c46505a646e78c86432010203faf0e60963c70b16212c37424d58636f7a85909ba6b1bcc70c22384e5a0c1756f6a80000001074524e53004080ffc80aff00ffffff64ffffffffddbf10e8000000184944415478da6360604c605ac06cc9328b21621fe3a734001968044d12dc41a30000000049454e44ae426082".clone())
+    hexes.push("89504e470d0a1a0a0000000d494844520000000a0000000a0100000001d24ec286000000304944415478da6368606c6062606660696070607400b226b0303078307a00592a40d62407c649eb981818983daf0379008d9e069f53ba99f70000000049454e44ae426082".clone())
+    hexes.push("89504e470d0a1a0a0000000d494844520000000300000003100000000154d406b6000000204944415478da6310326154bcc22426a3ba87598a8585f905838886f40fe513003710059cc36bd4120000000049454e44ae426082".clone())
+    hexes.push("89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24000000184944415478da6360646266616563e760e4e4e2e661010200030b0060835e3a3b0000000049454e44ae426082".clone())
+    (names, hexes)
+}
+priv fn e218_expected_vectors() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("2c741ca4518151b5768e86c69b9bbbd7c0a8f0e82157157b46644a8c6b717f9d907eb4aeb58be9bf163a0e523b474363605478748561ad85aa6ee2960b1d0729302a3c3a5537714b7a44a65c9f51db6d00000000250d35114a1a6a226f279f339434d444".clone())
+    out.push("2878b47896bec8b4c8143c5a645a64b4786e000000501e0aa03c14".clone())
+    out.push("4e5a0cff46505a800102030a0b1621ff4d5863ffb1bcc7ff0a141e00646e78ff0102030a0b1621ff6f7a85640c2238ff0a141e00646e78fffaf0e6ff2c3742ff".clone())
+    out.push("ffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffffffffff000000000000ffffff000000000000ffffff000000000000ffffff".clone())
+    out.push("1616161d1d1d2525251414141b1b1b2323231212121a1a1a212121".clone())
+    out.push("090a0b0c0d0e0f100102030405060708".clone())
+    out
+}
+
+test "bloodbound.E218 apng adam7 vectors match independent grids" {
+    let lv = e218_load_vectors()
+    let names = lv.0.clone()
+    let hexes = lv.1.clone()
+    let exp = e218_expected_vectors()
+    let i = 0u64
+    while i < hexes.len() {
+        let data = png_hex_bytes(hexes[i].clone())
+        let r = apng_decode(data.view_of(), names[i].clone())
+        assert r.status == APNG_OK && r.msg == ""
+        if r.image is .Some(img) {
+            let want = png_hex_bytes(exp[i].clone())
+            assert img.data == want
+            if i == 0u64 { assert img.w == 5u64 && img.h == 5u64 && img.pf == 1i64 }
+            if i == 1u64 { assert img.w == 3u64 && img.h == 3u64 && img.pf == 0i64 }
+            if i == 2u64 { assert img.w == 4u64 && img.h == 4u64 && img.pf == 1i64 }
+            if i == 3u64 { assert img.w == 10u64 && img.h == 10u64 && img.pf == 0i64 }
+            if i == 4u64 { assert img.w == 3u64 && img.h == 3u64 && img.pf == 0i64 }
+            if i == 5u64 { assert img.w == 2u64 && img.h == 2u64 && img.pf == 1i64 }
+        } else { assert false }
+        i += 1u64
+    }
+    let legacy = png_hex_bytes("89504e470d0a1a0a0000000d4948445200000005000000020100000000b8112bf00000000c49444154789c6358c1100000024c00f98e97037b0000000049454e44ae426082".clone())
+    let lr = apng_decode(legacy.view_of(), "legacy.png".clone())
+    assert lr.status == APNG_OK
+    if lr.image is .Some(img) {
+        if live_png(legacy.clone()) is .Some(old) {
+            assert old.w == img.w && old.h == img.h && old.pf == img.pf && old.data == img.data
+        } else { assert false }
+    } else { assert false }
+}
+test "bloodbound.E218 apng format vs limit errors are distinct" {
+    let notpng = apng_decode(bytes_of_str("not a png".clone()).view_of(), "x.png".clone())
+    assert notpng.status == APNG_FORMAT && notpng.msg == "File x.png is not a png image!" && notpng.image is .None
+    let empty_v = Vec.new<u8>()
+    let empty = apng_decode(empty_v.view_of(), "e.png".clone())
+    assert empty.status == APNG_FORMAT && empty.image is .None
+    let big = Vec.filled<u8>(APNG_MAX_INPUT + 1u64, 0u8)
+    let bigr = apng_decode(big.view_of(), "big.png".clone())
+    assert bigr.status == APNG_LIMIT && bigr.image is .None
+    let dims = apng_decode(png_hex_bytes("89504e470d0a1a0a0000000d4948445200008001000000010606000000d7c44f7700000001494441540028387de80000000049454e44ae426082".clone()).view_of(), "d.png".clone())
+    assert dims.status == APNG_LIMIT && dims.image is .None
+    let area = apng_decode(png_hex_bytes("89504e470d0a1a0a0000000d4948445200001001000010010606000000690d22ed00000001494441540028387de80000000049454e44ae426082".clone()).view_of(), "a.png".clone())
+    assert area.status == APNG_LIMIT && area.image is .None
+    let infl = apng_decode(png_hex_bytes("89504e470d0a1a0a0000000d4948445200001000000010001006000000a233f85400000001494441540028387de80000000049454e44ae426082".clone()).view_of(), "i.png".clone())
+    assert infl.status == APNG_LIMIT && infl.image is .None
+    let ct16 = apng_decode(png_hex_bytes("89504e470d0a1a0a0000000d4948445200000001000000011003000000785be8f800000001494441540028387de80000000049454e44ae426082".clone()).view_of(), "ct.png".clone())
+    assert ct16.status == APNG_FORMAT && ct16.image is .None
+    let badct = apng_decode(png_hex_bytes("89504e470d0a1a0a0000000d49484452000000010000000108050000000da06b6700000001494441540028387de80000000049454e44ae426082".clone()).view_of(), "ct5.png".clone())
+    assert badct.status == APNG_FORMAT && badct.image is .None
+    let badcomp = apng_decode(png_hex_bytes("89504e470d0a1a0a0000000d49484452000000010000000108060100001f15c48900000001494441540028387de80000000049454e44ae426082".clone()).view_of(), "comp.png".clone())
+    assert badcomp.status == APNG_FORMAT && badcomp.image is .None
+    let trunc = png_hex_bytes("89504e470d0a1a0a0000000d4948445200000005000000020100000000b8112bf00000000c49444154789c6358c1100000024c00f98e97037b0000000049454e44ae426082".clone())
+    let tr = apng_decode(trunc.view_of()[0u64..40u64], "tr.png".clone())
+    assert tr.status == APNG_FORMAT && tr.image is .None
+    let crc = png_hex_bytes("89504e470d0a1a0a0000000d4948445200000005000000020100000000b8112bf00000000c49444154789c6358c1100000024c00f98e97037b0000000049454e44ae426082".clone())
+    crc[29u64] = crc[29u64] ^ 1u8
+    let cr = apng_decode(crc.view_of(), "crc.png".clone())
+    assert cr.status == APNG_FORMAT && cr.image is .None
+    let boundary = png_hex_bytes("89504e470d0a1a0a0000000d4948445200008000000000010100000000af4da7850000001a4944415478daedc1010d000000c2a0f74f6d0f0714000000706f10010001b97a033c0000000049454e44ae426082".clone())
+    let br = apng_decode(boundary.view_of(), "b.png".clone())
+    assert br.status == APNG_OK
+    if br.image is .Some(img) {
+        assert img.w == 32768u64 && img.h == 1u64 && img.pf == 0i64 && img.data.len() == 98304u64
+        assert img.data[0u64] == 0u8 && img.data[98303u64] == 0u8
+    } else { assert false }
+}
+
+test "bloodbound.E218 pakh descriptor survives path replacement" {
+    provide { std.sys.Host } {
+        let dir = "_e218_pakh_tmp"
+        std.sys.Fs.make_dir_all(dir)?
+        let ok = e218_pakh_replace_case(dir.clone())?
+        std.sys.Fs.remove("$dir/pak1.pak")?
+        std.sys.Fs.remove(dir)?
+        assert ok
+    }
+}
+test "bloodbound.E218 pakh errors and case collision" {
+    provide { std.sys.Host } {
+        let dir = "_e218_pakh_tmp2"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/trunc.pak", bytes_of_str("0123456789".clone()))?
+        assert e218_pakh_error("$dir/trunc.pak".clone(), "Truncated SBAsset6 file".clone())?
+        std.sys.Fs.write("$dir/badmagic.pak", bytes_of_str("NOTPAK00000000000000000000000000".clone()))?
+        assert e218_pakh_error("$dir/badmagic.pak".clone(), "Packed assets file format unrecognized!".clone())?
+        let mal = Vec.new<u8>()
+        let magic = bytes_of_str("SBAsset6".clone())
+        let mi = 0u64
+        while mi < 8u64 { mal.push(magic[mi]); mi += 1u64 }
+        mal = e218_be64(mal, 32u64)
+        let pad = bytes_of_str("0123456789ABCDEF".clone())
+        let pi = 0u64
+        while pi < 16u64 { mal.push(pad[pi]); pi += 1u64 }
+        let bad = bytes_of_str("BAD!!xx".clone())
+        let bi = 0u64
+        while bi < 7u64 { mal.push(bad[bi]); bi += 1u64 }
+        std.sys.Fs.write("$dir/mal.pak", mal.clone())?
+        assert e218_pakh_error("$dir/mal.pak".clone(), "Malformed SBAsset6 index".clone())?
+        assert e218_pakh_collision(dir.clone())?
+        std.sys.Fs.remove("$dir/trunc.pak")?
+        std.sys.Fs.remove("$dir/badmagic.pak")?
+        std.sys.Fs.remove("$dir/mal.pak")?
+        std.sys.Fs.remove("$dir/case.pak")?
+        std.sys.Fs.remove(dir)?
+    }
+}
+
+test "bloodbound.E218 wsd scan entries and workshop subscription order" {
+    let entries = Vec.new<(str, bool)>()
+    entries.push(("note.txt".clone(), false))
+    entries.push(("beta.pak".clone(), false))
+    entries.push(("_hidden".clone(), true))
+    entries.push((".dot".clone(), false))
+    entries.push(("AlphaDir".clone(), true))
+    entries.push(("gamma.PAK".clone(), false))
+    let sc = wsd_scan_entries("D:/mods".clone(), entries)
+    assert sc.0.len() == 2u64 && sc.0[0u64] == "D:/mods/AlphaDir" && sc.0[1u64] == "D:/mods/beta.pak"
+    assert sc.1.len() == 2u64 && sc.1[0u64] == ".dot" && sc.1[1u64] == "_hidden"
+    assert sc.2.len() == 2u64 && sc.2[0u64] == "gamma.PAK" && sc.2[1u64] == "note.txt"
+    let subs = vec_str3("300", "100", "200")
+    subs.push("400".clone())
+    let av = Vec.new<bool>()
+    av.push(true); av.push(true); av.push(false); av.push(true)
+    let wi = wsd_workshop_items("W".clone(), subs, av)
+    assert wi.0.len() == 3u64 && wi.0[0u64] == "W/300" && wi.0[1u64] == "W/100" && wi.0[2u64] == "W/400"
+    assert wi.1.len() == 1u64 && wi.1[0u64] == "200"
+}
+test "bloodbound.E218 wsd directory index blocks metadata and keeps case rules" {
+    let rels = Vec.new<str>()
+    rels.push("_metadata".clone())
+    rels.push(".metadata".clone())
+    rels.push("_METADATA".clone())
+    rels.push(".Metadata".clone())
+    rels.push("sub/_metadata".clone())
+    rels.push("B.txt".clone())
+    rels.push("a.txt".clone())
+    rels.push("Sub/x.txt".clone())
+    let idx = wsd_dir_index_build("D:/d".clone(), rels)
+    assert e218_wsd_is_sorted(idx.paths.clone())
+    assert idx.paths.len() == 4u64
+    assert wsd_dir_index_lookup(idx.clone(), "/_metadata".clone()) is .None
+    assert wsd_dir_index_lookup(idx.clone(), "/_METADATA".clone()) is .None
+    assert wsd_dir_index_lookup(idx.clone(), "/.Metadata".clone()) is .None
+    assert wsd_dir_index_lookup(idx.clone(), "/.metadata".clone()) is .None
+    assert wsd_dir_index_lookup(idx.clone(), "/b.txt".clone()) == .Some("/B.txt")
+    assert wsd_dir_index_lookup(idx.clone(), "/SUB/X.TXT".clone()) == .Some("/Sub/x.txt")
+    assert wsd_dir_index_lookup(idx.clone(), "/sub/_metadata".clone()) == .Some("/sub/_metadata")
+    let coll = Vec.new<str>()
+    coll.push("/A.txt".clone())
+    coll.push("/a.txt".clone())
+    let idx2 = wsd_dir_index_build("D:/d".clone(), coll)
+    assert idx2.paths.len() == 2u64
+    assert wsd_dir_index_lookup(idx2.clone(), "/A.TXT".clone()) == .Some("/a.txt")
+}
+test "bloodbound.E218 wsd collect root order on disk" {
+    provide { std.sys.Host } {
+        let dir = "_e218_wsd_tmp"
+        assert e218_wsd_make_tree(dir.clone())?
+        let paths = Vec.new<str>()
+        let configured = vec_str2("$dir/nope", "$dir/mods")
+        let subs = vec_str2("100", "200")
+        let manual = vec_str3("$dir/manual/man.pak", "$dir/manual/manDir", "$dir/manual/_skip.pak")
+        wsd_collect(configured, "$dir/workshop".clone(), subs, manual, mut paths)?
+        assert paths.len() == 7u64
+        assert paths[0u64] == "$dir/mods/AlphaDir"
+        assert paths[1u64] == "$dir/mods/beta.pak"
+        assert paths[2u64] == "$dir/workshop/100/SubMod"
+        assert paths[3u64] == "$dir/workshop/100/contents.pak"
+        assert paths[4u64] == "$dir/workshop/100/other.pak"
+        assert paths[5u64] == "$dir/manual/man.pak"
+        assert paths[6u64] == "$dir/manual/manDir"
+        let idx_r = wsd_dir_index_fs("$dir/mods".clone())?
+        assert idx_r.1 == ""
+        let idx = idx_r.0.clone()
+        assert e218_wsd_is_sorted(idx.paths.clone())
+        assert wsd_dir_index_lookup(idx.clone(), "/_metadata".clone()) is .None
+        assert wsd_dir_index_lookup(idx.clone(), "/.metadata".clone()) is .None
+        assert wsd_dir_index_lookup(idx.clone(), "/alphaDir/_METADATA".clone()) == .Some("/AlphaDir/_metadata")
+        assert wsd_dir_index_lookup(idx.clone(), "/BETA.PAK".clone()) == .Some("/beta.pak")
+        assert wsd_dir_index_lookup(idx.clone(), "/gamma.pak".clone()) == .Some("/gamma.PAK")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "bloodbound.E218 pord addSource patch order and patchlist" {
+    let f0 = Vec.new<PordFile>()
+    f0.push(e218_pord_file("/early.json.patch", "{\"e\":1}".clone()))
+    f0.push(e218_pord_file("/early.json", "{}".clone()))
+    f0.push(e218_pord_file("/a.json", "{\"a\":1}".clone()))
+    f0.push(e218_pord_file("/a.json.patch0", "{\"p0\":1}".clone()))
+    f0.push(e218_pord_file("/a.json.patch", "{\"p\":1}".clone()))
+    f0.push(e218_pord_file("/a.json.patch.lua", "function patch(t) return t end".clone()))
+    f0.push(e218_pord_file("/a.json.patchlist", "[{\"patches\":[\"/p1.patch\",\"/p2.patch\"],\"paths\":[\"/a.json\",\"/missing.json\"]},{\"patches\":[\"/p3.patch\",{\"op\":\"replace\",\"path\":\"/x\",\"value\":1}],\"paths\":[\"/a.json\"]}]".clone()))
+    f0.push(e218_pord_file("/x.json", "{}".clone()))
+    f0.push(e218_pord_file("/x.json.PATCH", "{\"x\":1}".clone()))
+    f0.push(e218_pord_file("/x.json.patchA", "{\"xa\":1}".clone()))
+    let r0 = pord_add_source(pord_new(), "base.pak".clone(), "{}".clone(), f0)
+    assert r0.1 == ""
+    let reg = r0.0.clone()
+    assert pord_entry_at(reg.clone(), "/early.json".clone()) >= 0i64
+    assert pord_patch_names(reg.clone(), "/early.json".clone()).len() == 0u64
+    let an = pord_patch_names(reg.clone(), "/a.json".clone())
+    assert an.len() == 7u64
+    assert an[0u64] == "/a.json.patch0"
+    assert an[1u64] == "/a.json.patch"
+    assert an[2u64] == "/a.json.patch.lua"
+    assert an[3u64] == "/p1.patch"
+    assert an[4u64] == "/p2.patch"
+    assert an[5u64] == "/p3.patch"
+    assert an[6u64] == "/a.json.patchlist:[1].patches[1]"
+    let xn = pord_patch_names(reg.clone(), "/x.json".clone())
+    assert xn.len() == 1u64 && xn[0u64] == "/x.json.PATCH"
+    let f1 = Vec.new<PordFile>()
+    f1.push(e218_pord_file("/A.JSON.patch", "{\"upper\":1}".clone()))
+    f1.push(e218_pord_file("/a.json.patch", "{\"second\":1}".clone()))
+    f1.push(e218_pord_file("/b.json", "{}".clone()))
+    f1.push(e218_pord_file("/b.json.patch1", "{\"b\":1}".clone()))
+    let r1 = pord_add_source(reg.clone(), "mod.pak".clone(), "{}".clone(), f1)
+    assert r1.1 == ""
+    let an2 = pord_patch_names(r1.0.clone(), "/a.json".clone())
+    assert an2.len() == 9u64
+    assert an2[7u64] == "/A.JSON.patch" && an2[8u64] == "/a.json.patch"
+    assert pord_patch_names(r1.0.clone(), "/b.json".clone()).len() == 1u64
+    let f2 = Vec.new<PordFile>()
+    f2.push(e218_pord_file("/A.JSON", "{\"over\":1}".clone()))
+    let r2 = pord_add_source(r1.0.clone(), "over.pak".clone(), "{}".clone(), f2)
+    assert r2.1 == ""
+    let at = pord_entry_at(r2.0.clone(), "/a.json".clone())
+    assert at >= 0i64 && r2.0.entries[at.to_u64()].source_name == "/A.JSON"
+    assert pord_patch_names(r2.0.clone(), "/a.json".clone()).len() == 9u64
+    let bad = Vec.new<PordFile>()
+    bad.push(e218_pord_file("/a.json.patchlist", "[{\"patches\":[\"/p\"],\"paths\":[1]}]".clone()))
+    let rb = pord_add_source(reg.clone(), "bad.pak".clone(), "{}".clone(), bad)
+    assert rb.1 != ""
+    let bad2 = Vec.new<PordFile>()
+    bad2.push(e218_pord_file("/a.json.patchlist", "{\"patches\":[],\"paths\":[]}".clone()))
+    assert pord_add_source(reg.clone(), "bad2.pak".clone(), "{}".clone(), bad2).1 != ""
+    let bad3 = Vec.new<PordFile>()
+    bad3.push(e218_pord_file("/a.json.patchlist", "not json".clone()))
+    assert pord_add_source(reg.clone(), "bad3.pak".clone(), "{}".clone(), bad3).1 != ""
+}
+test "bloodbound.E218 pord apply json order patchlist and lua" {
+    let files = Vec.new<PordFile>()
+    files.push(e218_pord_file("/doc.json", "{\"a\":1,\"b\":2,\"list\":[1,2]}".clone()))
+    files.push(e218_pord_file("/doc.json.patch", "{\"a\":10,\"b\":null}".clone()))
+    files.push(e218_pord_file("/doc.json.patch.lua", "function patch(t,p) t.a=t.a+5; t.lua=true; return t end".clone()))
+    files.push(e218_pord_file("/doc.json.patchlist", "[{\"patches\":[\"/p1.patch\",\"/p2.patch\",\"/gone.patch\",\"/sub.patch:key\"],\"paths\":[\"/doc.json\"]}]".clone()))
+    files.push(e218_pord_file("/p1.patch", "{\"p1\":1}".clone()))
+    files.push(e218_pord_file("/p2.patch", "[{\"op\":\"replace\",\"path\":\"/list/1\",\"value\":20}]".clone()))
+    files.push(e218_pord_file("/sub.patch", "{\"key\":{\"z\":7}}".clone()))
+    let r = pord_add_source(pord_new(), "s0.pak".clone(), "{}".clone(), files)
+    assert r.1 == ""
+    let reg = r.0.clone()
+    let base = std.json.Value.parse("{\"a\":1,\"b\":2,\"list\":[1,2]}")?
+    let assets = LiveAssets { sources: [], order: [], dirs: [], names: [] }
+    provide { std.sys.Host } {
+        provide { Lua53 } {
+            let out = pord_apply_json(reg.clone(), "/doc.json".clone(), base.clone(), 5i64, assets.clone(), e218_ref_ok)
+            assert out.1 == ""
+            assert star_json_opt_query_int(out.0.clone(), "a") == .Some(15i64)
+            assert star_json_opt_query(out.0.clone(), "b") is .None
+            assert star_json_opt_query_int(out.0.clone(), "lua") == .None
+            assert star_json_opt_query_bool(out.0.clone(), "lua") == .Some(true)
+            assert star_json_opt_query_int(out.0.clone(), "p1") == .Some(1i64)
+            assert star_json_opt_query_int(out.0.clone(), "list[1]") == .Some(20i64)
+            assert star_json_opt_query_int(out.0.clone(), "z") == .Some(7i64)
+        }
+    }
+    let badlua = Vec.new<PordFile>()
+    badlua.push(e218_pord_file("/d.json", "{\"a\":1}".clone()))
+    badlua.push(e218_pord_file("/d.json.patch.lua", "function patch(t) error('bad') end".clone()))
+    let rbl = pord_add_source(pord_new(), "bl.pak".clone(), "{}".clone(), badlua)
+    assert rbl.1 == ""
+    let doc = std.json.Value.parse("{\"a\":1}")?
+    provide { std.sys.Host } {
+        provide { Lua53 } {
+            let out = pord_apply_json(rbl.0.clone(), "/d.json".clone(), doc.clone(), 0i64, assets.clone(), e218_ref_ok)
+            assert out.1 != "" && star_json_opt_query_int(out.0.clone(), "a") == .Some(1i64)
+        }
+    }
+    let syn = Vec.new<PordFile>()
+    syn.push(e218_pord_file("/d.json", "{\"a\":1}".clone()))
+    syn.push(e218_pord_file("/d.json.patchlist", "[{\"patches\":[{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}],\"paths\":[\"/d.json\"]}]".clone()))
+    let rsyn = pord_add_source(pord_new(), "sy.pak".clone(), "{}".clone(), syn)
+    assert rsyn.1 == ""
+    provide { std.sys.Host } {
+        provide { Lua53 } {
+            let out = pord_apply_json(rsyn.0.clone(), "/d.json".clone(), doc.clone(), 0i64, assets.clone(), e218_ref_ok)
+            assert out.1 == "Cannot parse json file: /d.json"
+            assert star_json_opt_query_int(out.0.clone(), "a") == .Some(1i64)
+        }
+    }
+    let pdoc = std.json.Value.parse("{\"a\":1}")?
+    let nested = std.buf.new<std.json.Value>()
+    nested.push(std.json.Value.parse("{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}")?)
+    let inner = std.buf.new<std.json.Value>()
+    inner.push(std.json.Value.parse("{\"op\":\"replace\",\"path\":\"/a\",\"value\":3}")?)
+    inner.push(std.json.Value.parse("{\"op\":\"remove\",\"path\":\"/missing\"}")?)
+    nested.push(std.json.Value.List { items: inner.clone() })
+    nested.push(std.json.Value.parse("{\"op\":\"replace\",\"path\":\"/a\",\"value\":4}")?)
+    let nr = pord_check_patch_array(pdoc.clone(), nested.clone(), e218_ref_ok)
+    assert nr.1 && star_json_opt_query_int(nr.0.clone(), "a") == .Some(4i64)
+    let withref = std.buf.new<std.json.Value>()
+    withref.push(std.json.Value.parse("{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}")?)
+    withref.push(std.json.Value.Str { value: "/missing.json".clone() })
+    let wr = pord_check_patch_array(pdoc.clone(), withref.clone(), e218_ref_ok)
+    assert wr.1 == false && star_json_opt_query_int(wr.0.clone(), "a") == .Some(1i64)
+    let okref = std.buf.new<std.json.Value>()
+    okref.push(std.json.Value.parse("{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}")?)
+    okref.push(std.json.Value.Str { value: "/present.json".clone() })
+    okref.push(std.json.Value.parse("{\"op\":\"replace\",\"path\":\"/a\",\"value\":4}")?)
+    let orr = pord_check_patch_array(pdoc.clone(), okref.clone(), e218_ref_ok)
+    assert orr.1 && star_json_opt_query_int(orr.0.clone(), "a") == .Some(4i64)
+}
+test "bloodbound.E218 pord load script phases and memory source" {
+    let f0 = Vec.new<PordFile>()
+    f0.push(e218_pord_file("/on0.lua", "-- on".clone()))
+    f0.push(e218_pord_file("/post0.lua", "-- post".clone()))
+    f0.push(e218_pord_file("/doc.json", "{\"a\":1}".clone()))
+    let f1 = Vec.new<PordFile>()
+    f1.push(e218_pord_file("/post1.lua", "-- post1".clone()))
+    let f2 = Vec.new<PordFile>()
+    f2.push(e218_pord_file("/doc.json.patch", "{\"x\":1}".clone()))
+    let s0 = e218_pord_source("base".clone(), "{\"name\":\"base\",\"scripts\":{\"onLoad\":[\"/on0.lua\"],\"postLoad\":[\"/post0.lua\"]}}".clone(), f0)
+    let s1 = e218_pord_source("mod".clone(), "{\"name\":\"mod\",\"scripts\":{\"postLoad\":[\"/post1.lua\"]}}".clone(), f1)
+    let s2 = e218_pord_source("plain".clone(), "{}".clone(), f2)
+    let sources = Vec.new<PordSource>()
+    sources.push(s0.clone()); sources.push(s1.clone()); sources.push(s2.clone())
+    let plan = pord_plan_loads(sources.clone())
+    assert plan.1 == ""
+    assert plan.0.len() == 3u64
+    assert plan.0[0u64].group == "onLoad" && plan.0[0u64].source_index == 0i64 && plan.0[0u64].memory_path == "base::onLoad"
+    assert plan.0[0u64].memory_name == "\"base\"::onLoad"
+    assert plan.0[0u64].scripts.len() == 1u64 && plan.0[0u64].scripts[0u64] == "/on0.lua"
+    assert plan.0[1u64].group == "postLoad" && plan.0[1u64].source_index == 0i64 && plan.0[1u64].memory_path == "base::postLoad"
+    assert plan.0[2u64].group == "postLoad" && plan.0[2u64].source_index == 1i64 && plan.0[2u64].memory_path == "mod::postLoad"
+    let run = pord_run(pord_new(), sources.clone(), e218_run_scripts)
+    assert run.1 == ""
+    let reg = run.0.clone()
+    assert reg.sources.len() == 6u64
+    assert reg.sources[0u64].path == "base"
+    assert reg.sources[1u64].path == "base::onLoad"
+    assert reg.sources[2u64].path == "mod"
+    assert reg.sources[3u64].path == "plain"
+    assert reg.sources[4u64].path == "base::postLoad"
+    assert reg.sources[5u64].path == "mod::postLoad"
+    let meta_v = star_json_parse(reg.sources[4u64].meta.clone()) ?? std.json.Value.Null
+    assert star_json_opt_key_string(meta_v.clone(), "name".clone()) == .Some("\"base\"::postLoad")
+    let at = pord_entry_at(reg.clone(), "/added.txt".clone())
+    assert at >= 0i64
+    assert reg.entries[at.to_u64()].source == 4i64 && reg.entries[at.to_u64()].source_name == "/added.txt"
+    assert pord_entry_at(reg.clone(), "/partial.txt".clone()) >= 0i64
+    let att = pord_attach_patch(reg.clone(), "/doc.json".clone(), "/doc.json.patch".clone(), 4i64)
+    assert att.1 && pord_patch_names(att.0.clone(), "/doc.json".clone()).len() == 3u64
+    let er = pord_erase(att.0.clone(), "/doc.json".clone())
+    assert er.1 && pord_entry_at(er.0.clone(), "/doc.json".clone()) < 0i64
+    let re = Vec.new<PordFile>()
+    re.push(e218_pord_file("/doc.json", "{}".clone()))
+    let r3 = pord_add_source(er.0.clone(), "again.pak".clone(), "{}".clone(), re)
+    assert r3.1 == "" && pord_patch_names(r3.0.clone(), "/doc.json".clone()).len() == 0u64
+    let fs = Vec.new<PordSource>()
+    let fl = Vec.new<PordFile>()
+    fl.push(e218_pord_file("/f.lua", "--".clone()))
+    fs.push(e218_pord_source("fatal".clone(), "{\"scripts\":{\"postLoad\":[\"/f.lua\"]}}".clone(), fl))
+    let fr = pord_run(pord_new(), fs, e218_run_scripts)
+    assert fr.1 == "fatal script"
+    let badmeta = e218_pord_source("bad".clone(), "{\"scripts\":{\"postLoad\":\"nope\"}}".clone(), Vec.new<PordFile>())
+    let bs = Vec.new<PordSource>()
+    bs.push(badmeta)
+    let br = pord_plan_loads(bs)
+    assert br.1 != ""
+    let badscript = e218_pord_source("miss".clone(), "{\"scripts\":{\"postLoad\":[\"/none.lua\"]}}".clone(), Vec.new<PordFile>())
+    let ms = Vec.new<PordSource>()
+    ms.push(badscript)
+    assert pord_plan_loads(ms).1 != ""
+}

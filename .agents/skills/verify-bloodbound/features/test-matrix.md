@@ -1,17 +1,17 @@
 # Test matrix
 
-BloodBound mapped against the standard testing matrix (pre-production, deploy, release, post-release). Status is for the HEAD `9a97e00` snapshot; run commands from the repo root and through the lock wrapper (`scripts/lib.sh` does this automatically).
+BloodBound mapped against the standard testing matrix (pre-production, deploy, release, post-release). Status is for the HEAD `db25684` snapshot (581 tests); run commands from the repo root and through the lock wrapper (`scripts/lib.sh` does this automatically).
 
 ## Sub-features
 
 | Test type | Status | Where / how to run | Gap | Next step |
 |---|---|---|---|---|
-| unit | exists | 516 `test "..."` blocks in `main.blood`; `blood.exe test --engine native main.blood` (`-k 'bloodbound.E220'` etc.) | one 7 MB file; full compile per run | keep per-wave prefixes, run targeted for drafts |
+| unit | exists | 581 `test "..."` blocks in `main.blood`; `blood.exe test --engine native main.blood` (`-k 'bloodbound.E220'` etc.) | one 7 MB file; full compile per run | keep per-wave prefixes, run targeted for drafts |
 | functional | partial | module-level functional tests + `scripts/smoke.sh` preview; full game-loop functional absent (E231 not done) | no end-to-end playable path | run E232 functional script when the entry exists |
 | component | partial | value-model tests per module with injected seams (`E220*`, `E215`, `E218`, Lua `provide { Lua53 }`) | no standalone component launch surface | keep seam tests; add component recipe per wave |
 | fuzz | exists | `scripts/fuzz-parsers.sh 50` (`blood test --engine vm --fuzz` over JSON/PNG/zstd/DataStream/shell/format) | not in gates; parser set only | add found seed regressions to `tests1.blood` |
 | property-based | exists | `scripts/prop-tests.sh 16` (seeded `(seed: u64)` tests + `--seeds 0:16`) | small property set | extend to collision/entity models |
-| formal verification | partial | `.agents/skills/statechart-e220h` (TLA+/TLC model + reports), `.agents/skills/formal-verify-movement-tick` (C++ oracle + cases), `coord/reports/E220-T1--midori-statechart--r1.md` | not tied to gates; skill files of siblings in flight | run the TLA checks at wave close |
+| formal verification | partial | `.agents/skills/statechart-e220h/` (TLA+/TLC model + reports + SKILL.md), `.agents/skills/formal-verify-movement-tick/` (C++ oracle + cases + SKILL.md), `coord/reports/E220-T1--midori-statechart--r1.md`, `coord/reports/E232-T1--midori-formal-verify--r1.md` | not tied to gates | run the TLA checks at wave close |
 | static analysis | exists | `blood check main.blood` (typecheck + ownership) | `blood lint` has ~32k warnings untriaged | classify warnings by rule |
 | mutation | partial | ad hoc probes in verifier reports; `scripts/mutation-test.sh` (4 mutants: pmod, wrapDiff boundary, PNG CRC, zstd magic) | small mutant set, no score | add one mutant per closed wave |
 | coverage | missing | no coverage instrumentation; test counts per prefix via `blood test --list`; wiki line maps | no line/branch metric | check `blood profile`/tooling for coverage; add to matrix |

@@ -45,6 +45,6 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Preview on Workshop assets](./preview-workshop.md) covers launching the release `bloodbound.exe` against the Starbound/Workshop content.
 - [Coord dashboard](./dashboard.md) covers the static dashboard snapshot, its validation and the live server.
 - [Coord pipeline state](./coord-pipeline.md) covers `coord/tasks.json`, `agents.json`, `status-board.md`, `action-log.jsonl` and their consistency with git.
-- [Value modules in main.blood](./value-modules.md) covers the ported value-model modules and their test blocks.
-- [World generation modules](./world-generation.md) covers terrain selectors, spawner, ambient and parallax/biome modules.
-- [Entity and AI modules](./entities-ai.md) covers EntityMap, EntityFactory, Object, Plant, Monster and Npc waves.
+- [Value modules in main.blood](./value-modules.md) covers the ported value-model modules (incl. 2026-12-31 waves E217a/E221a/E222a/E223a/E224a/E225a/E226/E227a) and their test blocks.
+- [World generation modules](./world-generation.md) covers terrain selectors, spawner, ambient, parallax/biome, collision and E223a WorldLayout modules.
+- [Entity and AI modules](./entities-ai.md) covers EntityMap, EntityFactory, Object, Plant, Monster, Npc and E220h world roles/net-delta waves.

@@ -21,10 +21,10 @@ Preconditions:
 - `coord/tasks.json`, `coord/agents.json`, `coord/status-board.md`, `coord/action-log.jsonl`, `coord/reports/` and `wiki/` exist.
 - `bun` is on `PATH`.
 
-- **Build.** Run `bun coord/dashboard/build.mjs`. The last line starts with `dashboard snapshot -> coord/dashboard/index.html · tasks 26/39 · stages 23/36 · wiki 278 · reports 84 · HEAD <short-sha>`; record the exact counters.
-- **Snapshot and inline scripts.** Run `bun .agents/skills/verify-bloodbound/scripts/dash-check.mjs coord/dashboard/index.html`. Output includes `snapshot: tasks 39 done 26 reports 84 nextSteps 4 leaseTtlMin 30 ready 1 waiting 8` and `inline client scripts parsed ok: 1 of 2`.
+- **Build.** Run `bun coord/dashboard/build.mjs`. The last line starts with `dashboard snapshot -> coord/dashboard/index.html · tasks 34/39 · stages 31/36 · wiki 289 · reports 150 · HEAD <short-sha>` (2026-12-31 07:54Z snapshot); record the exact counters.
+- **Snapshot and inline scripts.** Run `bun .agents/skills/verify-bloodbound/scripts/dash-check.mjs coord/dashboard/index.html`. Output includes `snapshot: tasks 39 done 34 reports 150 nextSteps 4 leaseTtlMin 30 ready 1 waiting 0` and `inline client scripts parsed ok: 1 of 2` (the other inline script is the JSON data block).
 - **Sync check.** Run `git status --short coord/dashboard/index.html`. On a tree where the snapshot was already committed for the current coord files, the file is unchanged; if the build changed it, record the diff and do not commit it during verification.
-- **Live server (optional).** If `http://localhost:7317` answers, fetch it with `curl -s http://localhost:7317/ | head -c 200` and record the HTTP status; never restart the server from a verification run.
+- **Live server (optional).** If `http://localhost:7317` answers (on 2026-12-31 it returned HTTP 200), fetch it with `curl -s http://localhost:7317/ | head -c 200` and record the HTTP status; never restart the server from a verification run.
 
 ## Gotchas
 
