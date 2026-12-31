@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
+import { scanText } from "./check-comments.mjs";
 
 const args = process.argv.slice(2);
 let root = process.cwd();
@@ -272,6 +273,12 @@ if (gitOk) {
   for (const f of tracked) {
     if (!(f === "main.blood" || f === "package.blood" || f === "workspace.blood" || f.startsWith("pkg/"))) err("hygiene", `unexpected tracked .blood file: ${f}`);
   }
+}
+
+// 10b. comment hygiene (see scripts/check-comments.mjs)
+if (exists("main.blood")) {
+  const findings = scanText(readText("main.blood"));
+  for (const f of findings) err("comments", `main.blood:${f.line}: ${f.rule}: ${f.text.trim()}`);
 }
 
 // 11. agent contract budget and toolchain paths
