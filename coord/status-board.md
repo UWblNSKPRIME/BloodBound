@@ -1,12 +1,12 @@
 # BloodBound — status board
 
-Обновлено (UTC) 2026-12-31T10:58:00Z
-Ветка main, HEAD 6e794c8, релиз **v0.1.0** (переход на blood 0.0.28 закоммичен; E216f слой парити Lua 5.3 переведён в рантайм: live_lua53_patch/live_json -> v2, live53_prelude/host/script удалены; E216-T1 и E220-T1 закрыты; вторая волна E217b/E227b/E221b/E222b верифицирована (3 ACCEPT + N1 исправлен); E225b интегрирован; E218 live wiring r2; E221c, E227c, E217c, E222c интегрированы; 656/656;E218 deferred слой интегрирован; E227a интегрирован; карточки E217/E221/E222/E224/E225/E226/E227 закрыты; E219-T1 закрыт ACCEPT; E220h интегрирован r13; E220g закрыт ACCEPT).
+Обновлено (UTC) 2026-12-31T14:35:00Z
+Ветка main, HEAD 6e794c8, релиз **v0.1.0** (переход на blood 0.0.28 закоммичен; E216f слой парити Lua 5.3 переведён в рантайм: live_lua53_patch/live_json -> v2, live53_prelude/host/script удалены; E216-T1 и E220-T1 закрыты; вторая волна E217b/E227b/E221b/E222b верифицирована (3 ACCEPT + N1 исправлен); E225b интегрирован; E218 live wiring r2; E223b интегрирован; 665/665;E218 deferred слой интегрирован; E227a интегрирован; карточки E217/E221/E222/E224/E225/E226/E227 закрыты; E219-T1 закрыт ACCEPT; E220h интегрирован r13; E220g закрыт ACCEPT).
 Источники состояния: coord/tasks.json (39 задач E198…E232). Детали — в reports/notes.
 
 ## Гейт
 - blood check main.blood -> ok.
-- blood test --engine native main.blood → **656/656** (failed=0); E217c 5/5, E222c 6/6; ранее E221c 8/8, E227c 5/5, E221 (a+b+c) 23/23. Targeted bloodbound.E216f 6/6. Targeted bloodbound.E220g 56/56. Targeted bloodbound.E220g 56/56 (items/ToolUser 19, Humanoid/Species 20, Npc/NpcDatabase 16, r2 blocker regressions 1). Targeted bloodbound.E220f 46/46 (impl1 22, impl2 8, impl3 9, impl4 7); targeted bloodbound.E220e 21/21; targeted bloodbound.E220 94/94.
+- blood test --engine native main.blood → **665/665** (failed=0); E223b 9/9; ранее E217c 5/5, E222c 6/6, E221c 8/8, E227c 5/5, E221 (a+b+c) 23/23. Targeted bloodbound.E216f 6/6. Targeted bloodbound.E220g 56/56. Targeted bloodbound.E220g 56/56 (items/ToolUser 19, Humanoid/Species 20, Npc/NpcDatabase 16, r2 blocker regressions 1). Targeted bloodbound.E220f 46/46 (impl1 22, impl2 8, impl3 9, impl4 7); targeted bloodbound.E220e 21/21; targeted bloodbound.E220 94/94.
 - VM/native targeted E204+E207 -> 2/2 each.
 - blood lint main.blood -> 0 errors (0 строк `: error lint`; 36 852 warnings, exit 1 из-за предупреждений).
 - blood build --release --opt 2 -o bloodbound.exe (blood 0.0.28) -> ok (bloodbound.exe 854 528 байт; SHA256 `17a9ced8af2e934f61fd292c66817af3ce561df6948ef8413b2cf30de996515b`; в .gitignore).
