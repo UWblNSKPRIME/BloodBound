@@ -146199,3 +146199,2142 @@ test "bloodbound.E227c producers mixer backend" {
     let uw: std.Result<StmmUpd, StaErr> = try { .Ok(stmm_update(st.clone(), 0.25, false, false, cfg.clone(), w.clone(), sx0.clone(), false)?) } catch { e => .Err(e) }
     if uw is .Err(e) { assert e.msg == "Improper conversion to double from null".clone() } else { assert false }
 }
+
+// ----- E217c: LuaEngine factory, createContext, wrapped functions -----
+// Original: core/StarLua.hpp:100-120,130-149,472-616,1141-1219,1247-1412,1620-1634,1915-1926,1981-2016;
+// core/StarLua.cpp:209-398,400-604,960-1014,1115-1191,1285-1311.
+// Model: one LuaeEngine carries the deterministic engine state (globals,
+// default-env snapshot, handle allocator/free list, limit/profiling/GC flags,
+// function-handle registry). Lua VM execution, luaL_loadbufferx compilation and
+// C++ callback bodies are injected: LuaeCompile holds a compile status/message,
+// LuaeRun holds a chunk execution outcome, LuaeHost holds a wrapped callback's
+// return shape/failure. Handle slots model the m_handleThread registry:
+// placeHandle reuses the last free slot after a destroy, else grows the stack
+// by doubling from LUA_MINSTACK - 1 = 19. Wrapped-function/require metatables
+// are the engine flags wrapped_mt/require_mt (__gc + false __metatable).
+// Library member tables from luaopen_* are empty except coroutine (resume is
+// replaced with coresumeWithTraceback, StarLua.cpp:357-362). luaopen_base's
+// self-referential _G/_ENV globals are omitted (Deferred: self-reference).
+// setAutoGarbageCollection passes LUA_GCSTOP unconditionally, so gc_stopped is
+// always true regardless of the flag (StarLua.cpp:576).
+
+priv struct LuaeArgSpec {
+    kind: i64,
+    name: str
+}
+
+priv struct LuaeSig {
+    args: Vec<LuaeArgSpec>,
+    variadic: Option<LuaeArgSpec>,
+    method: bool,
+    engine_arg: bool
+}
+
+priv struct LuaeFnRec {
+    slot: i64,
+    kind: i64,
+    fn_id: i64,
+    name: str,
+    env_slot: i64,
+    sig: LuaeSig
+}
+
+priv struct LuaeEngine {
+    id: i64,
+    safe: bool,
+    globals: LuabVal,
+    default_env: LuabVal,
+    libs: Vec<str>,
+    fns: Vec<LuaeFnRec>,
+    next_handle: i64,
+    handle_stack_size: i64,
+    free_handles: Vec<i64>,
+    instruction_limit: u64,
+    measure_interval: u64,
+    recursion_limit: u64,
+    recursion_level: u64,
+    instruction_count: u64,
+    profiling: bool,
+    null_term: i64,
+    wrapped_mt: bool,
+    require_mt: bool,
+    gc_stopped: bool,
+    gc_stop_arg: bool,
+    gc_pause_pct: i64,
+    gc_stepmul_pct: i64,
+    last_gc_full: bool,
+    last_gc_steps: u64
+}
+
+priv struct LuaeCompile {
+    res: i64,
+    msg: str,
+    has_msg: bool
+}
+
+priv struct LuaeRun {
+    fail: i64,
+    msg: str,
+    hook_ticks: u64,
+    returns: Vec<LuabVal>
+}
+
+priv struct LuaeCallRes {
+    ok: bool,
+    err_kind: i64,
+    err: str,
+    shape: i64,
+    values: Vec<LuabVal>,
+    env_slot: i64
+}
+
+priv struct LuaeHost {
+    ret_kind: i64,
+    ret: Vec<LuabVal>,
+    fail: i64,
+    msg: str,
+    hook_ticks: u64
+}
+
+priv struct LuaeInvoke {
+    ok: bool,
+    err_kind: i64,
+    err: str,
+    argc: u64,
+    used: Vec<LuabVal>,
+    returns: Vec<LuabVal>
+}
+
+priv struct LuaeGc {
+    nilled: u64,
+    wrapped_freed: u64,
+    mode: i64,
+    steps: u64
+}
+
+priv struct LuaeChunk {
+    ok: bool,
+    err_kind: i64,
+    err: str,
+    func: LuabVal,
+    fname: str,
+    env_slot: i64
+}
+
+// Lua 5.3 luaopen_base globals (self-referential _G/_ENV omitted).
+priv fn luae_base_names() -> Vec<str> {
+    let v: Vec<str> = [
+        "assert".clone(), "collectgarbage".clone(), "dofile".clone(), "error".clone(),
+        "getmetatable".clone(), "ipairs".clone(), "load".clone(), "loadfile".clone(),
+        "next".clone(), "pairs".clone(), "pcall".clone(), "print".clone(),
+        "rawequal".clone(), "rawget".clone(), "rawlen".clone(), "rawset".clone(),
+        "select".clone(), "setmetatable".clone(), "tonumber".clone(), "tostring".clone(),
+        "type".clone(), "xpcall".clone(), "_VERSION".clone()
+    ]
+    v
+}
+// StarLua.cpp:289-309 baseWhitelist.
+priv fn luae_base_whitelist() -> Vec<str> {
+    let v: Vec<str> = [
+        "assert".clone(), "error".clone(), "getmetatable".clone(), "ipairs".clone(),
+        "next".clone(), "pairs".clone(), "pcall".clone(), "print".clone(),
+        "rawequal".clone(), "rawget".clone(), "rawlen".clone(), "rawset".clone(),
+        "select".clone(), "setmetatable".clone(), "tonumber".clone(), "tostring".clone(),
+        "type".clone(), "unpack".clone(), "_VERSION".clone(), "xpcall".clone()
+    ]
+    v
+}
+// Lua 5.3 luaopen_os globals.
+priv fn luae_os_names() -> Vec<str> {
+    let v: Vec<str> = [
+        "clock".clone(), "date".clone(), "difftime".clone(), "execute".clone(),
+        "exit".clone(), "getenv".clone(), "remove".clone(), "rename".clone(),
+        "setlocale".clone(), "time".clone(), "tmpname".clone()
+    ]
+    v
+}
+// StarLua.cpp:327 osWhitelist.
+priv fn luae_os_whitelist() -> Vec<str> {
+    let v: Vec<str> = ["clock".clone(), "difftime".clone(), "time".clone(), "date".clone()]
+    v
+}
+
+priv fn luae_list_contains(xs: Vec<str>, name: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i].clone() == name.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn luae_filter_names(xs: Vec<str>, allow: Option<Vec<str>>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < xs.len() {
+        let nm = xs[i].clone()
+        let keep = if allow is .Some(a) { luae_list_contains(a.clone(), nm.clone()) } else { true }
+        if keep { out.push(nm.clone()) }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn luae_tbl_set(tbl: LuabVal, name: str, val: LuabVal) -> LuabVal {
+    let r = luab_table_raw_set(tbl.clone(), luab_str(name.clone()), val.clone())
+    r.0.clone()
+}
+
+priv fn luae_with_identity(v: LuabVal, owner: i64, slot: i64, obj: i64) -> LuabVal {
+    let t = v.clone()
+    LuabVal { tag: t.tag, b: t.b, i: t.i, f: t.f, s: t.s.clone(), keys: t.keys.clone(), vals: t.vals.clone(), nils: t.nils.clone(), typehint: t.typehint, has_mt: t.has_mt, owner: owner, slot: slot, obj: obj, ud_type: t.ud_type, pa: t.pa, pb: t.pb }
+}
+
+priv fn luae_shallow_copy(tbl: LuabVal) -> LuabVal {
+    let out = luab_table_new()
+    let i = 0u64
+    while i < tbl.clone().keys.len() {
+        let r = luab_table_raw_set(out.clone(), tbl.clone().keys[i].clone(), tbl.clone().vals[i].clone())
+        out = r.0.clone()
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn luae_builtin_fn(id: i64) -> LuabVal { luab_ref(6i64, 0i64, 0i64, id) }
+
+priv fn luae_coresume_marker() -> LuabVal { luab_ref(6i64, 0i64, 0i64, 900001i64) }
+
+priv fn luae_named_table(names: Vec<str>, base_id: i64) -> LuabVal {
+    let tbl = luab_table_new()
+    let i = 0u64
+    while i < names.len() {
+        tbl = luae_tbl_set(tbl.clone(), names[i].clone(), luae_builtin_fn(base_id + i.to_i64() + 1i64))
+        i = i + 1u64
+    }
+    tbl
+}
+
+priv fn luae_coroutine_table() -> LuabVal {
+    let names: Vec<str> = [
+        "create".clone(), "resume".clone(), "running".clone(), "status".clone(),
+        "wrap".clone(), "yield".clone(), "isyieldable".clone()
+    ]
+    let tbl = luae_named_table(names, 1000i64)
+    luae_tbl_set(tbl.clone(), "resume", luae_coresume_marker())
+}
+
+priv fn luae_sig_empty() -> LuaeSig {
+    LuaeSig { args: Vec.new<LuaeArgSpec>(), variadic: .None, method: false, engine_arg: false }
+}
+
+priv fn luae_engine_create(id: i64, safe: bool) -> LuaeEngine {
+    let e = LuaeEngine {
+        id: id, safe: safe, globals: luab_table_new(), default_env: luab_table_new(),
+        libs: Vec.new<str>(), fns: Vec.new<LuaeFnRec>(),
+        next_handle: 0i64, handle_stack_size: 19i64, free_handles: Vec.new<i64>(),
+        instruction_limit: 0u64, measure_interval: 1000u64,
+        recursion_limit: 0u64, recursion_level: 0u64, instruction_count: 0u64,
+        profiling: false, null_term: 0i64, wrapped_mt: true, require_mt: true,
+        gc_stopped: false, gc_stop_arg: false, gc_pause_pct: 200i64, gc_stepmul_pct: 200i64,
+        last_gc_full: false, last_gc_steps: 0u64
+    }
+    let base_allow: Option<Vec<str>> = if safe { Option.Some(luae_base_whitelist()) } else { Option.None }
+    let base_names = luae_filter_names(luae_base_names(), base_allow)
+    let globals = luae_named_table(base_names, 1i64)
+    let os_allow: Option<Vec<str>> = if safe { Option.Some(luae_os_whitelist()) } else { Option.None }
+    let os_names = luae_filter_names(luae_os_names(), os_allow)
+    globals = luae_tbl_set(globals.clone(), "_VERSION", luab_str("Lua 5.3".clone()))
+    globals = luae_tbl_set(globals.clone(), "os", luae_named_table(os_names, 2000i64))
+    globals = luae_tbl_set(globals.clone(), "coroutine", luae_coroutine_table())
+    globals = luae_tbl_set(globals.clone(), "math", luae_named_table(Vec.new<str>(), 3000i64))
+    globals = luae_tbl_set(globals.clone(), "string", luae_named_table(Vec.new<str>(), 4000i64))
+    globals = luae_tbl_set(globals.clone(), "table", luae_named_table(Vec.new<str>(), 5000i64))
+    globals = luae_tbl_set(globals.clone(), "utf8", luae_named_table(Vec.new<str>(), 6000i64))
+    let libs = Vec.new<str>()
+    libs.push("coroutine".clone())
+    libs.push("math".clone())
+    libs.push("string".clone())
+    libs.push("table".clone())
+    libs.push("utf8".clone())
+    if safe == false {
+        globals = luae_tbl_set(globals.clone(), "io", luae_named_table(Vec.new<str>(), 7000i64))
+        globals = luae_tbl_set(globals.clone(), "package", luae_named_table(Vec.new<str>(), 7100i64))
+        globals = luae_tbl_set(globals.clone(), "debug", luae_named_table(Vec.new<str>(), 7200i64))
+        libs.push("io".clone())
+        libs.push("package".clone())
+        libs.push("debug".clone())
+    }
+    e.default_env = luae_shallow_copy(globals.clone())
+    e.libs = libs.clone()
+    let jarray = e.create_function(luae_sig_empty(), 1i64)
+    globals = luae_tbl_set(globals.clone(), "jarray", jarray.clone())
+    let jobject = e.create_function(luae_sig_empty(), 2i64)
+    globals = luae_tbl_set(globals.clone(), "jobject", jobject.clone())
+    let jremove = e.create_function(luae_sig_empty(), 3i64)
+    globals = luae_tbl_set(globals.clone(), "jremove", jremove.clone())
+    let jsize = e.create_function(luae_sig_empty(), 4i64)
+    globals = luae_tbl_set(globals.clone(), "jsize", jsize.clone())
+    let jresize = e.create_function(luae_sig_empty(), 5i64)
+    globals = luae_tbl_set(globals.clone(), "jresize", jresize.clone())
+    let shared_slot = e.place_handle()
+    let shared = luae_with_identity(luab_table_new(), e.id, shared_slot, shared_slot)
+    globals = luae_tbl_set(globals.clone(), "shared", shared.clone())
+    e.globals = globals.clone()
+    e
+}
+
+priv fn LuaeEngine.place_handle(mut e: LuaeEngine) -> i64 {
+    if e.free_handles.len() > 0u64 {
+        let idx = e.free_handles.len() - 1u64
+        let slot = e.free_handles[idx].clone()
+        let nf = Vec.new<i64>()
+        let i = 0u64
+        while i < idx {
+            nf.push(e.free_handles[i].clone())
+            i = i + 1u64
+        }
+        e.free_handles = nf
+        e.drop_fn_at(slot.clone())
+        return slot
+    }
+    if e.next_handle >= e.handle_stack_size {
+        e.handle_stack_size = e.handle_stack_size * 2i64
+    }
+    e.next_handle = e.next_handle + 1i64
+    e.next_handle
+}
+
+priv fn LuaeEngine.add_fn(mut e: LuaeEngine, rec: LuaeFnRec) {
+    e.fns.push(rec.clone())
+}
+
+priv fn LuaeEngine.drop_fn_at(mut e: LuaeEngine, slot: i64) {
+    let keep = Vec.new<LuaeFnRec>()
+    let i = 0u64
+    while i < e.fns.len() {
+        if e.fns[i].clone().slot != slot { keep.push(e.fns[i].clone()) }
+        i = i + 1u64
+    }
+    e.fns = keep
+}
+
+priv fn LuaeEngine.fn_at(e: LuaeEngine, slot: i64) -> Option<LuaeFnRec> {
+    let i = 0u64
+    while i < e.fns.len() {
+        if e.fns[i].clone().slot == slot { return .Some(e.fns[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn LuaeEngine.destroy_handle(mut e: LuaeEngine, slot: i64) {
+    e.free_handles.push(slot)
+}
+
+priv fn LuaeEngine.copy_handle(mut e: LuaeEngine, slot: i64) -> i64 {
+    e.place_handle()
+}
+
+priv fn LuaeEngine.collect_garbage(mut e: LuaeEngine, steps: Option<u64>) -> LuaeGc {
+    let nilled = 0u64
+    let wrapped_freed = 0u64
+    let i = 0u64
+    while i < e.free_handles.len() {
+        let slot = e.free_handles[i].clone()
+        nilled = nilled + 1u64
+        let rec = e.fn_at(slot)
+        if rec is .Some(r) {
+            if r.kind == 1i64 { wrapped_freed = wrapped_freed + 1u64 }
+            e.drop_fn_at(slot.clone())
+        }
+        i = i + 1u64
+    }
+    e.free_handles = Vec.new<i64>()
+    let r = LuaeGc { nilled: nilled, wrapped_freed: wrapped_freed, mode: 1i64, steps: 0u64 }
+    if steps is .Some(n) {
+        r = LuaeGc { nilled: nilled, wrapped_freed: wrapped_freed, mode: 0i64, steps: n.clone() }
+        e.last_gc_full = false
+        e.last_gc_steps = n.clone()
+    } else {
+        e.last_gc_full = true
+        e.last_gc_steps = 0u64
+    }
+    r
+}
+
+priv fn LuaeEngine.set_instruction_limit(mut e: LuaeEngine, limit: u64) {
+    e.instruction_limit = limit
+}
+
+priv fn LuaeEngine.set_profiling_enabled(mut e: LuaeEngine, on: bool) {
+    if on != e.profiling { e.profiling = on }
+}
+
+priv fn LuaeEngine.set_measure_interval(mut e: LuaeEngine, interval: u64) {
+    e.measure_interval = interval
+}
+
+priv fn LuaeEngine.set_recursion_limit(mut e: LuaeEngine, limit: u64) {
+    e.recursion_limit = limit
+}
+
+priv fn LuaeEngine.set_auto_gc(mut e: LuaeEngine, on: bool) {
+    // StarLua.cpp:576 passes LUA_GCSTOP with the flag as data; Lua 5.3 ignores
+    // the argument, so GC stops in both branches.
+    e.gc_stopped = true
+    e.gc_stop_arg = on
+}
+
+priv fn LuaeEngine.tune_auto_gc(mut e: LuaeEngine, pause: f64, step_mul: f64) {
+    e.gc_pause_pct = std.f64.round(pause.clone() * 100.0).to_i64()
+    e.gc_stepmul_pct = std.f64.round(step_mul.clone() * 100.0).to_i64()
+}
+
+priv fn LuaeEngine.set_null_terminated(mut e: LuaeEngine, on: bool) {
+    e.null_term = if on { 0i64 } else { -2147483648i64 }
+}
+
+priv fn LuaeEngine.null_enforcer_enter(mut e: LuaeEngine) {
+    e.null_term = e.null_term + 1i64
+}
+
+priv fn LuaeEngine.null_enforcer_leave(mut e: LuaeEngine) {
+    e.null_term = e.null_term - 1i64
+}
+
+priv fn LuaeEngine.null_term_active(e: LuaeEngine) -> bool {
+    e.null_term > 0i64
+}
+
+priv fn LuaeEngine.count_hook_tick(mut e: LuaeEngine) -> bool {
+    if e.instruction_count == 0u64 {
+        e.instruction_count = 1u64
+    } else {
+        e.instruction_count = e.instruction_count + e.measure_interval
+    }
+    e.instruction_limit != 0u64 && e.instruction_count > e.instruction_limit
+}
+
+// incrementRecursionLevel (StarLua.cpp:1285-1296): returns true when the
+// recursion limit is reached (throws LuaRecursionLimitReached, level unchanged).
+priv fn LuaeEngine.increment_recursion_level(mut e: LuaeEngine) -> bool {
+    if e.recursion_level == 0u64 { e.instruction_count = 0u64 }
+    if e.recursion_limit != 0u64 && e.recursion_level == e.recursion_limit { return true }
+    e.recursion_level = e.recursion_level + 1u64
+    false
+}
+
+priv fn LuaeEngine.decrement_recursion_level(mut e: LuaeEngine) {
+    e.recursion_level = e.recursion_level - 1u64
+}
+
+// createWrappedFunction (StarLua.cpp:1115-1173): allocate a function handle
+// carrying the wrapped payload id and signature.
+priv fn LuaeEngine.create_function(mut e: LuaeEngine, sig: LuaeSig, fn_id: i64) -> LuabVal {
+    let slot = e.place_handle()
+    let rec = LuaeFnRec { slot: slot, kind: 1i64, fn_id: fn_id, name: "".clone(), env_slot: 0i64, sig: sig.clone() }
+    e.add_fn(rec)
+    luab_ref(6i64, e.id, slot, slot)
+}
+
+// createContext (StarLua.cpp:542-561): new table shallow-copied from the
+// default env, allocated a context handle, then loadstring installed through
+// createFunction (which allocates the next handle slot).
+priv fn LuaeEngine.create_context(mut e: LuaeEngine) -> LuabVal {
+    let copied = luae_shallow_copy(e.default_env.clone())
+    let cslot = e.place_handle()
+    let ctx = luae_with_identity(copied, e.id, cslot, cslot)
+    let ls_slot = e.place_handle()
+    let rec = LuaeFnRec { slot: ls_slot, kind: 3i64, fn_id: 0i64, name: "loadstring".clone(), env_slot: cslot, sig: luae_sig_empty() }
+    e.add_fn(rec)
+    let lsfn = luab_ref(6i64, e.id, ls_slot, ls_slot)
+    let r = luab_table_set(ctx.clone(), luab_str("loadstring".clone()), lsfn.clone())
+    r.0.clone()
+}
+
+// handleError (StarLua.cpp:684-713): status 0 is ok; otherwise the payload is
+// "Error code <res>, <msg>" (or "<unknown error>" for a non-string error);
+// a payload ending in "<eof>" is LuaIncompleteStatementException.
+priv fn luae_ends_with(s: str, p: str) -> bool {
+    let sl = s.len()
+    let pl = p.len()
+    if pl > sl { return false }
+    let bs = luab_str_bytes(s.clone())
+    let bp = luab_str_bytes(p.clone())
+    let off = sl - pl
+    let i = 0u64
+    while i < pl {
+        if bs[off + i] != bp[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn luae_handle_error(res: i64, msg: str, has_msg: bool) -> (i64, str) {
+    if res == 0i64 { return (0i64, "".clone()) }
+    let text = if has_msg { "Error code $res, $msg" } else { "Error code $res, <unknown error>" }
+    if luae_ends_with(text.clone(), "<eof>".clone()) { return (2i64, text.clone()) }
+    (1i64, text.clone())
+}
+
+// createFunctionFromSource (StarLua.cpp:1182-1191): luaL_loadbufferx with
+// mode "t"; on success the chunk's _ENV upvalue is set to env_slot.
+priv fn LuaeEngine.create_function_from_source(mut e: LuaeEngine, env_slot: i64, name: str, compile: LuaeCompile) -> LuaeChunk {
+    if compile.res != 0i64 {
+        let r = luae_handle_error(compile.res, compile.msg.clone(), compile.has_msg)
+        return LuaeChunk { ok: false, err_kind: r.0.clone(), err: r.1.clone(), func: luab_nil(), fname: name.clone(), env_slot: env_slot }
+    }
+    let slot = e.place_handle()
+    let rec = LuaeFnRec { slot: slot, kind: 2i64, fn_id: 0i64, name: name.clone(), env_slot: env_slot, sig: luae_sig_empty() }
+    e.add_fn(rec)
+    LuaeChunk { ok: true, err_kind: 0i64, err: "".clone(), func: luab_ref(6i64, e.id, slot, slot), fname: name.clone(), env_slot: env_slot }
+}
+
+// loadstring closure body (StarLua.cpp:552-557): chunk name is
+// "loadstring: <name>" or "loadstring"; env defaults to the context table.
+priv fn LuaeEngine.loadstring_call(mut e: LuaeEngine, ctx: LuabVal, src: LuabVal, name: Option<str>, env: Option<LuabVal>, compile: LuaeCompile) -> LuaeChunk {
+    let sr = luab_to_str_checked(src.clone(), "String".clone())
+    if sr.0 == false {
+        return LuaeChunk { ok: false, err_kind: 1i64, err: sr.2.clone(), func: luab_nil(), fname: "".clone(), env_slot: 0i64 }
+    }
+    let fname = if name is .Some(n) { "loadstring: $n" } else { "loadstring".clone() }
+    let mut_env_slot = ctx.clone().slot
+    if env is .Some(ev) {
+        let tbl = ev.clone()
+        if tbl.tag != 5i64 {
+            let cerr = luab_conv_error("Maybe<LuaTable>".clone())
+            return LuaeChunk { ok: false, err_kind: 1i64, err: cerr.clone(), func: luab_nil(), fname: fname.clone(), env_slot: 0i64 }
+        }
+        mut_env_slot = tbl.slot.clone()
+    }
+    let ch = e.create_function_from_source(mut_env_slot.clone(), fname.clone(), compile)
+    if ch.clone().ok == false {
+        return LuaeChunk { ok: false, err_kind: 1i64, err: ch.err.clone(), func: luab_nil(), fname: fname.clone(), env_slot: mut_env_slot.clone() }
+    }
+    ch
+}
+
+priv fn luae_convert_spec(spec: LuaeArgSpec, v: LuabVal) -> (bool, LuabVal, str) {
+    let k = spec.kind.clone()
+    if k == 0i64 { return (true, v.clone(), "".clone()) }
+    if k == 1i64 {
+        let r = luab_to_bool_checked(v.clone())
+        return (r.0.clone(), v.clone(), r.2.clone())
+    }
+    if k == 2i64 {
+        let r = luab_to_i64_checked(v.clone(), spec.name.clone())
+        return (r.0.clone(), v.clone(), r.2.clone())
+    }
+    if k == 3i64 {
+        let r = luab_to_f64_checked(v.clone(), spec.name.clone())
+        return (r.0.clone(), v.clone(), r.2.clone())
+    }
+    if k == 4i64 {
+        let r = luab_to_str_checked(v.clone(), spec.name.clone())
+        return (r.0.clone(), v.clone(), r.2.clone())
+    }
+    if k == 5i64 {
+        if v.clone().tag == 0i64 { return (true, v.clone(), "".clone()) }
+        let r = luab_to_str_checked(v.clone(), spec.name.clone())
+        return (r.0.clone(), v.clone(), r.2.clone())
+    }
+    if k == 6i64 {
+        if v.clone().tag == 0i64 || v.clone().tag == 5i64 { return (true, v.clone(), "".clone()) }
+        return (false, v.clone(), luab_conv_error(spec.name.clone()))
+    }
+    (true, v.clone(), "".clone())
+}
+
+// invokeFunction (StarLua.cpp:1124-1168) plus ArgGet (StarLua.hpp:1225-1245):
+// fixed args beyond argc read as nil before conversion, extra args are
+// ignored, a trailing LuaVariadic consumes the tail, a method consumes the
+// receiver at argv[0] ("No object argument passed to wrapped method" when
+// missing). Return shape: LuaFunctionReturn default pushes one nil, scalar
+// pushes one value, LuaVariadic pushes its count (possibly 0).
+priv fn LuaeEngine.invoke_wrapped(mut e: LuaeEngine, fn_val: LuabVal, args: Vec<LuabVal>, host: LuaeHost) -> LuaeInvoke {
+    if fn_val.clone().owner != 0i64 && fn_val.clone().owner != e.id {
+        return LuaeInvoke { ok: false, err_kind: 1i64, err: "lua reference values cannot be shared between engines".clone(), argc: args.len(), used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    let rec_opt = e.fn_at(fn_val.clone().slot)
+    if rec_opt is .None || fn_val.clone().tag != 6i64 {
+        return LuaeInvoke { ok: false, err_kind: 1i64, err: "attempt to call a nil value".clone(), argc: args.len(), used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    let rec = rec_opt ?? LuaeFnRec { slot: 0i64, kind: 0i64, fn_id: 0i64, name: "".clone(), env_slot: 0i64, sig: luae_sig_empty() }
+    if rec.kind != 1i64 {
+        return LuaeInvoke { ok: false, err_kind: 1i64, err: "function handle is not a wrapped function".clone(), argc: args.len(), used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    if rec.sig.method && args.len() == 0u64 {
+        return LuaeInvoke { ok: false, err_kind: 1i64, err: "No object argument passed to wrapped method".clone(), argc: 0u64, used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    let offset = if rec.sig.method { 1u64 } else { 0u64 }
+    let eff_argc = if args.len() > offset { args.len() - offset } else { 0u64 }
+    let used = Vec.new<LuabVal>()
+    let fi = 0u64
+    while fi < rec.sig.args.len() {
+        let raw = if fi < eff_argc { args[offset + fi].clone() } else { luab_nil() }
+        let cr = luae_convert_spec(rec.sig.args[fi].clone(), raw.clone())
+        if cr.0 == false {
+            return LuaeInvoke { ok: false, err_kind: 1i64, err: cr.2.clone(), argc: args.len(), used: used.clone(), returns: Vec.new<LuabVal>() }
+        }
+        used.push(raw.clone())
+        fi = fi + 1u64
+    }
+    if rec.sig.variadic is .Some(vspec) {
+        let vi = rec.sig.args.len()
+        while vi < eff_argc {
+            let raw = args[offset + vi].clone()
+            let cr = luae_convert_spec(vspec.clone(), raw.clone())
+            if cr.0 == false {
+                return LuaeInvoke { ok: false, err_kind: 1i64, err: cr.2.clone(), argc: args.len(), used: used.clone(), returns: Vec.new<LuabVal>() }
+            }
+            used.push(raw.clone())
+            vi = vi + 1u64
+        }
+    }
+    let ti = 0u64
+    let mut_ticks_done = false
+    while ti < host.hook_ticks {
+        if e.count_hook_tick() { mut_ticks_done = true; ti = host.hook_ticks }
+        else { ti = ti + 1u64 }
+    }
+    if mut_ticks_done {
+        return LuaeInvoke { ok: false, err_kind: 2i64, err: "".clone(), argc: args.len(), used: used.clone(), returns: Vec.new<LuabVal>() }
+    }
+    if host.fail == 1i64 {
+        return LuaeInvoke { ok: false, err_kind: 2i64, err: "".clone(), argc: args.len(), used: used.clone(), returns: Vec.new<LuabVal>() }
+    }
+    if host.fail == 2i64 {
+        return LuaeInvoke { ok: false, err_kind: 3i64, err: "".clone(), argc: args.len(), used: used.clone(), returns: Vec.new<LuabVal>() }
+    }
+    if host.fail == 3i64 {
+        return LuaeInvoke { ok: false, err_kind: 1i64, err: host.msg.clone(), argc: args.len(), used: used.clone(), returns: Vec.new<LuabVal>() }
+    }
+    let rets = Vec.new<LuabVal>()
+    if host.ret_kind == 0i64 {
+        rets.push(luab_nil())
+    } else if host.ret_kind == 1i64 {
+        if host.ret.len() > 0u64 { rets.push(host.ret[0].clone()) } else { rets.push(luab_nil()) }
+    } else {
+        let ri = 0u64
+        while ri < host.ret.len() {
+            rets.push(host.ret[ri].clone())
+            ri = ri + 1u64
+        }
+    }
+    LuaeInvoke { ok: true, err_kind: 0i64, err: "".clone(), argc: args.len(), used: used.clone(), returns: rets.clone() }
+}
+
+// callFunction (StarLua.hpp:1991-2016): recursion guard, protected call,
+// handleError. 0 VM returns become the default LuaFunctionReturn (scalar nil),
+// 1 becomes a scalar, more become a LuaVariadic.
+priv fn LuaeEngine.call_function(mut e: LuaeEngine, fn_val: LuabVal, args: Vec<LuabVal>, host: LuaeHost) -> LuaeCallRes {
+    if e.increment_recursion_level() {
+        return LuaeCallRes { ok: false, err_kind: 4i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: 0i64 }
+    }
+    let inv = e.invoke_wrapped(fn_val.clone(), args.clone(), host.clone())
+    e.decrement_recursion_level()
+    if inv.clone().ok == false {
+        let ik = inv.err_kind.clone()
+        if ik == 2i64 {
+            return LuaeCallRes { ok: false, err_kind: 3i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: 0i64 }
+        }
+        if ik == 3i64 {
+            return LuaeCallRes { ok: false, err_kind: 4i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: 0i64 }
+        }
+        let text = "Error code 2, ${inv.err.clone()}"
+        if luae_ends_with(text.clone(), "<eof>".clone()) {
+            return LuaeCallRes { ok: false, err_kind: 2i64, err: text.clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: 0i64 }
+        }
+        return LuaeCallRes { ok: false, err_kind: 1i64, err: text.clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: 0i64 }
+    }
+    let rv = inv.returns.clone()
+    if rv.len() == 0u64 {
+        let out = Vec.new<LuabVal>()
+        out.push(luab_nil())
+        return LuaeCallRes { ok: true, err_kind: 0i64, err: "".clone(), shape: 0i64, values: out.clone(), env_slot: 0i64 }
+    }
+    if rv.len() == 1u64 {
+        return LuaeCallRes { ok: true, err_kind: 0i64, err: "".clone(), shape: 1i64, values: rv.clone(), env_slot: 0i64 }
+    }
+    LuaeCallRes { ok: true, err_kind: 0i64, err: "".clone(), shape: 2i64, values: rv.clone(), env_slot: 0i64 }
+}
+
+// Protected chunk execution used by contextLoad/contextEval: recursion
+// guard, instruction hook ticks, injected runtime outcome, with the chunk's
+// _ENV bound to the context handle.
+priv fn LuaeEngine.run_guarded(mut e: LuaeEngine, ctx: LuabVal, run: LuaeRun, produce_values: bool) -> LuaeCallRes {
+    if e.increment_recursion_level() {
+        return LuaeCallRes { ok: false, err_kind: 4i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    let ti = 0u64
+    let mut_trip = false
+    while ti < run.hook_ticks {
+        if e.count_hook_tick() { mut_trip = true; ti = run.hook_ticks } else { ti = ti + 1u64 }
+    }
+    if mut_trip {
+        e.decrement_recursion_level()
+        return LuaeCallRes { ok: false, err_kind: 3i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    if run.fail == 1i64 {
+        let text = "Error code 2, ${run.msg.clone()}"
+        e.decrement_recursion_level()
+        if luae_ends_with(text.clone(), "<eof>".clone()) {
+            return LuaeCallRes { ok: false, err_kind: 2i64, err: text.clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+        }
+        return LuaeCallRes { ok: false, err_kind: 1i64, err: text.clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    if run.fail == 2i64 {
+        e.decrement_recursion_level()
+        return LuaeCallRes { ok: false, err_kind: 3i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    if run.fail == 3i64 {
+        e.decrement_recursion_level()
+        return LuaeCallRes { ok: false, err_kind: 4i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    e.decrement_recursion_level()
+    if produce_values == false {
+        return LuaeCallRes { ok: true, err_kind: 0i64, err: "".clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    let vals = run.returns.clone()
+    if vals.len() == 0u64 {
+        let out = Vec.new<LuabVal>()
+        out.push(luab_nil())
+        return LuaeCallRes { ok: true, err_kind: 0i64, err: "".clone(), shape: 0i64, values: out.clone(), env_slot: ctx.slot.clone() }
+    }
+    if vals.len() == 1u64 {
+        return LuaeCallRes { ok: true, err_kind: 0i64, err: "".clone(), shape: 1i64, values: vals.clone(), env_slot: ctx.slot.clone() }
+    }
+    LuaeCallRes { ok: true, err_kind: 0i64, err: "".clone(), shape: 2i64, values: vals.clone(), env_slot: ctx.slot.clone() }
+}
+
+// contextLoad (StarLua.cpp:960-1001): compile (text mode) then run the chunk
+// with _ENV set to the context.
+priv fn LuaeEngine.context_load(mut e: LuaeEngine, ctx: LuabVal, compile: LuaeCompile, run: LuaeRun) -> LuaeCallRes {
+    if compile.res != 0i64 {
+        let r = luae_handle_error(compile.res, compile.msg.clone(), compile.has_msg)
+        return LuaeCallRes { ok: false, err_kind: r.0.clone(), err: r.1.clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    e.run_guarded(ctx.clone(), run.clone(), false)
+}
+
+// contextEval (StarLua.cpp:972-1014): try "return <lua>" first; only a syntax
+// error (LUA_ERRSYNTAX = 3) retries the raw statement form.
+priv fn LuaeEngine.context_eval(mut e: LuaeEngine, ctx: LuabVal, first: LuaeCompile, second: LuaeCompile, run: LuaeRun) -> LuaeCallRes {
+    if first.res == 0i64 {
+        return e.run_guarded(ctx.clone(), run.clone(), true)
+    }
+    if first.res != 3i64 {
+        let r = luae_handle_error(first.res, first.msg.clone(), first.has_msg)
+        return LuaeCallRes { ok: false, err_kind: r.0.clone(), err: r.1.clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    if second.res != 0i64 {
+        let r = luae_handle_error(second.res, second.msg.clone(), second.has_msg)
+        return LuaeCallRes { ok: false, err_kind: r.0.clone(), err: r.1.clone(), shape: 0i64, values: Vec.new<LuabVal>(), env_slot: ctx.slot.clone() }
+    }
+    e.run_guarded(ctx.clone(), run.clone(), true)
+}
+
+// setContextRequire (StarLua.cpp:923-970): builds a C closure (require
+// metatable: __gc + false __metatable) and raw-sets it as "require",
+// overwriting any existing field; invoking it converts argv[1] to a
+// LuaString, runs the host require function and always returns 0 values.
+priv fn LuaeEngine.set_require_function(mut e: LuaeEngine, ctx: LuabVal) -> (LuabVal, LuabVal) {
+    let fnv = luab_ref(6i64, e.id, -2i64, -2i64)
+    let r = luab_table_raw_set(ctx.clone(), luab_str("require".clone()), fnv.clone())
+    (r.0.clone(), fnv.clone())
+}
+
+priv fn LuaeEngine.invoke_require(e: LuaeEngine, module_arg: LuabVal, fail: i64, msg: str) -> LuaeInvoke {
+    let conv = luab_to_str_checked(module_arg.clone(), "LuaString".clone())
+    if conv.0 == false {
+        return LuaeInvoke { ok: false, err_kind: 1i64, err: conv.2.clone(), argc: 1u64, used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    if fail == 1i64 {
+        return LuaeInvoke { ok: false, err_kind: 2i64, err: "".clone(), argc: 1u64, used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    if fail == 2i64 {
+        return LuaeInvoke { ok: false, err_kind: 3i64, err: "".clone(), argc: 1u64, used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    if fail == 3i64 {
+        return LuaeInvoke { ok: false, err_kind: 1i64, err: msg.clone(), argc: 1u64, used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+    }
+    LuaeInvoke { ok: true, err_kind: 0i64, err: "".clone(), argc: 1u64, used: Vec.new<LuabVal>(), returns: Vec.new<LuabVal>() }
+}
+
+priv fn luae_global(e: LuaeEngine, name: str) -> LuabVal {
+    luab_table_get(e.globals.clone(), luab_str(name.clone()))
+}
+
+priv fn luae_lib_loaded(e: LuaeEngine, name: str) -> bool {
+    luae_list_contains(e.libs.clone(), name.clone())
+}
+
+// ----- E217c tests: LuaEngine factory, createContext, wrapped functions -----
+// Vectors follow core/StarLua.cpp:209-398,542-561,960-1014,1115-1191 and
+// core/StarLua.hpp:1991-2016, plus E217b's deferred seams.
+
+test "bloodbound.E217c engine create safe and unsafe env" {
+    let e = luae_engine_create(1i64, true)
+    assert e.id == 1i64 && e.safe && e.instruction_limit == 0u64 && e.measure_interval == 1000u64
+    assert e.recursion_limit == 0u64 && e.recursion_level == 0u64 && e.profiling == false && e.null_term == 0i64
+    assert e.wrapped_mt && e.require_mt && e.gc_stopped == false && e.handle_stack_size == 19i64
+    assert e.next_handle == 6i64 && e.fns.len() == 5u64
+    assert luae_global(e.clone(), "print".clone()).tag == 6i64
+    assert luae_global(e.clone(), "assert".clone()).tag == 6i64
+    assert luae_global(e.clone(), "dofile".clone()).tag == 0i64
+    assert luae_global(e.clone(), "load".clone()).tag == 0i64
+    assert luae_global(e.clone(), "collectgarbage".clone()).tag == 0i64
+    assert luae_global(e.clone(), "_VERSION".clone()).tag == 4i64
+    let os = luae_global(e.clone(), "os".clone())
+    assert os.tag == 5i64
+    assert luab_table_get(os.clone(), luab_str("time".clone())).tag == 6i64
+    assert luab_table_get(os.clone(), luab_str("execute".clone())).tag == 0i64
+    let coro = luae_global(e.clone(), "coroutine".clone())
+    assert luab_val_eq(luab_table_get(coro.clone(), luab_str("resume".clone())), luae_coresume_marker())
+    assert luae_lib_loaded(e.clone(), "coroutine".clone()) && luae_lib_loaded(e.clone(), "math".clone())
+    assert luae_lib_loaded(e.clone(), "string".clone()) && luae_lib_loaded(e.clone(), "table".clone()) && luae_lib_loaded(e.clone(), "utf8".clone())
+    assert luae_lib_loaded(e.clone(), "io".clone()) == false && luae_lib_loaded(e.clone(), "package".clone()) == false && luae_lib_loaded(e.clone(), "debug".clone()) == false
+    let jarray = luae_global(e.clone(), "jarray".clone())
+    assert jarray.tag == 6i64 && jarray.owner == 1i64 && jarray.slot == 1i64
+    let jobject = luae_global(e.clone(), "jobject".clone())
+    let jremove = luae_global(e.clone(), "jremove".clone())
+    let jsize = luae_global(e.clone(), "jsize".clone())
+    let jresize = luae_global(e.clone(), "jresize".clone())
+    assert jobject.slot == 2i64 && jremove.slot == 3i64 && jsize.slot == 4i64 && jresize.slot == 5i64
+    let shared = luae_global(e.clone(), "shared".clone())
+    assert shared.tag == 5i64 && shared.owner == 1i64 && shared.slot == 6i64
+    assert luab_table_get(e.default_env.clone(), luab_str("print".clone())).tag == 6i64
+    assert luab_table_get(e.default_env.clone(), luab_str("os".clone())).tag == 5i64
+    assert luab_table_get(e.default_env.clone(), luab_str("jarray".clone())).tag == 0i64
+    assert luab_table_get(e.default_env.clone(), luab_str("shared".clone())).tag == 0i64
+
+    let u = luae_engine_create(2i64, false)
+    assert luae_global(u.clone(), "print".clone()).tag == 6i64
+    assert luae_global(u.clone(), "dofile".clone()).tag == 6i64
+    assert luae_global(u.clone(), "load".clone()).tag == 6i64
+    assert luae_global(u.clone(), "collectgarbage".clone()).tag == 6i64
+    let uos = luae_global(u.clone(), "os".clone())
+    assert luab_table_get(uos.clone(), luab_str("execute".clone())).tag == 6i64
+    assert luae_lib_loaded(u.clone(), "io".clone()) && luae_lib_loaded(u.clone(), "package".clone()) && luae_lib_loaded(u.clone(), "debug".clone())
+    assert u.libs.len() == 8u64
+    assert luab_table_get(u.default_env.clone(), luab_str("dofile".clone())).tag == 6i64
+    assert luab_table_get(u.default_env.clone(), luab_str("jarray".clone())).tag == 0i64
+}
+
+test "bloodbound.E217c createContext handles and loadstring naming" {
+    let e = luae_engine_create(3i64, true)
+    let ctx = e.create_context()
+    assert ctx.tag == 5i64 && ctx.owner == 3i64 && ctx.slot == 7i64 && ctx.obj == 7i64
+    assert e.next_handle == 8i64
+    assert luab_val_eq(luab_table_get(ctx.clone(), luab_str("print".clone())), luae_global(e.clone(), "print".clone()))
+    let ls = luab_table_get(ctx.clone(), luab_str("loadstring".clone()))
+    assert ls.tag == 6i64 && ls.slot == 8i64
+    let rec = e.fn_at(8i64)
+    assert rec is .Some(r0) && r0.kind == 3i64 && r0.name == "loadstring".clone() && r0.env_slot == 7i64
+    let ctx2 = e.create_context()
+    assert ctx2.slot == 9i64 && e.next_handle == 10i64
+    assert luab_table_get(ctx2.clone(), luab_str("loadstring".clone())).slot == 10i64
+
+    let okc = LuaeCompile { res: 0i64, msg: "".clone(), has_msg: true }
+    let lr1 = e.loadstring_call(ctx.clone(), luab_str("return 1".clone()), .None, .None, okc.clone())
+    assert lr1.ok && lr1.fname == "loadstring".clone() && lr1.env_slot == 7i64
+    assert lr1.func.tag == 6i64 && lr1.func.slot == 11i64 && e.next_handle == 11i64
+    let crec = e.fn_at(11i64)
+    assert crec is .Some(r1) && r1.kind == 2i64 && r1.name == "loadstring".clone() && r1.env_slot == 7i64
+    let lr2 = e.loadstring_call(ctx.clone(), luab_str("x=1".clone()), .Some("mod".clone()), .Some(ctx2.clone()), okc.clone())
+    assert lr2.ok && lr2.fname == "loadstring: mod".clone() && lr2.env_slot == 9i64 && lr2.func.slot == 12i64
+
+    let lr3 = e.loadstring_call(ctx.clone(), luab_nil(), .None, .None, okc.clone())
+    assert lr3.ok == false && lr3.err_kind == 1i64 && lr3.err == "Error converting LuaValue to type 'String'".clone()
+    let lr4 = e.loadstring_call(ctx.clone(), luab_str("x".clone()), .None, .Some(luab_int(5i64)), okc.clone())
+    assert lr4.ok == false && lr4.err == "Error converting LuaValue to type 'Maybe<LuaTable>'".clone()
+    let badc = LuaeCompile { res: 3i64, msg: "unexpected symbol near '<eof>'".clone(), has_msg: true }
+    let lr5 = e.loadstring_call(ctx.clone(), luab_str("(".clone()), .None, .None, badc.clone())
+    assert lr5.ok == false && lr5.err_kind == 1i64
+    assert lr5.err == "Error code 3, unexpected symbol near '<eof>'".clone()
+    assert e.next_handle == 12i64
+}
+
+test "bloodbound.E217c wrapped function value and invocation args returns" {
+    let e = luae_engine_create(4i64, true)
+    let s_int = LuaeArgSpec { kind: 2i64, name: "int".clone() }
+    let s_bool = LuaeArgSpec { kind: 1i64, name: "bool".clone() }
+    let fixed = Vec.new<LuaeArgSpec>()
+    fixed.push(s_int.clone())
+    fixed.push(s_bool.clone())
+    let sig1 = LuaeSig { args: fixed.clone(), variadic: .Some(s_int.clone()), method: false, engine_arg: true }
+    let f1 = e.create_function(sig1.clone(), 77i64)
+    assert f1.tag == 6i64 && f1.owner == 4i64 && f1.slot == 7i64
+    let fr = e.fn_at(7i64)
+    assert fr is .Some(r) && r.kind == 1i64 && r.fn_id == 77i64
+    let rets1 = Vec.new<LuabVal>()
+    rets1.push(luab_int(9i64))
+    let h1 = LuaeHost { ret_kind: 1i64, ret: rets1.clone(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 }
+    let args1 = Vec.new<LuabVal>()
+    args1.push(luab_str("41".clone()))
+    args1.push(luab_float(3.7))
+    args1.push(luab_int(5i64))
+    args1.push(luab_str("6".clone()))
+    let inv1 = e.invoke_wrapped(f1.clone(), args1.clone(), h1.clone())
+    assert inv1.ok && inv1.argc == 4u64 && inv1.used.len() == 4u64 && inv1.returns.len() == 1u64 && inv1.returns[0].i == 9i64
+
+    let inv2 = e.invoke_wrapped(f1.clone(), Vec.new<LuabVal>(), h1.clone())
+    assert inv2.ok == false && inv2.err_kind == 1i64 && inv2.err == "Error converting LuaValue to type 'int'".clone() && inv2.used.len() == 0u64
+    let inv3 = e.invoke_wrapped(f1.clone(), args1.clone(), LuaeHost { ret_kind: 1i64, ret: rets1.clone(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert inv3.ok
+
+    let sig2 = LuaeSig { args: Vec.new<LuaeArgSpec>(), variadic: .None, method: false, engine_arg: false }
+    let f2 = e.create_function(sig2.clone(), 78i64)
+    let inv2b = e.invoke_wrapped(f2.clone(), args1.clone(), LuaeHost { ret_kind: 1i64, ret: rets1.clone(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert inv2b.ok && inv2b.used.len() == 0u64 && inv2b.returns.len() == 1u64
+    let inv_void = e.invoke_wrapped(f2.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert inv_void.ok && inv_void.returns.len() == 1u64 && inv_void.returns[0].tag == 0i64
+    let rets3 = Vec.new<LuabVal>()
+    rets3.push(luab_int(1i64))
+    rets3.push(luab_int(2i64))
+    let inv_many = e.invoke_wrapped(f2.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 2i64, ret: rets3.clone(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert inv_many.ok && inv_many.returns.len() == 2u64
+    let inv_none = e.invoke_wrapped(f2.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 2i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert inv_none.ok && inv_none.returns.len() == 0u64
+    let inv_boom = e.invoke_wrapped(f2.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 3i64, msg: "boom".clone(), hook_ticks: 0u64 })
+    assert inv_boom.ok == false && inv_boom.err_kind == 1i64 && inv_boom.err == "boom".clone()
+    let inv_il = e.invoke_wrapped(f2.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 1i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert inv_il.ok == false && inv_il.err_kind == 2i64
+    let inv_rl = e.invoke_wrapped(f2.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 2i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert inv_rl.ok == false && inv_rl.err_kind == 3i64
+
+    let maybe_spec = LuaeArgSpec { kind: 5i64, name: "Maybe<String>".clone() }
+    let mfixed = Vec.new<LuaeArgSpec>()
+    mfixed.push(maybe_spec.clone())
+    let sigm = LuaeSig { args: mfixed.clone(), variadic: .None, method: false, engine_arg: false }
+    let fm = e.create_function(sigm.clone(), 80i64)
+    let margs = Vec.new<LuabVal>()
+    margs.push(luab_nil())
+    let invm = e.invoke_wrapped(fm.clone(), margs.clone(), h1.clone())
+    assert invm.ok && invm.used.len() == 1u64
+    let bargs = Vec.new<LuabVal>()
+    bargs.push(luab_bool(true))
+    let invb = e.invoke_wrapped(fm.clone(), bargs.clone(), h1.clone())
+    assert invb.ok == false && invb.err == "Error converting LuaValue to type 'Maybe<String>'".clone()
+
+    let ms_idx = LuaeArgSpec { kind: 2i64, name: "int".clone() }
+    let mfixed2 = Vec.new<LuaeArgSpec>()
+    mfixed2.push(ms_idx.clone())
+    let sigmth = LuaeSig { args: mfixed2.clone(), variadic: .None, method: true, engine_arg: false }
+    let fmeth = e.create_function(sigmth.clone(), 81i64)
+    let inv_noobj = e.invoke_wrapped(fmeth.clone(), Vec.new<LuabVal>(), h1.clone())
+    assert inv_noobj.ok == false && inv_noobj.err_kind == 1i64 && inv_noobj.err == "No object argument passed to wrapped method".clone()
+    let methargs = Vec.new<LuabVal>()
+    methargs.push(luab_userdata(1i64, 5i64, 5i64, 9i64))
+    methargs.push(luab_int(5i64))
+    let inv_meth = e.invoke_wrapped(fmeth.clone(), methargs.clone(), h1.clone())
+    assert inv_meth.ok && inv_meth.used.len() == 1u64 && inv_meth.used[0].i == 5i64
+
+    let e_other = luae_engine_create(40i64, true)
+    let inv_foreign = e_other.invoke_wrapped(f1.clone(), args1.clone(), h1.clone())
+    assert inv_foreign.ok == false && inv_foreign.err == "lua reference values cannot be shared between engines".clone()
+    let e_ls = luae_engine_create(41i64, true)
+    let ctx_ls = e_ls.create_context()
+    let ls_val = luab_table_get(ctx_ls.clone(), luab_str("loadstring".clone()))
+    let inv_ls = e_ls.invoke_wrapped(ls_val.clone(), Vec.new<LuabVal>(), h1.clone())
+    assert inv_ls.ok == false && inv_ls.err == "function handle is not a wrapped function".clone()
+}
+
+test "bloodbound.E217c call function limits and result shapes" {
+    let e = luae_engine_create(5i64, true)
+    let f = e.create_function(luae_sig_empty(), 1i64)
+    let c1 = e.call_function(f.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 2i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert c1.ok && c1.shape == 0i64 && c1.values.len() == 1u64 && c1.values[0].tag == 0i64 && e.recursion_level == 0u64
+    let c2 = e.call_function(f.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert c2.ok && c2.shape == 1i64 && c2.values.len() == 1u64 && c2.values[0].tag == 0i64
+    let two = Vec.new<LuabVal>()
+    two.push(luab_int(1i64))
+    two.push(luab_int(2i64))
+    let c3 = e.call_function(f.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 2i64, ret: two.clone(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert c3.ok && c3.shape == 2i64 && c3.values.len() == 2u64
+    let c4 = e.call_function(f.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 3i64, msg: "boom".clone(), hook_ticks: 0u64 })
+    assert c4.ok == false && c4.err_kind == 1i64 && c4.err == "Error code 2, boom".clone() && e.recursion_level == 0u64
+    let c5 = e.call_function(f.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 3i64, msg: "trailing <eof>".clone(), hook_ticks: 0u64 })
+    assert c5.ok == false && c5.err_kind == 2i64 && c5.err == "Error code 2, trailing <eof>".clone()
+    let c_no = e.call_function(luab_int(5i64), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert c_no.ok == false && c_no.err_kind == 1i64 && c_no.err == "Error code 2, attempt to call a nil value".clone()
+
+    e.set_recursion_limit(1u64)
+    e.recursion_level = 1u64
+    let c_rl = e.call_function(f.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 0u64 })
+    assert c_rl.ok == false && c_rl.err_kind == 4i64 && e.recursion_level == 1u64
+    e.recursion_level = 0u64
+    e.set_recursion_limit(0u64)
+
+    let e6 = luae_engine_create(6i64, true)
+    let f6 = e6.create_function(luae_sig_empty(), 1i64)
+    e6.set_instruction_limit(2500u64)
+    let c_ok = e6.call_function(f6.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 3u64 })
+    assert c_ok.ok && e6.instruction_count == 2001u64
+    let c_il = e6.call_function(f6.clone(), Vec.new<LuabVal>(), LuaeHost { ret_kind: 0i64, ret: Vec.new<LuabVal>(), fail: 0i64, msg: "".clone(), hook_ticks: 4u64 })
+    assert c_il.ok == false && c_il.err_kind == 3i64 && c_il.err == "".clone()
+    assert e6.instruction_count == 3001u64 && e6.recursion_level == 0u64
+}
+
+test "bloodbound.E217c context load eval require and handle gc" {
+    let e = luae_engine_create(7i64, true)
+    let ctx = e.create_context()
+    let okc = LuaeCompile { res: 0i64, msg: "".clone(), has_msg: true }
+    let run_err = LuaeRun { fail: 1i64, msg: "boom".clone(), hook_ticks: 0u64, returns: Vec.new<LuabVal>() }
+    let r1 = e.context_load(ctx.clone(), okc.clone(), run_err.clone())
+    assert r1.ok == false && r1.err_kind == 1i64 && r1.err == "Error code 2, boom".clone() && r1.env_slot == 7i64 && e.recursion_level == 0u64
+    let badinc = LuaeCompile { res: 3i64, msg: "'<name>' expected near '<eof>'".clone(), has_msg: true }
+    let r2 = e.context_load(ctx.clone(), badinc.clone(), run_err.clone())
+    assert r2.ok == false && r2.err_kind == 1i64 && r2.err == "Error code 3, '<name>' expected near '<eof>'".clone()
+    let badinc2 = LuaeCompile { res: 3i64, msg: "unexpected symbol <eof>".clone(), has_msg: true }
+    let r2b = e.context_load(ctx.clone(), badinc2.clone(), run_err.clone())
+    assert r2b.ok == false && r2b.err_kind == 2i64 && r2b.err == "Error code 3, unexpected symbol <eof>".clone()
+    let badmem = LuaeCompile { res: 4i64, msg: "".clone(), has_msg: false }
+    let r3 = e.context_load(ctx.clone(), badmem.clone(), run_err.clone())
+    assert r3.ok == false && r3.err_kind == 1i64 && r3.err == "Error code 4, <unknown error>".clone()
+    let run_ok = LuaeRun { fail: 0i64, msg: "".clone(), hook_ticks: 0u64, returns: Vec.new<LuabVal>() }
+    let r4 = e.context_load(ctx.clone(), okc.clone(), run_ok.clone())
+    assert r4.ok && r4.shape == 0i64 && r4.values.len() == 0u64 && r4.env_slot == 7i64
+
+    let rets42 = Vec.new<LuabVal>()
+    rets42.push(luab_int(42i64))
+    let run42 = LuaeRun { fail: 0i64, msg: "".clone(), hook_ticks: 0u64, returns: rets42.clone() }
+    let syn = LuaeCompile { res: 3i64, msg: "syntax".clone(), has_msg: true }
+    let ev1 = e.context_eval(ctx.clone(), syn.clone(), okc.clone(), run42.clone())
+    assert ev1.ok && ev1.shape == 1i64 && ev1.values[0].i == 42i64 && ev1.env_slot == 7i64
+    let syn_eof = LuaeCompile { res: 3i64, msg: "bad <eof>".clone(), has_msg: true }
+    let ev2 = e.context_eval(ctx.clone(), syn.clone(), syn_eof.clone(), run42.clone())
+    assert ev2.ok == false && ev2.err_kind == 2i64 && ev2.err == "Error code 3, bad <eof>".clone()
+    let memerr = LuaeCompile { res: 4i64, msg: "oom".clone(), has_msg: true }
+    let ev3 = e.context_eval(ctx.clone(), memerr.clone(), okc.clone(), run42.clone())
+    assert ev3.ok == false && ev3.err_kind == 1i64 && ev3.err == "Error code 4, oom".clone()
+    let ev4 = e.context_eval(ctx.clone(), okc.clone(), okc.clone(), run_err.clone())
+    assert ev4.ok == false && ev4.err_kind == 1i64 && ev4.err == "Error code 2, boom".clone()
+    e.set_instruction_limit(1000u64)
+    let runticks = LuaeRun { fail: 0i64, msg: "".clone(), hook_ticks: 2u64, returns: Vec.new<LuabVal>() }
+    let ev5 = e.context_eval(ctx.clone(), okc.clone(), okc.clone(), runticks.clone())
+    assert ev5.ok == false && ev5.err_kind == 3i64 && e.instruction_count == 1001u64
+    e.set_instruction_limit(0u64)
+    e.instruction_count = 0u64
+
+    let raw = luab_table_raw_set(ctx.clone(), luab_str("require".clone()), luab_int(5i64))
+    assert raw.1
+    let rqp = e.set_require_function(ctx.clone())
+    let rq = rqp.1.clone()
+    assert rq.tag == 6i64 && rq.slot == -2i64
+    assert luab_val_eq(luab_table_get(rqp.0.clone(), luab_str("require".clone())), rq.clone())
+    let iq1 = e.invoke_require(luab_int(3i64), 0i64, "".clone())
+    assert iq1.ok && iq1.argc == 1u64 && iq1.returns.len() == 0u64
+    let iq2 = e.invoke_require(luab_bool(true), 0i64, "".clone())
+    assert iq2.ok == false && iq2.err_kind == 1i64 && iq2.err == "Error converting LuaValue to type 'LuaString'".clone()
+    let iq3 = e.invoke_require(luab_str("m".clone()), 1i64, "".clone())
+    assert iq3.ok == false && iq3.err_kind == 2i64
+    let iq4 = e.invoke_require(luab_str("m".clone()), 2i64, "".clone())
+    assert iq4.ok == false && iq4.err_kind == 3i64
+    let iq5 = e.invoke_require(luab_str("m".clone()), 3i64, "bad".clone())
+    assert iq5.ok == false && iq5.err_kind == 1i64 && iq5.err == "bad".clone()
+
+    let e8 = luae_engine_create(8i64, true)
+    let fa = e8.create_function(luae_sig_empty(), 11i64)
+    let fb = e8.create_function(luae_sig_empty(), 12i64)
+    assert fa.slot == 7i64 && fb.slot == 8i64
+    e8.destroy_handle(7i64)
+    let fc = e8.create_function(luae_sig_empty(), 13i64)
+    assert fc.slot == 7i64 && e8.next_handle == 8i64
+    let frc = e8.fn_at(7i64)
+    assert frc is .Some(rr) && rr.fn_id == 13i64
+    e8.destroy_handle(8i64)
+    e8.destroy_handle(7i64)
+    let gc1 = e8.collect_garbage(.Some(50u64))
+    assert gc1.nilled == 2u64 && gc1.wrapped_freed == 2u64 && gc1.mode == 0i64 && gc1.steps == 50u64
+    assert e8.last_gc_full == false
+    assert e8.last_gc_steps == 50u64
+    assert e8.free_handles.len() == 0u64
+    assert e8.fns.len() == 5u64
+    let gc2 = e8.collect_garbage(.None)
+    assert gc2.nilled == 0u64 && gc2.mode == 1i64 && e8.last_gc_full
+    let fd = e8.create_function(luae_sig_empty(), 14i64)
+    assert fd.slot == 9i64 && e8.fns.len() == 6u64
+
+    let e9 = luae_engine_create(9i64, true)
+    let last_slot = 0i64
+    let i = 0u64
+    while i < 14u64 {
+        last_slot = e9.place_handle()
+        i = i + 1u64
+    }
+    assert last_slot == 20i64 && e9.next_handle == 20i64 && e9.handle_stack_size == 38i64
+
+    let e10 = luae_engine_create(10i64, true)
+    assert e10.null_term_active() == false
+    e10.null_enforcer_enter()
+    assert e10.null_term == 1i64 && e10.null_term_active()
+    e10.null_enforcer_leave()
+    assert e10.null_term_active() == false
+    e10.set_null_terminated(true)
+    assert e10.null_term == 0i64 && e10.null_term_active() == false
+    e10.set_null_terminated(false)
+    assert e10.null_term == -2147483648i64 && e10.null_term_active() == false
+    e10.null_enforcer_enter()
+    assert e10.null_term_active() == false
+    e10.set_auto_gc(true)
+    assert e10.gc_stopped && e10.gc_stop_arg
+    e10.set_auto_gc(false)
+    assert e10.gc_stopped && e10.gc_stop_arg == false
+    e10.tune_auto_gc(1.5, 2.5)
+    assert e10.gc_pause_pct == 150i64 && e10.gc_stepmul_pct == 250i64
+
+    let e11 = luae_engine_create(11i64, true)
+    let s11 = e11.place_handle()
+    let c11 = e11.copy_handle(s11.clone())
+    assert s11 == 7i64 && c11 == 8i64
+}
+
+// E222c — Projectile manager and networking path.
+// Originals: game/StarProjectile.cpp:34-56 (binary ctor), :58-68 (netStore),
+// :152-166 (writeNetState/readNetState), :587-590 (doWithDelay), :734 (projectile
+// action delayed add), :985-997 (net group layout); game/StarProjectileDatabase.cpp:41-45,
+// 61-66; game/scripting/StarWorldLuaBindings.cpp:1181-1201 (WorldCallbacks::spawnProjectile);
+// game/StarWorldServer.cpp:553-564 (SpawnEntity), :646-665 (EntityCreate), :944-1010 and
+// :1069-1070 (update pass + removal), :1144-1153 (addEntity), :2625-2647 (removeEntity),
+// :2752-2754 (timer); game/StarWorldClient.cpp:282-287, :1359-1365 (client timers);
+// game/StarEntityMap.cpp:18-48, 51-74, 76-82, 92-143.
+// Prefix: prjm_ / Prjm / PRJM_.
+// Model: PrjmMgr owns a WsvServer entity map (E220h) plus one PrjState per live
+// projectile and the world timer queue of delayed spawns. Seams are plain fn
+// parameters (collision/gravity/liquid/tile) as in E222a/E222b.
+// Injected: world collision/gravity/liquid callbacks, tile seams, movement defaults,
+// asset/material/liquid tables (PrjActEnv), RNG stream.
+// Deferred: Lua shouldDestroy/destroy invocation inside the step (script_reply None),
+// NetElement wire encoding (net state is the JSON form used by E220g NPCs),
+// interpolation tracker, wsv destroy/final-delta packets on manager removal, and
+// non-projectile entity types in the packet handlers (their owners' managers).
+
+priv struct PrjmQueued { delay: f32, st: PrjState }
+priv struct PrjmInst {
+    id: i64,
+    mode: i64,
+    origin_connection: u64,
+    interp_enabled: bool,
+    st: PrjState
+}
+priv struct PrjmMgr {
+    srv: WsvServer,
+    insts: Vec<PrjmInst>,
+    queue: Vec<PrjmQueued>,
+    events: Vec<str>
+}
+priv struct PrjmAdded { id: i64, queued: bool }
+priv struct PrjmAddOut { ok: bool, err: WsvErr, added: Vec<PrjmAdded> }
+priv struct PrjmRemoveRes { ok: bool, etype: str, text: str, out: PrjActOut, env: PrjActEnv, removed: bool }
+priv struct PrjmStepRes {
+    ok: bool,
+    err: WsvErr,
+    added: Vec<i64>,
+    updated: Vec<i64>,
+    removed: Vec<i64>,
+    out: PrjActOut,
+    env: PrjActEnv
+}
+priv struct PrjmSpawnCbRes { ok: bool, entity_id: i64, warns: Vec<str>, etype: str, text: str }
+priv struct PrjmRecvRes { ok: bool, err: WsvErr, warns: Vec<str>, entity_id: i64 }
+
+priv fn prjm_inst_index(insts: Vec<PrjmInst>, id: i64) -> i64 {
+    let i = 0u64
+    while i < insts.len() {
+        if insts[i].id == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn prjm_mgr_new(world_w: f64, world_h: f64, begin_id: i64, end_id: i64) -> PrjmMgr {
+    PrjmMgr {
+        srv: wsv_new(world_w, world_h, begin_id, end_id),
+        insts: Vec.new<PrjmInst>(),
+        queue: Vec.new<PrjmQueued>(),
+        events: Vec.new<str>()
+    }
+}
+priv fn prjm_mgr_count(m: PrjmMgr) -> u64 { m.insts.len() }
+priv fn prjm_mgr_ids(m: PrjmMgr) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < m.insts.len() { out.push(m.insts[i].id); i = i + 1u64 }
+    out
+}
+priv fn prjm_mgr_inst(m: PrjmMgr, id: i64) -> Option<PrjmInst> {
+    let idx = prjm_inst_index(m.insts.clone(), id.clone())
+    if idx < 0i64 { return Option<PrjmInst>.None }
+    .Some(m.insts[idx.to_u64()].clone())
+}
+priv fn prjm_mgr_state(m: PrjmMgr, id: i64) -> Option<PrjState> {
+    let idx = prjm_inst_index(m.insts.clone(), id.clone())
+    if idx < 0i64 { return Option<PrjState>.None }
+    .Some(m.insts[idx.to_u64()].st.clone())
+}
+priv fn prjm_mgr_set_state(m0: PrjmMgr, id: i64, st: PrjState) -> PrjmMgr {
+    let m = m0.clone()
+    let idx = prjm_inst_index(m.insts.clone(), id.clone())
+    if idx >= 0i64 {
+        let ist = m.insts[idx.to_u64()].clone()
+        ist.st = st.clone()
+        m.insts[idx.to_u64()] = ist.clone()
+    }
+    m
+}
+// WorldServer client table entry (StarWorldServer.cpp:3040-3041); only the fields the
+// projectile packet handlers read are kept.
+priv fn prjm_mgr_add_client(m0: PrjmMgr, client_id: u64, can_modify: bool, rules: str, interp_enabled: bool, interp_hint: f64) -> (PrjmMgr, WsvErr) {
+    let m = m0.clone()
+    let r = wsv_add_client(m.srv.clone(), client_id.clone(), false, false, can_modify, rules.clone(), interp_enabled, interp_hint, 0.0)
+    if wsv_err_nonempty(r.1.clone()) { return (m.clone(), r.1.clone()) }
+    m.srv = r.0.clone()
+    (m, wsv_ok())
+}
+
+// Entity map entry for a live projectile (EmEntity bound box = config boundBox,
+// position = movement controller position, unique id = setup uniqueId).
+priv fn prjm_ent(id: i64, mode: i64, st: PrjState) -> EmEntity {
+    let pos = mvc_position(st.mc.clone())
+    let bb = st.cfg.bound_box.clone()
+    let e = em_entity_new(id, EF_TYPE_PROJECTILE, pos, bb.mn, bb.mx, st.unique_id.clone())
+    e.mode = .Some(mode)
+    e
+}
+
+// WorldServer::addEntity(entity, connection, entityId) (StarWorldServer.cpp:1144-1153):
+// reserveEntityId -> init(Master, connection) -> map add (projectiles are not tile
+// entities, so no tile hook). The reserved next id survives an init/add failure.
+priv fn prjm_mgr_add(m0: PrjmMgr, st0: PrjState, world: PrjWorld, connection: u64, requested_id: i64) -> (PrjmMgr, i64, WsvErr) {
+    let m = m0.clone()
+    let rs = em_reserve_specific(m.srv.map.clone(), requested_id.clone())
+    if rs.2 != "" { return (m0.clone(), 0i64, wsv_err("EntityMapException", rs.2.clone())) }
+    let id = rs.1.clone()
+    let ini = prj_init(st0.clone(), world.clone(), id.clone(), true)
+    if ini.ok == false {
+        m.srv.map = rs.0.clone()
+        return (m, 0i64, wsv_err(ini.etype.clone(), ini.text.clone()))
+    }
+    let ent = prjm_ent(id.clone(), WSV_MODE_MASTER, ini.st.clone())
+    let ad = em_add(rs.0.clone(), ent.clone())
+    if ad.1 != "" {
+        m.srv.map = rs.0.clone()
+        return (m, 0i64, wsv_err("EntityMapException", ad.1.clone()))
+    }
+    m.srv.map = ad.0.clone()
+    m.srv.roles.push(WsvRole {
+        id: id.clone(),
+        origin_connection: connection.clone(),
+        client_entity_mode: ini.st.cfg.client_entity_mode.clone(),
+        master_only: ini.st.cfg.master_only.clone(),
+        should_destroy: false
+    })
+    m.insts.push(PrjmInst {
+        id: id.clone(),
+        mode: WSV_MODE_MASTER,
+        origin_connection: connection.clone(),
+        interp_enabled: false,
+        st: ini.st.clone()
+    })
+    m.events.push("add:${id}")
+    (m, id.clone(), wsv_ok())
+}
+
+// removeEntity(id, andDie=false) (StarWorldServer.cpp:2625-2647): uninit, drop from the
+// map and the role table without running destroy.
+priv fn prjm_mgr_drop(m0: PrjmMgr, id: i64) -> (PrjmMgr, bool) {
+    let m = m0.clone()
+    let idx = prjm_inst_index(m.insts.clone(), id.clone())
+    if idx < 0i64 { return (m.clone(), false) }
+    let st = m.insts[idx.to_u64()].st.clone()
+    prj_uninit(st.clone())
+    let ni = Vec.new<PrjmInst>()
+    let i = 0u64
+    while i < m.insts.len() {
+        if m.insts[i].id != id { ni.push(m.insts[i].clone()) }
+        i = i + 1u64
+    }
+    m.insts = ni.clone()
+    let nr = Vec.new<WsvRole>()
+    let ri = 0u64
+    while ri < m.srv.roles.len() {
+        if m.srv.roles[ri].id != id { nr.push(m.srv.roles[ri].clone()) }
+        ri = ri + 1u64
+    }
+    m.srv.roles = nr.clone()
+    let rm = em_remove(m.srv.map.clone(), id.clone())
+    m.srv.map = rm.0.clone()
+    m.events.push("remove:${id}")
+    (m, true)
+}
+
+// removeEntity(id, andDie=true): destroy() queues actionOnReap and actionOnHit/Timeout
+// into the pending queue (StarProjectile.cpp:174-190), those actions execute here
+// (E222b dispatch), then uninit and map removal follow.
+priv fn prjm_mgr_remove(m0: PrjmMgr, id: i64, and_die: bool, world: PrjWorld, env0: PrjActEnv,
+    find_empty: fn(PrjTile, i64, u64) -> Vec<PrjTile>,
+    place: fn(PrjPlace) -> bool,
+    line_collision: fn(PrjTile, PrjTile) -> bool,
+    mod_at: fn(i64, i64, i64) -> i64) -> (PrjmMgr, PrjmRemoveRes) {
+    let m = m0.clone()
+    let env = env0.clone()
+    let out = prj_act_out_new()
+    let idx = prjm_inst_index(m.insts.clone(), id.clone())
+    if idx < 0i64 {
+        return (m.clone(), PrjmRemoveRes { ok: true, etype: "".clone(), text: "".clone(), out: out.clone(), env: env.clone(), removed: false })
+    }
+    if and_die == false {
+        let dr = prjm_mgr_drop(m.clone(), id.clone())
+        return (dr.0.clone(), PrjmRemoveRes { ok: true, etype: "".clone(), text: "".clone(), out: out.clone(), env: env.clone(), removed: dr.1.clone() })
+    }
+    let st = m.insts[idx.to_u64()].st.clone()
+    let d = prj_destroy(st.clone())
+    if d.ok == false {
+        let kept = prjm_mgr_set_state(m.clone(), id.clone(), d.st.clone())
+        return (kept, PrjmRemoveRes { ok: false, etype: d.etype.clone(), text: d.text.clone(), out: out.clone(), env: env.clone(), removed: false })
+    }
+    let rp = prj_run_pending(d.st.clone(), "".clone(), world.clone(), env.clone(), find_empty, place, line_collision, mod_at)
+    let out2 = prj_out_merge(out.clone(), rp.out.clone())
+    if rp.ok == false {
+        let kept = prjm_mgr_set_state(m.clone(), id.clone(), rp.st.clone())
+        return (kept, PrjmRemoveRes { ok: false, etype: rp.etype.clone(), text: rp.text.clone(), out: out2.clone(), env: rp.env.clone(), removed: false })
+    }
+    let dr2 = prjm_mgr_drop(m.clone(), id.clone())
+    (dr2.0.clone(), PrjmRemoveRes { ok: true, etype: "".clone(), text: "".clone(), out: out2.clone(), env: rp.env.clone(), removed: dr2.1.clone() })
+}
+
+// Projectile::processAction doWithDelay (StarProjectile.cpp:587-590): stepsDelay 0 adds
+// the projectile now, any other value appends a world timer of stepsDelay / 60.f
+// (StarWorldServer.cpp:2752-2754).
+priv fn prjm_mgr_add_spawn(m0: PrjmMgr, sp: PrjSpawnProj, world: PrjWorld) -> (PrjmMgr, PrjmAdded, WsvErr) {
+    if sp.delay <= 0.0f32 {
+        let ad = prjm_mgr_add(m0.clone(), sp.projectile.clone(), world.clone(), WSV_SERVER_CONNECTION, 0i64)
+        return (ad.0.clone(), PrjmAdded { id: ad.1.clone(), queued: false }, ad.2.clone())
+    }
+    let m = m0.clone()
+    m.queue.push(PrjmQueued { delay: sp.delay.clone(), st: sp.projectile.clone() })
+    (m, PrjmAdded { id: 0i64, queued: true }, wsv_ok())
+}
+// Applies the spawn requests an action record produced (PrjActOut.spawns), in order.
+priv fn prjm_mgr_apply_out(m0: PrjmMgr, out: PrjActOut, world: PrjWorld) -> (PrjmMgr, PrjmAddOut) {
+    let m = m0.clone()
+    let res = PrjmAddOut { ok: true, err: wsv_ok(), added: Vec.new<PrjmAdded>() }
+    let i = 0u64
+    while i < out.spawns.len() {
+        let r = prjm_mgr_add_spawn(m.clone(), out.spawns[i].clone(), world.clone())
+        m = r.0.clone()
+        res.added.push(r.1.clone())
+        if wsv_err_nonempty(r.2.clone()) {
+            res.ok = false
+            res.err = r.2.clone()
+            return (m, res)
+        }
+        i = i + 1u64
+    }
+    (m, res)
+}
+
+// WorldServer::update timer phase (StarWorldServer.cpp:968-973): each timer's delay is
+// reduced by dt, every timer reaching <= 0 fires after the scan in list order, and
+// timers appended by a fired action are not visited in this pass.
+priv fn prjm_mgr_tick_timers(m0: PrjmMgr, dt: f64, world: PrjWorld) -> (PrjmMgr, Vec<i64>, WsvErr) {
+    let m = m0.clone()
+    let added = Vec.new<i64>()
+    let keep = Vec.new<PrjmQueued>()
+    let fire = Vec.new<PrjState>()
+    let dt32 = dt.to_f32()
+    let i = 0u64
+    while i < m.queue.len() {
+        let q = m.queue[i].clone()
+        q.delay = q.delay - dt32
+        if q.delay <= 0.0f32 { fire.push(q.st.clone()) } else { keep.push(q.clone()) }
+        i = i + 1u64
+    }
+    m.queue = keep.clone()
+    let k = 0u64
+    while k < fire.len() {
+        let ad = prjm_mgr_add(m.clone(), fire[k].clone(), world.clone(), WSV_SERVER_CONNECTION, 0i64)
+        m = ad.0.clone()
+        if wsv_err_nonempty(ad.2.clone()) { return (m.clone(), added.clone(), ad.2.clone()) }
+        added.push(ad.1.clone())
+        k = k + 1u64
+    }
+    (m, added.clone(), wsv_ok())
+}
+
+// One WorldServer::update step for projectiles (StarWorldServer.cpp:967-1070):
+// timers -> update pass in entityType order (snapshot, so entities added from a
+// callback wait for the next step) -> remove every master whose shouldDestroy()
+// holds, in visit order. Pending actions queued by tickShared (collide/periodic) run
+// right after each update, as processAction does in C++.
+priv fn prjm_mgr_step(m0: PrjmMgr, dt: f64, step: u64, world: PrjWorld, env0: PrjActEnv,
+    gravity_at: fn(V2) -> f64,
+    liquid_at: fn(RectD, V2, bool) -> MvcLiquidLevel,
+    moving_collision_at: fn(MvcMovingCollisionId) -> Option<MvcMovingCollision>,
+    collide: fn(MvcCollisionQuery) -> MvcCollisionResult,
+    force_regions: Vec<MvcForceRegion>,
+    find_empty: fn(PrjTile, i64, u64) -> Vec<PrjTile>,
+    place: fn(PrjPlace) -> bool,
+    line_collision: fn(PrjTile, PrjTile) -> bool,
+    mod_at: fn(i64, i64, i64) -> i64) -> (PrjmMgr, PrjmStepRes) {
+    let m = m0.clone()
+    let env = env0.clone()
+    let res = PrjmStepRes {
+        ok: true,
+        err: wsv_ok(),
+        added: Vec.new<i64>(),
+        updated: Vec.new<i64>(),
+        removed: Vec.new<i64>(),
+        out: prj_act_out_new(),
+        env: env0.clone()
+    }
+    let tm = prjm_mgr_tick_timers(m.clone(), dt.clone(), world.clone())
+    m = tm.0.clone()
+    let ti = 0u64
+    while ti < tm.1.len() { res.added.push(tm.1[ti].clone()); ti = ti + 1u64 }
+    if wsv_err_nonempty(tm.2.clone()) {
+        res.ok = false
+        res.err = tm.2.clone()
+        res.env = env.clone()
+        return (m, res)
+    }
+    let ids = Vec.new<i64>()
+    let types = Vec.new<i64>()
+    let i0 = 0u64
+    while i0 < m.srv.map.entries.len() {
+        ids.push(m.srv.map.entries[i0].id)
+        types.push(m.srv.map.entries[i0].ent_type)
+        i0 = i0 + 1u64
+    }
+    let order = em_sort_ids_by_type(ids.clone(), types.clone())
+    let to_remove = Vec.new<i64>()
+    let k = 0u64
+    while k < order.len() {
+        let id = order[k].clone()
+        let idx = prjm_inst_index(m.insts.clone(), id.clone())
+        if idx >= 0i64 {
+            let ist = m.insts[idx.to_u64()].clone()
+            let up = prj_update(ist.st.clone(), dt.clone(), world.clone(), gravity_at, liquid_at, moving_collision_at, collide, force_regions.clone())
+            if up.ok == false {
+                res.ok = false
+                res.err = wsv_err(up.etype.clone(), up.text.clone())
+                res.env = env.clone()
+                return (m, res)
+            }
+            let rp = prj_run_pending(up.st.clone(), "".clone(), world.clone(), env.clone(), find_empty, place, line_collision, mod_at)
+            env = rp.env.clone()
+            res.out = prj_out_merge(res.out.clone(), rp.out.clone())
+            if rp.ok == false {
+                m = prjm_mgr_set_state(m.clone(), id.clone(), rp.st.clone())
+                res.ok = false
+                res.err = wsv_err(rp.etype.clone(), rp.text.clone())
+                res.env = env.clone()
+                return (m, res)
+            }
+            let ao = prjm_mgr_apply_out(m.clone(), rp.out.clone(), world.clone())
+            m = ao.0.clone()
+            let ai = 0u64
+            while ai < ao.1.added.len() {
+                if ao.1.added[ai].queued == false { res.added.push(ao.1.added[ai].id.clone()) }
+                ai = ai + 1u64
+            }
+            if ao.1.ok == false {
+                m = prjm_mgr_set_state(m.clone(), id.clone(), rp.st.clone())
+                res.ok = false
+                res.err = ao.1.err.clone()
+                res.env = env.clone()
+                return (m, res)
+            }
+            m = prjm_mgr_set_state(m.clone(), id.clone(), rp.st.clone())
+            let sd = prj_should_destroy(rp.st.clone(), Option<bool>.None)
+            let mi = em_index(m.srv.map.clone(), id.clone())
+            if mi >= 0i64 {
+                m.srv.map.entries[mi.to_u64()].destroy = sd.clone()
+                let pos = mvc_position(rp.st.mc.clone())
+                m.srv.map.entries[mi.to_u64()].pos = LV2 { x: pos.x.to_f32(), y: pos.y.to_f32() }
+                let info = em_set_entity_info(m.srv.map.clone(), mi)
+                m.srv.map = info.0.clone()
+                if info.1 != "" {
+                    res.ok = false
+                    res.err = wsv_err("EntityMapException", info.1.clone())
+                    res.env = env.clone()
+                    return (m, res)
+                }
+            }
+            res.updated.push(id.clone())
+            if sd && ist.mode == WSV_MODE_MASTER { to_remove.push(id.clone()) }
+        }
+        k = k + 1u64
+    }
+    let q = 0u64
+    while q < to_remove.len() {
+        let id = to_remove[q].clone()
+        let rm = prjm_mgr_remove(m.clone(), id.clone(), true, world.clone(), env.clone(), find_empty, place, line_collision, mod_at)
+        m = rm.0.clone()
+        env = rm.1.env.clone()
+        res.out = prj_out_merge(res.out.clone(), rm.1.out.clone())
+        if rm.1.ok == false {
+            res.ok = false
+            res.err = wsv_err(rm.1.etype.clone(), rm.1.text.clone())
+            res.env = env.clone()
+            return (m, res)
+        }
+        let ao2 = prjm_mgr_apply_out(m.clone(), rm.1.out.clone(), world.clone())
+        m = ao2.0.clone()
+        let bi = 0u64
+        while bi < ao2.1.added.len() {
+            if ao2.1.added[bi].queued == false { res.added.push(ao2.1.added[bi].id.clone()) }
+            bi = bi + 1u64
+        }
+        if ao2.1.ok == false {
+            res.ok = false
+            res.err = ao2.1.err.clone()
+            res.env = env.clone()
+            return (m, res)
+        }
+        if rm.1.removed { res.removed.push(id.clone()) }
+        q = q + 1u64
+    }
+    res.env = env.clone()
+    (m, res)
+}
+
+// Projectile net group state (StarProjectile.cpp:152-166, 985-997): the top group holds
+// the sorted force enabled flags, the sorted moving-collision enabled flags,
+// m_collisionEvent, the movement controller and the effect emitter. JSON form follows
+// the E220g NPC net-state convention (NetElement byte encoding is Deferred).
+priv fn prjm_effect_to_json(e: PrjEffect) -> std.json.Value {
+    let sb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < e.sources.len() { sb.push(oj_jv_str(e.sources[i].clone())); i = i + 1u64 }
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("sources".clone(), oj_jv_list(sb)))
+    entries.push(("sourcePosition".clone(), prj_num_arr2(e.source_position.x.clone(), e.source_position.y.clone())))
+    entries.push(("direction".clone(), std.json.Value.from_i64(e.direction.clone())))
+    entries.push(("tickCount".clone(), std.json.Value.from_u64(e.tick_count.clone())))
+    entries.push(("lastTickDt".clone(), oj_jv_f64(e.last_tick_dt.to_f64())))
+    entries.push(("lastMode".clone(), std.json.Value.from_i64(e.last_mode.clone())))
+    vj_obj_build(entries.clone())
+}
+priv fn prjm_net_states(st: PrjState) -> std.json.Value {
+    let forces = oj_obj_empty()
+    let i = 0u64
+    while i < st.physics_forces.len() {
+        forces = jp_obj_set(forces.clone(), st.physics_forces[i].name.clone(), oj_jv_bool(st.physics_forces[i].enabled.clone()))
+        i = i + 1u64
+    }
+    let colls = oj_obj_empty()
+    let j = 0u64
+    while j < st.physics_collisions.len() {
+        colls = jp_obj_set(colls.clone(), st.physics_collisions[j].name.clone(), oj_jv_bool(st.physics_collisions[j].enabled.clone()))
+        j = j + 1u64
+    }
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("physicsForces".clone(), forces.clone()))
+    entries.push(("physicsCollisions".clone(), colls.clone()))
+    entries.push(("collisionEvent".clone(), oj_jv_bool(st.collision_event.clone())))
+    entries.push(("movementController".clone(), mvc_store_state(st.mc.clone())))
+    entries.push(("effectEmitter".clone(), prjm_effect_to_json(st.effect.clone())))
+    vj_obj_build(entries.clone())
+}
+priv fn prjm_net_packet(st: PrjState, from_version: u64) -> std.json.Value {
+    let entries = Vec.new<(str, std.json.Value)>()
+    entries.push(("fromVersion".clone(), std.json.Value.from_u64(from_version.clone())))
+    entries.push(("states".clone(), prjm_net_states(st.clone())))
+    vj_obj_build(entries.clone())
+}
+// Projectile::writeNetState (StarProjectile.cpp:152-154).
+priv fn prjm_write_net_state(st: PrjState, from_version: u64) -> std.json.Value {
+    prjm_net_packet(st, from_version)
+}
+// Projectile::readNetState (StarProjectile.cpp:156-158): elements are read back by their
+// registered names; a missing element key fails with the JsonException get text.
+priv fn prjm_read_net_state(st0: PrjState, data: std.json.Value) -> PrjStateRes {
+    let st = st0.clone()
+    let g = mon_j_get(data.clone(), "states".clone())
+    if g.ok == false { return prj_state_fail("JsonException".clone(), g.text.clone(), st.clone()) }
+    let s = g.val.clone()
+    let fo = mon_j_get(s.clone(), "physicsForces".clone())
+    if fo.ok == false { return prj_state_fail("JsonException".clone(), fo.text.clone(), st.clone()) }
+    let i = 0u64
+    while i < st.physics_forces.len() {
+        let b = mon_j_get_bool(fo.val.clone(), st.physics_forces[i].name.clone())
+        if b.ok == false { return prj_state_fail("JsonException".clone(), b.text.clone(), st.clone()) }
+        st.physics_forces[i].enabled = b.value.clone()
+        i = i + 1u64
+    }
+    let co = mon_j_get(s.clone(), "physicsCollisions".clone())
+    if co.ok == false { return prj_state_fail("JsonException".clone(), co.text.clone(), st.clone()) }
+    let j = 0u64
+    while j < st.physics_collisions.len() {
+        let b2 = mon_j_get_bool(co.val.clone(), st.physics_collisions[j].name.clone())
+        if b2.ok == false { return prj_state_fail("JsonException".clone(), b2.text.clone(), st.clone()) }
+        st.physics_collisions[j].enabled = b2.value.clone()
+        j = j + 1u64
+    }
+    let ce = mon_j_get_bool(s.clone(), "collisionEvent".clone())
+    if ce.ok == false { return prj_state_fail("JsonException".clone(), ce.text.clone(), st.clone()) }
+    st.collision_event = ce.value.clone()
+    let mv = mon_j_get(s.clone(), "movementController".clone())
+    if mv.ok == false { return prj_state_fail("JsonException".clone(), mv.text.clone(), st.clone()) }
+    let ml = mvc_load_state(st.mc.clone(), mv.val.clone())
+    if ml.ok == false { return prj_state_fail("JsonException".clone(), ml.text.clone(), st.clone()) }
+    st.mc = ml.ctrl.clone()
+    let ef = mon_j_get(s.clone(), "effectEmitter".clone())
+    if ef.ok == false { return prj_state_fail("JsonException".clone(), ef.text.clone(), st.clone()) }
+    let es = mon_j_get(ef.val.clone(), "sources".clone())
+    if es.ok == false { return prj_state_fail("JsonException".clone(), es.text.clone(), st.clone()) }
+    let sl = mon_j_to_string_list(es.val.clone())
+    if sl.0 == false { return prj_state_fail("JsonException".clone(), sl.1.clone(), st.clone()) }
+    st.effect.sources = sl.2.clone()
+    let sp = mon_j_get(ef.val.clone(), "sourcePosition".clone())
+    if sp.ok == false { return prj_state_fail("JsonException".clone(), sp.text.clone(), st.clone()) }
+    let sv = stcv_vec2_from_json(sp.val.clone())
+    if sv.0 == false { return prj_state_fail("JsonException".clone(), sv.1.clone(), st.clone()) }
+    st.effect.source_position = V2 { x: sv.2.to_f32().to_f64(), y: sv.3.to_f32().to_f64() }
+    let di = mon_j_get_i64(ef.val.clone(), "direction".clone())
+    if di.ok == false { return prj_state_fail("JsonException".clone(), di.text.clone(), st.clone()) }
+    st.effect.direction = di.value.clone()
+    let tc = mon_j_get_u64(ef.val.clone(), "tickCount".clone())
+    if tc.ok == false { return prj_state_fail("JsonException".clone(), tc.text.clone(), st.clone()) }
+    st.effect.tick_count = tc.value.clone()
+    let ld = mon_j_get_f64(ef.val.clone(), "lastTickDt".clone())
+    if ld.ok == false { return prj_state_fail("JsonException".clone(), ld.text.clone(), st.clone()) }
+    st.effect.last_tick_dt = ld.value.to_f32()
+    let lm = mon_j_get_i64(ef.val.clone(), "lastMode".clone())
+    if lm.ok == false { return prj_state_fail("JsonException".clone(), lm.text.clone(), st.clone()) }
+    st.effect.last_mode = lm.value.clone()
+    prj_state_ok(st)
+}
+
+// EntityFactory netStore seam for a projectile (StarEntityFactory.cpp:58-59,
+// StarProjectile.cpp:58-68) and the WorldServer queueUpdatePackets store callback
+// (StarWorldServer.cpp:2434-2440).
+priv fn prjm_mgr_net_store(m: PrjmMgr, id: i64, rules: str) -> WsvStoreOut {
+    let idx = prjm_inst_index(m.insts.clone(), id.clone())
+    if idx < 0i64 { return WsvStoreOut { bytes: Vec.new<u8>(), err: wsv_err("MapException", "Key '${id}' not found in Map::get()") } }
+    wsv_store_ok(prj_net_store(m.insts[idx.to_u64()].st.clone()))
+}
+priv fn prjm_mgr_write_net_state(m: PrjmMgr, id: i64, from_version: u64) -> (std.json.Value, WsvErr) {
+    let idx = prjm_inst_index(m.insts.clone(), id.clone())
+    if idx < 0i64 { return (std.json.Value.Null, wsv_err("MapException", "Key '${id}' not found in Map::get()")) }
+    (prjm_write_net_state(m.insts[idx.to_u64()].st.clone(), from_version.clone()), wsv_ok())
+}
+
+// WorldCallbacks::spawnProjectile (game/scripting/StarWorldLuaBindings.cpp:1181-1201):
+// create from the database with `parameters` (null becomes {}), set initial position
+// and direction, source entity (id default NullEntityId), addEntity with the caller
+// connection, return the id only while in world; every error becomes the
+// "Could not spawn Projectile of type ..." warning and an empty Maybe.
+priv fn prjm_world_spawn_projectile(m0: PrjmMgr, db: PrjDb, world: PrjWorld, movement_defaults: std.json.Value,
+    projectile_type: str, spawn_position: V2, source_entity_id: Option<i64>, direction: Option<V2>,
+    track_source_entity: bool, parameters: std.json.Value, connection: u64) -> (PrjmMgr, PrjmSpawnCbRes) {
+    let m = m0.clone()
+    let warns = Vec.new<str>()
+    let params = if parameters.clone() is .Null { oj_obj_empty() } else { parameters.clone() }
+    let created = prj_db_create(db.clone(), projectile_type.clone(), params.clone(), movement_defaults.clone())
+    if created.ok == false {
+        warns.push("Could not spawn Projectile of type '${projectile_type}', exception caught: ${wsv_what(wsv_err(created.etype.clone(), created.text.clone()))}")
+        return (m, PrjmSpawnCbRes { ok: false, entity_id: 0i64, warns: warns.clone(), etype: created.etype.clone(), text: created.text.clone() })
+    }
+    let st = prj_set_initial_position(created.st.clone(), spawn_position.clone())
+    if direction is .None {
+        warns.push("Could not spawn Projectile of type '${projectile_type}', exception caught: (InvalidMaybeAccessException)")
+        return (m, PrjmSpawnCbRes { ok: false, entity_id: 0i64, warns: warns.clone(), etype: "InvalidMaybeAccessException".clone(), text: "".clone() })
+    }
+    let dir = direction ?? V2 { x: 0.0, y: 0.0 }
+    let st2 = prj_set_initial_direction(st.clone(), dir.clone())
+    let src = source_entity_id ?? PRJ_NULL_ENTITY_ID
+    let st3 = prj_set_source_entity(st2.clone(), src, track_source_entity, world.clone())
+    let ad = prjm_mgr_add(m.clone(), st3.clone(), world.clone(), connection.clone(), 0i64)
+    m = ad.0.clone()
+    if wsv_err_nonempty(ad.2.clone()) {
+        warns.push("Could not spawn Projectile of type '${projectile_type}', exception caught: ${wsv_what(ad.2.clone())}")
+        return (m, PrjmSpawnCbRes { ok: false, entity_id: 0i64, warns: warns.clone(), etype: ad.2.etype.clone(), text: ad.2.text.clone() })
+    }
+    (m, PrjmSpawnCbRes { ok: true, entity_id: ad.1.clone(), warns: warns.clone(), etype: "".clone(), text: "".clone() })
+}
+
+// Incoming EntityCreatePacket (StarWorldServer.cpp:646-665) for a projectile: id space
+// check before the try (WorldServerException), duplicate id removes the old entity
+// first (andDie=false), netLoadEntity -> netLoadProjectile, readNetState(first, 0),
+// init(Slave, clientId), add to the map directly (no reserve, no tile hook) and
+// enableInterpolation when the client's tracker has it enabled.
+priv fn prjm_handle_entity_create(m0: PrjmMgr, db: PrjDb, movement_defaults: std.json.Value, world: PrjWorld,
+    client_id: u64, entity_id: i64, store: Vec<u8>, first_state: std.json.Value, rules: str,
+    interp_enabled: bool, interp_hint: f64) -> (PrjmMgr, PrjmRecvRes) {
+    let m = m0.clone()
+    let res = PrjmRecvRes { ok: true, err: wsv_ok(), warns: Vec.new<str>(), entity_id: 0i64 }
+    let ci = wsv_client_index(m.srv.clients.clone(), client_id.clone())
+    if ci < 0i64 {
+        res.ok = false
+        res.err = wsv_err("MapException", "Key '${client_id}' not found in Map::get()")
+        return (m, res)
+    }
+    let chk = wsv_entity_id_in_space(entity_id.clone(), client_id.clone())
+    if chk.0 == false {
+        res.ok = false
+        if wsv_err_nonempty(chk.1.clone()) {
+            res.err = chk.1.clone()
+        } else {
+            res.err = wsv_err("WorldServerException", "WorldServer received entity create packet with illegal entity id ${entity_id}.")
+        }
+        return (m, res)
+    }
+    if em_contains(m.srv.map.clone(), entity_id.clone()) {
+        m.events.push("error:WorldServer received duplicate entity create packet from client, deleting old entity ${entity_id}")
+        let dr = prjm_mgr_drop(m.clone(), entity_id.clone())
+        m = dr.0.clone()
+    }
+    let loaded = prj_db_net_load_projectile(db.clone(), store.clone(), movement_defaults.clone())
+    if loaded.ok == false {
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(wsv_err(loaded.etype.clone(), loaded.text.clone()))}")
+        return (m, res)
+    }
+    m.events.push("load:${entity_id}:${store.len()}:${rules}")
+    let rd = prjm_read_net_state(loaded.st.clone(), first_state.clone())
+    if rd.ok == false {
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(wsv_err(rd.etype.clone(), rd.text.clone()))}")
+        return (m, res)
+    }
+    let ini = prj_init(rd.st.clone(), world.clone(), entity_id.clone(), false)
+    if ini.ok == false {
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(wsv_err(ini.etype.clone(), ini.text.clone()))}")
+        return (m, res)
+    }
+    let ent = prjm_ent(entity_id.clone(), WSV_MODE_SLAVE, ini.st.clone())
+    let ad = em_add(m.srv.map.clone(), ent.clone())
+    if ad.1 != "" {
+        res.warns.push("WorldServer: rejected EntityCreate from client ${client_id}: ${wsv_what(wsv_err("EntityMapException", ad.1.clone()))}")
+        return (m, res)
+    }
+    m.srv.map = ad.0.clone()
+    m.srv.roles.push(WsvRole {
+        id: entity_id.clone(),
+        origin_connection: client_id.clone(),
+        client_entity_mode: ini.st.cfg.client_entity_mode.clone(),
+        master_only: ini.st.cfg.master_only.clone(),
+        should_destroy: false
+    })
+    m.insts.push(PrjmInst {
+        id: entity_id.clone(),
+        mode: WSV_MODE_SLAVE,
+        origin_connection: client_id.clone(),
+        interp_enabled: interp_enabled.clone(),
+        st: ini.st.clone()
+    })
+    m.events.push("init:${entity_id}:Slave:${client_id}")
+    m.events.push("add:${entity_id}")
+    if interp_enabled { m.events.push("enableInterp:${entity_id}:${mo_fmt_f64(interp_hint.clone())}") }
+    res.entity_id = entity_id.clone()
+    (m, res)
+}
+
+// Incoming SpawnEntityPacket (StarWorldServer.cpp:553-564) for a projectile: tile entity
+// types need canModify, projectiles do not; netLoadEntity -> readNetState(first, 0) ->
+// addEntity(entity, clientId) (Master with the client as origin connection). Other
+// entity types belong to their own managers.
+priv fn prjm_handle_spawn_entity(m0: PrjmMgr, db: PrjDb, movement_defaults: std.json.Value, world: PrjWorld,
+    client_id: u64, can_modify: bool, entity_type: i64, store: Vec<u8>, first_state: std.json.Value,
+    rules: str) -> (PrjmMgr, PrjmRecvRes) {
+    let m = m0.clone()
+    let res = PrjmRecvRes { ok: true, err: wsv_ok(), warns: Vec.new<str>(), entity_id: 0i64 }
+    let ci = wsv_client_index(m.srv.clients.clone(), client_id.clone())
+    if ci < 0i64 {
+        res.ok = false
+        res.err = wsv_err("MapException", "Key '${client_id}' not found in Map::get()")
+        return (m, res)
+    }
+    if entity_type != EF_TYPE_PROJECTILE { return (m, res) }
+    if !(can_modify || !(entity_type == EF_TYPE_OBJECT || entity_type == EF_TYPE_PLANT)) { return (m, res) }
+    let loaded = prj_db_net_load_projectile(db.clone(), store.clone(), movement_defaults.clone())
+    if loaded.ok == false {
+        res.warns.push("WorldServer: rejected SpawnEntity from client ${client_id}: ${wsv_what(wsv_err(loaded.etype.clone(), loaded.text.clone()))}")
+        return (m, res)
+    }
+    m.events.push("load:${entity_type}:${store.len()}:${rules}")
+    let rd = prjm_read_net_state(loaded.st.clone(), first_state.clone())
+    if rd.ok == false {
+        res.warns.push("WorldServer: rejected SpawnEntity from client ${client_id}: ${wsv_what(wsv_err(rd.etype.clone(), rd.text.clone()))}")
+        return (m, res)
+    }
+    let ad = prjm_mgr_add(m.clone(), rd.st.clone(), world.clone(), client_id.clone(), 0i64)
+    m = ad.0.clone()
+    if wsv_err_nonempty(ad.2.clone()) {
+        res.warns.push("WorldServer: rejected SpawnEntity from client ${client_id}: ${wsv_what(ad.2.clone())}")
+        return (m, res)
+    }
+    res.entity_id = ad.1.clone()
+    (m, res)
+}
+
+// E222c — Projectile manager and networking tests (helpers prefix e222c_, tests bloodbound.E222c).
+// Every expected value comes from the cited original or the documented model choice.
+
+priv fn e222c_cfg(name: str, extra: str) -> str {
+    "{\"projectileName\":\"${name}\",\"image\":\"/i.png\",\"physics\":\"nocollide\"${extra}}"
+}
+priv fn e222c_path(name: str) -> str { "/projectiles/e222c/${name}.projectile" }
+priv fn e222c_st(name: str, extra: str, params: str) -> PrjState {
+    e222a_state(e222c_cfg(name.clone(), extra.clone()), e222c_path(name), params.clone()).st.clone()
+}
+priv fn e222c_db() -> PrjDb {
+    let db = prj_db_new()
+    db = prj_db_add_file(db, oj_t_parse(e222c_cfg("t".clone(), ",\"speed\":60".clone())), e222c_path("t".clone()), e222a_physics_table())
+    db = prj_db_add_file(db, oj_t_parse(e222c_cfg("t2".clone(), ",\"speed\":30".clone())), e222c_path("t2".clone()), e222a_physics_table())
+    db = prj_db_add_file(db, oj_t_parse(e222c_cfg("t3".clone(), ",\"speed\":60,\"actionOnReap\":[{\"action\":\"item\",\"name\":\"drip\"}]".clone())), e222c_path("t3".clone()), e222a_physics_table())
+    db = prj_db_add_file(db, oj_t_parse(e222c_cfg("t4".clone(), ",\"speed\":60,\"actionOnReap\":[{\"action\":\"projectile\",\"type\":\"t2\",\"config\":{\"speed\":10}}]".clone())), e222c_path("t4".clone()), e222a_physics_table())
+    db = prj_db_add_file(db, oj_t_parse(e222c_cfg("t5".clone(), ",\"speed\":60,\"actionOnReap\":[{\"action\":\"projectile\",\"type\":\"t2\",\"config\":{\"speed\":10},\"delaySteps\":30}]".clone())), e222c_path("t5".clone()), e222a_physics_table())
+    db
+}
+priv fn e222c_world() -> PrjWorld { prj_world_new(100i64, 50.0, false) }
+priv fn e222c_mgr() -> PrjmMgr { prjm_mgr_new(100.0, 50.0, 1i64, 1000i64) }
+priv fn e222c_env(db: PrjDb) -> PrjActEnv { prj_act_env_new(db.clone(), e222a_defaults(), 7u64) }
+priv fn e222c_step(m: PrjmMgr, dt: f64, step: u64, world: PrjWorld, env: PrjActEnv, collide: fn(MvcCollisionQuery) -> MvcCollisionResult) -> (PrjmMgr, PrjmStepRes) {
+    prjm_mgr_step(m, dt, step, world, env, e222a_g0, e222a_liquid_none, e222a_moving_none, collide, Vec.new<MvcForceRegion>(), e222b_find_empty_none, e222b_place_all, e222b_line_none, e222b_mod_7)
+}
+priv fn e222c_near(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000001 }
+
+test "bloodbound.E222c manager add ids and queue timers" {
+    let w = e222c_world()
+    let m0 = e222c_mgr()
+    assert prjm_mgr_count(m0.clone()) == 0u64 && m0.srv.map.next_id == 1i64
+    let st = e222c_st("t", ",\"speed\":60", "{\"uniqueId\":\"u1\"}")
+    let a = prjm_mgr_add(m0.clone(), st.clone(), w.clone(), 5u64, 0i64)
+    assert wsv_err_nonempty(a.2.clone()) == false && a.1 == 1i64
+    let m1 = a.0.clone()
+    assert prjm_mgr_count(m1.clone()) == 1u64 && m1.srv.map.next_id == 2i64
+    assert em_contains(m1.srv.map.clone(), 1i64) == true
+    let oi = prjm_mgr_inst(m1.clone(), 1i64)
+    assert oi is .Some(_)
+    if oi is .Some(inst) {
+        assert inst.mode == WSV_MODE_MASTER && inst.origin_connection == 5u64 && inst.interp_enabled == false
+        assert inst.st.in_world == true && inst.st.is_master == true && inst.st.entity_id == 1i64
+    }
+    let oe = em_entity(m1.srv.map.clone(), 1i64)
+    assert oe is .Some(_)
+    if oe is .Some(ent) {
+        assert ent.ent_type == EF_TYPE_PROJECTILE
+        assert ent.pos.x == 0.0f32 && ent.pos.y == 0.0f32
+        assert ent.box_mn.x == -5.0f32 && ent.box_mx.x == 5.0f32
+        if ent.mode is .Some(md) { assert md == WSV_MODE_MASTER } else { assert false }
+        if ent.unique_id is .Some(u) { assert u == "u1" } else { assert false }
+    }
+    assert m1.srv.roles.len() == 1u64 && m1.srv.roles[0u64].origin_connection == 5u64
+    // explicit requested id 7 is honoured; next id stays 2
+    let st2 = e222c_st("t", ",\"speed\":60", "{}")
+    let b = prjm_mgr_add(m1.clone(), st2.clone(), w.clone(), 0u64, 7i64)
+    assert wsv_err_nonempty(b.2.clone()) == false && b.1 == 7i64 && b.0.srv.map.next_id == 2i64
+    let m2 = b.0.clone()
+    // delay 0 adds immediately through the default server connection (StarProjectile.cpp:587-590)
+    let sp0 = PrjSpawnProj { delay: 0.0f32, projectile: st2.clone() }
+    let q0 = prjm_mgr_add_spawn(m2.clone(), sp0, w.clone())
+    assert wsv_err_nonempty(q0.2.clone()) == false && q0.1.queued == false && q0.1.id == 2i64
+    let m3 = q0.0.clone()
+    assert prjm_mgr_count(m3.clone()) == 3u64
+    // positive delay queues a timer; 0.5 - 0.2 > 0 keeps it, another 0.3 fires it
+    let sp1 = PrjSpawnProj { delay: 0.5f32, projectile: st2.clone() }
+    let q1 = prjm_mgr_add_spawn(m3.clone(), sp1, w.clone())
+    assert wsv_err_nonempty(q1.2.clone()) == false && q1.1.queued == true && q1.1.id == 0i64
+    let m4 = q1.0.clone()
+    assert m4.queue.len() == 1u64 && prjm_mgr_count(m4.clone()) == 3u64
+    let t1 = prjm_mgr_tick_timers(m4.clone(), 0.2, w.clone())
+    assert t1.1.len() == 0u64 && t1.0.queue.len() == 1u64 && wsv_err_nonempty(t1.2.clone()) == false
+    let t2 = prjm_mgr_tick_timers(t1.0.clone(), 0.3, w.clone())
+    assert t2.1.len() == 1u64 && t2.1[0u64] == 3i64 && t2.0.queue.len() == 0u64 && wsv_err_nonempty(t2.2.clone()) == false
+    // timers fire in list order: the 0.1 timer appended first fires before the 0.05 one
+    let spA = PrjSpawnProj { delay: 0.1f32, projectile: st2.clone() }
+    let spB = PrjSpawnProj { delay: 0.05f32, projectile: st2.clone() }
+    let qa = prjm_mgr_add_spawn(t2.0.clone(), spA, w.clone())
+    let qb = prjm_mgr_add_spawn(qa.0.clone(), spB, w.clone())
+    assert qb.0.queue.len() == 2u64
+    let tf = prjm_mgr_tick_timers(qb.0.clone(), 0.1, w.clone())
+    assert tf.1.len() == 2u64 && tf.1[0u64] == 4i64 && tf.1[1u64] == 5i64
+    assert tf.0.queue.len() == 0u64 && prjm_mgr_count(tf.0.clone()) == 6u64
+    // apply_out: immediate spawn first, delayed one queued (PrjActOut.spawns order)
+    let out = prj_act_out_new()
+    out.spawns.push(PrjSpawnProj { delay: 0.0f32, projectile: st2.clone() })
+    out.spawns.push(PrjSpawnProj { delay: 0.25f32, projectile: st2.clone() })
+    let ao = prjm_mgr_apply_out(tf.0.clone(), out.clone(), w.clone())
+    assert ao.1.ok == true && ao.1.added.len() == 2u64
+    assert ao.1.added[0u64].queued == false && ao.1.added[0u64].id == 6i64
+    assert ao.1.added[1u64].queued == true && ao.1.added[1u64].id == 0i64
+    assert ao.0.queue.len() == 1u64 && prjm_mgr_count(ao.0.clone()) == 7u64
+}
+
+test "bloodbound.E222c step updates map removes and runs destroy actions" {
+    let db = e222c_db()
+    let w = e222c_world()
+    let env = e222c_env(db.clone())
+    let m0 = e222c_mgr()
+    // master moving right at 60 px/s with collide_pass: 1 px per 1/60 step
+    let st = prj_set_initial_direction(prj_set_initial_position(e222c_st("t", ",\"speed\":60", "{}"), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 })
+    let a = prjm_mgr_add(m0.clone(), st.clone(), w.clone(), 0u64, 0i64)
+    assert a.1 == 1i64
+    let s1 = e222c_step(a.0.clone(), 1.0 / 60.0, 1u64, w.clone(), env.clone(), e222a_collide_pass)
+    assert s1.1.ok == true && s1.1.updated.len() == 1u64 && s1.1.updated[0u64] == 1i64
+    assert s1.1.removed.len() == 0u64
+    let os = prjm_mgr_state(s1.0.clone(), 1i64)
+    assert os is .Some(_)
+    if os is .Some(ss) {
+        assert e222c_near(mvc_position(ss.mc.clone()).x, 11.0) && e222c_near(mvc_position(ss.mc.clone()).y, 20.0)
+        assert e222c_near(ss.time_to_live.to_f64(), 5.0 - 0.016666668)
+    }
+    let oe = em_entity(s1.0.srv.map.clone(), 1i64)
+    assert oe is .Some(_)
+    if oe is .Some(ent) { assert (ent.pos.x - 11.0f32).to_f64().abs() <= 0.0001 }
+    // master with ttl running out: removed in the same step, actionOnReap item runs
+    let m1 = e222c_mgr()
+    let st3 = e222c_st("t3", ",\"speed\":60,\"actionOnReap\":[{\"action\":\"item\",\"name\":\"drip\"}]", "{\"timeToLive\":0.02}")
+    let b = prjm_mgr_add(m1.clone(), st3.clone(), w.clone(), 0u64, 0i64)
+    assert b.1 == 1i64
+    let s2 = e222c_step(b.0.clone(), 0.05, 1u64, w.clone(), env.clone(), e222a_collide_pass)
+    assert s2.1.ok == true && s2.1.removed.len() == 1u64 && s2.1.removed[0u64] == 1i64
+    assert prjm_mgr_count(s2.0.clone()) == 0u64 && em_contains(s2.0.srv.map.clone(), 1i64) == false
+    assert s2.1.out.drops.len() == 1u64 && s2.1.out.drops[0u64].name == "drip" && s2.1.out.drops[0u64].source == "item"
+    assert s2.0.srv.roles.len() == 0u64
+    // destroy action that spawns a projectile with delaySteps 0 adds the child at once
+    let m2 = e222c_mgr()
+    let st4 = prj_set_initial_position(e222c_st("t4", ",\"speed\":60,\"actionOnReap\":[{\"action\":\"projectile\",\"type\":\"t2\",\"config\":{\"speed\":10}}]", "{\"timeToLive\":0.02}"), V2 { x: 10.0, y: 20.0 })
+    let c = prjm_mgr_add(m2.clone(), st4.clone(), w.clone(), 0u64, 0i64)
+    let s3 = e222c_step(c.0.clone(), 0.05, 1u64, w.clone(), env.clone(), e222a_collide_pass)
+    assert s3.1.ok == true && s3.1.removed.len() == 1u64 && s3.1.removed[0u64] == 1i64
+    assert s3.1.out.spawns.len() == 1u64 && s3.1.added.len() == 1u64 && s3.1.added[0u64] == 2i64
+    assert prjm_mgr_count(s3.0.clone()) == 1u64
+    let oc = prjm_mgr_state(s3.0.clone(), 2i64)
+    assert oc is .Some(_)
+    if oc is .Some(cc) { assert cc.cfg.type_name == "t2" && cc.in_world == true && cc.is_master == true }
+    // delaySteps 30 defers the child to a 0.5 s world timer
+    let m3 = e222c_mgr()
+    let st5 = prj_set_initial_position(e222c_st("t5", ",\"speed\":60,\"actionOnReap\":[{\"action\":\"projectile\",\"type\":\"t2\",\"config\":{\"speed\":10},\"delaySteps\":30}]", "{\"timeToLive\":0.02}"), V2 { x: 10.0, y: 20.0 })
+    let d = prjm_mgr_add(m3.clone(), st5.clone(), w.clone(), 0u64, 0i64)
+    let s4 = e222c_step(d.0.clone(), 0.05, 1u64, w.clone(), env.clone(), e222a_collide_pass)
+    assert s4.1.ok == true && s4.1.removed.len() == 1u64 && s4.1.added.len() == 0u64
+    assert prjm_mgr_count(s4.0.clone()) == 0u64 && s4.0.queue.len() == 1u64
+    assert e222c_near(s4.0.queue[0u64].delay.to_f64(), 0.5)
+    // the next step's timer phase fires it and the snapshot taken before the update pass
+    // lets it be updated in the same step (WorldServer.cpp:968-995)
+    let s5 = e222c_step(s4.0.clone(), 0.5, 2u64, w.clone(), env.clone(), e222a_collide_pass)
+    assert s5.1.ok == true && s5.1.added.len() == 1u64 && s5.1.added[0u64] == 2i64
+    assert s5.1.updated.len() == 1u64 && s5.1.updated[0u64] == 2i64 && s5.1.removed.len() == 0u64
+}
+
+test "bloodbound.E222c world spawn projectile callback" {
+    let db = e222c_db()
+    let w = e222c_world()
+    let m0 = e222c_mgr()
+    let r = prjm_world_spawn_projectile(m0.clone(), db.clone(), w.clone(), e222a_defaults(), "t".clone(), V2 { x: 10.0, y: 20.0 }, .None, .Some(V2 { x: 1.0, y: 0.0 }), false, std.json.Value.Null, 5u64)
+    assert r.1.ok == true && r.1.entity_id == 1i64 && r.1.warns.len() == 0u64
+    let s1 = prjm_mgr_state(r.0.clone(), 1i64)
+    assert s1 is .Some(_)
+    if s1 is .Some(ss) {
+        let p = mvc_position(ss.mc.clone())
+        assert e222c_near(p.x, 10.0) && e222c_near(p.y, 20.0)
+        let v = mvc_velocity(ss.mc.clone())
+        assert e222c_near(v.x, 60.0) && e222c_near(v.y, 0.0)
+        assert ss.source_entity == 0i64 && ss.track_source_entity == false && ss.in_world == true
+    }
+    // parameters override speed; the JSON object is kept
+    let r2 = prjm_world_spawn_projectile(r.0.clone(), db.clone(), w.clone(), e222a_defaults(), "t".clone(), V2 { x: 1.0, y: 2.0 }, .None, .Some(V2 { x: 0.0, y: 1.0 }), false, oj_t_parse("{\"speed\":120}"), 0u64)
+    assert r2.1.ok == true && r2.1.entity_id == 2i64
+    let s2 = prjm_mgr_state(r2.0.clone(), 2i64)
+    assert s2 is .Some(_)
+    if s2 is .Some(ss2) { assert e222c_near(mvc_velocity(ss2.mc.clone()).y, 120.0) }
+    // direction Nothing: Maybe::value() throws InvalidMaybeAccessException (caught -> warn, no id)
+    let r3 = prjm_world_spawn_projectile(r2.0.clone(), db.clone(), w.clone(), e222a_defaults(), "t".clone(), V2 { x: 0.0, y: 0.0 }, .None, .None, false, std.json.Value.Null, 0u64)
+    assert r3.1.ok == false && r3.1.entity_id == 0i64 && r3.1.etype == "InvalidMaybeAccessException".clone()
+    assert r3.1.warns.len() == 1u64
+    assert r3.1.warns[0u64] == "Could not spawn Projectile of type 't', exception caught: (InvalidMaybeAccessException)".clone()
+    assert prjm_mgr_count(r3.0.clone()) == 2u64
+    // unknown type: MapException from the database keys
+    let r4 = prjm_world_spawn_projectile(r3.0.clone(), db.clone(), w.clone(), e222a_defaults(), "nope".clone(), V2 { x: 0.0, y: 0.0 }, .None, .Some(V2 { x: 1.0, y: 0.0 }), false, std.json.Value.Null, 0u64)
+    assert r4.1.ok == false && r4.1.entity_id == 0i64 && r4.1.etype == "ProjectileDatabaseException".clone()
+    assert r4.1.warns[0u64] == "Could not spawn Projectile of type 'nope', exception caught: (ProjectileDatabaseException) Unknown projectile with typeName nope.".clone()
+    // source entity present in the world: team is inherited while damageTeam is null,
+    // and tracking records the entity position
+    let w2 = e222c_world()
+    w2.entities.push(PrjEnt { id: 9i64, x: 3.0, y: 4.0, team: MonDamageTeam { type: 2i64, team: 2u64 }, has_hit_poly: false, hit_poly: PolyD { verts: Vec.new<V2>() } })
+    let r5 = prjm_world_spawn_projectile(e222c_mgr(), db.clone(), w2.clone(), e222a_defaults(), "t".clone(), V2 { x: 5.0, y: 6.0 }, .Some(9i64), .Some(V2 { x: 1.0, y: 0.0 }), true, std.json.Value.Null, 0u64)
+    assert r5.1.ok == true && r5.1.entity_id == 1i64
+    let s5 = prjm_mgr_state(r5.0.clone(), 1i64)
+    assert s5 is .Some(_)
+    if s5 is .Some(ss5) {
+        assert ss5.source_entity == 9i64 && ss5.track_source_entity == true
+        assert ss5.team.type == 2i64 && ss5.team.team == 2u64
+        assert ss5.last_entity_position.x == 3.0 && ss5.last_entity_position.y == 4.0
+    }
+}
+
+test "bloodbound.E222c net state write and read" {
+    let cfg = "{\"projectileName\":\"ns\",\"image\":\"/i.png\",\"physics\":\"nocollide\",\"speed\":60,\"physicsForces\":{\"f1\":{\"type\":\"DirectionalForceRegion\",\"rectRegion\":[-1,-1,1,1],\"controlForce\":10,\"xTargetVelocity\":2},\"f2\":{\"type\":\"RadialForceRegion\",\"center\":[0,0],\"outerRadius\":5,\"innerRadius\":1,\"targetRadialVelocity\":1,\"controlForce\":5,\"enabled\":false}},\"physicsCollisions\":{\"c2\":{\"position\":[2,0],\"collision\":[[0,0],[1,0],[1,1],[0,1]],\"collisionKind\":\"platform\",\"enabled\":false},\"c1\":{\"collision\":[[0,0],[2,0],[2,2],[0,2]]}}}"
+    let s0 = e222a_state(cfg, "/projectiles/e222c/ns.projectile", "{}").st.clone()
+    assert s0.physics_forces.len() == 2u64 && s0.physics_forces[0u64].name == "f1" && s0.physics_forces[1u64].name == "f2"
+    assert s0.physics_collisions.len() == 2u64 && s0.physics_collisions[0u64].name == "c1" && s0.physics_collisions[1u64].name == "c2"
+    let st = prj_set_initial_velocity(prj_set_initial_position(s0.clone(), V2 { x: 3.0, y: 4.0 }), V2 { x: 5.0, y: 6.0 })
+    st.collision_event = true
+    st.effect.sources.push("e1".clone())
+    st.effect.direction = PRJ_DIR_LEFT
+    st.effect.tick_count = 3u64
+    st.effect.last_tick_dt = 0.25f32
+    st.effect.last_mode = 1i64
+    let pkt = prjm_write_net_state(st.clone(), 7u64)
+    let fvo = star_json_get_key(pkt.clone(), "fromVersion".clone())
+    assert fvo is .Some(_)
+    if fvo is .Some(fv) { assert star_json_equal(fv.clone(), std.json.Value.from_u64(7u64)) }
+    let states = star_json_get_key(pkt.clone(), "states".clone()) ?? std.json.Value.Null
+    let fo = star_json_get_key(states.clone(), "physicsForces".clone()) ?? std.json.Value.Null
+    assert mon_j_get_bool(fo.clone(), "f1".clone()).value == true
+    assert mon_j_get_bool(fo.clone(), "f2".clone()).value == false
+    let co = star_json_get_key(states.clone(), "physicsCollisions".clone()) ?? std.json.Value.Null
+    assert mon_j_get_bool(co.clone(), "c1".clone()).value == true
+    assert mon_j_get_bool(co.clone(), "c2".clone()).value == false
+    assert mon_j_get_bool(states.clone(), "collisionEvent".clone()).value == true
+    let mv = star_json_get_key(states.clone(), "movementController".clone()) ?? std.json.Value.Null
+    let mvp = star_json_get_key(mv.clone(), "position".clone()) ?? std.json.Value.Null
+    let mvv = stcv_vec2_from_json(mvp.clone())
+    assert mvv.0 == true && e222c_near(mvv.2, 3.0) && e222c_near(mvv.3, 4.0)
+    let ef = star_json_get_key(states.clone(), "effectEmitter".clone()) ?? std.json.Value.Null
+    assert mon_j_get_i64(ef.clone(), "direction".clone()).value == PRJ_DIR_LEFT
+    assert mon_j_get_u64(ef.clone(), "tickCount".clone()).value == 3u64
+    assert mon_j_get_i64(ef.clone(), "lastMode".clone()).value == 1i64
+    // read back into a state whose flags and fields were changed
+    let s1 = st.clone()
+    s1.physics_forces[0u64].enabled = false
+    s1.physics_forces[1u64].enabled = true
+    s1.physics_collisions[0u64].enabled = false
+    s1.physics_collisions[1u64].enabled = true
+    s1.collision_event = false
+    s1.effect = prj_effect_default()
+    s1.mc = mvc_set_position(s1.mc.clone(), V2 { x: 0.0, y: 0.0 })
+    s1.mc = mvc_set_velocity(s1.mc.clone(), V2 { x: 0.0, y: 0.0 })
+    let rd = prjm_read_net_state(s1.clone(), pkt.clone())
+    assert rd.ok == true
+    assert rd.st.physics_forces[0u64].enabled == true && rd.st.physics_forces[1u64].enabled == false
+    assert rd.st.physics_collisions[0u64].enabled == true && rd.st.physics_collisions[1u64].enabled == false
+    assert rd.st.collision_event == true
+    assert rd.st.effect.sources.len() == 1u64 && rd.st.effect.sources[0u64] == "e1"
+    assert rd.st.effect.direction == PRJ_DIR_LEFT && rd.st.effect.tick_count == 3u64 && rd.st.effect.last_mode == 1i64
+    assert rd.st.effect.last_tick_dt == 0.25f32
+    assert e222c_near(mvc_position(rd.st.mc.clone()).x, 3.0) && e222c_near(mvc_position(rd.st.mc.clone()).y, 4.0)
+    assert e222c_near(mvc_velocity(rd.st.mc.clone()).x, 5.0) && e222c_near(mvc_velocity(rd.st.mc.clone()).y, 6.0)
+    // missing keys report the JsonException get text
+    let bad1 = prjm_read_net_state(s1.clone(), oj_t_parse("{}"))
+    assert bad1.ok == false && bad1.etype == "JsonException".clone() && bad1.text == "No such key in Json::get(\"states\")".clone()
+    let states2 = jp_obj_set(states.clone(), "physicsForces".clone(), jp_obj_remove(fo.clone(), "f2".clone()))
+    let pkt2 = jp_obj_set(pkt.clone(), "states".clone(), states2.clone())
+    let bad2 = prjm_read_net_state(s1.clone(), pkt2.clone())
+    assert bad2.ok == false && bad2.etype == "JsonException".clone() && bad2.text == "No such key in Json::get(\"f2\")".clone()
+}
+
+test "bloodbound.E222c entity create from client and net store seams" {
+    let db = e222c_db()
+    let w = e222c_world()
+    let ac = prjm_mgr_add_client(e222c_mgr(), 1u64, false, "R".clone(), true, 0.25)
+    assert wsv_err_nonempty(ac.1.clone()) == false
+    let m1 = ac.0.clone()
+    let st = prj_set_source_entity(prj_set_initial_direction(prj_set_initial_position(e222c_st("t", ",\"speed\":60", "{}"), V2 { x: 10.0, y: 20.0 }), V2 { x: 1.0, y: 0.0 }), 42i64, true, e222c_world())
+    let store = prj_net_store(st.clone())
+    let netst = prjm_write_net_state(st.clone(), 0u64)
+    // missing client: MapException before anything else
+    let rm = prjm_handle_entity_create(m1.clone(), db.clone(), e222a_defaults(), w.clone(), 9u64, -65536i64, store.clone(), netst.clone(), "R".clone(), true, 0.25)
+    assert rm.1.ok == false && rm.1.err.etype == "MapException" && rm.1.err.text == "Key '9' not found in Map::get()"
+    // client id space check is fatal and precedes the try (StarWorldServer.cpp:647-649)
+    let rbad = prjm_handle_entity_create(m1.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, 5i64, store.clone(), netst.clone(), "R".clone(), true, 0.25)
+    assert rbad.1.ok == false && rbad.1.err.etype == "WorldServerException"
+    assert rbad.1.err.text == "WorldServer received entity create packet with illegal entity id 5."
+    // success: slave at -65536, net state read, init slave, map add, interpolation enabled
+    let r = prjm_handle_entity_create(m1.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, -65536i64, store.clone(), netst.clone(), "R".clone(), true, 0.25)
+    assert r.1.ok == true && r.1.warns.len() == 0u64 && r.1.entity_id == -65536i64
+    let m2 = r.0.clone()
+    assert prjm_mgr_count(m2.clone()) == 1u64 && em_contains(m2.srv.map.clone(), -65536i64) == true
+    let oi = prjm_mgr_inst(m2.clone(), -65536i64)
+    assert oi is .Some(_)
+    if oi is .Some(inst) {
+        assert inst.mode == WSV_MODE_SLAVE && inst.origin_connection == 1u64 && inst.interp_enabled == true
+        assert inst.st.is_master == false && inst.st.in_world == true && inst.st.entity_id == -65536i64
+        // source 42 is not in the world: init drops the reference (StarProjectile.cpp:442-454)
+        assert inst.st.source_entity == 0i64 && inst.st.track_source_entity == false
+        assert e222c_near(mvc_position(inst.st.mc.clone()).x, 10.0) && e222c_near(mvc_velocity(inst.st.mc.clone()).x, 60.0)
+    }
+    assert m2.events.len() == 4u64
+    assert m2.events[0u64] == "load:-65536:${store.len()}:R".clone()
+    assert m2.events[1u64] == "init:-65536:Slave:1".clone()
+    assert m2.events[2u64] == "add:-65536".clone()
+    assert m2.events[3u64] == "enableInterp:-65536:0.25".clone()
+    // net store seam round-trips the same bytes
+    let ns = prjm_mgr_net_store(m2.clone(), -65536i64, "R".clone())
+    assert wsv_err_nonempty(ns.err.clone()) == false
+    let expect = prj_net_store(e222c_inst_of(m2.clone(), -65536i64))
+    assert ns.bytes.len() == expect.len()
+    let bi = 0u64
+    while bi < expect.len() { assert ns.bytes[bi] == expect[bi]; bi = bi + 1u64 }
+    let nsm = prjm_mgr_net_store(m2.clone(), 77i64, "R".clone())
+    assert nsm.err.etype == "MapException" && nsm.err.text == "Key '77' not found in Map::get()"
+    let wns = prjm_mgr_write_net_state(m2.clone(), -65536i64, 0u64)
+    assert wsv_err_nonempty(wns.1.clone()) == false
+    let wnso = star_json_get_key(wns.0.clone(), "states".clone())
+    assert wnso is .Some(_)
+    // duplicate id removes the old entity (andDie=false) and replaces it
+    let r2 = prjm_handle_entity_create(m2.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, -65536i64, store.clone(), netst.clone(), "R".clone(), false, 0.0)
+    assert r2.1.ok == true && prjm_mgr_count(r2.0.clone()) == 1u64
+    assert r2.0.events[r2.0.events.len() - 5u64] == "error:WorldServer received duplicate entity create packet from client, deleting old entity -65536".clone()
+    // bad store: net load EofException becomes the EntityCreate warning
+    let r3 = prjm_handle_entity_create(r2.0.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, -65535i64, Vec.new<u8>(), netst.clone(), "R".clone(), false, 0.0)
+    assert r3.1.ok == true && r3.1.warns.len() == 1u64
+    assert r3.1.warns[0u64] == "WorldServer: rejected EntityCreate from client 1: (EofException) Failed to read full buffer in readFull, eof reached.".clone()
+    // bad first net state: JsonException warning
+    let r4 = prjm_handle_entity_create(r3.0.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, -65535i64, store.clone(), oj_t_parse("{}"), "R".clone(), false, 0.0)
+    assert r4.1.warns.len() == 1u64 && r4.1.warns[0u64] == "WorldServer: rejected EntityCreate from client 1: (JsonException) No such key in Json::get(\"states\")".clone()
+    // slave with expired ttl is not removed by the master-only gate (StarWorldServer.cpp:998)
+    let sv = e222c_st("t", ",\"speed\":60", "{\"timeToLive\":0.01}")
+    let svstore = prj_net_store(prj_set_initial_direction(sv.clone(), V2 { x: 1.0, y: 0.0 }))
+    let svnet = prjm_write_net_state(sv.clone(), 0u64)
+    let r5 = prjm_handle_entity_create(r4.0.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, -65535i64, svstore.clone(), svnet.clone(), "R".clone(), false, 0.0)
+    assert r5.1.ok == true && prjm_mgr_count(r5.0.clone()) == 2u64
+    let s5 = e222c_step(r5.0.clone(), 1.0, 1u64, w.clone(), e222c_env(db.clone()), e222a_collide_pass)
+    assert s5.1.ok == true && s5.1.removed.len() == 0u64 && prjm_mgr_count(s5.0.clone()) == 2u64
+}
+
+priv fn e222c_inst_of(m: PrjmMgr, id: i64) -> PrjState {
+    let o = prjm_mgr_state(m.clone(), id.clone())
+    if o is .Some(s) { s.clone() } else { prj_state_blank(prj_cfg_default(), std.json.Value.Null) }
+}
+
+test "bloodbound.E222c spawn entity from client becomes master with client origin" {
+    let db = e222c_db()
+    let w = e222c_world()
+    let ac = prjm_mgr_add_client(e222c_mgr(), 1u64, false, "R".clone(), false, 0.0)
+    let m1 = ac.0.clone()
+    let st = prj_set_initial_direction(prj_set_initial_position(e222c_st("t", ",\"speed\":60", "{}"), V2 { x: 7.0, y: 8.0 }), V2 { x: 1.0, y: 0.0 })
+    let store = prj_net_store(st.clone())
+    let netst = prjm_write_net_state(st.clone(), 0u64)
+    // EntityType::Projectile is not a tile type, so canModify=false still allows it
+    let r = prjm_handle_spawn_entity(m1.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, false, EF_TYPE_PROJECTILE, store.clone(), netst.clone(), "R".clone())
+    assert r.1.ok == true && r.1.warns.len() == 0u64 && r.1.entity_id == 1i64
+    let m2 = r.0.clone()
+    let oi = prjm_mgr_inst(m2.clone(), 1i64)
+    assert oi is .Some(_)
+    if oi is .Some(inst) {
+        assert inst.mode == WSV_MODE_MASTER && inst.origin_connection == 1u64 && inst.st.in_world == true
+        assert e222c_near(mvc_position(inst.st.mc.clone()).x, 7.0) && e222c_near(mvc_velocity(inst.st.mc.clone()).x, 60.0)
+    }
+    assert m2.srv.roles.len() == 1u64 && m2.srv.roles[0u64].origin_connection == 1u64
+    // a second client spawn takes the next free id
+    let r2 = prjm_handle_spawn_entity(m2.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, false, EF_TYPE_PROJECTILE, store.clone(), netst.clone(), "R".clone())
+    assert r2.1.ok == true && r2.1.entity_id == 2i64 && prjm_mgr_count(r2.0.clone()) == 2u64
+    // bad store warns with the SpawnEntity prefix
+    let r3 = prjm_handle_spawn_entity(r2.0.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, true, EF_TYPE_PROJECTILE, Vec.new<u8>(), netst.clone(), "R".clone())
+    assert r3.1.ok == true && r3.1.warns.len() == 1u64
+    assert r3.1.warns[0u64] == "WorldServer: rejected SpawnEntity from client 1: (EofException) Failed to read full buffer in readFull, eof reached.".clone()
+    assert prjm_mgr_count(r3.0.clone()) == 2u64
+    // bad first net state
+    let r4 = prjm_handle_spawn_entity(r3.0.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, true, EF_TYPE_PROJECTILE, store.clone(), oj_t_parse("{}"), "R".clone())
+    assert r4.1.warns.len() == 1u64 && r4.1.warns[0u64] == "WorldServer: rejected SpawnEntity from client 1: (JsonException) No such key in Json::get(\"states\")".clone()
+    // other entity types are not this manager's
+    let r5 = prjm_handle_spawn_entity(r4.0.clone(), db.clone(), e222a_defaults(), w.clone(), 1u64, true, EF_TYPE_NPC, store.clone(), netst.clone(), "R".clone())
+    assert r5.1.ok == true && r5.1.warns.len() == 0u64 && prjm_mgr_count(r5.0.clone()) == 2u64
+    // missing client is a MapException
+    let r6 = prjm_handle_spawn_entity(r5.0.clone(), db.clone(), e222a_defaults(), w.clone(), 9u64, true, EF_TYPE_PROJECTILE, store.clone(), netst.clone(), "R".clone())
+    assert r6.1.ok == false && r6.1.err.etype == "MapException" && r6.1.err.text == "Key '9' not found in Map::get()"
+}
