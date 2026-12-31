@@ -24,7 +24,7 @@ Draft range in the report probe: impl 116538-117448, tests 117449-118048 (snapsh
 
 ## Deferred
 
-Wiring the new decoders into the live asset open/png/json pipeline (`live_png`/`live_open`/`live_args`/`live_json`) — notes in the draft report.
+Wired in r2 (`coord/reports/E218-T1--orc-impl--r2.md`): `live_png` and `live_present` use `apng_decode`, and `live_args` builds the workshop source list with `wsd_collect`/`wsd_scan_dir` (listing byte-identical: 102 sources). Still open: `live_open`/`live_local` through `PakhIndex`, and `live_json` through the `pord_*` patch planner.
 
 ## Tests
 

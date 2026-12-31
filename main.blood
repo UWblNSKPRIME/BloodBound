@@ -64394,7 +64394,14 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53 } fails { st
     let paths = vec_str2(pack, opensb)
     if !clean && live_exists("mods") { live_scan("mods", false, mut paths)? }
     if local { live_scan("$steam/mods", false, mut paths)? }
-    if workshop != "" { live_scan(workshop, true, mut paths)? }
+    if workshop != "" {
+        let children = std.sys.Fs.list(workshop.clone())?
+        let subscribed = Vec.new<str>()
+        for k in 0u64..children.len() {
+            if children[k].kind is .Dir { subscribed.push(children[k].name.clone()) }
+        }
+        wsd_collect(Vec.new<str>(), workshop.clone(), subscribed, Vec.new<str>(), mut paths)?
+    }
     for k in 0u64..mods.len() { live_scan(mods[k], false, mut paths)? }
     let assets = LiveAssets { sources: [], dirs: [], names: [], order: [] }
     let issue = live_open(paths, mut assets)
@@ -64428,7 +64435,8 @@ priv fn live_present(assets: LiveAssets, doc: std.json.Value) -> u8 needs { std.
     let logo = star_json_opt_query_string(doc, "backdropImages[0][1]") ?? ""
     let bytes = live_asset(assets, logo)
     if bytes.1 != "" { return live_fail(bytes.1)? }
-    if live_png(bytes.0.clone()) is .None { return live_fail("Failed to decode image $logo")? }
+    let decoded = apng_decode(bytes.0.clone().view_of(), logo.clone())
+    if decoded.image is .None { return live_fail(decoded.msg.clone())? }
     std.sys.Stdio.write_out("Loaded $logo\n")?
     0u8
 }
@@ -64436,78 +64444,7 @@ priv fn live_present(assets: LiveAssets, doc: std.json.Value) -> u8 needs { std.
 
 // E218b. Bounded PNG input; StarImage.cpp:63-116, bottom-up RGB24/RGBA32.
 priv fn live_png(data: Vec<u8>) -> Option<StarImage> {
-    if data.len() < 45u64 || data.len() > 67108864u64 || !png_is_png(data) { return .None }
-    let src = data.view_of()
-    if png_read_u32be(data, 8u64) != 13u32 || src[12u64..16u64] != std.bytes.of_str("IHDR") { return .None }
-    let w = png_read_u32be(data, 16u64).to_u64()
-    let h = png_read_u32be(data, 20u64).to_u64()
-    if w == 0u64 || h == 0u64 || w > 32768u64 || h > 32768u64 || w*h > 16777216u64 { return .None }
-    let bd = data[24].to_u64()
-    let ct = data[25].to_u64()
-    if data[26] != 0u8 || data[27] != 0u8 || data[28] != 0u8 { return .None }
-    let channels = if ct == 0u64 || ct == 3u64 { 1u64 } else if ct == 2u64 { 3u64 } else if ct == 4u64 { 2u64 } else if ct == 6u64 { 4u64 } else { return .None }
-    if bd != 8u64 && bd != 16u64 && !(channels == 1u64 && (bd == 1u64 || bd == 2u64 || bd == 4u64)) { return .None }
-    if ct == 3u64 && bd == 16u64 { return .None }
-    let row = (w * channels * bd + 7u64) / 8u64
-    let bpp = (channels * bd + 7u64) / 8u64
-    let expected = (row + 1u64) * h
-    if expected > 67141632u64 { return .None }
-    let idat = Vec.new<u8>()
-    let plte = Vec.new<u8>()
-    let trns = Vec.new<u8>()
-    let off = 8u64
-    let ended = false
-    let stream = false
-    let closed = false
-    while off + 12u64 <= data.len() {
-        let n = png_read_u32be(data, off).to_u64()
-        let start = off + 8u64
-        let stop = start + n
-        if stop + 4u64 > data.len() { return .None }
-        let tag = png_read_u32be(data, off + 4u64)
-        let critical = (data[off + 4u64] & 32u8) == 0u8
-        if stream && tag != 0x49444154u32 { closed = true }
-        if std.hash.crc32(src[off + 4u64..stop]) != png_read_u32be(data, stop) {
-            if critical { return .None }
-        } else if tag == 0x49444154u32 { // IDAT
-            if closed || (ct == 3u64 && plte.len() == 0u64) { return .None }
-            stream = true
-            idat.push_bytes(src[start..stop])
-        } else if tag == 0x504c5445u32 { // PLTE
-            if stream || plte.len() > 0u64 || n == 0u64 || n > 768u64 || n % 3u64 != 0u64 || ct == 0u64 || ct == 4u64 { return .None }
-            if ct == 3u64 && n > 3u64 * (1u64 << bd) { return .None }
-            plte.push_bytes(src[start..stop])
-        } else if tag == 0x74524e53u32 { // tRNS
-            if stream || trns.len() > 0u64 || n == 0u64 || ct == 4u64 || ct == 6u64 { return .None }
-            if (ct == 3u64 && n > plte.len()/3u64) || (ct == 0u64 && n != 2u64) || (ct == 2u64 && n != 6u64) { return .None }
-            trns.push_bytes(src[start..stop])
-        } else if tag == 0x49454e44u32 { // IEND
-            if n != 0u64 { return .None }
-            ended = true
-            break
-        } else if critical && off != 8u64 { return .None }
-        off = stop + 4u64
-    }
-    if !ended || idat.len() == 0u64 { return .None }
-    let options = std.compress.deflate.Options { max_out: expected, size_hint: expected }
-    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), options) ?? Vec.new<u8>()
-    if raw.len() != expected { return .None }
-    let rec = png_unfilter_stride(raw, w, h, bpp, row) ?? Vec.new<u8>()
-    if rec.len() != row*h { return .None }
-    let pf = if ct == 4u64 || ct == 6u64 || trns.len() > 0u64 { 1i64 } else { 0i64 }
-    let stride = if pf == 1i64 { w * 4u64 } else { w * 3u64 }
-    let pixels = if bd == 8u64 && (ct == 6u64 || (ct == 2u64 && pf == 0i64)) {
-        move rec
-    } else {
-        png_expand_pixels(rec, w, h, bd, ct, plte, trns, pf) ?? Vec.new<u8>()
-    }
-    if pixels.len() != stride*h { return .None }
-    let out = Vec.with_capacity_u8(stride*h)
-    for y in 0u64..h {
-        let begin = (h - y - 1u64)*stride
-        out.push_bytes(pixels.view_of()[begin..begin + stride])
-    }
-    .Some(StarImage { w: w, h: h, pf: pf, data: move out, fdata: Vec.new<f32>() })
+    apng_decode(data.view_of(), "image").image
 }
 
 
@@ -139177,8 +139114,7 @@ priv fn pinv_add_to_bags(inv0: Pinv, items0: Option<EgItem>, idb: EgItemDb) -> P
                     let at = pinv_bag_at_clean(bag.clone(), i)
                     bag = at.0.clone()
                     if at.1 is .None {
-                        let tk = eg_item_take(left.clone(), 18446744073709551615u64)
-                        let st = pinv_bag_set_item(bag.clone(), i.clone(), tk.1.clone())
+                        let st = pinv_bag_set_item(bag.clone(), i.clone(), .Some(left.clone()))
                         if st.0 == false {
                             return pinv_item_res_err(st.1.clone(), st.2.clone(), inv.clone())
                         }
@@ -139516,9 +139452,9 @@ test "bloodbound.E221b addItems bags and take clamp" {
     assert t221b_opt_name(t221b_slot(r1.inv.clone(), "extra".clone(), 0u64)) == "stone".clone()
     assert t221b_opt_count(t221b_slot(r1.inv.clone(), "extra".clone(), 0u64)) == 5u64
     assert t221b_slot(r1.inv.clone(), "main".clone(), 0u64) is .None
-    // Item::take clamps the taken clone to maxStack while clearing the source: 150 -> 100, 50 lost
+    // StarPlayerInventory.cpp:247 moves the whole item pointer: 150 stays 150 in the empty slot
     let r2 = pinv_add_items(inv.clone(), .Some(t221b_n(idb.clone(), "stone".clone(), 150u64)), idb.clone())
-    assert r2.ok && r2.item is .None && t221b_opt_count(t221b_slot(r2.inv.clone(), "extra".clone(), 0u64)) == 100u64
+    assert r2.ok && r2.item is .None && t221b_opt_count(t221b_slot(r2.inv.clone(), "extra".clone(), 0u64)) == 150u64
     // stacks into existing stack first
     let b = inv.clone()
     b.bags[0u64].1.slots[0u64] = .Some(t221b_n(idb.clone(), "stone".clone(), 20u64))
@@ -142400,4 +142336,1695 @@ test "bloodbound.E222b render flush and lights" {
     // render() clears pending lights, so a later renderLightSources only reports the config light
     let after = prj_render_light_sources(ro.st.clone())
     assert after.pending.len() == 0u64 && after.source_light.x == 10.0
+}
+
+// ----- E225b / M12r2: TextPainter metrics, wrap, commands and glyph quads -----
+// Read: rendering/StarTextPainter.hpp:1-106, .cpp:1-541; core/StarText.hpp:1-44,
+// .cpp:1-81; core/StarFont.hpp:1-51, .cpp:1-170; rendering/StarAnchorTypes.hpp:1-21,
+// .cpp:1-14; rendering/StarFontTextureGroup.hpp:1-58, .cpp:1-134 (seam shape).
+// Prefix tp_ / Tp*; tests bloodbound.E225b. Builds on E225a (rd_* / Rd*).
+// Injected seams: FontTextureGroup (glyph width lookup + glyph texture record) and the font
+// asset scan are explicit registrations on the painter (tp_add_font, tp_set_fixed_fonts,
+// tp_register_glyph). Glyph widths still run through the FontM model
+// (font_set_pixel_size/font_width, StarFont.cpp:58-87) with injected linearHoriAdvance
+// values; FreeType rasterization, the ttf/woff2 scan, /interface.config fixed fonts, the
+// emoji font choice (StarFontTextureGroup.cpp:123-131) and the glyph TTL clock belong to
+// E225d. Directives are stored as strings (E170): modifyDirectives only sets
+// includeTransparent on border image operations (StarTextPainter.cpp:374-382), which has no
+// observable metric/command effect here.
+
+priv const TP_HANCHOR_LEFT: i64 = 0i64
+priv const TP_HANCHOR_MID: i64 = 1i64
+priv const TP_HANCHOR_RIGHT: i64 = 2i64
+priv const TP_VANCHOR_BOTTOM: i64 = 0i64
+priv const TP_VANCHOR_MID: i64 = 1i64
+priv const TP_VANCHOR_TOP: i64 = 2i64
+priv const TP_FONTMODE_NORMAL: i64 = 0i64
+priv const TP_FONTMODE_SHADOW: i64 = 1i64
+
+// HorizontalAnchorNames / VerticalAnchorNames (StarAnchorTypes.cpp:5-13); EnumMap string
+// keys are case-insensitive and getLeft throws "Key '<key>' not found in Map::get()"
+// (StarBiMap.hpp:121-125, StarMap.hpp:184, same text as E225a rd_map_key_err).
+priv fn tp_anchor_h_name(v: i64) -> Option<str> {
+    if v == TP_HANCHOR_LEFT { return .Some("left".clone()) }
+    if v == TP_HANCHOR_MID { return .Some("mid".clone()) }
+    if v == TP_HANCHOR_RIGHT { return .Some("right".clone()) }
+    .None
+}
+priv fn tp_anchor_h_parse(name: str) -> (bool, str, i64) {
+    let low = std.text.lower(name.clone())
+    if low == "left".clone() { return (true, "".clone(), TP_HANCHOR_LEFT) }
+    if low == "mid".clone() { return (true, "".clone(), TP_HANCHOR_MID) }
+    if low == "right".clone() { return (true, "".clone(), TP_HANCHOR_RIGHT) }
+    (false, rd_map_key_err(name.clone()), TP_HANCHOR_LEFT)
+}
+priv fn tp_anchor_v_name(v: i64) -> Option<str> {
+    if v == TP_VANCHOR_BOTTOM { return .Some("bottom".clone()) }
+    if v == TP_VANCHOR_MID { return .Some("mid".clone()) }
+    if v == TP_VANCHOR_TOP { return .Some("top".clone()) }
+    .None
+}
+priv fn tp_anchor_v_parse(name: str) -> (bool, str, i64) {
+    let low = std.text.lower(name.clone())
+    if low == "bottom".clone() { return (true, "".clone(), TP_VANCHOR_BOTTOM) }
+    if low == "mid".clone() { return (true, "".clone(), TP_VANCHOR_MID) }
+    if low == "top".clone() { return (true, "".clone(), TP_VANCHOR_TOP) }
+    (false, rd_map_key_err(name.clone()), TP_VANCHOR_BOTTOM)
+}
+
+// fontModeToColor (StarTextPainter.cpp:17-19): Shadow -> Color::Black, else Color::Clear.
+priv fn tp_fontmode_to_color(mode: i64) -> (u8, u8, u8, u8) {
+    if mode == TP_FONTMODE_SHADOW { return (0u8, 0u8, 0u8, 255u8) }
+    (0u8, 0u8, 0u8, 0u8)
+}
+
+// TextPositioning (StarTextPainter.hpp:23-42, .cpp:6-35). wrapWidth/charLimit are
+// Maybe<unsigned> (u32 truncated when read from JSON).
+priv struct TpTextPositioning {
+    pos: LV2,
+    h_anchor: i64,
+    v_anchor: i64,
+    wrap_width: Option<i64>,
+    char_limit: Option<i64>,
+}
+priv fn tp_positioning_new() -> TpTextPositioning {
+    TpTextPositioning {
+        pos: LV2 { x: 0.0f32, y: 0.0f32 },
+        h_anchor: TP_HANCHOR_LEFT,
+        v_anchor: TP_VANCHOR_BOTTOM,
+        wrap_width: .None,
+        char_limit: .None,
+    }
+}
+priv fn tp_positioning(pos: LV2, h_anchor: i64, v_anchor: i64, wrap_width: Option<i64>, char_limit: Option<i64>) -> TpTextPositioning {
+    TpTextPositioning {
+        pos: pos.clone(),
+        h_anchor: h_anchor,
+        v_anchor: v_anchor,
+        wrap_width: wrap_width.clone(),
+        char_limit: char_limit.clone(),
+    }
+}
+priv fn tp_positioning_translated(p: TpTextPositioning, d: LV2) -> TpTextPositioning {
+    tp_positioning(LV2 { x: p.pos.x + d.x, y: p.pos.y + d.y }, p.h_anchor.clone(), p.v_anchor.clone(), p.wrap_width.clone(), p.char_limit.clone())
+}
+
+priv fn tp_json_obj_err(v: std.json.Value) -> str {
+    let e = "Cannot call get with key on Json type ".clone()
+    e.push(star_json_type_name(v.clone()))
+    e.push(", must be Object type".clone())
+    e.clone()
+}
+// Json::getString(key, def) (StarJson.cpp:505-510): missing or Null (falsy Json) -> def;
+// a present non-string value throws "Cannot convert from <type> to string".
+priv fn tp_json_get_string_or(cfg: std.json.Value, key: str, def: str) -> (str, str) {
+    if (cfg is .Object { .. }) == false { return ("".clone(), tp_json_obj_err(cfg.clone())) }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (def.clone(), "".clone()) }
+    let val = g ?? std.json.Value.Null
+    if val is .Null { return (def.clone(), "".clone()) }
+    spt_to_string(val.clone())
+}
+// Json::optUInt (StarJson.cpp:553-558): missing/Null -> {}; else toUInt(); assigned to
+// Maybe<unsigned> truncates to u32.
+priv fn tp_json_opt_uint32(cfg: std.json.Value, key: str) -> (bool, str, Option<i64>) {
+    if (cfg is .Object { .. }) == false { return (false, tp_json_obj_err(cfg.clone()), .None) }
+    let g = star_json_get_key(cfg.clone(), key.clone())
+    if g is .None { return (true, "".clone(), .None) }
+    let val = g ?? std.json.Value.Null
+    if val is .Null { return (true, "".clone(), .None) }
+    if (val is .Number { .. }) == false {
+        let e = "Improper conversion to unsigned int from ".clone()
+        e.push(star_json_type_name(val.clone()))
+        return (false, e.clone(), .None)
+    }
+    let u0 = star_json_opt_uint(val.clone()) ?? 0u64
+    (true, "".clone(), .Some((u0 & 4294967295u64).to_i64()))
+}
+// TextPositioning(Json const&) (StarTextPainter.cpp:16-22): position is required
+// (opt("position").apply(jsonToVec2F).value(): missing/null yields Json null and
+// jsonToVec2F throws "Json not an array of size 2 in jsonToVec2F"); anchor defaults are
+// "left"/"top" (top differs from the C++ default ctor's BottomAnchor).
+priv fn tp_positioning_from_json(v: std.json.Value) -> (bool, str, TpTextPositioning) {
+    let out = tp_positioning_new()
+    if (v is .Object { .. }) == false { return (false, tp_json_obj_err(v.clone()), out) }
+    let posv = star_json_opt_key(v.clone(), "position".clone())
+    let posj = posv ?? std.json.Value.Null
+    let pv = spt_vec2f(posj)
+    if pv.1 != "" { return (false, pv.1.clone(), out) }
+    out.pos = LV2 { x: pv.0.0, y: pv.0.1 }
+    let hs = tp_json_get_string_or(v.clone(), "horizontalAnchor".clone(), "left".clone())
+    if hs.1 != "" { return (false, hs.1.clone(), out) }
+    let hp = tp_anchor_h_parse(hs.0.clone())
+    if hp.0 == false { return (false, hp.1.clone(), out) }
+    out.h_anchor = hp.2.clone()
+    let vs = tp_json_get_string_or(v.clone(), "verticalAnchor".clone(), "top".clone())
+    if vs.1 != "" { return (false, vs.1.clone(), out) }
+    let vp = tp_anchor_v_parse(vs.0.clone())
+    if vp.0 == false { return (false, vp.1.clone(), out) }
+    out.v_anchor = vp.2.clone()
+    let ww = tp_json_opt_uint32(v.clone(), "wrapWidth".clone())
+    if ww.0 == false { return (false, ww.1.clone(), out) }
+    out.wrap_width = ww.2.clone()
+    let cl = tp_json_opt_uint32(v.clone(), "charLimit".clone())
+    if cl.0 == false { return (false, cl.1.clone(), out) }
+    out.char_limit = cl.2.clone()
+    (true, "".clone(), out.clone())
+}
+// TextPositioning::toJson (StarTextPainter.cpp:24-31): key order position,
+// horizontalAnchor, verticalAnchor, wrapWidth; charLimit is not serialized (quirk);
+// jsonFromMaybe(None) is Json null.
+priv fn tp_positioning_to_json(p: TpTextPositioning) -> (std.json.Value, str) {
+    let hn_o = tp_anchor_h_name(p.h_anchor.clone())
+    if hn_o is .None {
+        let e = "Value '".clone()
+        e.push(num_i64_str(p.h_anchor.clone()))
+        e.push("' not found in Map::keyOf()".clone())
+        return (std.json.Value.Null, e.clone())
+    }
+    let vn_o = tp_anchor_v_name(p.v_anchor.clone())
+    if vn_o is .None {
+        let e = "Value '".clone()
+        e.push(num_i64_str(p.v_anchor.clone()))
+        e.push("' not found in Map::keyOf()".clone())
+        return (std.json.Value.Null, e.clone())
+    }
+    let keys = std.buf.new<str>()
+    let vals = std.buf.new<std.json.Value>()
+    keys.push("position".clone())
+    vals.push(spt_arr2_f64(p.pos.x.to_f64(), p.pos.y.to_f64()))
+    keys.push("horizontalAnchor".clone())
+    vals.push(std.json.Value.Str { value: hn_o ?? "".clone() })
+    keys.push("verticalAnchor".clone())
+    vals.push(std.json.Value.Str { value: vn_o ?? "".clone() })
+    keys.push("wrapWidth".clone())
+    if p.wrap_width is .Some(w) {
+        vals.push(std.json.Value.from_u64(w.to_u64()))
+    } else {
+        vals.push(std.json.Value.Null)
+    }
+    (std.json.Value.Object { keys: keys, values: vals }, "".clone())
+}
+
+// --- Injected FontTextureGroup seam (StarFontTextureGroup.hpp:14-56) ---
+// swapFont/addFont/clearFonts/fixed-font assignment keep their observable shapes
+// (StarFontTextureGroup.cpp:16-48); glyphWidth runs the FontM width model
+// (StarFontTextureGroup.cpp:117-121 -> StarFont.cpp:58-87). glyphTexture returns the
+// registered GlyphTexture record; the rasterization/cache/TTL logic is E225d.
+priv struct TpAdv { c: i64, advance: i64 }
+priv struct TpFontEntry { name: str, font: FontM, advances: Vec<TpAdv> }
+priv struct TpGlyphSlot { font_idx: i64, c: i64, size: i64, directives: str, colored: bool, offset: LV2, texture: RdTexture }
+priv struct TpFontGroup {
+    fonts: Vec<TpFontEntry>,
+    active_name: str,
+    active_idx: i64,
+    default_idx: i64,
+    fallback_idx: i64,
+    emoji_idx: i64,
+    glyphs: Vec<TpGlyphSlot>,
+}
+priv fn tp_fg_new() -> TpFontGroup {
+    TpFontGroup {
+        fonts: Vec.new<TpFontEntry>(),
+        active_name: "".clone(),
+        active_idx: -1i64,
+        default_idx: -1i64,
+        fallback_idx: -1i64,
+        emoji_idx: -1i64,
+        glyphs: Vec.new<TpGlyphSlot>(),
+    }
+}
+priv struct TpGlyphTex { texture: RdTexture, colored: bool, offset: LV2 }
+priv struct TpPainter {
+    renderer: RdRenderer,
+    fg: TpFontGroup,
+    shadow_prims: Vec<RdPrimitive>,
+    back_prims: Vec<RdPrimitive>,
+    front_prims: Vec<RdPrimitive>,
+    default_settings: TextStyleM,
+    settings: TextStyleM,
+    saved_settings: TextStyleM,
+    reload_triggered: bool,
+}
+// TextPainter ctor (StarTextPainter.cpp:37-46): default-constructed TextStyles
+// (StarText.hpp:14-26), reloadFonts() asset scan Deferred, reload tracker injected as
+// reload_triggered polled in doRenderLine (StarTextPainter.cpp:414-415).
+priv fn tp_painter_new(renderer: RdRenderer) -> TpPainter {
+    let d = tstyle_default()
+    TpPainter {
+        renderer: renderer.clone(),
+        fg: tp_fg_new(),
+        shadow_prims: Vec.new<RdPrimitive>(),
+        back_prims: Vec.new<RdPrimitive>(),
+        front_prims: Vec.new<RdPrimitive>(),
+        default_settings: d.clone(),
+        settings: d.clone(),
+        saved_settings: d.clone(),
+        reload_triggered: false,
+    }
+}
+priv fn tp_painter_renderer(p: TpPainter) -> RdRenderer { p.renderer.clone() }
+priv fn tp_settings(p: TpPainter) -> TextStyleM { p.settings.clone() }
+priv fn tp_active_font(p: TpPainter) -> str { p.fg.active_name.clone() }
+priv fn tp_font_size(p: TpPainter) -> i64 { p.settings.font_size.clone() }
+
+priv fn tp_fg_find_font(fonts: Vec<TpFontEntry>, name: str) -> i64 {
+    let low = std.text.lower(name.clone())
+    let i = 0u64
+    while i < fonts.len() {
+        if std.text.lower(fonts[i].name.clone()) == low.clone() { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn tp_add_font(p0: TpPainter, name: str, font: FontM, advances: Vec<TpAdv>) -> TpPainter {
+    let p = p0.clone()
+    let idx = tp_fg_find_font(p.fg.fonts.clone(), name.clone())
+    let entry = TpFontEntry { name: name.clone(), font: font.clone(), advances: advances.clone() }
+    if idx >= 0i64 {
+        p.fg.fonts[idx.to_u64()] = entry.clone()
+    } else {
+        p.fg.fonts.push(entry.clone())
+    }
+    p.clone()
+}
+// setFixedFonts (StarFontTextureGroup.cpp:41-48): default font also becomes active.
+priv fn tp_set_fixed_fonts(p0: TpPainter, default_name: str, fallback_name: str, emoji_name: str) -> TpPainter {
+    let p = p0.clone()
+    let di = tp_fg_find_font(p.fg.fonts.clone(), default_name.clone())
+    if di >= 0i64 { p.fg.default_idx = di.clone(); p.fg.active_idx = di.clone() }
+    let fi = tp_fg_find_font(p.fg.fonts.clone(), fallback_name.clone())
+    if fi >= 0i64 { p.fg.fallback_idx = fi.clone() }
+    let ei = tp_fg_find_font(p.fg.fonts.clone(), emoji_name.clone())
+    if ei >= 0i64 { p.fg.emoji_idx = ei.clone() }
+    p.clone()
+}
+// switchFont (StarFontTextureGroup.cpp:16-26): empty name -> default font and empty name;
+// otherwise only acts when the stored name differs; an unknown font resolves to default.
+priv fn tp_fg_switch_font(p0: TpPainter, font: str) -> TpPainter {
+    let p = p0.clone()
+    if font.len() == 0u64 {
+        p.fg.active_idx = p.fg.default_idx.clone()
+        p.fg.active_name = "".clone()
+    } else if p.fg.active_name != font {
+        p.fg.active_name = font.clone()
+        let idx = tp_fg_find_font(p.fg.fonts.clone(), font.clone())
+        if idx >= 0i64 {
+            p.fg.active_idx = idx.clone()
+        } else {
+            p.fg.active_idx = p.fg.default_idx.clone()
+        }
+    }
+    p.clone()
+}
+// getFontForCharacter (StarFontTextureGroup.cpp:123-131) without the emoji branch
+// (Deferred E225d): active font if it has the glyph or no fallback, else fallback.
+priv fn tp_fg_font_for_char(p: TpPainter, c: i64) -> i64 {
+    let active = p.fg.active_idx.clone()
+    if active < 0i64 { return -1i64 }
+    let f = p.fg.fonts[active.to_u64()].font.clone()
+    let ex = font_exists(f.clone(), c.clone()).0
+    if ex || p.fg.fallback_idx < 0i64 { return active }
+    p.fg.fallback_idx.clone()
+}
+// glyphWidth (StarTextPainter.cpp:90-92 -> StarFontTextureGroup.cpp:117-121): active font
+// selection, setPixelSize(fontSize), Font::width(c) with the injected advance (missing
+// advance -> 0); a null/empty font buffer (FontException) yields width 0 here.
+priv fn tp_glyph_width(p0: TpPainter, c: u32) -> (TpPainter, i64) {
+    let p = p0.clone()
+    let idx = tp_fg_font_for_char(p.clone(), c.to_i64())
+    if idx < 0i64 { return (p.clone(), 0i64) }
+    let entry = p.fg.fonts[idx.to_u64()].clone()
+    let fs = p.settings.font_size.clone()
+    let r1 = font_set_pixel_size(entry.font.clone(), fs, true)
+    let f1 = r1.0.clone()
+    let adv = 0i64
+    let i = 0u64
+    while i < entry.advances.len() {
+        if entry.advances[i].c == c.to_i64() { adv = entry.advances[i].advance.clone() }
+        i = i + 1u64
+    }
+    let r2 = font_width(f1.clone(), c.to_i64(), adv.clone())
+    let e2 = entry.clone()
+    e2.font = r2.0.clone()
+    p.fg.fonts[idx.to_u64()] = e2
+    if r2.1.clone() < 0i64 { return (p.clone(), 0i64) }
+    (p.clone(), r2.1.clone())
+}
+// Glyph texture record lookup (StarFontTextureGroup.cpp:50-107 seam). A glyph without a
+// registered record renders the empty texture marker (id 0, 0x0).
+priv fn tp_glyph_texture(p: TpPainter, c: u32, font_size: i64, directive: str) -> TpGlyphTex {
+    let idx = tp_fg_font_for_char(p.clone(), c.to_i64())
+    let i = 0u64
+    while i < p.fg.glyphs.len() {
+        let g = p.fg.glyphs[i].clone()
+        if g.font_idx == idx && g.c == c.to_i64() && g.size == font_size && g.directives == directive {
+            return TpGlyphTex { texture: g.texture.clone(), colored: g.colored.clone(), offset: g.offset.clone() }
+        }
+        i = i + 1u64
+    }
+    TpGlyphTex {
+        texture: rd_texture_make(0u64, 0u64, 0u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP),
+        colored: false,
+        offset: LV2 { x: 0.0f32, y: 0.0f32 },
+    }
+}
+priv fn tp_register_glyph(p0: TpPainter, font_name: str, c: i64, size: i64, directives: str, tex: RdTexture, colored: bool, offset: LV2) -> TpPainter {
+    let p = p0.clone()
+    let idx = tp_fg_find_font(p.fg.fonts.clone(), font_name.clone())
+    p.fg.glyphs.push(TpGlyphSlot {
+        font_idx: idx,
+        c: c,
+        size: size,
+        directives: directives.clone(),
+        colored: colored,
+        offset: offset.clone(),
+        texture: tex.clone(),
+    })
+    p.clone()
+}
+
+// Style setters (StarTextPainter.cpp:271-315).
+priv fn tp_set_font_size(p0: TpPainter, size: i64) -> TpPainter {
+    let p = p0.clone()
+    p.settings.font_size = size
+    p.clone()
+}
+priv fn tp_set_line_spacing(p0: TpPainter, spacing: f64) -> TpPainter {
+    let p = p0.clone()
+    p.settings.line_spacing = spacing
+    p.clone()
+}
+priv fn tp_set_mode(p0: TpPainter, mode: i64) -> TpPainter {
+    let p = p0.clone()
+    p.settings.shadow = tp_fontmode_to_color(mode)
+    p.clone()
+}
+priv fn tp_set_font_color(p0: TpPainter, color: (u8, u8, u8, u8)) -> TpPainter {
+    let p = p0.clone()
+    p.settings.color = color
+    p.clone()
+}
+priv fn tp_set_processing_directives(p0: TpPainter, directives: str, back: bool) -> TpPainter {
+    let p = p0.clone()
+    if back {
+        p.settings.back_directives = directives.clone()
+    } else {
+        p.settings.directives = directives.clone()
+    }
+    p.clone()
+}
+priv fn tp_set_font(p0: TpPainter, font: str) -> TpPainter {
+    let p = p0.clone()
+    p.settings.font = font.clone()
+    tp_fg_switch_font(p, font.clone())
+}
+// setTextStyle (StarTextPainter.cpp:300-306): directives modified in place (no-op on the
+// string model) and the style's font becomes active.
+priv fn tp_set_text_style(p0: TpPainter, style: TextStyleM) -> TpPainter {
+    let p = p0.clone()
+    p.settings = style.clone()
+    let f = p.settings.font.clone()
+    tp_fg_switch_font(p, f)
+}
+priv fn tp_clear_text_style(p0: TpPainter) -> TpPainter {
+    let p = p0.clone()
+    p.settings = p.default_settings.clone()
+    let f = p.settings.font.clone()
+    tp_fg_switch_font(p, f)
+}
+// reloadFonts (StarTextPainter.cpp:317-335): clearFonts + cleanup(0) observed; the
+// ttf/woff2 asset scan and /interface.config fixed fonts are Deferred (E225d).
+priv fn tp_reload_fonts(p0: TpPainter) -> TpPainter {
+    let p = p0.clone()
+    p.fg.fonts = Vec.new<TpFontEntry>()
+    p.fg.glyphs = Vec.new<TpGlyphSlot>()
+    p.fg.active_idx = -1i64
+    p.fg.default_idx = -1i64
+    p.fg.fallback_idx = -1i64
+    p.fg.emoji_idx = -1i64
+    p.fg.active_name = "".clone()
+    p.clone()
+}
+priv fn tp_trigger_reload(p0: TpPainter) -> TpPainter {
+    let p = p0.clone()
+    p.reload_triggered = true
+    p.clone()
+}
+// cleanup(timeout) (StarTextPainter.cpp:337-339 -> StarFontTextureGroup.cpp:11-14) with
+// the monotonic clock injected by E225d: no glyph TTL state is kept in E225b.
+priv fn tp_cleanup(p: TpPainter, timeout: i64) -> TpPainter { p.clone() }
+
+// --- Byte/char helpers (StringView iterates UTF-8 code points; substr counts chars) ---
+priv struct TpCharOff { cp: u32, off: u64, len: u64 }
+priv fn tp_char_offsets(s: str) -> Vec<TpCharOff> {
+    let bs = bytes_of_str(s.clone())
+    let out = Vec.new<TpCharOff>()
+    let pos = 0u64
+    while pos < bs.len() {
+        let c0 = bs[pos].to_u32()
+        let n0: u64 = if c0 < 128u32 { 1u64 } else if c0 < 224u32 { 2u64 } else if c0 < 240u32 { 3u64 } else { 4u64 }
+        let n = if pos + n0 > bs.len() { bs.len() - pos } else { n0 }
+        out.push(TpCharOff { cp: c0, off: pos.clone(), len: n.clone() })
+        pos = pos + n
+    }
+    out.clone()
+}
+priv fn tp_bstr(bs: Vec<u8>, a: u64, b: u64) -> str {
+    utf8_or_empty(slice_bytes(bs.clone(), a.clone(), b.clone()))
+}
+priv fn tp_char_prefix(s: str, n_chars: i64) -> str {
+    if n_chars <= 0i64 { return "".clone() }
+    let chars = star_chars_vec(s.clone())
+    if n_chars.to_u64() >= chars.len() { return s.clone() }
+    let sub = Vec.new<u32>()
+    let i = 0u64
+    while i < n_chars.to_u64() {
+        sub.push(chars[i].clone())
+        i = i + 1u64
+    }
+    star_str_from_chars(sub.clone())
+}
+// StringView::substr(position) (StarStringView.cpp:356-376); position > length throws
+// OutOfRangeException in the original and is unreachable for the fixed command prefixes.
+priv fn tp_char_sub_from(s: str, start: i64) -> str {
+    if start <= 0i64 { return s.clone() }
+    let chars = star_chars_vec(s.clone())
+    if start.to_u64() > chars.len() { return "".clone() }
+    let sub = Vec.new<u32>()
+    let i = start.to_u64()
+    while i < chars.len() {
+        sub.push(chars[i].clone())
+        i = i + 1u64
+    }
+    star_str_from_chars(sub.clone())
+}
+priv fn tp_find_first_of(bs: Vec<u8>, set: Vec<u8>, from: u64) -> i64 {
+    let i = from.clone()
+    while i < bs.len() {
+        let j = 0u64
+        while j < set.len() {
+            if bs[i].clone() == set[j].clone() { return i.to_i64() }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn tp_find_first_not_of(bs: Vec<u8>, set: Vec<u8>, from: u64) -> i64 {
+    let i = from.clone()
+    while i < bs.len() {
+        let found = false
+        let j = 0u64
+        while j < set.len() {
+            if bs[i].clone() == set[j].clone() { found = true }
+            j = j + 1u64
+        }
+        if found == false { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn tp_cat(a: str, b: str) -> str {
+    let o = a.clone()
+    o.push(b.clone())
+    o.clone()
+}
+priv fn tp_rectf_combine(a: RdRectF, b: RdRectF) -> RdRectF {
+    RdRectF {
+        mn: LV2 { x: fmin32(a.mn.x.clone(), b.mn.x.clone()), y: fmin32(a.mn.y.clone(), b.mn.y.clone()) },
+        mx: LV2 { x: fmax32(a.mx.x.clone(), b.mx.x.clone()), y: fmax32(a.mx.y.clone(), b.mx.y.clone()) },
+    }
+}
+priv fn tp_on_list(bs: Vec<u8>, i: u64, set: Vec<u8>) -> bool {
+    let j = 0u64
+    while j < set.len() {
+        if bs[i.clone()].clone() == set[j].clone() { return true }
+        j = j + 1u64
+    }
+    false
+}
+
+// --- Text::processText as an ordered event list (StarText.cpp:46-79) ---
+// Escapes are CmdEsc '^' (94) or StartEsc 0x1b (27), terminated by EndEsc ';' (59). The
+// escape position jumps to the last escape char of a run; a non-';' terminator rescans
+// from that position; a trailing run without ';' is emitted as text.
+priv struct TpTextEvent { is_cmd: bool, text: str }
+priv fn tp_text_events(text: str) -> Vec<TpTextEvent> {
+    let events = Vec.new<TpTextEvent>()
+    let all_esc = Vec.new<u8>()
+    all_esc.push(94u8)
+    all_esc.push(27u8)
+    let all_esc_end = Vec.new<u8>()
+    all_esc_end.push(94u8)
+    all_esc_end.push(27u8)
+    all_esc_end.push(59u8)
+    let cur = bytes_of_str(text.clone())
+    let start = 0u64
+    let looping = true
+    while looping {
+        let handled = false
+        let e = tp_find_first_of(cur.clone(), all_esc.clone(), start.clone())
+        start = 0u64
+        if e >= 0i64 {
+            let f = tp_find_first_not_of(cur.clone(), all_esc.clone(), e.to_u64())
+            if f >= 0i64 {
+                let esc = f.to_u64() - 1u64
+                let en = tp_find_first_of(cur.clone(), all_esc_end.clone(), esc.clone() + 1u64)
+                if en >= 0i64 {
+                    let enu = en.to_u64()
+                    if cur[enu.clone()].clone() != 59u8 {
+                        start = enu
+                        handled = true
+                    } else {
+                        if esc > 0u64 {
+                            events.push(TpTextEvent { is_cmd: false, text: tp_bstr(cur.clone(), 0u64, esc.clone()) })
+                        }
+                        let cmd = tp_bstr(cur.clone(), esc.clone() + 1u64, enu.clone())
+                        if cmd.len() > 0u64 {
+                            events.push(TpTextEvent { is_cmd: true, text: cmd.clone() })
+                        }
+                        cur = slice_bytes(cur.clone(), enu.clone() + 1u64, cur.len())
+                        handled = true
+                    }
+                }
+            }
+        }
+        if handled == false {
+            if cur.len() > 0u64 {
+                events.push(TpTextEvent { is_cmd: false, text: utf8_or_empty(cur.clone()) })
+            }
+            looping = false
+        }
+    }
+    events.clone()
+}
+
+// forEachSplitView(",") applied to the font-only commands shared by stringWidth and
+// processWrapText (StarTextPainter.cpp:101-112, 164-172).
+priv fn tp_font_cmds(p0: TpPainter, inner: str, font0: str, set_font0: str) -> (TpPainter, str, str) {
+    let p = p0.clone()
+    let font = font0.clone()
+    let set_font = set_font0.clone()
+    let bs = bytes_of_str(inner.clone())
+    let beg = 0u64
+    let done = false
+    while done == false {
+        let found = -1i64
+        let i = beg.clone()
+        while i < bs.len() && found < 0i64 {
+            if bs[i.clone()].clone() == 44u8 { found = i.clone().to_i64() }
+            i = i + 1u64
+        }
+        let cmd = if found < 0i64 { tp_bstr(bs.clone(), beg.clone(), bs.len()) } else { tp_bstr(bs.clone(), beg.clone(), found.to_u64()) }
+        if cmd == "reset".clone() {
+            font = set_font.clone()
+            p = tp_fg_switch_font(p.clone(), font.clone())
+        } else if cmd == "set".clone() {
+            set_font = font.clone()
+        } else if starts_with_str(cmd.clone(), "font=".clone()) {
+            font = tp_char_sub_from(cmd.clone(), 5i64)
+            p = tp_fg_switch_font(p.clone(), font.clone())
+        }
+        if found < 0i64 {
+            done = true
+        } else {
+            beg = found.to_u64() + 1u64
+        }
+    }
+    (p.clone(), font.clone(), set_font.clone())
+}
+
+// applyCommands (StarTextPainter.cpp:341-372). Color(name) failures (ColorException) and
+// JsonException leave the render settings untouched. The color branch scales alpha by the
+// saved style's alpha (f32: a * saved_a / 255) before toRgba rounding.
+priv fn tp_apply_command(p0: TpPainter, command: str) -> TpPainter {
+    let p = p0.clone()
+    let cbs = bytes_of_str(command.clone())
+    if command == "reset".clone() {
+        p.settings = p.saved_settings.clone()
+        let f = p.settings.font.clone()
+        return tp_fg_switch_font(p, f)
+    }
+    if command == "set".clone() {
+        p.saved_settings = p.settings.clone()
+        return p.clone()
+    }
+    if starts_with_str(command.clone(), "shadow".clone()) {
+        if cbs.len() == 6u64 {
+            p.settings.shadow = (0u8, 0u8, 0u8, 255u8)
+            return p.clone()
+        }
+        if cbs.len() > 6u64 && cbs[6u64].clone() == 61u8 {
+            let rest = tp_char_sub_from(command.clone(), 7i64)
+            let col = color_from_name(rest.clone())
+            if col is .Some(c) {
+                let c2 = c.clone()
+                p.settings.shadow = (color_red(c2.clone()), color_green(c2.clone()), color_blue(c2.clone()), color_alpha(c2.clone()))
+            }
+        }
+        return p.clone()
+    }
+    if command == "noshadow".clone() {
+        p.settings.shadow = (0u8, 0u8, 0u8, 0u8)
+        return p.clone()
+    }
+    if starts_with_str(command.clone(), "font=".clone()) {
+        let rest = tp_char_sub_from(command.clone(), 5i64)
+        p.settings.font = rest.clone()
+        return tp_fg_switch_font(p, rest.clone())
+    }
+    if starts_with_str(command.clone(), "directives=".clone()) {
+        p.settings.directives = tp_char_sub_from(command.clone(), 11i64)
+        return p.clone()
+    }
+    if starts_with_str(command.clone(), "backdirectives=".clone()) {
+        p.settings.back_directives = tp_char_sub_from(command.clone(), 15i64)
+        return p.clone()
+    }
+    let col = color_from_name(command.clone())
+    if col is .Some(c) {
+        let saved = p.saved_settings.clone()
+        let sc = saved.color.clone()
+        let a0 = color_alpha_f(c.clone())
+        let a1 = (a0 * sc.3.clone().to_f32()) / 255.0f32
+        let c2 = color_set_alpha_f(c.clone(), a1)
+        p.settings.color = (color_red(c2.clone()), color_green(c2.clone()), color_blue(c2.clone()), color_alpha(c2.clone()))
+    }
+    p.clone()
+}
+priv fn tp_apply_commands(p0: TpPainter, unsplit: str) -> TpPainter {
+    let p = p0.clone()
+    let bs = bytes_of_str(unsplit.clone())
+    let beg = 0u64
+    let done = false
+    while done == false {
+        let found = -1i64
+        let i = beg.clone()
+        while i < bs.len() && found < 0i64 {
+            if bs[i.clone()].clone() == 44u8 { found = i.clone().to_i64() }
+            i = i + 1u64
+        }
+        let cmd = if found < 0i64 { tp_bstr(bs.clone(), beg.clone(), bs.len()) } else { tp_bstr(bs.clone(), beg.clone(), found.to_u64()) }
+        p = tp_apply_command(p.clone(), cmd.clone())
+        if found < 0i64 {
+            done = true
+        } else {
+            beg = found.to_u64() + 1u64
+        }
+    }
+    p.clone()
+}
+
+// stringWidth (StarTextPainter.cpp:94-127): events in order, width accumulates per char,
+// charLimit counts rendered chars (0 = unlimited); the active font is left where the last
+// font command put it.
+priv fn tp_string_width(p0: TpPainter, s: str, char_limit: i64) -> (TpPainter, i64) {
+    let p = p0.clone()
+    if s.len() == 0u64 { return (p.clone(), 0i64) }
+    let font = p.settings.font.clone()
+    let set_font = p.settings.font.clone()
+    p = tp_fg_switch_font(p.clone(), font.clone())
+    let events = tp_text_events(s.clone())
+    let width = 0i64
+    let limit = char_limit.clone()
+    let stop = false
+    let ei = 0u64
+    while ei < events.len() && stop == false {
+        let ev = events[ei].clone()
+        if ev.is_cmd.clone() {
+            let r = tp_font_cmds(p.clone(), ev.text.clone(), font.clone(), set_font.clone())
+            p = r.0.clone()
+            font = r.1.clone()
+            set_font = r.2.clone()
+        } else {
+            let chars = star_chars_vec(ev.text.clone())
+            let ci = 0u64
+            while ci < chars.len() && stop == false {
+                let gw = tp_glyph_width(p.clone(), chars[ci].clone())
+                p = gw.0.clone()
+                width = width + gw.1.clone()
+                if limit > 0i64 {
+                    limit = limit - 1i64
+                    if limit == 0i64 { stop = true }
+                }
+                ci = ci + 1u64
+            }
+        }
+        ei = ei + 1u64
+    }
+    (p.clone(), width.clone())
+}
+
+// processWrapText (StarTextPainter.cpp:129-228). `stop_after` models the callback return
+// value: the callback (textFunc) returns false on the call after `stop_after` accepted
+// calls (negative = never). Calls carry the slice and its line number.
+priv struct TpWrapCall { text: str, line: i64, start: u64, end: u64 }
+priv fn tp_wrap_cb(call_count: i64, stop_after: i64) -> bool {
+    if stop_after < 0i64 { return true }
+    call_count <= stop_after
+}
+priv fn tp_wrap_slice(bs: Vec<u8>, chars: Vec<TpCharOff>, a: u64, b: u64, text_len: u64) -> (str, u64, u64) {
+    let oa = if a >= chars.len() { text_len } else { chars[a].off.clone() }
+    let ob = if b >= chars.len() { text_len } else { chars[b].off.clone() }
+    (tp_bstr(bs.clone(), oa.clone(), ob.clone()), oa.clone(), ob.clone())
+}
+priv fn tp_process_wrap_text(p0: TpPainter, text: str, wrap_width: Option<i64>, stop_after: i64) -> (TpPainter, Vec<TpWrapCall>, bool) {
+    let p = p0.clone()
+    let font_a = p.settings.font.clone()
+    let set_font_a = p.settings.font.clone()
+    let font_b = font_a.clone()
+    p = tp_fg_switch_font(p.clone(), font_b.clone())
+    let bs = bytes_of_str(text.clone())
+    let text_len = bs.len()
+    let chars = tp_char_offsets(text.clone())
+    let n = chars.len()
+    let all_esc_end = Vec.new<u8>()
+    all_esc_end.push(94u8)
+    all_esc_end.push(27u8)
+    all_esc_end.push(59u8)
+    let calls = Vec.new<TpWrapCall>()
+    let iterator = 0u64
+    let line_start = 0u64
+    let split_iter = -1i64
+    let line_pixel_width = 0i64
+    let split_pixel_width = 0i64
+    let command_start = -1i64
+    let command_end = -1i64
+    let lines = 0i64
+    let finished = true
+    let font = font_b.clone()
+    let set_font = set_font_a.clone()
+    let stopped = false
+    while iterator < n && stopped == false {
+        let ch = chars[iterator].cp.clone()
+        finished = false
+        let no_more_commands = command_start >= 0i64 && command_end < 0i64
+        let handled_cmd = false
+        if no_more_commands == false && (ch == 94u32 || ch == 27u32) {
+            let index = chars[iterator].off.clone()
+            if command_start < 0i64 {
+                let esc_or_end = index.clone()
+                command_start = index.clone().to_i64()
+                let scanning = true
+                while scanning {
+                    let f = tp_find_first_of(bs.clone(), all_esc_end.clone(), esc_or_end.clone() + 1u64)
+                    if f < 0i64 {
+                        scanning = false
+                    } else {
+                        let e = f.to_u64()
+                        if bs[e.clone()].clone() != 59u8 {
+                            command_start = e.clone().to_i64()
+                            esc_or_end = e.clone()
+                        } else {
+                            command_end = e.clone().to_i64()
+                            scanning = false
+                        }
+                    }
+                }
+            }
+            if command_start == index.clone().to_i64() && command_end >= 0i64 {
+                let cstart = index.clone() + 1u64
+                let ce = command_end.to_u64()
+                let inner = tp_bstr(bs.clone(), cstart.clone(), ce.clone())
+                let fr = tp_font_cmds(p.clone(), inner.clone(), font.clone(), set_font.clone())
+                p = fr.0.clone()
+                font = fr.1.clone()
+                set_font = fr.2.clone()
+                let next_byte = ce.clone() + 1u64
+                let ni = 0u64
+                let pos = 0u64
+                while pos < n && chars[pos].off.clone() < next_byte {
+                    ni = pos.clone() + 1u64
+                    pos = pos + 1u64
+                }
+                iterator = ni.clone()
+                command_start = -1i64
+                command_end = -1i64
+                handled_cmd = true
+            }
+        }
+        if handled_cmd == false {
+            if ch == 10u32 || ch == 11u32 {
+                let sl = tp_wrap_slice(bs.clone(), chars.clone(), line_start.clone(), iterator.clone(), text_len.clone())
+                calls.push(TpWrapCall { text: sl.0.clone(), line: lines.clone(), start: sl.1.clone(), end: sl.2.clone() })
+                lines = lines + 1i64
+                if tp_wrap_cb(calls.len().to_i64(), stop_after.clone()) == false { stopped = true }
+                if stopped == false {
+                    line_start = iterator.clone() + 1u64
+                    line_pixel_width = 0i64
+                    split_iter = -1i64
+                    finished = true
+                }
+            } else {
+                let gw = tp_glyph_width(p.clone(), ch.clone())
+                p = gw.0.clone()
+                let char_width = gw.1.clone()
+                if ch == 32u32 || ch == 9u32 {
+                    split_iter = iterator.clone().to_i64()
+                    split_pixel_width = line_pixel_width.clone() + char_width.clone()
+                }
+                let exceeds = false
+                if wrap_width is .Some(ww) {
+                    if (line_pixel_width.clone() + char_width.clone()) > ww.clone() { exceeds = true }
+                }
+                if exceeds {
+                    if split_iter >= 0i64 {
+                        let si = split_iter.to_u64()
+                        let sl = tp_wrap_slice(bs.clone(), chars.clone(), line_start.clone(), si.clone(), text_len.clone())
+                        calls.push(TpWrapCall { text: sl.0.clone(), line: lines.clone(), start: sl.1.clone(), end: sl.2.clone() })
+                        lines = lines + 1i64
+                        if tp_wrap_cb(calls.len().to_i64(), stop_after.clone()) == false { stopped = true }
+                        if stopped == false {
+                            let sw = line_pixel_width.clone() - split_pixel_width.clone()
+                            line_pixel_width = sw + char_width.clone()
+                            line_start = si.clone() + 1u64
+                            split_iter = -1i64
+                        }
+                    } else {
+                        let sl = tp_wrap_slice(bs.clone(), chars.clone(), line_start.clone(), iterator.clone(), text_len.clone())
+                        calls.push(TpWrapCall { text: sl.0.clone(), line: lines.clone(), start: sl.1.clone(), end: sl.2.clone() })
+                        lines = lines + 1i64
+                        if tp_wrap_cb(calls.len().to_i64(), stop_after.clone()) == false { stopped = true }
+                        if stopped == false {
+                            line_start = iterator.clone()
+                            line_pixel_width = char_width.clone()
+                            finished = false
+                        }
+                    }
+                } else {
+                    line_pixel_width = line_pixel_width + char_width.clone()
+                }
+            }
+            if stopped == false { iterator = iterator + 1u64 }
+        }
+    }
+    if stopped { return (p.clone(), calls.clone(), false) }
+    if finished { return (p.clone(), calls.clone(), true) }
+    let sl = tp_wrap_slice(bs.clone(), chars.clone(), line_start.clone(), n.clone(), text_len.clone())
+    calls.push(TpWrapCall { text: sl.0.clone(), line: lines.clone(), start: sl.1.clone(), end: sl.2.clone() })
+    let ok = tp_wrap_cb(calls.len().to_i64(), stop_after.clone())
+    (p.clone(), calls.clone(), ok)
+}
+// wrapTextViews (StarTextPainter.cpp:230-247): a callback slice merges into the previous
+// view only when it repeats the line number and is byte-contiguous (line numbers strictly
+// increase per call, so this yields one view per call).
+priv fn tp_wrap_text_views(p0: TpPainter, s: str, wrap_width: Option<i64>) -> (TpPainter, Vec<str>) {
+    let r = tp_process_wrap_text(p0.clone(), s.clone(), wrap_width.clone(), -1i64)
+    let calls = r.1.clone()
+    let views = Vec.new<str>()
+    let last_idx = -1i64
+    let last_end = 0u64
+    let cur_line = 0i64
+    let i = 0u64
+    while i < calls.len() {
+        let c = calls[i].clone()
+        if c.line == cur_line && last_idx >= 0i64 && last_end == c.start {
+            views[last_idx.to_u64()] = tp_cat(views[last_idx.to_u64()].clone(), c.text.clone())
+            last_end = c.end.clone()
+        } else {
+            views.push(c.text.clone())
+            last_idx = (views.len() - 1u64).to_i64()
+            cur_line = c.line.clone()
+            last_end = c.end.clone()
+        }
+        i = i + 1u64
+    }
+    (r.0.clone(), views.clone())
+}
+// wrapText (StarTextPainter.cpp:249-269): the moved-from current string is treated as
+// empty after result.append(std::move(current)); a trailing empty current is not appended.
+priv fn tp_wrap_text(p0: TpPainter, s: str, wrap_width: Option<i64>) -> (TpPainter, Vec<str>) {
+    let r = tp_process_wrap_text(p0.clone(), s.clone(), wrap_width.clone(), -1i64)
+    let calls = r.1.clone()
+    let result = Vec.new<str>()
+    let current = "".clone()
+    let last_line = 0i64
+    let i = 0u64
+    while i < calls.len() {
+        let c = calls[i].clone()
+        if last_line != c.line {
+            result.push(current.clone())
+            current = "".clone()
+            last_line = c.line.clone()
+        }
+        current = tp_cat(current.clone(), c.text.clone())
+        i = i + 1u64
+    }
+    if current.len() > 0u64 { result.push(current.clone()) }
+    (r.0.clone(), result.clone())
+}
+
+// renderGlyph primitive emitter (StarTextPainter.cpp:515-525): colored glyphs whiten the
+// RGB channels; the quad min is Vec2F::round(screenPos + glyphTexture.offset * scale)
+// (Star::round = std::round, half away from zero), RenderQuad(texture, min, scale, color, 0).
+priv fn tp_render_glyph_prim(p0: TpPainter, c: u32, screen_pos: LV2, dest: i64, font_size: i64, scale: f32, color: (u8, u8, u8, u8), directive: str) -> TpPainter {
+    let p = p0.clone()
+    if font_size == 0i64 { return p.clone() }
+    let gt = tp_glyph_texture(p.clone(), c.clone(), font_size.clone(), directive.clone())
+    let c0 = color.0.clone()
+    let c1 = color.1.clone()
+    let c2 = color.2.clone()
+    let c3 = color.3.clone()
+    let r0 = c0.clone()
+    let r1 = c1.clone()
+    let r2 = c2.clone()
+    if gt.colored.clone() {
+        r0 = 255u8
+        r1 = 255u8
+        r2 = 255u8
+    }
+    let px = std.f32.round(screen_pos.x + gt.offset.x * scale)
+    let py = std.f32.round(screen_pos.y + gt.offset.y * scale)
+    let quad = rd_quad_tex_min(gt.texture.clone(), LV2 { x: px, y: py }, scale.clone(), (r0.clone(), r1.clone(), r2.clone(), c3.clone()), 0.0f32)
+    let prim = rd_prim_quad(quad.clone())
+    if dest == 0i64 {
+        p.shadow_prims.push(prim.clone())
+    } else if dest == 1i64 {
+        p.back_prims.push(prim.clone())
+    } else if dest == 2i64 {
+        p.front_prims.push(prim.clone())
+    } else {
+        p.renderer = rd_renderer_render(p.renderer.clone(), prim.clone())
+    }
+    p.clone()
+}
+
+// doRenderGlyph (StarTextPainter.cpp:457-503). newline/cr/vtab return an empty RectF() and
+// still free-consume their glyph width slot (none). Shadow alpha:
+// alphaU = uint8(color[3] * byteToFloat(shadow[3])); if alphaU != 255 then
+// shadow[3] = floatToByte(alpha * (1.5 - 0.5*alpha)) with alpha = byteToFloat(alphaU).
+priv fn tp_do_render_glyph(p0: TpPainter, c: u32, position: TpTextPositioning, really_render: bool) -> (TpPainter, RdRectF) {
+    let p = p0.clone()
+    if c == 10u32 || c == 11u32 || c == 13u32 {
+        return (p.clone(), rd_rectf(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    }
+    let gw = tp_glyph_width(p.clone(), c.clone())
+    p = gw.0.clone()
+    let width = gw.1.clone()
+    let wf = width.to_f32()
+    let h_off = 0.0f32
+    if position.h_anchor == TP_HANCHOR_RIGHT {
+        h_off = -wf.clone()
+    } else if position.h_anchor == TP_HANCHOR_MID {
+        h_off = -std.f32.floor(wf.clone() / 2.0f32)
+    }
+    let fs = p.settings.font_size.clone()
+    let v_off = 0.0f32
+    if position.v_anchor == TP_VANCHOR_MID {
+        v_off = -std.f32.floor(fs.to_f32() / 2.0f32)
+    } else if position.v_anchor == TP_VANCHOR_TOP {
+        v_off = -(fs.to_f32())
+    }
+    let pos = LV2 { x: position.pos.x + h_off, y: position.pos.y + v_off }
+    if really_render {
+        let sh = p.settings.shadow.clone()
+        let col = p.settings.color.clone()
+        let dir = p.settings.directives.clone()
+        let bdir = p.settings.back_directives.clone()
+        let has_shadow = sh.3.clone() > 0u8
+        let has_back = bdir.len() > 0u64
+        if has_shadow {
+            let alpha_u: u8 = (col.3.clone().to_f32() * byte_to_float(sh.3.clone())).to_u8()
+            let shadow_a = alpha_u.clone()
+            if alpha_u != 255u8 {
+                let alpha = byte_to_float(alpha_u.clone())
+                shadow_a = float_to_byte_f32(alpha * (1.5f32 - 0.5f32 * alpha), false)
+            }
+            let shadow_color = (sh.0.clone(), sh.1.clone(), sh.2.clone(), shadow_a.clone())
+            let shadow_dir = if has_back { bdir.clone() } else { dir.clone() }
+            p = tp_render_glyph_prim(p.clone(), c.clone(), LV2 { x: pos.x, y: pos.y - 2.0f32 }, 0i64, fs.clone(), 1.0f32, shadow_color.clone(), shadow_dir.clone())
+        }
+        if has_back {
+            p = tp_render_glyph_prim(p.clone(), c.clone(), pos.clone(), 1i64, fs.clone(), 1.0f32, col.clone(), bdir.clone())
+        }
+        let dest = if has_shadow || has_back { 2i64 } else { 3i64 }
+        p = tp_render_glyph_prim(p.clone(), c.clone(), pos.clone(), dest, fs.clone(), 1.0f32, col.clone(), dir.clone())
+    }
+    (p.clone(), rd_rectf_with_size(pos.clone(), LV2 { x: wf, y: fs.to_f32() }))
+}
+
+// renderPrimitives (StarTextPainter.cpp:505-513): shadow, then back, then front primitives
+// are appended to the renderer's immediate list.
+priv fn tp_render_primitives(p0: TpPainter) -> TpPainter {
+    let p = p0.clone()
+    let i = 0u64
+    while i < p.shadow_prims.len() {
+        p.renderer = rd_renderer_render(p.renderer.clone(), p.shadow_prims[i].clone())
+        i = i + 1u64
+    }
+    p.shadow_prims = Vec.new<RdPrimitive>()
+    let j = 0u64
+    while j < p.back_prims.len() {
+        p.renderer = rd_renderer_render(p.renderer.clone(), p.back_prims[j].clone())
+        j = j + 1u64
+    }
+    p.back_prims = Vec.new<RdPrimitive>()
+    let k = 0u64
+    while k < p.front_prims.len() {
+        p.renderer = rd_renderer_render(p.renderer.clone(), p.front_prims[k].clone())
+        k = k + 1u64
+    }
+    p.front_prims = Vec.new<RdPrimitive>()
+    p.clone()
+}
+
+// doRenderLine (StarTextPainter.cpp:413-455): reload tracker poll, right/mid anchors shift
+// by stringWidth (floor(width/2) for mid), events processed in order, charLimit decrements
+// before each rendered char and stops the line (and the remaining commands) at 0.
+priv fn tp_do_render_line(p0: TpPainter, text: str, position: TpTextPositioning, really_render: bool, char_limit: Option<i64>) -> (TpPainter, RdRectF, Option<i64>) {
+    let p = p0.clone()
+    if p.reload_triggered {
+        p = tp_reload_fonts(p.clone())
+        p.reload_triggered = false
+    }
+    let pos = TpTextPositioning {
+        pos: position.pos.clone(),
+        h_anchor: position.h_anchor.clone(),
+        v_anchor: position.v_anchor.clone(),
+        wrap_width: .None,
+        char_limit: .None,
+    }
+    if pos.h_anchor == TP_HANCHOR_RIGHT {
+        let trimmed = if char_limit is .Some(n) { tp_char_prefix(text.clone(), n.clone()) } else { text.clone() }
+        let sw = tp_string_width(p.clone(), trimmed.clone(), 0i64)
+        p = sw.0.clone()
+        pos.pos.x = pos.pos.x - sw.1.clone().to_f32()
+        pos.h_anchor = TP_HANCHOR_LEFT
+    } else if pos.h_anchor == TP_HANCHOR_MID {
+        let trimmed = if char_limit is .Some(n) { tp_char_prefix(text.clone(), n.clone()) } else { text.clone() }
+        let sw = tp_string_width(p.clone(), trimmed.clone(), 0i64)
+        p = sw.0.clone()
+        pos.pos.x = pos.pos.x - std.f32.floor(sw.1.clone().to_f32() / 2.0f32)
+        pos.h_anchor = TP_HANCHOR_LEFT
+    }
+    let bounds = rd_rectf_with_size(pos.pos.clone(), LV2 { x: 0.0f32, y: 0.0f32 })
+    let cur = p.settings.font.clone()
+    p = tp_fg_switch_font(p.clone(), cur.clone())
+    let events = tp_text_events(text.clone())
+    let limit = char_limit.clone()
+    let stopped = false
+    let ei = 0u64
+    while ei < events.len() && stopped == false {
+        let ev = events[ei].clone()
+        if ev.is_cmd.clone() {
+            p = tp_apply_commands(p.clone(), ev.text.clone())
+        } else {
+            let chars = star_chars_vec(ev.text.clone())
+            let ci = 0u64
+            while ci < chars.len() && stopped == false {
+                if limit is .Some(n) {
+                    if n == 0i64 { stopped = true } else { limit = .Some(n.clone() - 1i64) }
+                }
+                if stopped == false {
+                    let gr = tp_do_render_glyph(p.clone(), chars[ci].clone(), pos.clone(), really_render.clone())
+                    p = gr.0.clone()
+                    let gb = gr.1.clone()
+                    bounds = tp_rectf_combine(bounds, gb.clone())
+                    pos.pos.x = pos.pos.x + rd_rectf_width(gb.clone())
+                }
+                ci = ci + 1u64
+            }
+        }
+        ei = ei + 1u64
+    }
+    (p.clone(), bounds.clone(), limit.clone())
+}
+
+// doRenderText (StarTextPainter.cpp:384-411): empty text returns RectF(pos, pos);
+// height = (lines - 1) * lineSpacing * fontSize + fontSize (f32, truncated to int);
+// bottom/mid vertical anchors shift pos.y by (height - fontSize) or its /2; each line is
+// drawn at the line anchor, then pos.y -= current fontSize * lineSpacing.
+// Divergence: zero lines (command-only strings) make the C++ size_t (lines.size()-1)
+// underflow and convert a huge float to int (UB); the model applies no vertical shift.
+priv fn tp_do_render_text(p0: TpPainter, s: str, position: TpTextPositioning, really_render: bool, char_limit: Option<i64>) -> (TpPainter, RdRectF, Option<i64>) {
+    let p = p0.clone()
+    let pos = LV2 { x: position.pos.x.clone(), y: position.pos.y.clone() }
+    if s.len() == 0u64 {
+        return (p.clone(), rd_rectf(pos.x.clone(), pos.y.clone(), pos.x.clone(), pos.y.clone()), char_limit.clone())
+    }
+    let wv = tp_wrap_text_views(p.clone(), s.clone(), position.wrap_width.clone())
+    p = wv.0.clone()
+    let lines = wv.1.clone()
+    let backup = p.settings.clone()
+    p.saved_settings = backup.clone()
+    let nlines = lines.len()
+    let limit = char_limit.clone()
+    if nlines == 0u64 {
+        p.settings = backup.clone()
+        let pf = p.settings.font.clone()
+        p = tp_fg_switch_font(p.clone(), pf.clone())
+        return (p.clone(), rd_rectf(pos.x.clone(), pos.y.clone(), pos.x.clone(), pos.y.clone()), limit.clone())
+    }
+    let ls_f = backup.line_spacing.clone().to_f32()
+    let fs_f = backup.font_size.clone().to_f32()
+    let h_f = ((nlines.clone() - 1u64).to_f32() * ls_f.clone()) * fs_f.clone() + fs_f.clone()
+    let height = h_f.to_i64()
+    if position.v_anchor == TP_VANCHOR_BOTTOM {
+        pos.y = pos.y + (height.clone() - backup.font_size.clone()).to_f32()
+    } else if position.v_anchor == TP_VANCHOR_MID {
+        pos.y = pos.y + ((height.clone() - backup.font_size.clone()) / 2i64).to_f32()
+    }
+    let bounds = rd_rectf_with_size(pos.clone(), LV2 { x: 0.0f32, y: 0.0f32 })
+    let li = 0u64
+    let stop = false
+    while li < nlines && stop == false {
+        let lp = TpTextPositioning {
+            pos: pos.clone(),
+            h_anchor: position.h_anchor.clone(),
+            v_anchor: position.v_anchor.clone(),
+            wrap_width: .None,
+            char_limit: .None,
+        }
+        let r = tp_do_render_line(p.clone(), lines[li].clone(), lp.clone(), really_render.clone(), limit.clone())
+        p = r.0.clone()
+        limit = r.2.clone()
+        bounds = tp_rectf_combine(bounds, r.1.clone())
+        let cfs = p.settings.font_size.clone().to_f32()
+        let cls = p.settings.line_spacing.clone().to_f32()
+        pos.y = pos.y - (cfs * cls)
+        if limit is .Some(n) {
+            if n == 0i64 { stop = true }
+        }
+        li = li + 1u64
+    }
+    p.settings = backup.clone()
+    let bf = p.settings.font.clone()
+    p = tp_fg_switch_font(p.clone(), bf.clone())
+    (p.clone(), bounds.clone(), limit.clone())
+}
+
+// Public render/measure entry points (StarTextPainter.cpp:48-88). render* flush the
+// painter's shadow/back/front buffers into the renderer; determine* do not.
+priv fn tp_render_text(p0: TpPainter, s: str, position: TpTextPositioning) -> (TpPainter, RdRectF) {
+    let r = if position.char_limit is .Some(n) {
+        tp_do_render_text(p0.clone(), s.clone(), position.clone(), true, .Some(n.clone()))
+    } else {
+        tp_do_render_text(p0.clone(), s.clone(), position.clone(), true, .None)
+    }
+    let p = tp_render_primitives(r.0.clone())
+    (p.clone(), r.1.clone())
+}
+priv fn tp_render_line(p0: TpPainter, s: str, position: TpTextPositioning) -> (TpPainter, RdRectF) {
+    let r = if position.char_limit is .Some(n) {
+        tp_do_render_line(p0.clone(), s.clone(), position.clone(), true, .Some(n.clone()))
+    } else {
+        tp_do_render_line(p0.clone(), s.clone(), position.clone(), true, .None)
+    }
+    let p = tp_render_primitives(r.0.clone())
+    (p.clone(), r.1.clone())
+}
+priv fn tp_render_glyph(p0: TpPainter, c: u32, position: TpTextPositioning) -> (TpPainter, RdRectF) {
+    let r = tp_do_render_glyph(p0.clone(), c.clone(), position.clone(), true)
+    let p = tp_render_primitives(r.0.clone())
+    (p.clone(), r.1.clone())
+}
+priv fn tp_determine_text_size(p0: TpPainter, s: str, position: TpTextPositioning) -> (TpPainter, RdRectF) {
+    let r = tp_do_render_text(p0.clone(), s.clone(), position.clone(), false, .None)
+    (r.0.clone(), r.1.clone())
+}
+priv fn tp_determine_line_size(p0: TpPainter, s: str, position: TpTextPositioning) -> (TpPainter, RdRectF) {
+    let r = tp_do_render_line(p0.clone(), s.clone(), position.clone(), false, .None)
+    (r.0.clone(), r.1.clone())
+}
+priv fn tp_determine_glyph_size(p0: TpPainter, c: u32, position: TpTextPositioning) -> (TpPainter, RdRectF) {
+    let r = tp_do_render_glyph(p0.clone(), c.clone(), position.clone(), false)
+    (r.0.clone(), r.1.clone())
+}
+
+// E225b tests: independent vectors recomputed from rendering/StarTextPainter.cpp,
+// core/StarText.cpp, rendering/StarAnchorTypes.cpp with Python oracle.py (logs/oracle.log).
+// Prefix: bloodbound.E225b.
+
+priv fn tp_test_adv(c: i64, px: i64) -> TpAdv { TpAdv { c: c, advance: px * 65536i64 } }
+priv fn tp_test_font(glyphs: Vec<i64>) -> FontM {
+    let f0 = font_load(false, 8i64)
+    let f = f0.clone()
+    let i = 0u64
+    while i < glyphs.len() {
+        f.glyph_chars.push(glyphs[i].clone())
+        i = i + 1u64
+    }
+    f.clone()
+}
+priv fn tp_test_ints6(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64) -> Vec<i64> {
+    let v = Vec.new<i64>()
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.push(e.clone()); v.push(g.clone())
+    v
+}
+priv fn tp_test_ints4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let v = Vec.new<i64>()
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone())
+    v
+}
+priv fn tp_test_advs6(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64) -> Vec<TpAdv> {
+    let v = Vec.new<TpAdv>()
+    v.push(tp_test_adv(a, 8i64)); v.push(tp_test_adv(b, 6i64)); v.push(tp_test_adv(c, 4i64))
+    v.push(tp_test_adv(d, 8i64)); v.push(tp_test_adv(e, 4i64)); v.push(tp_test_adv(g, 4i64))
+    v.clone()
+}
+priv fn tp_test_advs4(a: i64, b: i64, c: i64, d: i64) -> Vec<TpAdv> {
+    let v = Vec.new<TpAdv>()
+    v.push(tp_test_adv(a, 16i64)); v.push(tp_test_adv(b, 16i64)); v.push(tp_test_adv(c, 12i64)); v.push(tp_test_adv(d, 8i64))
+    v.clone()
+}
+priv fn tp_test_tex(id: u64, w: u64, h: u64) -> RdTexture {
+    rd_texture_make(id.clone(), w.clone(), h.clone(), RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+}
+priv fn tp_test_painter() -> TpPainter {
+    let r = rd_renderer_new("HeadlessRecording".clone(), 640u64, 360u64)
+    let mut_p = tp_painter_new(r.clone())
+    let mono = tp_test_font(tp_test_ints6(97i64, 98i64, 99i64, 100i64, 32i64, 9i64))
+    let big = tp_test_font(tp_test_ints4(97i64, 98i64, 99i64, 32i64))
+    let partial = tp_test_font(tp_test_ints4(97i64, 0i64, 0i64, 0i64))
+    let fallback = tp_test_font(tp_test_ints4(98i64, 0i64, 0i64, 0i64))
+    mut_p = tp_add_font(mut_p.clone(), "mono".clone(), mono.clone(), tp_test_advs6(97i64, 98i64, 99i64, 100i64, 32i64, 9i64))
+    mut_p = tp_add_font(mut_p.clone(), "big".clone(), big.clone(), tp_test_advs4(97i64, 98i64, 99i64, 32i64))
+    let pa = Vec.new<TpAdv>()
+    pa.push(tp_test_adv(97i64, 8i64))
+    mut_p = tp_add_font(mut_p.clone(), "partial".clone(), partial.clone(), pa.clone())
+    let fa = Vec.new<TpAdv>()
+    fa.push(tp_test_adv(98i64, 20i64))
+    mut_p = tp_add_font(mut_p.clone(), "fallback".clone(), fallback.clone(), fa.clone())
+    mut_p = tp_set_fixed_fonts(mut_p.clone(), "mono".clone(), "mono".clone(), "mono".clone())
+    mut_p = tp_register_glyph(mut_p.clone(), "mono".clone(), 97i64, 8i64, "".clone(), tp_test_tex(11u64, 6u64, 8u64), false, LV2 { x: 1.0f32, y: 0.0f32 })
+    mut_p = tp_register_glyph(mut_p.clone(), "mono".clone(), 98i64, 8i64, "".clone(), tp_test_tex(12u64, 5u64, 8u64), false, LV2 { x: 0.5f32, y: 0.25f32 })
+    mut_p = tp_register_glyph(mut_p.clone(), "mono".clone(), 99i64, 8i64, "".clone(), tp_test_tex(13u64, 4u64, 8u64), false, LV2 { x: 0.0f32, y: 0.0f32 })
+    mut_p = tp_register_glyph(mut_p.clone(), "mono".clone(), 100i64, 8i64, "".clone(), tp_test_tex(14u64, 8u64, 8u64), false, LV2 { x: 0.0f32, y: 0.0f32 })
+    mut_p = tp_register_glyph(mut_p.clone(), "mono".clone(), 97i64, 8i64, "src".clone(), tp_test_tex(21u64, 6u64, 8u64), false, LV2 { x: 0.0f32, y: 0.0f32 })
+    mut_p = tp_register_glyph(mut_p.clone(), "mono".clone(), 97i64, 8i64, "back".clone(), tp_test_tex(31u64, 7u64, 8u64), false, LV2 { x: 0.0f32, y: 0.0f32 })
+    mut_p = tp_register_glyph(mut_p.clone(), "big".clone(), 98i64, 8i64, "".clone(), tp_test_tex(22u64, 16u64, 8u64), false, LV2 { x: 0.0f32, y: 0.0f32 })
+    mut_p = tp_register_glyph(mut_p.clone(), "fallback".clone(), 98i64, 8i64, "".clone(), tp_test_tex(42u64, 10u64, 8u64), false, LV2 { x: 0.0f32, y: 0.0f32 })
+    mut_p.clone()
+}
+priv fn tp_test_imm(p: TpPainter) -> Vec<RdPrimitive> { rd_renderer_immediate(tp_painter_renderer(p.clone())) }
+priv fn tp_test_painter_colored() -> TpPainter {
+    let p0 = tp_test_painter()
+    let p1 = tp_register_glyph(p0.clone(), "mono".clone(), 98i64, 8i64, "col".clone(), tp_test_tex(41u64, 5u64, 8u64), true, LV2 { x: 0.0f32, y: 0.0f32 })
+    let p = tp_set_processing_directives(p1.clone(), "col".clone(), false)
+    p.clone()
+}
+priv fn tp_test_rect_eq(r: RdRectF, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    rd_rectf_xmin(r.clone()) == x0 && rd_rectf_ymin(r.clone()) == y0 && rd_rectf_xmax(r.clone()) == x1 && rd_rectf_ymax(r.clone()) == y1
+}
+priv fn tp_test_vec_eq(a: Vec<str>, n: i64, s0: str) -> bool {
+    if a.len().to_i64() != n { return false }
+    if n >= 1i64 { if a[0u64].clone() != s0.clone() { return false } }
+    true
+}
+
+test "bloodbound.E225b anchors positioning and json" {
+    assert tp_anchor_h_name(TP_HANCHOR_LEFT) == .Some("left".clone())
+    assert tp_anchor_h_name(TP_HANCHOR_MID) == .Some("mid".clone())
+    assert tp_anchor_h_name(TP_HANCHOR_RIGHT) == .Some("right".clone())
+    assert tp_anchor_h_name(9i64) is .None
+    let hp = tp_anchor_h_parse("MID".clone())
+    assert hp.0 && hp.1.clone() == "".clone() && hp.2 == TP_HANCHOR_MID
+    let hbad = tp_anchor_h_parse("bogus".clone())
+    assert hbad.0 == false && hbad.1.clone() == "Key 'bogus' not found in Map::get()".clone()
+    assert tp_anchor_v_name(TP_VANCHOR_BOTTOM) == .Some("bottom".clone())
+    assert tp_anchor_v_name(TP_VANCHOR_MID) == .Some("mid".clone())
+    assert tp_anchor_v_name(TP_VANCHOR_TOP) == .Some("top".clone())
+    let vp = tp_anchor_v_parse("Top".clone())
+    assert vp.0 && vp.2 == TP_VANCHOR_TOP
+    assert tp_anchor_v_parse("nope".clone()).1.clone() == "Key 'nope' not found in Map::get()".clone()
+    assert tp_fontmode_to_color(TP_FONTMODE_SHADOW) == (0u8, 0u8, 0u8, 255u8)
+    assert tp_fontmode_to_color(TP_FONTMODE_NORMAL) == (0u8, 0u8, 0u8, 0u8)
+
+    let d = tp_positioning_new()
+    assert d.pos.x == 0.0f32 && d.pos.y == 0.0f32 && d.h_anchor == TP_HANCHOR_LEFT && d.v_anchor == TP_VANCHOR_BOTTOM
+    assert d.wrap_width is .None && d.char_limit is .None
+    let q = tp_positioning(LV2 { x: 1.0f32, y: 2.0f32 }, TP_HANCHOR_MID, TP_VANCHOR_TOP, .Some(60i64), .Some(4i64))
+    let qt = tp_positioning_translated(q.clone(), LV2 { x: 10.5f32, y: -2.5f32 })
+    assert qt.pos.x == 11.5f32 && qt.pos.y == -0.5f32 && qt.h_anchor == TP_HANCHOR_MID && qt.v_anchor == TP_VANCHOR_TOP
+    assert qt.wrap_width == .Some(60i64) && qt.char_limit == .Some(4i64)
+
+    let j1 = star_json_parse_value("{\"position\":[10.5,20.25],\"horizontalAnchor\":\"Mid\",\"verticalAnchor\":\"bottom\",\"wrapWidth\":80,\"charLimit\":7}".clone()) ?? std.json.Value.Null
+    let r1 = tp_positioning_from_json(j1.clone())
+    assert r1.0 && r1.1.clone() == "".clone()
+    assert r1.2.pos.x == 10.5f32 && r1.2.pos.y == 20.25f32 && r1.2.h_anchor == TP_HANCHOR_MID && r1.2.v_anchor == TP_VANCHOR_BOTTOM
+    assert r1.2.wrap_width == .Some(80i64) && r1.2.char_limit == .Some(7i64)
+    let j2 = star_json_parse_value("{\"position\":[1,2]}".clone()) ?? std.json.Value.Null
+    let r2 = tp_positioning_from_json(j2.clone())
+    assert r2.0 && r2.2.h_anchor == TP_HANCHOR_LEFT && r2.2.v_anchor == TP_VANCHOR_TOP
+    assert r2.2.wrap_width is .None && r2.2.char_limit is .None
+    let j3 = star_json_parse_value("{\"position\":[1,2],\"wrapWidth\":null}".clone()) ?? std.json.Value.Null
+    assert tp_positioning_from_json(j3.clone()).2.wrap_width is .None
+    let j4 = star_json_parse_value("{\"position\":[1,2],\"wrapWidth\":4294967297}".clone()) ?? std.json.Value.Null
+    assert tp_positioning_from_json(j4.clone()).2.wrap_width == .Some(1i64)
+
+    let e1 = tp_positioning_from_json(star_json_parse_value("{}".clone()) ?? std.json.Value.Null)
+    assert e1.0 == false && e1.1.clone() == "Json not an array of size 2 in jsonToVec2F".clone()
+    let e2 = tp_positioning_from_json(star_json_parse_value("{\"position\":null}".clone()) ?? std.json.Value.Null)
+    assert e2.0 == false && e2.1.clone() == "Json not an array of size 2 in jsonToVec2F".clone()
+    let e3 = tp_positioning_from_json(star_json_parse_value("{\"position\":[1]}".clone()) ?? std.json.Value.Null)
+    assert e3.0 == false && e3.1.clone() == "Json not an array of size 2 in jsonToVec2F".clone()
+    let e4 = tp_positioning_from_json(star_json_parse_value("{\"position\":[1,\"x\"]}".clone()) ?? std.json.Value.Null)
+    assert e4.0 == false && e4.1.clone() == "Improper conversion to double from string".clone()
+    let e5 = tp_positioning_from_json(star_json_parse_value("{\"position\":[1,2],\"horizontalAnchor\":\"bogus\"}".clone()) ?? std.json.Value.Null)
+    assert e5.0 == false && e5.1.clone() == "Key 'bogus' not found in Map::get()".clone()
+    let e6 = tp_positioning_from_json(star_json_parse_value("{\"position\":[1,2],\"verticalAnchor\":\"bogus\"}".clone()) ?? std.json.Value.Null)
+    assert e6.0 == false && e6.1.clone() == "Key 'bogus' not found in Map::get()".clone()
+    let e7 = tp_positioning_from_json(star_json_parse_value("{\"position\":[1,2],\"horizontalAnchor\":5}".clone()) ?? std.json.Value.Null)
+    assert e7.0 == false && e7.1.clone() == "Cannot convert from int to string".clone()
+    let e8 = tp_positioning_from_json(star_json_parse_value("{\"position\":[1,2],\"wrapWidth\":\"x\"}".clone()) ?? std.json.Value.Null)
+    assert e8.0 == false && e8.1.clone() == "Improper conversion to unsigned int from string".clone()
+    let e9 = tp_positioning_from_json(std.json.Value.from_i64(5i64))
+    assert e9.0 == false && e9.1.clone() == "Cannot call get with key on Json type int, must be Object type".clone()
+
+    let to = tp_positioning_to_json(q.clone())
+    assert to.1.clone() == "".clone()
+    let obj = to.0.clone()
+    assert star_json_opt_key_string(obj.clone(), "horizontalAnchor".clone()) == .Some("mid".clone())
+    assert star_json_opt_key_string(obj.clone(), "verticalAnchor".clone()) == .Some("top".clone())
+    assert star_json_opt_key_uint(obj.clone(), "wrapWidth".clone()) == .Some(60u64)
+    assert star_json_opt_key(obj.clone(), "charLimit".clone()) is .None
+    let enc = std.json.Value.encode(obj.clone())
+    assert starts_with_str(enc.clone(), "{\"position\":[1.0,2.0],\"horizontalAnchor\":\"mid\",\"verticalAnchor\":\"top\",\"wrapWidth\":60".clone())
+    let qn = tp_positioning(LV2 { x: 0.0f32, y: 0.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None)
+    let ton = tp_positioning_to_json(qn.clone())
+    assert ton.1.clone() == "".clone() && star_json_opt_key(ton.0.clone(), "wrapWidth".clone()) is .None
+    let tbad = tp_positioning_to_json(tp_positioning(LV2 { x: 0.0f32, y: 0.0f32 }, 9i64, 0i64, .None, .None))
+    assert tbad.1.clone() == "Value '9' not found in Map::keyOf()".clone()
+}
+
+test "bloodbound.E225b glyph width string width and fonts" {
+    let p0 = tp_test_painter()
+    let gw = tp_glyph_width(p0.clone(), 97u32)
+    assert gw.1 == 8i64
+    let gw2 = tp_glyph_width(gw.0.clone(), 98u32)
+    assert gw2.1 == 6i64
+    let sw = tp_string_width(p0.clone(), "ab".clone(), 0i64)
+    assert sw.1 == 14i64
+    let sw0 = tp_string_width(p0.clone(), "".clone(), 0i64)
+    assert sw0.1 == 0i64
+    let swl1 = tp_string_width(p0.clone(), "ab".clone(), 1i64)
+    assert swl1.1 == 8i64
+    let swl2 = tp_string_width(p0.clone(), "ab".clone(), 2i64)
+    assert swl2.1 == 14i64
+    let pl = tp_set_font(p0.clone(), "mono".clone())
+    let swf = tp_string_width(pl.clone(), "a^font=big;b".clone(), 0i64)
+    assert swf.1 == 24i64 && tp_active_font(swf.0.clone()) == "big".clone()
+    let pl2 = tp_set_font(p0.clone(), "mono".clone())
+    let sws = tp_string_width(pl2.clone(), "a^set;b^font=big;c^reset;d".clone(), 0i64)
+    assert sws.1 == 34i64 && tp_active_font(sws.0.clone()) == "mono".clone()
+    let swc = tp_string_width(pl2.clone(), "a^#ff0000;b".clone(), 0i64)
+    assert swc.1 == 14i64 && tp_active_font(swc.0.clone()) == "mono".clone()
+
+    let pfb = tp_set_fixed_fonts(p0.clone(), "mono".clone(), "fallback".clone(), "mono".clone())
+    let pp = tp_set_font(pfb.clone(), "partial".clone())
+    assert tp_glyph_width(pp.clone(), 97u32).1 == 8i64
+    assert tp_glyph_width(pp.clone(), 98u32).1 == 20i64
+    let pn = tp_set_font(p0.clone(), "nofont".clone())
+    assert tp_active_font(pn.clone()) == "nofont".clone()
+    assert tp_glyph_width(pn.clone(), 97u32).1 == 8i64
+    let pe = tp_set_font(p0.clone(), "".clone())
+    assert tp_active_font(pe.clone()) == "".clone()
+    assert tp_glyph_width(pe.clone(), 98u32).1 == 6i64
+}
+
+test "bloodbound.E225b wrap and wrap views" {
+    let p0 = tp_test_painter()
+    let a = tp_wrap_text_views(p0.clone(), "ab cd".clone(), .None)
+    assert a.1.len() == 1u64 && a.1[0u64].clone() == "ab cd".clone()
+    let b = tp_wrap_text_views(p0.clone(), "ab cd".clone(), .Some(12i64))
+    assert b.1.len() == 3u64 && b.1[0u64].clone() == "a".clone() && b.1[1u64].clone() == "b".clone() && b.1[2u64].clone() == "cd".clone()
+    let bt = tp_wrap_text(p0.clone(), "ab cd".clone(), .Some(12i64))
+    assert bt.1.len() == 3u64 && bt.1[0u64].clone() == "a".clone() && bt.1[1u64].clone() == "b".clone() && bt.1[2u64].clone() == "cd".clone()
+    let c = tp_wrap_text_views(p0.clone(), "ab cd".clone(), .Some(10i64))
+    assert c.1.len() == 4u64 && c.1[3u64].clone() == "d".clone()
+    let d = tp_wrap_text_views(p0.clone(), "aaaa".clone(), .Some(10i64))
+    assert d.1.len() == 4u64 && d.1[0u64].clone() == "a".clone() && d.1[3u64].clone() == "a".clone()
+    let e = tp_wrap_text_views(p0.clone(), "ab\tcd".clone(), .Some(12i64))
+    assert e.1.len() == 3u64 && e.1[0u64].clone() == "a".clone() && e.1[1u64].clone() == "b".clone() && e.1[2u64].clone() == "cd".clone()
+    let f1 = tp_wrap_text_views(p0.clone(), "ab\ncd".clone(), .None)
+    assert f1.1.len() == 2u64 && f1.1[0u64].clone() == "ab".clone() && f1.1[1u64].clone() == "cd".clone()
+    let f2 = tp_wrap_text_views(p0.clone(), "ab\x0bcd".clone(), .None)
+    assert f2.1.len() == 2u64 && f2.1[1u64].clone() == "cd".clone()
+    let g = tp_wrap_text_views(p0.clone(), "ab\n".clone(), .None)
+    assert g.1.len() == 1u64 && g.1[0u64].clone() == "ab".clone()
+    let h = tp_wrap_text_views(p0.clone(), "\nab".clone(), .None)
+    assert h.1.len() == 2u64 && h.1[0u64].clone() == "".clone() && h.1[1u64].clone() == "ab".clone()
+    let ht = tp_wrap_text(p0.clone(), "\nab".clone(), .None)
+    assert ht.1.len() == 2u64 && ht.1[0u64].clone() == "".clone() && ht.1[1u64].clone() == "ab".clone()
+    let i1 = tp_wrap_text_views(p0.clone(), "\n".clone(), .None)
+    assert i1.1.len() == 1u64 && i1.1[0u64].clone() == "".clone()
+    let i2 = tp_wrap_text(p0.clone(), "\n".clone(), .None)
+    assert i2.1.len() == 0u64
+    let z1 = tp_wrap_text_views(p0.clone(), "".clone(), .None)
+    assert z1.1.len() == 0u64
+    let z2 = tp_wrap_text(p0.clone(), "".clone(), .None)
+    assert z2.1.len() == 0u64
+    let k1 = tp_wrap_text_views(p0.clone(), "a^font=big;bb".clone(), .None)
+    assert k1.1.len() == 1u64 && k1.1[0u64].clone() == "a^font=big;bb".clone()
+    let k2 = tp_wrap_text_views(p0.clone(), "a^font=big;bb".clone(), .Some(12i64))
+    assert k2.1.len() == 3u64 && k2.1[0u64].clone() == "a^font=big;".clone() && k2.1[1u64].clone() == "b".clone() && k2.1[2u64].clone() == "b".clone()
+    let m = tp_wrap_text_views(p0.clone(), "aaa bbb".clone(), .Some(20i64))
+    assert m.1.len() == 3u64 && m.1[0u64].clone() == "aa".clone() && m.1[1u64].clone() == "a".clone() && m.1[2u64].clone() == "bbb".clone()
+    let w1 = tp_process_wrap_text(p0.clone(), "ab\ncd".clone(), .None, 1i64)
+    assert w1.1.len() == 2u64 && w1.1[0u64].clone().text.clone() == "ab".clone() && w1.1[0u64].clone().line == 0i64
+    assert w1.1[1u64].clone().text.clone() == "cd".clone() && w1.1[1u64].clone().line == 1i64 && w1.2 == false
+    let w2 = tp_process_wrap_text(p0.clone(), "ab\ncd".clone(), .None, 2i64)
+    assert w2.1.len() == 2u64 && w2.1[1u64].clone().line == 1i64 && w2.2 == true
+    let w3 = tp_process_wrap_text(p0.clone(), "ab\ncd".clone(), .None, 0i64)
+    assert w3.1.len() == 1u64 && w3.2 == false
+}
+
+test "bloodbound.E225b line metrics anchors charlimit and quads" {
+    let p0 = tp_test_painter()
+    let pos = tp_positioning(LV2 { x: 10.0f32, y: 20.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None)
+    let d = tp_determine_line_size(p0.clone(), "ab".clone(), pos.clone())
+    assert tp_test_rect_eq(d.1.clone(), 10.0f32, 20.0f32, 24.0f32, 28.0f32)
+    assert tp_test_imm(d.0.clone()).len() == 0u64
+    let pos_top = tp_positioning(LV2 { x: 10.0f32, y: 20.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_TOP, .None, .None)
+    assert tp_test_rect_eq(tp_determine_line_size(p0.clone(), "ab".clone(), pos_top.clone()).1.clone(), 10.0f32, 12.0f32, 24.0f32, 20.0f32)
+    let pos_midv = tp_positioning(LV2 { x: 10.0f32, y: 20.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_MID, .None, .None)
+    assert tp_test_rect_eq(tp_determine_line_size(p0.clone(), "ab".clone(), pos_midv.clone()).1.clone(), 10.0f32, 16.0f32, 24.0f32, 24.0f32)
+    let pos_r = tp_positioning(LV2 { x: 100.0f32, y: 20.0f32 }, TP_HANCHOR_RIGHT, TP_VANCHOR_BOTTOM, .None, .None)
+    assert tp_test_rect_eq(tp_determine_line_size(p0.clone(), "ab".clone(), pos_r.clone()).1.clone(), 86.0f32, 20.0f32, 100.0f32, 28.0f32)
+    let pos_m = tp_positioning(LV2 { x: 100.0f32, y: 20.0f32 }, TP_HANCHOR_MID, TP_VANCHOR_BOTTOM, .None, .None)
+    assert tp_test_rect_eq(tp_determine_line_size(p0.clone(), "ab".clone(), pos_m.clone()).1.clone(), 93.0f32, 20.0f32, 107.0f32, 28.0f32)
+
+    let r1 = tp_render_line(p0.clone(), "ab".clone(), pos.clone())
+    assert tp_test_rect_eq(r1.1.clone(), 10.0f32, 20.0f32, 24.0f32, 28.0f32)
+    let im = tp_test_imm(r1.0.clone())
+    assert im.len() == 2u64 && im[0u64].clone().kind == RD_PRIM_QUAD && im[1u64].clone().kind == RD_PRIM_QUAD
+    let q0 = im[0u64].clone().quad.clone()
+    if q0.texture is .Some(t0) {
+        assert t0.id == 11u64 && t0.w == 6u64 && t0.h == 8u64
+    } else { assert false }
+    assert rd_v2_eq(q0.a.screen.clone(), rd_v2(11.0f32, 20.0f32)) && rd_v2_eq(q0.b.screen.clone(), rd_v2(17.0f32, 20.0f32))
+    assert rd_v2_eq(q0.c.screen.clone(), rd_v2(17.0f32, 28.0f32)) && rd_v2_eq(q0.d.screen.clone(), rd_v2(11.0f32, 28.0f32))
+    assert rd_v2_eq(q0.c.tex.clone(), rd_v2(6.0f32, 8.0f32)) && q0.a.color.clone() == (255u8, 255u8, 255u8, 255u8) && q0.a.param1 == 0.0f32
+    let q1 = im[1u64].clone().quad.clone()
+    if q1.texture is .Some(t1) {
+        assert t1.id == 12u64 && t1.w == 5u64 && t1.h == 8u64
+    } else { assert false }
+    assert rd_v2_eq(q1.a.screen.clone(), rd_v2(19.0f32, 20.0f32)) && rd_v2_eq(q1.c.screen.clone(), rd_v2(24.0f32, 28.0f32))
+
+    let cl1 = tp_positioning(LV2 { x: 10.0f32, y: 20.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .Some(1i64))
+    let rc = tp_render_line(p0.clone(), "ab".clone(), cl1.clone())
+    assert tp_test_rect_eq(rc.1.clone(), 10.0f32, 20.0f32, 18.0f32, 28.0f32) && tp_test_imm(rc.0.clone()).len() == 1u64
+    let clr = tp_positioning(LV2 { x: 100.0f32, y: 20.0f32 }, TP_HANCHOR_RIGHT, TP_VANCHOR_BOTTOM, .None, .Some(1i64))
+    let rcr = tp_render_line(p0.clone(), "ab".clone(), clr.clone())
+    assert tp_test_rect_eq(rcr.1.clone(), 92.0f32, 20.0f32, 100.0f32, 28.0f32) && tp_test_imm(rcr.0.clone()).len() == 1u64
+
+    let rg = tp_render_glyph(p0.clone(), 10u32, pos.clone())
+    assert tp_test_rect_eq(rg.1.clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32) && tp_test_imm(rg.0.clone()).len() == 0u64
+    let ga = tp_determine_glyph_size(p0.clone(), 97u32, pos_r.clone())
+    assert tp_test_rect_eq(ga.1.clone(), 92.0f32, 20.0f32, 100.0f32, 28.0f32)
+    let gt = tp_determine_glyph_size(p0.clone(), 97u32, pos_top.clone())
+    assert tp_test_rect_eq(gt.1.clone(), 10.0f32, 12.0f32, 18.0f32, 20.0f32)
+    let neg = tp_positioning(LV2 { x: -3.0f32, y: 5.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None)
+    let rneg = tp_render_glyph(p0.clone(), 98u32, neg.clone())
+    let nq = tp_test_imm(rneg.0.clone())[0u64].clone().quad.clone()
+    assert rd_v2_eq(nq.a.screen.clone(), rd_v2(-3.0f32, 5.0f32))
+    let rz = tp_render_line(p0.clone(), "z".clone(), pos.clone())
+    assert tp_test_rect_eq(rz.1.clone(), 10.0f32, 20.0f32, 10.0f32, 28.0f32)
+    let zq = tp_test_imm(rz.0.clone())[0u64].clone().quad.clone()
+    if zq.texture is .Some(tz) {
+        assert tz.id == 0u64 && tz.w == 0u64 && tz.h == 0u64
+    } else { assert false }
+}
+
+test "bloodbound.E225b text metrics multiline and vertical anchors" {
+    let p0 = tp_test_painter()
+    let pos = tp_positioning(LV2 { x: 10.0f32, y: 100.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None)
+    let d = tp_determine_text_size(p0.clone(), "ab\ncd".clone(), pos.clone())
+    assert rd_rectf_xmin(d.1.clone()) == 10.0f32 && rd_rectf_xmax(d.1.clone()) == 24.0f32
+    assert rd_rectf_ymin(d.1.clone()) == 99.6f32 && rd_rectf_ymax(d.1.clone()) == 118.0f32
+    let pos_mid = tp_positioning(LV2 { x: 10.0f32, y: 100.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_MID, .None, .None)
+    let dm = tp_determine_text_size(p0.clone(), "ab\ncd".clone(), pos_mid.clone())
+    assert rd_rectf_ymin(dm.1.clone()) == 90.6f32 && rd_rectf_ymax(dm.1.clone()) == 109.0f32
+    let pos_top = tp_positioning(LV2 { x: 10.0f32, y: 100.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_TOP, .None, .None)
+    let dt = tp_determine_text_size(p0.clone(), "ab\ncd".clone(), pos_top.clone())
+    assert rd_rectf_ymin(dt.1.clone()) == 81.6f32 && rd_rectf_ymax(dt.1.clone()) == 100.0f32
+    let ep = tp_determine_text_size(p0.clone(), "".clone(), pos.clone())
+    assert tp_test_rect_eq(ep.1.clone(), 10.0f32, 100.0f32, 10.0f32, 100.0f32)
+    let p_ls = tp_set_line_spacing(p0.clone(), 2.0)
+    let dl = tp_determine_text_size(p_ls.clone(), "ab\ncd".clone(), pos.clone())
+    assert rd_rectf_ymin(dl.1.clone()) == 100.0f32 && rd_rectf_ymax(dl.1.clone()) == 124.0f32
+
+    let pl = tp_positioning(LV2 { x: 10.0f32, y: 100.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .Some(3i64))
+    let rl = tp_render_text(p0.clone(), "ab\ncd".clone(), pl.clone())
+    assert rd_rectf_xmin(rl.1.clone()) == 10.0f32 && rd_rectf_xmax(rl.1.clone()) == 24.0f32
+    assert rd_rectf_ymin(rl.1.clone()) == 99.6f32 && rd_rectf_ymax(rl.1.clone()) == 118.0f32
+    let imc = tp_test_imm(rl.0.clone())
+    assert imc.len() == 3u64
+    let cq = imc[2u64].clone().quad.clone()
+    if cq.texture is .Some(tc) { assert tc.id == 13u64 } else { assert false }
+    assert rd_v2_eq(cq.a.screen.clone(), rd_v2(10.0f32, 100.0f32))
+    let pl2 = tp_positioning(LV2 { x: 10.0f32, y: 100.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .Some(2i64))
+    let rl2 = tp_render_text(p0.clone(), "ab\ncd".clone(), pl2.clone())
+    assert rd_rectf_ymin(rl2.1.clone()) == 110.0f32 && rd_rectf_ymax(rl2.1.clone()) == 118.0f32
+    assert tp_test_imm(rl2.0.clone()).len() == 2u64
+
+    let pw = tp_positioning(LV2 { x: 10.0f32, y: 50.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .Some(12i64), .None)
+    let rw = tp_determine_text_size(p0.clone(), "ab cd".clone(), pw.clone())
+    assert rd_rectf_xmin(rw.1.clone()) == 10.0f32 && rd_rectf_xmax(rw.1.clone()) == 22.0f32
+    assert rd_rectf_ymax(rw.1.clone()) == 78.0f32
+    let yexp = (70.0f32 - 8.0f32 * 1.3f32) - 8.0f32 * 1.3f32
+    let dy = rd_rectf_ymin(rw.1.clone()) - yexp
+    assert dy < 0.001f32 && dy > -0.001f32
+}
+
+test "bloodbound.E225b render commands shadow back directives" {
+    let p0 = tp_test_painter()
+    let pos = tp_positioning(LV2 { x: 10.0f32, y: 20.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None)
+    let ps = tp_set_mode(p0.clone(), TP_FONTMODE_SHADOW)
+    let rs = tp_render_line(ps.clone(), "a".clone(), pos.clone())
+    let ims = tp_test_imm(rs.0.clone())
+    assert ims.len() == 2u64
+    let sq = ims[0u64].clone().quad.clone()
+    let fq = ims[1u64].clone().quad.clone()
+    assert rd_v2_eq(sq.a.screen.clone(), rd_v2(11.0f32, 18.0f32)) && sq.a.color.clone() == (0u8, 0u8, 0u8, 255u8)
+    assert rd_v2_eq(fq.a.screen.clone(), rd_v2(11.0f32, 20.0f32)) && fq.a.color.clone() == (255u8, 255u8, 255u8, 255u8)
+
+    let st = tstyle_default()
+    st.shadow = (0u8, 0u8, 0u8, 128u8)
+    st.color = (255u8, 255u8, 255u8, 200u8)
+    let pa = tp_set_text_style(p0.clone(), st.clone())
+    let ra = tp_render_line(pa.clone(), "a".clone(), pos.clone())
+    let ima = tp_test_imm(ra.0.clone())
+    assert ima.len() == 2u64
+    assert ima[0u64].clone().quad.a.color.clone() == (0u8, 0u8, 0u8, 130u8)
+    assert ima[1u64].clone().quad.a.color.clone() == (255u8, 255u8, 255u8, 200u8)
+
+    let pbd = tp_set_processing_directives(p0.clone(), "src".clone(), false)
+    let pbdb = tp_set_processing_directives(pbd.clone(), "back".clone(), true)
+    let rb = tp_render_line(pbdb.clone(), "a".clone(), pos.clone())
+    let imb = tp_test_imm(rb.0.clone())
+    assert imb.len() == 2u64
+    if imb[0u64].clone().quad.texture is .Some(tb) { assert tb.id == 31u64 && tb.w == 7u64 } else { assert false }
+    if imb[1u64].clone().quad.texture is .Some(tf) { assert tf.id == 21u64 && tf.w == 6u64 } else { assert false }
+    assert rd_v2_eq(imb[0u64].clone().quad.a.screen.clone(), rd_v2(10.0f32, 20.0f32))
+    assert rd_v2_eq(imb[1u64].clone().quad.a.screen.clone(), rd_v2(10.0f32, 20.0f32))
+
+    let psb = tp_set_mode(pbdb.clone(), TP_FONTMODE_SHADOW)
+    let rsb = tp_render_line(psb.clone(), "a".clone(), pos.clone())
+    let imsb = tp_test_imm(rsb.0.clone())
+    assert imsb.len() == 3u64
+    if imsb[0u64].clone().quad.texture is .Some(tsh) { assert tsh.id == 31u64 } else { assert false }
+    if imsb[1u64].clone().quad.texture is .Some(tbk) { assert tbk.id == 31u64 } else { assert false }
+    if imsb[2u64].clone().quad.texture is .Some(tfr) { assert tfr.id == 21u64 } else { assert false }
+    assert rd_v2_eq(imsb[0u64].clone().quad.a.screen.clone(), rd_v2(10.0f32, 18.0f32))
+
+    let pc = tp_test_painter_colored()
+    let pcc = tp_set_font_color(pc.clone(), (10u8, 20u8, 30u8, 128u8))
+    let rcol = tp_render_line(pcc.clone(), "b".clone(), pos.clone())
+    let qcol = tp_test_imm(rcol.0.clone())[0u64].clone().quad.clone()
+    assert qcol.a.color.clone() == (255u8, 255u8, 255u8, 128u8)
+    if qcol.texture is .Some(tcol) { assert tcol.id == 41u64 } else { assert false }
+
+    let rcm = tp_render_line(p0.clone(), "a^#ff0000;b".clone(), pos.clone())
+    let imcm = tp_test_imm(rcm.0.clone())
+    assert imcm.len() == 2u64 && imcm[1u64].clone().quad.a.color.clone() == (255u8, 0u8, 0u8, 255u8)
+    let pa128 = tp_set_font_color(p0.clone(), (255u8, 255u8, 255u8, 128u8))
+    let rcm2 = tp_render_line(pa128.clone(), "a^#ff0000;b".clone(), pos.clone())
+    assert tp_test_imm(rcm2.0.clone())[1u64].clone().quad.a.color.clone() == (255u8, 0u8, 0u8, 255u8)
+    let rcmt = tp_render_text(pa128.clone(), "a^#ff0000;b".clone(), pos.clone())
+    let imt = tp_test_imm(rcmt.0.clone())
+    assert imt.len() == 2u64
+    assert imt[0u64].clone().quad.a.color.clone() == (255u8, 255u8, 255u8, 128u8)
+    assert imt[1u64].clone().quad.a.color.clone() == (255u8, 0u8, 0u8, 128u8)
+    let rcm3 = tp_render_text(pa128.clone(), "a^set;b^#ff0000;c^reset;d".clone(), pos.clone())
+    let im3 = tp_test_imm(rcm3.0.clone())
+    assert im3.len() == 4u64
+    assert im3[0u64].clone().quad.a.color.clone() == (255u8, 255u8, 255u8, 128u8)
+    assert im3[1u64].clone().quad.a.color.clone() == (255u8, 255u8, 255u8, 128u8)
+    assert im3[2u64].clone().quad.a.color.clone() == (255u8, 0u8, 0u8, 128u8)
+    assert im3[3u64].clone().quad.a.color.clone() == (255u8, 255u8, 255u8, 128u8)
+    let psh = tp_render_line(p0.clone(), "a^shadow;b^noshadow;c".clone(), pos.clone())
+    let imsh = tp_test_imm(psh.0.clone())
+    assert imsh.len() == 4u64
+    if imsh[0u64].clone().quad.texture is .Some(t0s) { assert t0s.id == 11u64 } else { assert false }
+    if imsh[1u64].clone().quad.texture is .Some(t1s) { assert t1s.id == 13u64 } else { assert false }
+    assert rd_v2_eq(imsh[2u64].clone().quad.a.screen.clone(), rd_v2(19.0f32, 18.0f32)) && imsh[2u64].clone().quad.a.color.clone() == (0u8, 0u8, 0u8, 255u8)
+    assert rd_v2_eq(imsh[3u64].clone().quad.a.screen.clone(), rd_v2(19.0f32, 20.0f32)) && imsh[3u64].clone().quad.a.color.clone() == (255u8, 255u8, 255u8, 255u8)
+    let pg = tp_render_line(p0.clone(), "a^shadow=#00ff00;b".clone(), pos.clone())
+    let img = tp_test_imm(pg.0.clone())
+    assert img.len() == 3u64 && img[1u64].clone().quad.a.color.clone() == (0u8, 255u8, 0u8, 255u8)
+    let pd = tp_render_line(p0.clone(), "^directives=src;a".clone(), pos.clone())
+    if tp_test_imm(pd.0.clone())[0u64].clone().quad.texture is .Some(td) { assert td.id == 21u64 } else { assert false }
+    let pfnt = tp_render_line(p0.clone(), "a^font=big;b".clone(), pos.clone())
+    let imf = tp_test_imm(pfnt.0.clone())
+    if imf[1u64].clone().quad.texture is .Some(tbf) { assert tbf.id == 22u64 } else { assert false }
+
+    let ac0 = tp_apply_commands(p0.clone(), "shadow".clone())
+    assert tp_settings(ac0.clone()).shadow == (0u8, 0u8, 0u8, 255u8)
+    let ac1 = tp_apply_commands(ac0.clone(), "noshadow".clone())
+    assert tp_settings(ac1.clone()).shadow == (0u8, 0u8, 0u8, 0u8)
+    let ac2 = tp_apply_commands(p0.clone(), "shadow=bogus".clone())
+    assert tp_settings(ac2.clone()).shadow == (0u8, 0u8, 0u8, 0u8)
+    let ac3 = tp_apply_commands(p0.clone(), "shadowx".clone())
+    assert tp_settings(ac3.clone()).shadow == (0u8, 0u8, 0u8, 0u8)
+    let ac4 = tp_apply_commands(p0.clone(), "font=big".clone())
+    assert tp_settings(ac4.clone()).font == "big".clone() && tp_active_font(ac4.clone()) == "big".clone()
+    let ac5 = tp_apply_commands(p0.clone(), "directives=src".clone())
+    assert tp_settings(ac5.clone()).directives == "src".clone()
+    let ac6 = tp_apply_commands(p0.clone(), "backdirectives=back".clone())
+    assert tp_settings(ac6.clone()).back_directives == "back".clone()
+    let ac7 = tp_apply_commands(tp_set_font(p0.clone(), "mono".clone()), "set,font=big,reset".clone())
+    assert tp_settings(ac7.clone()).font == "mono".clone() && tp_active_font(ac7.clone()) == "mono".clone()
+    let ac8 = tp_apply_commands(p0.clone(), "notacolor".clone())
+    assert tp_settings(ac8.clone()).color == (255u8, 255u8, 255u8, 255u8)
+}
+
+test "bloodbound.E225b style setters reload cleanup" {
+    let p0 = tp_test_painter()
+    assert tp_font_size(p0.clone()) == 8i64
+    let p1 = tp_set_font_size(p0.clone(), 16i64)
+    assert tp_font_size(p1.clone()) == 16i64
+    let pos = tp_positioning(LV2 { x: 10.0f32, y: 20.0f32 }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None)
+    let r16 = tp_render_line(p1.clone(), "a".clone(), pos.clone())
+    assert tp_test_rect_eq(r16.1.clone(), 10.0f32, 20.0f32, 18.0f32, 36.0f32)
+    if tp_test_imm(r16.0.clone())[0u64].clone().quad.texture is .Some(t16) { assert t16.id == 0u64 } else { assert false }
+    let p0s = tp_set_font_size(p0.clone(), 0i64)
+    let r0 = tp_render_line(p0s.clone(), "a".clone(), pos.clone())
+    assert tp_test_rect_eq(r0.1.clone(), 10.0f32, 20.0f32, 18.0f32, 20.0f32) && tp_test_imm(r0.0.clone()).len() == 0u64
+    let pls = tp_set_line_spacing(p0.clone(), 2.0)
+    assert tp_settings(pls.clone()).line_spacing == 2.0
+    let pm = tp_set_mode(p0.clone(), TP_FONTMODE_SHADOW)
+    assert tp_settings(pm.clone()).shadow == (0u8, 0u8, 0u8, 255u8)
+    let pfc = tp_set_font_color(p0.clone(), (1u8, 2u8, 3u8, 4u8))
+    assert tp_settings(pfc.clone()).color == (1u8, 2u8, 3u8, 4u8)
+    let ppd = tp_set_processing_directives(p0.clone(), "src".clone(), false)
+    assert tp_settings(ppd.clone()).directives == "src".clone()
+    let pf = tp_set_font(p0.clone(), "big".clone())
+    assert tp_settings(pf.clone()).font == "big".clone() && tp_active_font(pf.clone()) == "big".clone()
+    let st = tstyle_default()
+    st.font = "big".clone()
+    st.font_size = 12i64
+    st.color = (9u8, 8u8, 7u8, 6u8)
+    let pts = tp_set_text_style(p0.clone(), st.clone())
+    assert tp_active_font(pts.clone()) == "big".clone() && tp_font_size(pts.clone()) == 12i64
+    assert tp_settings(pts.clone()).color == (9u8, 8u8, 7u8, 6u8)
+    let pcl = tp_clear_text_style(pts.clone())
+    assert tp_settings(pcl.clone()).font == "".clone() && tp_font_size(pcl.clone()) == 8i64
+    assert tp_settings(pcl.clone()).color == (255u8, 255u8, 255u8, 255u8) && tp_active_font(pcl.clone()) == "".clone()
+    let ptr = tp_trigger_reload(p0.clone())
+    let rrel = tp_determine_line_size(ptr.clone(), "ab".clone(), pos.clone())
+    assert tp_test_rect_eq(rrel.1.clone(), 10.0f32, 20.0f32, 10.0f32, 28.0f32)
+    let pcln = tp_cleanup(p0.clone(), 0i64)
+    assert tp_font_size(pcln.clone()) == 8i64 && tp_test_imm(pcln.clone()).len() == 0u64
 }
