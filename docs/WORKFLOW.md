@@ -22,7 +22,7 @@ Reproducibly port one OpenStarbound C++ module into Blood with proof of parity, 
 | Reports | `BloodBound\coord\reports\` |
 | Dashboard | `BloodBound\coord\dashboard\`, `http://localhost:7317` |
 | Scratch / temp | `C:\Users\freska\AppData\Local\Temp\opencode\...` and `~/.capy/work/` |
-| Blood compiler cache | `D:\Projects\BloodStarBound\.blood-0.0.28\cache` (outside git; never commit) |
+| Blood compiler cache | `D:\Projects\BloodStarBound\.blood-0.0.30\cache` (outside git; never commit) |
 
 ## 3. Roles and write rights
 
@@ -46,8 +46,8 @@ Hard rules:
 ## 4. Tools and environment
 
 - Shell: bash on Windows (Git Bash). Export the cache in every shell:
-  `export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.28\cache'`.
-- Compiler: `"/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe"` (blood 0.0.28, switched 2026-12-31; the previous 0.0.23 binary at `/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe` stays for reference only).
+  `export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.30\cache'`.
+- Compiler: `"/d/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe"` (blood 0.0.30, switched 2027-01-01 from 0.0.28; the previous 0.0.23 binary at `/d/Projects/RobloxExternal App/blood-runtime/bin/blood.exe` stays for reference only).
 - Commands: `blood check main.blood`; `blood test --engine native main.blood -k '<prefix>'`; `blood test --engine native main.blood`; `blood lint main.blood`; `blood build --release --opt 2 -o bloodbound.exe`; `./bloodbound.exe --workshop D:/Steam/steamapps/workshop/content/211820`.
 - `blood lint` exits 1 when warnings exist. Count errors with `grep -c ': error lint' <log>`; the count must be 0.
 - Never run two heavy `blood.exe` runs (`check`, `test`, `lint`, `build`) at the same time on this machine.

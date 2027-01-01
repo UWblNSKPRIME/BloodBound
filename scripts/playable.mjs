@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import { scanText } from "./check-comments.mjs";
 
 const ROOT = path.resolve(import.meta.dir, "..");
-const BLOOD = process.env.BLOOD_EXE || "D:/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe";
-const BLOOD_CACHE = process.env.BLOOD_CACHE_DIR || "D:\\Projects\\BloodStarBound\\.blood-0.0.28\\cache";
+const BLOOD = process.env.BLOOD_EXE || "D:/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe";
+const BLOOD_CACHE = process.env.BLOOD_CACHE_DIR || "D:\\Projects\\BloodStarBound\\.blood-0.0.30\\cache";
 const BLOOD_RUN = process.env.BLOOD_RUN || "C:/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh";
 const STEAM = process.env.BLOODBOUND_STEAM || "D:/Steam/steamapps/common/Starbound";
 const WORKSHOP = process.env.BLOODBOUND_WORKSHOP || "D:/Steam/steamapps/workshop/content/211820";

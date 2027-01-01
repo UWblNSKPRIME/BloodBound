@@ -18,8 +18,8 @@ Run these commands from the repo root in Git Bash.
 
 ```bash
 cd <this repo>
-export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.28\cache'
-BLOOD='/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe'
+export BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.30\cache'
+BLOOD='/d/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe'
 ```
 
 Keep the toolchain and caches on the data drive, outside the repository.

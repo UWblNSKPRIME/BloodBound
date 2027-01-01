@@ -287,7 +287,7 @@ if (exists("AGENTS.md")) {
   const size = statSync(P("AGENTS.md")).size;
   if (size > AGENTS_BUDGET) err("agents-budget", `AGENTS.md is ${size} bytes (budget ${AGENTS_BUDGET}); move detail into docs/WORKFLOW.md or a .agents/skills/ SKILL.md`);
 }
-const ACTIVE_BLOOD = "/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe";
+const ACTIVE_BLOOD = "/d/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe";
 const STALE_TOOLCHAIN = /RobloxExternal App|blood-runtime[\\/]bin[\\/]blood\.exe/;
 const TOOLCHAIN_FILES = [
   "AGENTS.md",

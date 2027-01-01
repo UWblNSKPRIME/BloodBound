@@ -5,7 +5,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 ## Baseline preconditions
 
 - Repository `D:\Projects\BloodStarBound\BloodBound` on branch `main`; `main.blood` is the single code file.
-- Toolchain: `"/d/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe"` with `BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.28\cache'`.
+- Toolchain: `"/d/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe"` with `BLOOD_CACHE_DIR='D:\Projects\BloodStarBound\.blood-0.0.30\cache'`.
 - Workshop assets for the preview: `D:/Steam/steamapps/workshop/content/211820`.
 - Bun available for the dashboard build.
 - Run `.agents/skills/verify-bloodbound/scripts/doctor.sh` first and require `ok: check`.
