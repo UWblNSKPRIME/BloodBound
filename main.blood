@@ -163864,3 +163864,633 @@ test "bloodbound.Btl async log writer drops on a full queue and finishes inside 
         }
     }
 }
+// PFRG: allocation-free frame-time ring over the P13 loop seam (p13_run_frame main.blood:153427,
+// p13_loop_run main.blood:153496). Clock and work/marker knobs are injected; no display or SDL call.
+
+priv const PFRG_BUCKETS: u64 = 26u64
+priv const PFRG_MARK_RESOURCE: u64 = 1u64
+priv const PFRG_MARK_SHADER: u64 = 2u64
+priv const PFRG_MARK_SECTOR: u64 = 4u64
+priv const PFRG_MARK_PNG: u64 = 8u64
+priv const PFRG_MARK_LUA: u64 = 16u64
+priv const PFRG_MARK_COUNT: u64 = 5u64
+priv const PFRG_MARK_ALL: u64 = 31u64
+priv const PFRG_BUDGET_60_NS: u64 = 16_666_667u64
+priv const PFRG_BUDGET_30_NS: u64 = 33_333_333u64
+priv const PFRG_METRIC_P99: u64 = 0u64
+priv const PFRG_METRIC_OVER2X: u64 = 1u64
+priv const PFRG_METRIC_P50: u64 = 2u64
+priv const PFRG_METRIC_BOTH: u64 = 3u64
+
+priv fn pfrg_edge_ns(i: u64) -> u64 {
+    if i.clone() == 0u64 { return 500_000u64 }
+    if i.clone() == 1u64 { return 1_000_000u64 }
+    if i.clone() == 2u64 { return 1_500_000u64 }
+    if i.clone() == 3u64 { return 2_000_000u64 }
+    if i.clone() == 4u64 { return 2_500_000u64 }
+    if i.clone() == 5u64 { return 3_000_000u64 }
+    if i.clone() == 6u64 { return 4_000_000u64 }
+    if i.clone() == 7u64 { return 5_000_000u64 }
+    if i.clone() == 8u64 { return 6_000_000u64 }
+    if i.clone() == 9u64 { return 8_000_000u64 }
+    if i.clone() == 10u64 { return 10_000_000u64 }
+    if i.clone() == 11u64 { return 12_000_000u64 }
+    if i.clone() == 12u64 { return 16_666_667u64 }
+    if i.clone() == 13u64 { return 20_000_000u64 }
+    if i.clone() == 14u64 { return 25_000_000u64 }
+    if i.clone() == 15u64 { return 33_333_333u64 }
+    if i.clone() == 16u64 { return 50_000_000u64 }
+    if i.clone() == 17u64 { return 75_000_000u64 }
+    if i.clone() == 18u64 { return 100_000_000u64 }
+    if i.clone() == 19u64 { return 150_000_000u64 }
+    if i.clone() == 20u64 { return 200_000_000u64 }
+    if i.clone() == 21u64 { return 300_000_000u64 }
+    if i.clone() == 22u64 { return 500_000_000u64 }
+    if i.clone() == 23u64 { return 750_000_000u64 }
+    if i.clone() == 24u64 { return 1_000_000_000u64 }
+    1_000_000_000u64
+}
+
+// Fixed bucket index: first edge >= ns, else the overflow bucket.
+priv fn pfrg_bucket(ns: u64) -> u64 {
+    let i = 0u64
+    while i < PFRG_BUCKETS - 1u64 {
+        if ns.clone() <= pfrg_edge_ns(i.clone()) { return i.clone() }
+        i = i + 1u64
+    }
+    PFRG_BUCKETS - 1u64
+}
+
+priv struct PfrgFrame {
+    index: u64,
+    update0: u64,
+    update1: u64,
+    present0: u64,
+    present1: u64,
+    total_ns: u64,
+    tiles: u64,
+    entities: u64,
+    lua_calls: u64,
+    markers: u64
+}
+
+priv fn pfrg_frame_zero() -> PfrgFrame {
+    PfrgFrame {
+        index: 0u64, update0: 0u64, update1: 0u64, present0: 0u64, present1: 0u64,
+        total_ns: 0u64, tiles: 0u64, entities: 0u64, lua_calls: 0u64, markers: 0u64
+    }
+}
+
+priv fn pfrg_frame_make(index: u64, total_ns: u64, markers: u64) -> PfrgFrame {
+    let f = pfrg_frame_zero()
+    f.index = index.clone()
+    f.total_ns = total_ns.clone()
+    f.markers = markers.clone()
+    f
+}
+
+priv fn pfrg_sat_sub(a: u64, b: u64) -> u64 {
+    if a.clone() >= b.clone() { return a.clone() - b.clone() }
+    0u64
+}
+
+priv fn pfrg_frame_update_ns(f: PfrgFrame) -> u64 { pfrg_sat_sub(f.update1.clone(), f.update0.clone()) }
+priv fn pfrg_frame_present_ns(f: PfrgFrame) -> u64 { pfrg_sat_sub(f.present1.clone(), f.present0.clone()) }
+
+priv struct PfrgBuild {
+    index: u64,
+    t_begin: u64,
+    update0: u64,
+    update1: u64,
+    present0: u64,
+    present1: u64,
+    tiles: u64,
+    entities: u64,
+    lua_calls: u64,
+    markers: u64
+}
+
+priv fn pfrg_begin(index: u64, t: u64) -> PfrgBuild {
+    PfrgBuild {
+        index: index.clone(), t_begin: t.clone(), update0: t.clone(), update1: t.clone(),
+        present0: t.clone(), present1: t.clone(), tiles: 0u64, entities: 0u64, lua_calls: 0u64, markers: 0u64
+    }
+}
+
+priv fn pfrg_mark(b0: PfrgBuild, bit: u64) -> PfrgBuild {
+    let b = b0.clone()
+    if bit.clone() != 0u64 { b.markers = b.markers.clone() | bit.clone() }
+    b
+}
+
+priv fn pfrg_work(b0: PfrgBuild, tiles: u64, entities: u64, lua_calls: u64) -> PfrgBuild {
+    let b = b0.clone()
+    b.tiles = b.tiles.clone() + tiles.clone()
+    b.entities = b.entities.clone() + entities.clone()
+    b.lua_calls = b.lua_calls.clone() + lua_calls.clone()
+    b
+}
+
+priv fn pfrg_update(b0: PfrgBuild, t0: u64, t1: u64) -> PfrgBuild {
+    let b = b0.clone()
+    b.update0 = t0.clone()
+    b.update1 = t1.clone()
+    b
+}
+
+priv fn pfrg_present(b0: PfrgBuild, t0: u64, t1: u64) -> PfrgBuild {
+    let b = b0.clone()
+    b.present0 = t0.clone()
+    b.present1 = t1.clone()
+    b
+}
+
+priv fn pfrg_finish(b: PfrgBuild, t_end: u64) -> PfrgFrame {
+    PfrgFrame {
+        index: b.index.clone(), update0: b.update0.clone(), update1: b.update1.clone(),
+        present0: b.present0.clone(), present1: b.present1.clone(),
+        total_ns: pfrg_sat_sub(t_end.clone(), b.t_begin.clone()),
+        tiles: b.tiles.clone(), entities: b.entities.clone(), lua_calls: b.lua_calls.clone(), markers: b.markers.clone()
+    }
+}
+
+priv struct PfrgRing {
+    cap: u64,
+    head: u64,
+    count: u64,
+    total: u64,
+    frames: Vec<PfrgFrame>
+}
+
+priv fn pfrg_ring_new(cap: u64) -> PfrgRing {
+    let c = if cap.clone() < 1u64 { 1u64 } else { cap.clone() }
+    let v = Vec.new<PfrgFrame>()
+    let i = 0u64
+    while i < c.clone() {
+        v.push(pfrg_frame_zero())
+        i = i + 1u64
+    }
+    PfrgRing { cap: c, head: 0u64, count: 0u64, total: 0u64, frames: v.clone() }
+}
+
+priv fn pfrg_ring_push(mut r: PfrgRing, f: PfrgFrame) {
+    let slot = r.head.clone() % r.cap.clone()
+    r.frames[slot] = f.clone()
+    r.head = (r.head.clone() + 1u64) % r.cap.clone()
+    if r.count.clone() < r.cap.clone() { r.count = r.count.clone() + 1u64 }
+    r.total = r.total.clone() + 1u64
+}
+
+// k-th oldest retained frame, 0 = oldest.
+priv fn pfrg_ring_at(r: PfrgRing, k: u64) -> PfrgFrame {
+    let base = (r.head.clone() + r.cap.clone() - r.count.clone()) % r.cap.clone()
+    r.frames[(base + k) % r.cap.clone()].clone()
+}
+
+priv fn pfrg_sort(mut xs: Vec<u64>) {
+    let i = 1u64
+    while i < xs.len() {
+        let v = xs[i].clone()
+        let j = i.clone()
+        let go = true
+        while j > 0u64 && go.clone() {
+            if xs[j.clone() - 1u64].clone() > v.clone() {
+                xs[j.clone()] = xs[j.clone() - 1u64].clone()
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        xs[j.clone()] = v.clone()
+        i = i + 1u64
+    }
+}
+
+// Nearest-rank quantile: rank = ceil(num * n / den), 1-based.
+priv fn pfrg_quantile(sorted: [u64], num: u64, den: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let n = sorted.len()
+    let rank0 = (n * num.clone() + den.clone() - 1u64) / den.clone()
+    let rank = if rank0.clone() < 1u64 { 1u64 } else if rank0.clone() > n.clone() { n.clone() } else { rank0.clone() }
+    sorted[rank - 1u64].clone()
+}
+
+priv struct PfrgStats {
+    warmup_skipped: u64,
+    frames: u64,
+    p50_ns: u64,
+    p90_ns: u64,
+    p99_ns: u64,
+    p999_ns: u64,
+    max_ns: u64,
+    over2x: u64,
+    over2x_marked: u64,
+    over2x_mask: u64,
+    worst_index: u64,
+    worst_ns: u64,
+    worst_markers: u64,
+    hist: Vec<u64>,
+    marker_frames: Vec<u64>,
+    marker_spikes: Vec<u64>
+}
+
+priv fn pfrg_stats(r: PfrgRing, budget_ns: u64, warmup: u64) -> PfrgStats {
+    let kept = if r.count.clone() > warmup.clone() { r.count.clone() - warmup.clone() } else { 0u64 }
+    let samples = Vec.new<u64>()
+    let hist = Vec.new<u64>()
+    let marker_frames = Vec.new<u64>()
+    let marker_spikes = Vec.new<u64>()
+    let i0 = 0u64
+    while i0 < PFRG_BUCKETS { hist.push(0u64); i0 = i0 + 1u64 }
+    let m0 = 0u64
+    while m0 < PFRG_MARK_COUNT { marker_frames.push(0u64); marker_spikes.push(0u64); m0 = m0 + 1u64 }
+    let thr = budget_ns.clone() * 2u64
+    let over2x = 0u64
+    let over2x_marked = 0u64
+    let over2x_mask = 0u64
+    let worst_index = 0u64
+    let worst_ns = 0u64
+    let worst_markers = 0u64
+    let k = warmup.clone()
+    while k < r.count {
+        let f = pfrg_ring_at(r.clone(), k.clone())
+        let t = f.total_ns.clone()
+        samples.push(t.clone())
+        let bi = pfrg_bucket(t.clone())
+        hist[bi.clone()] = hist[bi.clone()].clone() + 1u64
+        if t.clone() > worst_ns.clone() || (t.clone() == worst_ns.clone() && worst_index.clone() == 0u64 && k.clone() == warmup.clone()) {
+            worst_ns = t.clone()
+            worst_index = f.index.clone()
+            worst_markers = f.markers.clone()
+        }
+        let b = 0u64
+        while b < PFRG_MARK_COUNT {
+            if (f.markers.clone() & (1u64 << b.clone())) != 0u64 {
+                marker_frames[b.clone()] = marker_frames[b.clone()].clone() + 1u64
+            }
+            b = b + 1u64
+        }
+        if t.clone() > thr.clone() {
+            if f.markers.clone() != 0u64 {
+                over2x_marked = over2x_marked.clone() + 1u64
+                over2x_mask = over2x_mask.clone() | f.markers.clone()
+            }
+            let b2 = 0u64
+            while b2 < PFRG_MARK_COUNT {
+                if (f.markers.clone() & (1u64 << b2.clone())) != 0u64 {
+                    marker_spikes[b2.clone()] = marker_spikes[b2.clone()].clone() + 1u64
+                }
+                b2 = b2 + 1u64
+            }
+        }
+        k = k + 1u64
+    }
+    let over2x_total = 0u64
+    let kk = 0u64
+    while kk < r.count {
+        if kk.clone() >= warmup.clone() {
+            let ft = pfrg_ring_at(r.clone(), kk.clone()).total_ns.clone()
+            if ft.clone() > thr.clone() { over2x_total = over2x_total.clone() + 1u64 }
+        }
+        kk = kk + 1u64
+    }
+    pfrg_sort(mut samples)
+    let n = samples.len()
+    PfrgStats {
+        warmup_skipped: warmup.clone(),
+        frames: kept.clone(),
+        p50_ns: pfrg_quantile(samples.view_of(), 1u64, 2u64),
+        p90_ns: pfrg_quantile(samples.view_of(), 9u64, 10u64),
+        p99_ns: pfrg_quantile(samples.view_of(), 99u64, 100u64),
+        p999_ns: pfrg_quantile(samples.view_of(), 999u64, 1000u64),
+        max_ns: if n.clone() == 0u64 { 0u64 } else { samples[n.clone() - 1u64].clone() },
+        over2x: over2x_total.clone(),
+        over2x_marked: over2x_marked.clone(),
+        over2x_mask: over2x_mask.clone(),
+        worst_index: worst_index.clone(),
+        worst_ns: worst_ns.clone(),
+        worst_markers: worst_markers.clone(),
+        hist: hist.clone(),
+        marker_frames: marker_frames.clone(),
+        marker_spikes: marker_spikes.clone()
+    }
+}
+
+// Frames above 2x budget among the newest frames that fit in one window_ns of frame time.
+priv fn pfrg_over2x_per_window(r: PfrgRing, budget_ns: u64, window_ns: u64) -> u64 {
+    let thr = budget_ns.clone() * 2u64
+    let span = 0u64
+    let cnt = 0u64
+    let k = r.count.clone()
+    while k > 0u64 && span.clone() < window_ns.clone() {
+        k = k - 1u64
+        let f = pfrg_ring_at(r.clone(), k.clone())
+        span = span.clone() + f.total_ns.clone()
+        if f.total_ns.clone() > thr.clone() { cnt = cnt.clone() + 1u64 }
+    }
+    cnt.clone()
+}
+
+priv struct PfrgGate {
+    budget_ns: u64,
+    p99_num: u64,
+    p99_den: u64,
+    p50_num: u64,
+    p50_den: u64,
+    over2x_max: u64,
+    warmup: u64,
+    metric: u64
+}
+
+priv fn pfrg_gate_new(budget_ns: u64, warmup: u64, metric: u64) -> PfrgGate {
+    PfrgGate {
+        budget_ns: budget_ns.clone(), p99_num: 2u64, p99_den: 1u64, p50_num: 1u64, p50_den: 1u64,
+        over2x_max: 0u64, warmup: warmup.clone(), metric: metric.clone()
+    }
+}
+
+priv struct PfrgVerdict {
+    metric: u64,
+    ok: bool,
+    p99_ok: bool,
+    p50_ok: bool,
+    over2x_ok: bool,
+    failed: u64
+}
+
+priv fn pfrg_gate_eval(st: PfrgStats, g: PfrgGate) -> PfrgVerdict {
+    let p99_lim = g.budget_ns.clone() * g.p99_num.clone() / g.p99_den.clone()
+    let p50_lim = g.budget_ns.clone() * g.p50_num.clone() / g.p50_den.clone()
+    let p99_ok = st.p99_ns.clone() <= p99_lim.clone()
+    let p50_ok = st.p50_ns.clone() <= p50_lim.clone()
+    let over_ok = st.over2x.clone() <= g.over2x_max.clone()
+    let ok = if g.metric.clone() == PFRG_METRIC_P99 { p99_ok.clone() } else if g.metric.clone() == PFRG_METRIC_OVER2X { over_ok.clone() } else if g.metric.clone() == PFRG_METRIC_P50 { p50_ok.clone() } else { p99_ok.clone() && over_ok.clone() }
+    let failed = (if p99_ok.clone() { 0u64 } else { 1u64 }) | (if over_ok.clone() { 0u64 } else { 2u64 }) | (if p50_ok.clone() { 0u64 } else { 4u64 })
+    PfrgVerdict {
+        metric: g.metric.clone(), ok: ok.clone(), p99_ok: p99_ok.clone(), p50_ok: p50_ok.clone(),
+        over2x_ok: over_ok.clone(), failed: failed.clone()
+    }
+}
+
+priv fn pfrg_gate_check(r: PfrgRing, g: PfrgGate) -> PfrgVerdict {
+    pfrg_gate_eval(pfrg_stats(r.clone(), g.budget_ns.clone(), g.warmup.clone()), g.clone())
+}
+
+priv struct PfrgKnob { tiles: u64, entities: u64, lua_calls: u64, markers: u64 }
+
+priv fn pfrg_knob_new() -> PfrgKnob { PfrgKnob { tiles: 0u64, entities: 0u64, lua_calls: 0u64, markers: 0u64 } }
+priv fn pfrg_knob_work(tiles: u64, entities: u64, lua_calls: u64, markers: u64) -> PfrgKnob {
+    PfrgKnob { tiles: tiles.clone(), entities: entities.clone(), lua_calls: lua_calls.clone(), markers: markers.clone() }
+}
+
+priv fn pfrg_knob_at(knobs: Vec<PfrgKnob>, fi: u64) -> PfrgKnob {
+    if fi.clone() < knobs.len() { return knobs[fi].clone() }
+    pfrg_knob_new()
+}
+
+// pfrg_step mirrors p13_run_frame (main.blood:153427) and timestamps its update and present phases.
+priv fn pfrg_step(s0: P13Loop, ad: P13Adapter, k: PfrgKnob, fi: u64, now: f64) -> (P13Loop, P13Frame, PfrgFrame) {
+    let t_begin = std.perf.now_ns()
+    let s = s0.clone()
+    let io = if fi < ad.ios.len() { ad.ios[fi].clone() } else { p13_io_new() }
+    let evs = if fi < ad.batches.len() { ad.batches[fi].clone() } else { Vec.new<P13Ev>() }
+    let pe = p13_process_events(s.clone(), evs.clone(), io.clone())
+    s = pe.0.clone()
+    let inputs = 0i64
+    let j = 0u64
+    while j < pe.1.len() {
+        let ev = pe.1[j].clone()
+        s.input_calls = s.input_calls.clone() + 1u64
+        s.input_log.push(ev.clone())
+        s = p13_app_input(s.clone(), ev.clone())
+        inputs = inputs + 1i64
+        j = j + 1u64
+    }
+    let u0 = std.perf.now_ns()
+    let behind = tickm_ap_ticks_behind(s.update_ticker.clone(), now.clone())
+    let nupd = app_steps_behind(behind.clone(), s.max_frame_skip.clone())
+    let u = 0i64
+    while u < nupd.clone() {
+        s.update_calls = s.update_calls.clone() + 1u64
+        s.updates_total = s.updates_total.clone() + 1u64
+        let rt = tickm_ap_tick(s.update_ticker.clone(), 1.0, now.clone())
+        s.update_ticker = rt.0.clone()
+        s.update_rate = rt.1.clone()
+        u = u + 1i64
+    }
+    let u1 = std.perf.now_ns()
+    let p0 = std.perf.now_ns()
+    s.render_calls = s.render_calls.clone() + 1u64
+    let prims = p13_scene_rects(s.clone())
+    s.swaps = s.swaps.clone() + 1u64
+    let rr = tickm_tick(s.render_ticker.clone(), 1.0, now.clone())
+    s.render_ticker = rr.0.clone()
+    s.render_rate = rr.1.clone()
+    if s.quit_requested.clone() { s.logs.push("Application: quit requested".clone()) }
+    if ad.interrupt_at.clone() >= 0i64 && ad.interrupt_at.clone() == fi.clone().to_i64() {
+        s.logs.push("Application: Interrupt caught".clone())
+    }
+    let quit_now = s.quit_requested.clone() || (ad.interrupt_at.clone() >= 0i64 && ad.interrupt_at.clone() == fi.clone().to_i64())
+    if quit_now.clone() { s.logs.push("Application: quitting...".clone()) }
+    s.quit = quit_now.clone()
+    let spare = std.f64.round(tickm_ap_spare_time(s.update_ticker.clone(), now.clone()) * 1000.0).to_i64()
+    let slept = 0i64
+    if quit_now.clone() == false && spare.clone() > 0i64 { slept = spare.clone() }
+    s.sleep_total_ms = s.sleep_total_ms.clone() + slept.clone()
+    let p1 = std.perf.now_ns()
+    let frame = P13Frame {
+        index: fi.clone(), prims: prims.clone(), updates: nupd.clone(), update_rate: s.update_rate.clone(),
+        render_rate: s.render_rate.clone(), swapped: true, spare_ms: slept.clone(), inputs: inputs.clone()
+    }
+    s.frame = s.frame.clone() + 1u64
+    let b0 = pfrg_begin(fi.clone(), t_begin.clone())
+    let b1 = pfrg_update(b0.clone(), u0.clone(), u1.clone())
+    let b2 = pfrg_present(b1.clone(), p0.clone(), p1.clone())
+    let b3 = pfrg_work(b2.clone(), k.tiles.clone(), k.entities.clone(), k.lua_calls.clone())
+    let b4 = pfrg_mark(b3.clone(), k.markers.clone())
+    let pf = pfrg_finish(b4.clone(), p1.clone())
+    (s.clone(), frame.clone(), pf.clone())
+}
+
+priv fn pfrg_loop_run(state0: P13Loop, ad: P13Adapter, knobs: Vec<PfrgKnob>, ring_cap: u64) -> (P13Loop, Vec<P13Frame>, PfrgRing) {
+    let s = state0.clone()
+    let frames = Vec.new<P13Frame>()
+    let ring = pfrg_ring_new(ring_cap.clone())
+    let t0: f64 = if ad.times.len() > 0u64 { ad.times[0u64].clone() } else { 0.0 }
+    s.update_ticker = tickm_ap_reset(s.update_ticker.clone(), t0.clone())
+    s.render_ticker = tickm_reset(s.render_ticker.clone(), t0.clone())
+    let fi = 0u64
+    let fi_f: f64 = 0.0
+    let running = true
+    while fi < ad.max_frames.clone().to_u64() && running.clone() {
+        let now = if fi < ad.times.len() { ad.times[fi].clone() } else { t0.clone() + fi_f.clone() / 60.0 }
+        let k = pfrg_knob_at(knobs.clone(), fi.clone())
+        let rf = pfrg_step(s.clone(), ad.clone(), k.clone(), fi.clone(), now.clone())
+        s = rf.0.clone()
+        frames.push(rf.1.clone())
+        pfrg_ring_push(mut ring, rf.2.clone())
+        if s.quit.clone() { running = false }
+        fi = fi + 1u64
+        fi_f = fi_f + 1.0
+    }
+    s = p13_teardown(s.clone())
+    (s.clone(), frames.clone(), ring.clone())
+}
+// Pfrg tests: vectors are the fixed bucket edges, nearest-rank quantiles and the P13 loop seam.
+
+priv fn pfrg_t_push_series(cap: u64, totals: Vec<u64>) -> PfrgRing {
+    let r = pfrg_ring_new(cap.clone())
+    let i = 0u64
+    while i < totals.len() {
+        pfrg_ring_push(mut r, pfrg_frame_make(i.clone(), totals[i].clone(), 0u64))
+        i = i + 1u64
+    }
+    r.clone()
+}
+
+test "bloodbound.Perf ring wrap percentiles histogram and per window budget" {
+    let r = pfrg_t_push_series(5u64, [10_000_000u64, 20_000_000u64, 30_000_000u64, 40_000_000u64, 50_000_000u64, 60_000_000u64, 70_000_000u64])
+    assert r.cap == 5u64 && r.count == 5u64 && r.total == 7u64 && r.head == 2u64
+    assert pfrg_ring_at(r.clone(), 0u64).index == 2u64 && pfrg_ring_at(r.clone(), 0u64).total_ns == 30_000_000u64
+    assert pfrg_ring_at(r.clone(), 4u64).index == 6u64 && pfrg_ring_at(r.clone(), 4u64).total_ns == 70_000_000u64
+    let st = pfrg_stats(r.clone(), PFRG_BUDGET_60_NS, 0u64)
+    assert st.frames == 5u64 && st.warmup_skipped == 0u64
+    assert st.p50_ns == 50_000_000u64 && st.p90_ns == 70_000_000u64 && st.p99_ns == 70_000_000u64 && st.p999_ns == 70_000_000u64
+    assert st.max_ns == 70_000_000u64 && st.worst_index == 6u64 && st.worst_ns == 70_000_000u64
+    assert st.over2x == 4u64 && st.over2x_marked == 0u64 && st.over2x_mask == 0u64
+    let hsum = 0u64
+    let i = 0u64
+    while i < PFRG_BUCKETS {
+        hsum = hsum + st.hist[i].clone()
+        i = i + 1u64
+    }
+    assert hsum == 5u64 && st.hist[15u64] == 1u64 && st.hist[16u64] == 2u64 && st.hist[17u64] == 2u64
+    assert pfrg_bucket(400_000u64) == 0u64 && pfrg_bucket(500_000u64) == 0u64 && pfrg_bucket(500_001u64) == 1u64
+    assert pfrg_bucket(16_666_667u64) == 12u64 && pfrg_bucket(2_000_000_000u64) == 25u64
+    assert pfrg_over2x_per_window(r.clone(), PFRG_BUDGET_60_NS, 100_000_000u64) == 2u64
+    let empty = pfrg_stats(pfrg_ring_new(4u64), PFRG_BUDGET_60_NS, 0u64)
+    assert empty.frames == 0u64 && empty.p50_ns == 0u64 && empty.max_ns == 0u64
+}
+
+test "bloodbound.Perf warmup and gate metric choose p99 over2x or p50" {
+    let r = pfrg_ring_new(60u64)
+    pfrg_ring_push(mut r, pfrg_frame_make(0u64, 200_000_000u64, PFRG_MARK_RESOURCE | PFRG_MARK_SHADER))
+    let i = 1u64
+    while i < 60u64 {
+        pfrg_ring_push(mut r, pfrg_frame_make(i.clone(), 5_000_000u64, 0u64))
+        i = i + 1u64
+    }
+    let cold = pfrg_stats(r.clone(), PFRG_BUDGET_60_NS, 0u64)
+    assert cold.frames == 60u64 && cold.p50_ns == 5_000_000u64 && cold.p99_ns == 200_000_000u64 && cold.over2x == 1u64
+    let warm = pfrg_stats(r.clone(), PFRG_BUDGET_60_NS, 1u64)
+    assert warm.frames == 59u64 && warm.warmup_skipped == 1u64 && warm.p99_ns == 5_000_000u64 && warm.over2x == 0u64
+    let g_p99_cold = pfrg_gate_new(PFRG_BUDGET_60_NS, 0u64, PFRG_METRIC_P99)
+    let v1 = pfrg_gate_check(r.clone(), g_p99_cold.clone())
+    assert v1.metric == PFRG_METRIC_P99 && v1.ok == false && v1.p99_ok == false && v1.failed == 3u64
+    let g_p99_warm = pfrg_gate_new(PFRG_BUDGET_60_NS, 1u64, PFRG_METRIC_P99)
+    let v2 = pfrg_gate_check(r.clone(), g_p99_warm.clone())
+    assert v2.ok == true && v2.failed == 0u64
+    let g_over_cold = pfrg_gate_new(PFRG_BUDGET_60_NS, 0u64, PFRG_METRIC_OVER2X)
+    let v3 = pfrg_gate_check(r.clone(), g_over_cold.clone())
+    assert v3.metric == PFRG_METRIC_OVER2X && v3.ok == false && v3.over2x_ok == false && v3.failed == 3u64
+    let g_over_warm = pfrg_gate_new(PFRG_BUDGET_60_NS, 1u64, PFRG_METRIC_OVER2X)
+    let v4 = pfrg_gate_check(r.clone(), g_over_warm.clone())
+    assert v4.ok == true && v4.failed == 0u64
+    let g_p50 = pfrg_gate_new(PFRG_BUDGET_60_NS, 0u64, PFRG_METRIC_P50)
+    let v5 = pfrg_gate_check(r.clone(), g_p50.clone())
+    assert v5.metric == PFRG_METRIC_P50 && v5.ok == true && v5.p50_ok == true && v5.failed == 3u64
+    let g_both = pfrg_gate_new(PFRG_BUDGET_60_NS, 0u64, PFRG_METRIC_BOTH)
+    let v6 = pfrg_gate_check(r.clone(), g_both.clone())
+    assert v6.ok == false && v6.failed == 3u64
+    let g_allow1 = pfrg_gate_new(PFRG_BUDGET_60_NS, 0u64, PFRG_METRIC_OVER2X)
+    g_allow1.over2x_max = 1u64
+    let v7 = pfrg_gate_check(r.clone(), g_allow1.clone())
+    assert v7.ok == true && v7.failed == 1u64
+}
+
+test "bloodbound.Perf markers attribute spikes to events" {
+    let r = pfrg_ring_new(16u64)
+    let i = 0u64
+    while i < 7u64 {
+        pfrg_ring_push(mut r, pfrg_frame_make(i.clone(), 2_000_000u64, 0u64))
+        i = i + 1u64
+    }
+    pfrg_ring_push(mut r, pfrg_frame_make(7u64, 2_000_000u64, PFRG_MARK_LUA))
+    pfrg_ring_push(mut r, pfrg_frame_make(8u64, 50_000_000u64, PFRG_MARK_SECTOR))
+    pfrg_ring_push(mut r, pfrg_frame_make(9u64, 40_000_000u64, PFRG_MARK_PNG | PFRG_MARK_LUA))
+    let st = pfrg_stats(r.clone(), PFRG_BUDGET_60_NS, 0u64)
+    assert st.frames == 10u64 && st.p99_ns == 50_000_000u64 && st.max_ns == 50_000_000u64
+    assert st.over2x == 2u64 && st.over2x_marked == 2u64 && st.over2x_mask == (PFRG_MARK_SECTOR | PFRG_MARK_PNG | PFRG_MARK_LUA)
+    assert st.worst_index == 8u64 && st.worst_markers == PFRG_MARK_SECTOR
+    assert st.marker_frames[0u64] == 0u64 && st.marker_frames[1u64] == 0u64
+    assert st.marker_frames[2u64] == 1u64 && st.marker_frames[3u64] == 1u64 && st.marker_frames[4u64] == 2u64
+    assert st.marker_spikes[2u64] == 1u64 && st.marker_spikes[3u64] == 1u64 && st.marker_spikes[4u64] == 1u64
+}
+
+test "bloodbound.Perf frame build records update and present boundaries" {
+    let b0 = pfrg_begin(0u64, 10_000u64)
+    let b1 = pfrg_update(b0.clone(), 11_000u64, 15_000u64)
+    let b2 = pfrg_present(b1.clone(), 16_000u64, 17_000u64)
+    let b3 = pfrg_work(b2.clone(), 3u64, 4u64, 5u64)
+    let b4 = pfrg_mark(b3.clone(), PFRG_MARK_SECTOR)
+    let b5 = pfrg_mark(b4.clone(), PFRG_MARK_LUA)
+    let f = pfrg_finish(b5.clone(), 18_000u64)
+    assert f.index == 0u64 && f.total_ns == 8_000u64
+    assert pfrg_frame_update_ns(f.clone()) == 4_000u64 && pfrg_frame_present_ns(f.clone()) == 1_000u64
+    assert f.tiles == 3u64 && f.entities == 4u64 && f.lua_calls == 5u64 && f.markers == (PFRG_MARK_SECTOR | PFRG_MARK_LUA)
+    assert pfrg_sat_sub(100u64, 200u64) == 0u64
+    let rev = pfrg_finish(pfrg_update(pfrg_begin(1u64, 500u64), 600u64, 400u64), 300u64)
+    assert pfrg_frame_update_ns(rev.clone()) == 0u64 && rev.total_ns == 0u64
+}
+
+test "bloodbound.Perf instrumented loop matches p13 loop and push is allocation free" {
+    let ad0 = p13_adapter_new()
+    let ad1 = p13_adapter_frame(ad0.clone(), p13_test_empty())
+    let ad2 = p13_adapter_frame(ad1.clone(), p13_test_one(p13_ev_motion(600.0, 100.0, 100.0, 0.0)))
+    let ad3 = p13_adapter_frame(ad2.clone(), p13_test_one(p13_ev_motion(650.0, 120.0, 50.0, 20.0)))
+    let ad4 = p13_adapter_frame(ad3.clone(), p13_test_empty())
+    let ad5 = p13_adapter_frame(ad4.clone(), p13_test_one(p13_ev_quit()))
+    let ad6 = p13_adapter_max(ad5.clone(), 5i64)
+    let base = p13_loop_run(p13_state_default(), ad6.clone())
+    let base_frames = base.1.clone()
+    let knobs = Vec.new<PfrgKnob>()
+    knobs.push(pfrg_knob_work(1u64, 2u64, 3u64, PFRG_MARK_RESOURCE | PFRG_MARK_SHADER))
+    knobs.push(pfrg_knob_work(4u64, 0u64, 0u64, 0u64))
+    knobs.push(pfrg_knob_new())
+    knobs.push(pfrg_knob_new())
+    knobs.push(pfrg_knob_new())
+    let inst = pfrg_loop_run(p13_state_default(), ad6.clone(), knobs.clone(), 5u64)
+    let inst_frames = inst.1.clone()
+    assert base_frames.len() == 5u64 && inst_frames.len() == base_frames.len()
+    let i = 0u64
+    while i < base_frames.len() {
+        let a = base_frames[i].clone()
+        let b = inst_frames[i].clone()
+        assert a.index == b.index && a.prims.len() == b.prims.len() && a.updates == b.updates && a.inputs == b.inputs && a.swapped == b.swapped
+        assert p13_frame_diff(a.clone(), b.clone()) is .None
+        i = i + 1u64
+    }
+    let ring = inst.2.clone()
+    assert ring.count == 5u64 && ring.total == 5u64 && pfrg_ring_at(ring.clone(), 0u64).index == 0u64
+    assert pfrg_ring_at(ring.clone(), 0u64).tiles == 1u64 && pfrg_ring_at(ring.clone(), 0u64).entities == 2u64
+    assert pfrg_ring_at(ring.clone(), 0u64).lua_calls == 3u64 && pfrg_ring_at(ring.clone(), 0u64).markers == (PFRG_MARK_RESOURCE | PFRG_MARK_SHADER)
+    assert pfrg_ring_at(ring.clone(), 1u64).tiles == 4u64 && pfrg_ring_at(ring.clone(), 4u64).index == 4u64
+    let k2 = 0u64
+    while k2 < 5u64 {
+        let f = pfrg_ring_at(ring.clone(), k2.clone())
+        assert f.total_ns >= pfrg_frame_update_ns(f.clone()) && f.total_ns >= pfrg_frame_present_ns(f.clone())
+        k2 = k2 + 1u64
+    }
+    let warm_ring = pfrg_ring_new(64u64)
+    pfrg_ring_push(mut warm_ring, pfrg_frame_make(0u64, 1_000u64, 0u64))
+    let a0 = std.perf.heap_allocs()
+    let n = 0u64
+    while n < 480u64 {
+        pfrg_ring_push(mut warm_ring, pfrg_frame_make(n.clone(), pfrg_sat_sub(n.clone() * 37_000u64, 1_000u64), 0u64))
+        n = n + 1u64
+    }
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0 && warm_ring.total == 481u64 && warm_ring.count == 64u64
+    let st = pfrg_stats(warm_ring.clone(), PFRG_BUDGET_60_NS, 0u64)
+    assert st.frames == 64u64 && st.p50_ns > 0u64 && st.max_ns >= st.p99_ns && st.p99_ns >= st.p50_ns
+}
