@@ -160322,3 +160322,1397 @@ test "bloodbound.P3g finalize grass ocean and collision" {
     let cut = p3t_grid_tile(wf.grid.clone(), 2i64, 4i64)
     assert cut.liq_source == false && cut.liq_pressure == 11.0f32 && cut.liq == 2u8
 }
+// P3a-3: sector bring-up over the P2a session and the E220h world roles.
+// Originals: StarUniverseServer.cpp:858-870, StarUniverseClient.cpp:1004-1005,
+// StarWorldServer.cpp:284-369,371-417,459-489,2328-2449,2568-2587,3032-3049,
+// StarWorldClient.cpp:948-1009,1320-1395,1619-1635,1755-1788,2052-2075,2244-2253,
+// StarWorldClientState.cpp:58-92, StarNetPackets.cpp:563-603,655-678,963-998.
+// Injected: the P2a queue pair carries the world frames after the p2a_session login;
+// p3t_fill_sector stands in for sector activation and P3a-2 terrain generation; entity
+// stores stay opaque and P3sSrv.seams supplies the entity spec; borders, window size and
+// clock interval are numeric parameters.
+// Deferred: tile/liquid/damage updates, SpawnEntity from client, environment packets,
+// x-wrap monitoring regions, multi-client world ticks, P2b TCP world variant.
+
+priv const P3S_PT_UNIVERSE_TIME: u8 = 7u8
+priv const P3S_PT_WORLD_START: u8 = 21u8
+priv const P3S_PT_WORLD_STOP: u8 = 22u8
+priv const P3S_PT_CENTRAL_STRUCT: u8 = 25u8
+priv const P3S_PT_TILE_ARRAY: u8 = 26u8
+priv const P3S_PT_CLIENT_STATE: u8 = 46u8
+priv const P3S_PT_START_ACK: u8 = 48u8
+priv const P3S_PT_ENTITY_CREATE: u8 = 50u8
+priv const P3S_PT_ENTITY_UPDATE_SET: u8 = 51u8
+priv const P3S_PT_ENTITY_DESTROY: u8 = 52u8
+priv const P3S_PT_STEP_UPDATE: u8 = 61u8
+priv const P3S_TAG_WINDOW: u8 = 1u8
+priv const P3S_TAG_PLAYER: u8 = 2u8
+priv const P3S_TAG_PRESENCE: u8 = 3u8
+priv const P3S_WINDOW_BORDER: i64 = 32i64
+priv const P3S_PRESENCE_BORDER: i64 = 8i64
+
+priv struct P3sPkt { ptype: u8, payload: Vec<u8> }
+
+priv fn p3s_pkt(ptype: u8, payload: Vec<u8>) -> P3sPkt {
+    P3sPkt { ptype: ptype.clone(), payload: payload.clone() }
+}
+
+priv fn p3s_rect_empty() -> RectI { RectI { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 } }
+priv fn p3s_rect_eq(a: RectI, b: RectI) -> bool {
+    a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1
+}
+priv fn p3s_rect_center(r: RectI) -> (i64, i64) { ((r.x0 + r.x1) / 2i64, (r.y0 + r.y1) / 2i64) }
+// Box::withCenter (StarRect.hpp:316-318): center - size/2 .. center + size/2.
+priv fn p3s_rect_with_center(cx: i64, cy: i64, w: i64, h: i64) -> RectI {
+    RectI { x0: cx - w / 2i64, y0: cy - h / 2i64, x1: cx + w / 2i64, y1: cy + h / 2i64 }
+}
+priv fn p3s_rect_intersects(a: RectI, b: RectI) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+priv fn p3s_i64_vec_eq(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv struct P3sClientState {
+    window: RectI,
+    player_id: i64,
+    presence: Vec<i64>,
+    w_window: RectI,
+    w_player_id: i64,
+    w_presence: Vec<i64>,
+    version: u64,
+    window_border: i64,
+    presence_border: i64,
+}
+
+priv fn p3s_cs_new(window_border: i64, presence_border: i64) -> P3sClientState {
+    P3sClientState {
+        window: p3s_rect_empty(), player_id: 0i64, presence: Vec.new<i64>(),
+        w_window: p3s_rect_empty(), w_player_id: 0i64, w_presence: Vec.new<i64>(),
+        version: 0u64, window_border: window_border, presence_border: presence_border,
+    }
+}
+priv fn p3s_cs_set_window(cs0: P3sClientState, r: RectI) -> P3sClientState {
+    let cs = cs0.clone()
+    cs.window = r.clone()
+    cs.clone()
+}
+priv fn p3s_cs_set_player(cs0: P3sClientState, id: i64) -> P3sClientState {
+    let cs = cs0.clone()
+    cs.player_id = id
+    cs.clone()
+}
+priv fn p3s_cs_set_presence(cs0: P3sClientState, ids: Vec<i64>) -> P3sClientState {
+    let cs = cs0.clone()
+    cs.presence = ids.clone()
+    cs.clone()
+}
+priv fn p3s_bounds_of(bounds: Vec<(i64, RectI)>, id: i64) -> Option<RectI> {
+    let i = 0u64
+    while i < bounds.len() {
+        if bounds[i].0 == id { return .Some(bounds[i].1.clone()) }
+        i = i + 1u64
+    }
+    Option<RectI>.None
+}
+// StarWorldClientState.cpp:58-78: padded window, window-sized region around the player
+// bounds, then each presence entity bounds padded by the presence border.
+priv fn p3s_cs_monitoring_regions(cs: P3sClientState, bounds: Vec<(i64, RectI)>) -> Vec<RectI> {
+    let out = Vec.new<RectI>()
+    let win_region = recti_padded(cs.window.clone(), cs.window_border.clone())
+    if p3s_rect_eq(cs.window.clone(), p3s_rect_empty()) == false { out.push(win_region.clone()) }
+    let pb = p3s_bounds_of(bounds.clone(), cs.player_id.clone())
+    if pb is .Some(br) {
+        let c = p3s_rect_center(br.clone())
+        let ww = win_region.x1 - win_region.x0
+        let hh = win_region.y1 - win_region.y0
+        out.push(p3s_rect_with_center(c.0.clone(), c.1.clone(), ww.clone(), hh.clone()))
+    }
+    let i = 0u64
+    while i < cs.presence.len() {
+        let eb = p3s_bounds_of(bounds.clone(), cs.presence[i].clone())
+        if eb is .Some(er) { out.push(recti_padded(er.clone(), cs.presence_border.clone())) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p3s_dsr_rect(mr: DsR) -> (DsR, Option<RectI>) {
+    let a = dsr_i32be(mr.clone())
+    if a.1 is .Some(x0) {
+        let b = dsr_i32be(a.0.clone())
+        if b.1 is .Some(y0) {
+            let c = dsr_i32be(b.0.clone())
+            if c.1 is .Some(w) {
+                let d = dsr_i32be(c.0.clone())
+                if d.1 is .Some(h) {
+                    return (d.0.clone(), .Some(RectI { x0: x0.clone(), y0: y0.clone(), x1: x0 + w, y1: y0 + h }))
+                }
+            }
+        }
+    }
+    (mr.clone(), Option<RectI>.None)
+}
+priv fn p3s_dsr_i64_vec(mr: DsR) -> (DsR, Option<Vec<i64>>) {
+    let s = dsr_vlq_u(mr.clone())
+    if s.1 is .None { return (mr.clone(), Option<Vec<i64>>.None) }
+    let n = s.1 ?? 0u64
+    let out = Vec.new<i64>()
+    let cur = s.0.clone()
+    let ok = true
+    let i = 0u64
+    while i < n && ok {
+        let e = dsr_vlq_i(cur.clone())
+        if e.1 is .Some(v) { out.push(v.clone()); cur = e.0.clone() } else { ok = false }
+        i = i + 1u64
+    }
+    if ok { return (cur.clone(), .Some(out.clone())) }
+    (mr.clone(), Option<Vec<i64>>.None)
+}
+// StarWorldClientState.cpp:80-92: the net group writes only the elements that changed
+// since the last write and advances the version.
+priv fn p3s_cs_write_delta(cs0: P3sClientState) -> (P3sClientState, Vec<u8>) {
+    let cs = cs0.clone()
+    let win_ch = p3s_rect_eq(cs.window.clone(), cs.w_window.clone()) == false
+    let pl_ch = cs.player_id != cs.w_player_id
+    let pr_ch = p3s_i64_vec_eq(cs.presence.clone(), cs.w_presence.clone()) == false
+    let n = 0u64
+    if win_ch { n = n + 1u64 }
+    if pl_ch { n = n + 1u64 }
+    if pr_ch { n = n + 1u64 }
+    let o = ds_w_vlq_u(Vec.new<u8>(), n.clone())
+    if win_ch {
+        o = ds_w_u8(o.clone(), P3S_TAG_WINDOW)
+        o = ds_w_i32be(o.clone(), cs.window.x0.clone())
+        o = ds_w_i32be(o.clone(), cs.window.y0.clone())
+        o = ds_w_i32be(o.clone(), cs.window.x1 - cs.window.x0)
+        o = ds_w_i32be(o.clone(), cs.window.y1 - cs.window.y0)
+    }
+    if pl_ch {
+        o = ds_w_u8(o.clone(), P3S_TAG_PLAYER)
+        o = ds_w_vlq_i(o.clone(), cs.player_id.clone())
+    }
+    if pr_ch {
+        o = ds_w_u8(o.clone(), P3S_TAG_PRESENCE)
+        o = ds_w_vlq_u(o.clone(), cs.presence.len())
+        let i = 0u64
+        while i < cs.presence.len() {
+            o = ds_w_vlq_i(o.clone(), cs.presence[i].clone())
+            i = i + 1u64
+        }
+    }
+    cs.w_window = cs.window.clone()
+    cs.w_player_id = cs.player_id.clone()
+    cs.w_presence = cs.presence.clone()
+    cs.version = cs.version + 1u64
+    (cs.clone(), o.clone())
+}
+priv fn p3s_cs_read_delta(cs0: P3sClientState, delta: Vec<u8>) -> (P3sClientState, bool) {
+    let cs = cs0.clone()
+    let s = dsr_vlq_u(dsr_new(delta.clone()))
+    if s.1 is .None { return (cs.clone(), false) }
+    let n = s.1 ?? 0u64
+    let mr = s.0.clone()
+    let ok = true
+    let i = 0u64
+    while i < n && ok {
+        let t = dsr_u8(mr.clone())
+        if t.1 is .None {
+            ok = false
+        } else {
+            mr = t.0.clone()
+            let tag = t.1 ?? 0u8
+            if tag == P3S_TAG_WINDOW {
+                let r = p3s_dsr_rect(mr.clone())
+                if r.1 is .Some(rv) { cs.window = rv.clone(); mr = r.0.clone() } else { ok = false }
+            } else if tag == P3S_TAG_PLAYER {
+                let p = dsr_vlq_i(mr.clone())
+                if p.1 is .Some(pv) { cs.player_id = pv.clone(); mr = p.0.clone() } else { ok = false }
+            } else if tag == P3S_TAG_PRESENCE {
+                let p = p3s_dsr_i64_vec(mr.clone())
+                if p.1 is .Some(pv) { cs.presence = pv.clone(); mr = p.0.clone() } else { ok = false }
+            } else {
+                ok = false
+            }
+        }
+        i = i + 1u64
+    }
+    (cs.clone(), ok)
+}
+
+// StarWorldServer.cpp:2568-2587 writeNetTile; the client direction maps NetTile back into
+// the P3a-1 ServerTile grid (ClientTile damage/light fields are Deferred).
+priv fn p3s_net_tile(t: ServerTile) -> NetTile {
+    NetTile {
+        bg: t.bg.clone(), bg_hue: t.bg_hue.clone(), bg_var: t.bg_var.clone(), bg_mod: t.bg_mod.clone(), bg_mod_hue: t.bg_mod_hue.clone(),
+        fg: t.fg.clone(), fg_hue: t.fg_hue.clone(), fg_var: t.fg_var.clone(), fg_mod: t.fg_mod.clone(), fg_mod_hue: t.fg_mod_hue.clone(),
+        collision: t.collision.clone(), block_biome: t.block_biome.clone(), env_biome: t.env_biome.clone(),
+        liq: t.liq.clone(), liq_level: t.liq_level.clone(), dungeon: t.dungeon.clone(),
+    }
+}
+priv fn p3s_tile_from_net(n: NetTile) -> ServerTile {
+    let t = stv_default()
+    t.fg = n.fg.clone()
+    t.fg_hue = n.fg_hue.clone()
+    t.fg_var = n.fg_var.clone()
+    t.fg_mod = n.fg_mod.clone()
+    t.fg_mod_hue = n.fg_mod_hue.clone()
+    t.bg = n.bg.clone()
+    t.bg_hue = n.bg_hue.clone()
+    t.bg_var = n.bg_var.clone()
+    t.bg_mod = n.bg_mod.clone()
+    t.bg_mod_hue = n.bg_mod_hue.clone()
+    t.collision = n.collision.clone()
+    t.block_biome = n.block_biome.clone()
+    t.env_biome = n.env_biome.clone()
+    t.liq = n.liq.clone()
+    t.liq_level = n.liq_level.clone()
+    t.dungeon = n.dungeon.clone()
+    t.clone()
+}
+
+// E220h seam callbacks: deterministic opaque store/delta bytes.
+priv fn p3s_write(id: i64, from_version: u64, rules: str) -> WsvWriteOut {
+    wsv_write_ok(std.bytes.of_str("w:${id}:${from_version}"), from_version + 1u64)
+}
+priv fn p3s_store(id: i64, rules: str) -> WsvStoreOut {
+    wsv_store_ok(std.bytes.of_str("s:${id}:${rules}"))
+}
+priv fn p3s_read(id: i64, data: Vec<u8>, lead: f64, rules: str) -> WsvErr { wsv_ok() }
+priv fn p3s_load(entity_type: i64, data: Vec<u8>, rules: str) -> WsvLoadOut { wsv_load_ok(entity_type) }
+priv fn p3s_destroy(id: i64, flag: bool) -> WsvDestroyOut { wsv_destroy_ok(0i64, 0i64) }
+priv fn p3s_uninit(id: i64) -> WsvErr { wsv_ok() }
+priv fn p3s_tile_hook(id: i64, do_breaks: bool) -> WsvErr { wsv_ok() }
+priv fn p3s_entity_step(id: i64, dt: f64, step: u64) -> WsvUpdateOut { wsv_update_ok(false) }
+
+priv fn p3s_spec_at(ent_type: i64, x: f64, y: f64, cem: i64) -> WsvEntSpec {
+    WsvEntSpec {
+        ent_type: ent_type,
+        pos_x: x, pos_y: y,
+        box_mn_x: -0.4, box_mn_y: 0.0,
+        box_mx_x: 0.4, box_mx_y: 1.8,
+        unique_id: Option<str>.None,
+        client_entity_mode: cem,
+        master_only: false,
+        should_destroy: false,
+    }
+}
+priv fn p3s_spec_lookup(seams: Vec<(i64, WsvEntSpec)>, id: i64, ent_type: i64) -> WsvEntSpec {
+    let i = 0u64
+    while i < seams.len() {
+        if seams[i].0 == id { return seams[i].1.clone() }
+        i = i + 1u64
+    }
+    p3s_spec_at(ent_type, 0.0, 0.0, WSV_CEM_SLAVE_ONLY)
+}
+// RectI::integral(metaBoundBox().translated(position)) (StarWorldServer.cpp:3043-3049).
+priv fn p3s_bounds_rect(e: EmEntity) -> RectI {
+    let x0 = std.f64.floor(e.pos.x.to_f64() + e.box_mn.x.to_f64()).to_i64()
+    let y0 = std.f64.floor(e.pos.y.to_f64() + e.box_mn.y.to_f64()).to_i64()
+    let x1 = std.f64.ceil(e.pos.x.to_f64() + e.box_mx.x.to_f64()).to_i64()
+    let y1 = std.f64.ceil(e.pos.y.to_f64() + e.box_mx.y.to_f64()).to_i64()
+    RectI { x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+priv fn p3s_map_bounds_list(m: EmMap) -> Vec<(i64, RectI)> {
+    let out = Vec.new<(i64, RectI)>()
+    let i = 0u64
+    while i < m.entries.len() {
+        let e = m.entries[i].clone()
+        out.push((e.id.clone(), p3s_bounds_rect(e.clone())))
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p3s_monitored_ids(m: EmMap, regions: Vec<RectI>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < m.entries.len() {
+        let e = m.entries[i].clone()
+        let br = p3s_bounds_rect(e.clone())
+        let j = 0u64
+        let hit = false
+        while j < regions.len() {
+            if p3s_rect_intersects(br.clone(), regions[j].clone()) { hit = true }
+            j = j + 1u64
+        }
+        if hit { out.push(e.id.clone()) }
+        i = i + 1u64
+    }
+    out
+}
+// p3t_fill_sector's prepared chunk without the per-tile grid copy: each tile goes through
+// p3t_prepare_tile (wlt_block_info) and the finished chunk is loaded once.
+priv fn p3s_fill_sector(t: WltTemplate, db: P3tMatDb, g: P3tGrid, s: WsSector) -> P3tGrid {
+    if p3t_grid_sector_loaded(g.clone(), s.clone()) { return g.clone() }
+    let sz = p3t_grid_size(g.clone())
+    if s.x < 0i64 || s.y < 0i64 || s.x * 32i64 >= sz.0 || s.y * 32i64 >= sz.1 { return g.clone() }
+    let reg = ws_sector_region(sz.0.clone(), sz.1.clone(), s.clone())
+    let ch = p3t_chunk_new(s.clone())
+    let def = p3t_grid_default_tile(g.clone())
+    let gy = reg.y0
+    while gy < reg.y1 {
+        let gx = reg.x0
+        while gx < reg.x1 {
+            ch.tiles[p3t_chunk_index(gx - s.x * 32i64, gy - s.y * 32i64)] = p3t_prepare_tile(t.clone(), db.clone(), def.clone(), gx.clone(), gy.clone())
+            gx = gx + 1i64
+        }
+        gy = gy + 1i64
+    }
+    p3t_grid_load_chunk(g.clone(), ch.clone())
+}
+priv fn p3s_sector_in(xs: Vec<WsSector>, s: WsSector) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if ws_sector_eq(xs[i].clone(), s.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn p3s_sector_diff(a: Vec<WsSector>, b: Vec<WsSector>) -> Vec<WsSector> {
+    let out = Vec.new<WsSector>()
+    let i = 0u64
+    while i < a.len() {
+        if p3s_sector_in(b.clone(), a[i].clone()) == false { out.push(a[i].clone()) }
+        i = i + 1u64
+    }
+    out
+}
+priv fn p3s_sectors_for_regions(g: P3tGrid, regions: Vec<RectI>) -> Vec<WsSector> {
+    let out = Vec.new<WsSector>()
+    let sz = p3t_grid_size(g.clone())
+    let i = 0u64
+    while i < regions.len() {
+        let ss = ws_sectors_for_region(sz.0.clone(), sz.1.clone(), regions[i].clone())
+        let j = 0u64
+        while j < ss.len() {
+            if p3s_sector_in(out.clone(), ss[j].clone()) == false { out.push(ss[j].clone()) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+priv fn p3s_pkt_of_create(c: WsvCreatePkt) -> P3sPkt {
+    p3s_pkt(P3S_PT_ENTITY_CREATE, pkt_entity_create_write(Vec.new<u8>(), c.entity_type.to_u8(), c.store.clone(), c.first_state.clone(), c.entity_id.clone()))
+}
+priv fn p3s_pkt_of_update(u: WsvUpdateSetPkt) -> P3sPkt {
+    p3s_pkt(P3S_PT_ENTITY_UPDATE_SET, pkt_entity_update_set_write(Vec.new<u8>(), u.for_connection.clone(), u.deltas.clone()))
+}
+priv fn p3s_pkt_of_destroy(d: WsvDestroyPkt) -> P3sPkt {
+    p3s_pkt(P3S_PT_ENTITY_DESTROY, pkt_entity_destroy_write(Vec.new<u8>(), d.entity_id.clone(), d.final_state.clone(), d.death.clone()))
+}
+
+priv struct P3sConn {
+    client_id: u64,
+    can_modify: bool,
+    rules: str,
+    cs: P3sClientState,
+    start_sent: bool,
+    started: bool,
+    active: Vec<WsSector>,
+    pending: Vec<WsSector>,
+}
+
+priv struct P3sSrv {
+    template: WltTemplate,
+    matdb: P3tMatDb,
+    grid: P3tGrid,
+    wsv: WsvServer,
+    conns: Vec<P3sConn>,
+    seams: Vec<(i64, WsvEntSpec)>,
+    rules_ver: u32,
+    universe_time: f64,
+    time: f64,
+    step: u64,
+    clock_every: u64,
+    remote_every: u64,
+    window_border: i64,
+    presence_border: i64,
+    lead_time: f64,
+    start: LV2,
+    respawn_in_world: bool,
+    template_json: std.json.Value,
+    protected_ids: Vec<u16>,
+    events: Vec<str>,
+}
+
+priv fn p3s_srv_new(world_w: i64, world_h: i64, t: WltTemplate, db: P3tMatDb, start_x: f32, start_y: f32, universe_time: f64) -> P3sSrv {
+    P3sSrv {
+        template: t.clone(), matdb: db.clone(),
+        grid: p3t_grid_new(world_w.clone(), world_h.clone()),
+        wsv: wsv_new(world_w.to_f64(), world_h.to_f64(), 1i64, WSV_MAX_SERVER_ENTITY_ID),
+        conns: Vec.new<P3sConn>(),
+        seams: Vec.new<(i64, WsvEntSpec)>(),
+        rules_ver: netcompat_protocol_version(),
+        universe_time: universe_time, time: 0.0,
+        step: 0u64, clock_every: 1u64, remote_every: 1u64,
+        window_border: P3S_WINDOW_BORDER, presence_border: P3S_PRESENCE_BORDER,
+        lead_time: 0.1,
+        start: LV2 { x: start_x, y: start_y }, respawn_in_world: false,
+        template_json: empty_json_obj(), protected_ids: Vec.new<u16>(),
+        events: Vec.new<str>(),
+    }
+}
+priv fn p3s_conn_index(conns: Vec<P3sConn>, client_id: u64) -> i64 {
+    let i = 0u64
+    while i < conns.len() {
+        if conns[i].client_id == client_id { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn p3s_srv_seam(s0: P3sSrv, id: i64, spec: WsvEntSpec) -> P3sSrv {
+    let s = s0.clone()
+    s.seams.push((id, spec.clone()))
+    s.clone()
+}
+
+// StarWorldServer.cpp:284-369 addClient: register the client, WorldStartPacket (template,
+// playerStart, permissions) then CentralStructureUpdatePacket.
+priv fn p3s_srv_connect(s0: P3sSrv, client_id: u64, admin: bool, local: bool, can_modify: bool, rules: str, interp_enabled: bool, extrap_hint: f64, lead_time: f64) -> (P3sSrv, Vec<P3sPkt>, str) {
+    let s = s0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    let ac = wsv_add_client(s.wsv.clone(), client_id.clone(), admin, local, can_modify, rules.clone(), interp_enabled, extrap_hint, lead_time)
+    s.wsv = ac.0.clone()
+    if wsv_err_nonempty(ac.1.clone()) { return (s, pkts, wsv_what(ac.1.clone())) }
+    s.conns.push(P3sConn {
+        client_id: client_id.clone(), can_modify: can_modify, rules: rules.clone(),
+        cs: p3s_cs_new(s.window_border.clone(), s.presence_border.clone()),
+        start_sent: false, started: false,
+        active: Vec.new<WsSector>(), pending: Vec.new<WsSector>(),
+    })
+    let wire = WorldStartWire {
+        template_json: s.template_json.clone(),
+        sky: Vec.new<u8>(), weather: Vec.new<u8>(),
+        start: s.start.clone(), respawn: s.start.clone(), respawn_in_world: s.respawn_in_world.clone(),
+        props: empty_json_obj(),
+        gravity: Vec.new<DungF32>(), breathable: Vec.new<DungB>(),
+        protected_ids: s.protected_ids.clone(),
+        client_id: client_id.to_u16(),
+        interp: local.clone(),
+        perm_build: can_modify.clone(), perm_interact: can_modify.clone(), perm_containers: can_modify.clone(),
+    }
+    pkts.push(p3s_pkt(P3S_PT_WORLD_START, pkt_world_start_write(Vec.new<u8>(), wire.clone(), s.rules_ver >= 20u32)))
+    pkts.push(p3s_pkt(P3S_PT_CENTRAL_STRUCT, pkt_central_structure_write(Vec.new<u8>(), empty_json_obj())))
+    let ci = p3s_conn_index(s.conns.clone(), client_id.clone())
+    let c = s.conns[ci.to_u64()].clone()
+    c.start_sent = true
+    s.conns[ci.to_u64()] = c.clone()
+    s.events.push("connect:${client_id}")
+    (s, pkts, "".clone())
+}
+
+priv fn p3s_srv_add_entity(s0: P3sSrv, spec: WsvEntSpec, connection: u64, requested_id: i64) -> (P3sSrv, i64, str) {
+    let s = s0.clone()
+    let r = wsv_add_local(s.wsv.clone(), spec.clone(), connection, requested_id)
+    s.wsv = r.0.clone()
+    if wsv_err_nonempty(r.2.clone()) { return (s, 0i64, wsv_what(r.2.clone())) }
+    s.events.push("add:${r.1}")
+    (s, r.1.clone(), "".clone())
+}
+
+// StarWorldServer.cpp:459-489: WorldStartAcknowledge sets started; WorldClientStateUpdate
+// recomputes active sectors from monitoringRegions and queues the new ones as pending.
+priv fn p3s_srv_handle(s0: P3sSrv, client_id: u64, pkt: P3sPkt) -> (P3sSrv, Vec<P3sPkt>, str) {
+    let s = s0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    let ci = p3s_conn_index(s.conns.clone(), client_id.clone())
+    if ci < 0i64 {
+        s.events.push("drop:unknown:${client_id}")
+        return (s, pkts, "".clone())
+    }
+    let ic = ci.to_u64()
+    if pkt.ptype == P3S_PT_START_ACK {
+        let a = pkt_world_start_ack_read(dsr_new(pkt.payload.clone()))
+        if a.1 is .None { return (s, pkts, "bad WorldStartAcknowledge payload".clone()) }
+        let c = s.conns[ic].clone()
+        c.started = true
+        s.conns[ic] = c.clone()
+        s.events.push("start.ack:${client_id}")
+        return (s, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_CLIENT_STATE {
+        let d = pkt_world_client_state_read(dsr_new(pkt.payload.clone()))
+        if d.1 is .None { return (s, pkts, "bad WorldClientStateUpdate payload".clone()) }
+        let c = s.conns[ic].clone()
+        if c.started == false {
+            s.events.push("ignore:not-started:${client_id}")
+            return (s, pkts, "".clone())
+        }
+        let rd = p3s_cs_read_delta(c.cs.clone(), d.1 ?? Vec.new<u8>())
+        if rd.1 == false { return (s, pkts, "bad WorldClientStateUpdate delta".clone()) }
+        c.cs = rd.0.clone()
+        let old = c.active.clone()
+        let regions = p3s_cs_monitoring_regions(c.cs.clone(), p3s_map_bounds_list(s.wsv.map.clone()))
+        let act = p3s_sectors_for_regions(s.grid.clone(), regions.clone())
+        c.active = act.clone()
+        let add = p3s_sector_diff(act.clone(), old.clone())
+        let k = 0u64
+        while k < add.len() {
+            if p3s_sector_in(c.pending.clone(), add[k].clone()) == false { c.pending.push(add[k].clone()) }
+            k = k + 1u64
+        }
+        s.conns[ic] = c.clone()
+        s.events.push("state:${client_id}:${regions.len()}:${act.len()}:${add.len()}")
+        return (s, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_ENTITY_CREATE {
+        let e = pkt_entity_create_read(dsr_new(pkt.payload.clone()))
+        if e.1 is .None { return (s, pkts, "bad EntityCreate payload".clone()) }
+        let v = e.1 ?? (0u8, Vec.new<u8>(), Vec.new<u8>(), 0i64)
+        let etype = v.0.clone().to_i64()
+        let rules = s.conns[ic].rules.clone()
+        let spec = p3s_spec_lookup(s.seams.clone(), v.3.clone(), etype.clone())
+        let r = wsv_handle_entity_create(s.wsv.clone(), client_id.clone(), spec, etype.clone(), v.1.clone(), v.2.clone(), v.3.clone(), p3s_write, p3s_read, p3s_load, p3s_destroy, p3s_uninit, p3s_tile_hook)
+        s.wsv = r.0.clone()
+        let res = r.1.clone()
+        let k = 0u64
+        while k < res.out.destroys.len() {
+            pkts.push(p3s_pkt_of_destroy(res.out.destroys[k].clone()))
+            k = k + 1u64
+        }
+        if res.ok == false { return (s, pkts, wsv_what(res.err.clone())) }
+        s.events.push("create:${v.3}:${etype}:${rules}")
+        return (s, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_ENTITY_UPDATE_SET {
+        let u = pkt_entity_update_set_read(dsr_new(pkt.payload.clone()))
+        if u.1 is .None { return (s, pkts, "bad EntityUpdateSet payload".clone()) }
+        let v = u.1 ?? (0u64, Vec.new<EntDelta>())
+        let r = wsv_handle_entity_update_set(s.wsv.clone(), client_id.clone(), v.1.clone(), s.lead_time.clone(), p3s_read)
+        s.wsv = r.0.clone()
+        if r.1.ok == false { return (s, pkts, wsv_what(r.1.err.clone())) }
+        s.events.push("update.set:${client_id}:${v.1.len()}")
+        return (s, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_ENTITY_DESTROY {
+        let d = pkt_entity_destroy_read(dsr_new(pkt.payload.clone()))
+        if d.1 is .None { return (s, pkts, "bad EntityDestroy payload".clone()) }
+        let v = d.1 ?? (0i64, Vec.new<u8>(), false)
+        let r = wsv_handle_entity_destroy(s.wsv.clone(), client_id.clone(), v.0.clone(), v.1.clone(), v.2.clone(), s.lead_time.clone(), p3s_write, p3s_read, p3s_destroy, p3s_uninit, p3s_tile_hook)
+        s.wsv = r.0.clone()
+        let k = 0u64
+        while k < r.1.out.destroys.len() {
+            pkts.push(p3s_pkt_of_destroy(r.1.out.destroys[k].clone()))
+            k = k + 1u64
+        }
+        if r.1.ok == false { return (s, pkts, wsv_what(r.1.err.clone())) }
+        s.events.push("destroy:${v.0}:${v.2}")
+        return (s, pkts, "".clone())
+    }
+    s.events.push("ignore:${pkt.ptype}:${client_id}")
+    (s, pkts, "".clone())
+}
+
+// One world tick for one connection (WorldServer::update + queueUpdatePackets,
+// StarWorldServer.cpp:981-1096,2328-2449): universe clock packet, StepUpdate, one
+// TileArrayUpdate per pending sector (filled through p3a-1 when not loaded), then the
+// E220h entity pass. Multi-client broadcast is Deferred: one connection per session.
+priv fn p3s_srv_tick(s0: P3sSrv, dt: f64, client_id: u64) -> (P3sSrv, Vec<P3sPkt>, str) {
+    let s = s0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    s.time = s.time + dt
+    s.universe_time = s.universe_time + dt
+    s.step = s.step + 1u64
+    let ws = wsv_world_step(s.wsv.clone(), dt.clone(), s.step.clone(), false, p3s_write, p3s_destroy, p3s_uninit, p3s_entity_step, p3s_tile_hook)
+    s.wsv = ws.0.clone()
+    let wres = ws.1.clone()
+    if wres.ok == false { return (s, pkts, wsv_what(wres.err.clone())) }
+    let ci = p3s_conn_index(s.conns.clone(), client_id.clone())
+    if ci < 0i64 {
+        s.wsv = wsv_end_tick(s.wsv.clone())
+        s.events.push("tick:${s.step}:no-client:${client_id}")
+        return (s, pkts, "".clone())
+    }
+    let ic = ci.to_u64()
+    let k0 = 0u64
+    while k0 < wres.out.destroys.len() {
+        let d = wres.out.destroys[k0].clone()
+        if d.client == client_id { pkts.push(p3s_pkt_of_destroy(d.clone())) }
+        k0 = k0 + 1u64
+    }
+    if s.step % s.clock_every == 0u64 {
+        pkts.push(p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), s.universe_time.clone())))
+    }
+    pkts.push(p3s_pkt(P3S_PT_STEP_UPDATE, pkt_step_update_write(Vec.new<u8>(), s.time.clone(), s.rules_ver == 0u32)))
+    let c = s.conns[ic].clone()
+    let sz = p3t_grid_size(s.grid.clone())
+    let pi = 0u64
+    while pi < c.pending.len() {
+        let sec = c.pending[pi].clone()
+        if p3t_grid_sector_loaded(s.grid.clone(), sec.clone()) == false {
+            s.grid = p3s_fill_sector(s.template.clone(), s.matdb.clone(), s.grid.clone(), sec.clone())
+            s.events.push("sector.fill:${sec.x},${sec.y}")
+        }
+        let reg = ws_sector_region(sz.0.clone(), sz.1.clone(), sec.clone())
+        let w = reg.x1 - reg.x0
+        let h = reg.y1 - reg.y0
+        let tiles = Vec.new<NetTile>()
+        let gy = reg.y0
+        while gy < reg.y1 {
+            let gx = reg.x0
+            while gx < reg.x1 {
+                tiles.push(p3s_net_tile(p3t_grid_tile(s.grid.clone(), gx.clone(), gy.clone())))
+                gx = gx + 1i64
+            }
+            gy = gy + 1i64
+        }
+        pkts.push(p3s_pkt(P3S_PT_TILE_ARRAY, pkt_tile_array_write(Vec.new<u8>(), Vec2IPair { x: reg.x0.clone(), y: reg.y0.clone() }, tiles.clone(), w.to_u64(), h.to_u64())))
+        s.events.push("chunk:${client_id}:${sec.x},${sec.y}:${w}x${h}")
+        pi = pi + 1u64
+    }
+    c.pending = Vec.new<WsSector>()
+    s.conns[ic] = c.clone()
+    let regions = p3s_cs_monitoring_regions(c.cs.clone(), p3s_map_bounds_list(s.wsv.map.clone()))
+    let mon = p3s_monitored_ids(s.wsv.map.clone(), regions.clone())
+    let send_remote = s.step % s.remote_every == 0u64
+    let qu = wsv_queue_update_packets(s.wsv.clone(), client_id.clone(), send_remote, mon.clone(), p3s_write, p3s_store)
+    s.wsv = qu.0.clone()
+    if wsv_err_nonempty(qu.2.clone()) { return (s, pkts, wsv_what(qu.2.clone())) }
+    let k1 = 0u64
+    while k1 < qu.1.creates.len() {
+        pkts.push(p3s_pkt_of_create(qu.1.creates[k1].clone()))
+        k1 = k1 + 1u64
+    }
+    let k2 = 0u64
+    while k2 < qu.1.updates.len() {
+        pkts.push(p3s_pkt_of_update(qu.1.updates[k2].clone()))
+        k2 = k2 + 1u64
+    }
+    let k3 = 0u64
+    while k3 < qu.1.destroys.len() {
+        pkts.push(p3s_pkt_of_destroy(qu.1.destroys[k3].clone()))
+        k3 = k3 + 1u64
+    }
+    s.wsv = wsv_end_tick(s.wsv.clone())
+    s.events.push("tick:${s.step}:${client_id}:${mon.len()}")
+    (s, pkts, "".clone())
+}
+
+// StarWorldServer.cpp:371-417 removeClient: drop the connection's entities, send
+// WorldStop("Removed"), drop the world client record. Script/entity-message teardown is
+// Deferred.
+priv fn p3s_wsv_drop_client(w0: WsvServer, client_id: u64) -> WsvServer {
+    let w = w0.clone()
+    let out = Vec.new<WsvClient>()
+    let i = 0u64
+    while i < w.clients.len() {
+        if w.clients[i].client_id != client_id { out.push(w.clients[i].clone()) }
+        i = i + 1u64
+    }
+    w.clients = out.clone()
+    w.clone()
+}
+priv fn p3s_srv_disconnect(s0: P3sSrv, client_id: u64) -> (P3sSrv, Vec<P3sPkt>, str) {
+    let s = s0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    let ids = em_ids(s.wsv.map.clone())
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if wsv_connection_for_entity(id.clone()) == client_id {
+            let rm = wsv_remove_entity(s.wsv.clone(), id.clone(), false, p3s_write, p3s_destroy, p3s_uninit, p3s_tile_hook)
+            s.wsv = rm.0.clone()
+            if wsv_err_nonempty(rm.2.clone()) { return (s, pkts, wsv_what(rm.2.clone())) }
+        }
+        i = i + 1u64
+    }
+    s.wsv = p3s_wsv_drop_client(s.wsv.clone(), client_id.clone())
+    let out = Vec.new<P3sConn>()
+    let j = 0u64
+    while j < s.conns.len() {
+        if s.conns[j].client_id != client_id { out.push(s.conns[j].clone()) }
+        j = j + 1u64
+    }
+    s.conns = out.clone()
+    pkts.push(p3s_pkt(P3S_PT_WORLD_STOP, pkt_world_stop_write(Vec.new<u8>(), "Removed".clone())))
+    s.events.push("disconnect:${client_id}")
+    (s, pkts, "".clone())
+}
+
+priv struct P3sCli {
+    client_id: u64,
+    rules: str,
+    rules_ver: u32,
+    in_world: bool,
+    grid: P3tGrid,
+    wc: WclClient,
+    cs: P3sClientState,
+    player_id: i64,
+    clock: f64,
+    last_clock: f64,
+    time: f64,
+    step: u64,
+    tick: u64,
+    state_every: u64,
+    remote_every: u64,
+    win_w: i64,
+    win_h: i64,
+    lead_time: f64,
+    clock_updates: u64,
+    chunks: u64,
+    stop_reason: str,
+    events: Vec<str>,
+}
+
+priv struct P3sCliCfg { win_w: i64, win_h: i64, state_every: u64 }
+
+priv fn p3s_cli_cfg() -> P3sCliCfg { P3sCliCfg { win_w: 16i64, win_h: 16i64, state_every: 1u64 } }
+
+priv fn p3s_cli_new(client_id: u64, rules: str, world_w: i64, world_h: i64, cfg: P3sCliCfg, window_border: i64, presence_border: i64, universe_time: f64) -> P3sCli {
+    let sp = wsv_conn_space(client_id.clone())
+    P3sCli {
+        client_id: client_id.clone(), rules: rules.clone(), rules_ver: netcompat_protocol_version(),
+        in_world: false,
+        grid: p3t_grid_new(world_w.clone(), world_h.clone()),
+        wc: wcl_set_in_world(wcl_new(client_id.clone(), rules.clone(), false, 0.0, 0.1, world_w.to_f64(), world_h.to_f64(), sp.0.clone(), sp.1.clone()), false),
+        cs: p3s_cs_new(window_border.clone(), presence_border.clone()),
+        player_id: 0i64,
+        clock: universe_time, last_clock: universe_time,
+        time: 0.0, step: 0u64, tick: 0u64,
+        state_every: cfg.state_every.clone(), remote_every: 1u64,
+        win_w: cfg.win_w.clone(), win_h: cfg.win_h.clone(), lead_time: 0.1,
+        clock_updates: 0u64, chunks: 0u64,
+        stop_reason: "".clone(), events: Vec.new<str>(),
+    }
+}
+
+// StarWorldClient.cpp:2052-2075 initWorld: WorldStartAcknowledge, main player as Master in
+// the client id space, client state player id and window centered on the player.
+priv fn p3s_cli_start(c0: P3sCli, ws: WorldStartWire) -> (P3sCli, Vec<P3sPkt>, str) {
+    let cli = c0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    cli.in_world = true
+    let w = cli.wc.clone()
+    w.in_world = true
+    w.interp_enabled = ws.interp.clone()
+    cli.wc = w.clone()
+    let sz = p3t_grid_size(cli.grid.clone())
+    cli.grid = p3t_grid_new(sz.0.clone(), sz.1.clone())
+    pkts.push(p3s_pkt(P3S_PT_START_ACK, pkt_world_start_ack_write(Vec.new<u8>())))
+    let spec = p3s_spec_at(EF_TYPE_PLAYER, ws.start.x.to_f64(), ws.start.y.to_f64(), WSV_CEM_MASTER_ALLOWED)
+    let ad = wcl_add_entity(cli.wc.clone(), spec.clone(), 0i64, p3s_write, p3s_store)
+    cli.wc = ad.0.clone()
+    if wsv_err_nonempty(ad.3.clone()) { return (cli, pkts, wsv_what(ad.3.clone())) }
+    let pid = ad.1.clone()
+    if pid == 0i64 { return (cli, pkts, "player entity was not spawned".clone()) }
+    cli.player_id = pid.clone()
+    let k = 0u64
+    while k < ad.2.creates.len() {
+        pkts.push(p3s_pkt_of_create(ad.2.creates[k].clone()))
+        k = k + 1u64
+    }
+    cli.cs = p3s_cs_set_player(cli.cs.clone(), pid.clone())
+    let cx = std.f32.floor(ws.start.x.clone()).to_i64()
+    let cy = std.f32.floor(ws.start.y.clone()).to_i64()
+    cli.cs = p3s_cs_set_window(cli.cs.clone(), p3s_rect_with_center(cx.clone(), cy.clone(), cli.win_w.clone(), cli.win_h.clone()))
+    cli.events.push("world.start:${cli.client_id}:${pid}:${cx},${cy}")
+    (cli, pkts, "".clone())
+}
+
+// StarWorldClient.cpp:1320-1395,1755-1788: one world client step (E220h wcl_world_step),
+// then StepUpdate, the client-state delta every state_every ticks and the entity packets.
+priv fn p3s_cli_tick(c0: P3sCli, dt: f64) -> (P3sCli, Vec<P3sPkt>, str) {
+    let cli = c0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    cli.step = cli.step + 1u64
+    cli.tick = cli.tick + 1u64
+    cli.time = cli.time + dt
+    let send_upd = cli.tick % cli.remote_every == 0u64
+    let r = wcl_world_step(cli.wc.clone(), dt.clone(), cli.step.clone(), send_upd, p3s_write, p3s_store, p3s_destroy, p3s_uninit, p3s_entity_step)
+    cli.wc = r.0.clone()
+    let res = r.1.clone()
+    if res.ok == false { return (cli, pkts, wsv_what(res.err.clone())) }
+    pkts.push(p3s_pkt(P3S_PT_STEP_UPDATE, pkt_step_update_write(Vec.new<u8>(), cli.time.clone(), cli.rules_ver == 0u32)))
+    if cli.tick % cli.state_every == 0u64 {
+        let sd = p3s_cs_write_delta(cli.cs.clone())
+        cli.cs = sd.0.clone()
+        pkts.push(p3s_pkt(P3S_PT_CLIENT_STATE, pkt_world_client_state_write(Vec.new<u8>(), sd.1.clone())))
+    }
+    let k1 = 0u64
+    while k1 < res.out.creates.len() {
+        pkts.push(p3s_pkt_of_create(res.out.creates[k1].clone()))
+        k1 = k1 + 1u64
+    }
+    let k2 = 0u64
+    while k2 < res.out.updates.len() {
+        pkts.push(p3s_pkt_of_update(res.out.updates[k2].clone()))
+        k2 = k2 + 1u64
+    }
+    let k3 = 0u64
+    while k3 < res.out.destroys.len() {
+        let d = res.out.destroys[k3].clone()
+        if d.client == cli.client_id { pkts.push(p3s_pkt_of_destroy(d.clone())) }
+        k3 = k3 + 1u64
+    }
+    cli.events.push("tick:${cli.tick}")
+    (cli, pkts, "".clone())
+}
+
+priv fn p3s_cli_apply_tiles(c0: P3sCli, payload: Vec<u8>) -> (P3sCli, str) {
+    let cli = c0.clone()
+    let ta = pkt_tile_array_read(dsr_new(payload.clone()))
+    if ta.1 is .None { return (cli, "bad TileArrayUpdate payload".clone()) }
+    let v = ta.1 ?? (Vec2IPair { x: 0i64, y: 0i64 }, 0u64, 0u64, Vec.new<NetTile>())
+    if v.3.len() != v.1 * v.2 { return (cli, "TileArrayUpdate tile count mismatch".clone()) }
+    let sector = WsSector { x: v.0.x / 32i64, y: v.0.y / 32i64 }
+    let ch = p3t_chunk_new(sector.clone())
+    let iy = 0u64
+    while iy < v.2 {
+        let ix = 0u64
+        while ix < v.1 {
+            let gx = v.0.x + ix.to_i64()
+            let gy = v.0.y + iy.to_i64()
+            ch.tiles[p3t_chunk_index(gx - sector.x * 32i64, gy - sector.y * 32i64)] = p3s_tile_from_net(v.3[iy * v.1 + ix].clone())
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+    cli.grid = p3t_grid_load_chunk(cli.grid.clone(), ch.clone())
+    cli.chunks = cli.chunks + 1u64
+    cli.events.push("chunk:${sector.x},${sector.y}:${v.1}x${v.2}")
+    (cli, "".clone())
+}
+
+// StarWorldClient.cpp:948-1009 handleIncomingPackets plus the UniverseTimeUpdate clock set
+// (StarUniverseClient.cpp:1004-1005): the clock packet is what drives a client world tick.
+priv fn p3s_cli_on_packet(c0: P3sCli, pkt: P3sPkt) -> (P3sCli, Vec<P3sPkt>, str) {
+    let cli = c0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    if pkt.ptype == P3S_PT_UNIVERSE_TIME {
+        let t = pkt_universe_time_read(dsr_new(pkt.payload.clone())).1
+        if t is .None { return (cli, pkts, "bad UniverseTimeUpdate payload".clone()) }
+        let tv = t ?? 0.0
+        let dt = tv - cli.last_clock
+        cli.clock = tv.clone()
+        cli.last_clock = tv.clone()
+        cli.clock_updates = cli.clock_updates + 1u64
+        cli.events.push("clock:${cli.clock_updates}")
+        if cli.in_world == false { return (cli, pkts, "".clone()) }
+        if dt <= 0.0 { return (cli, pkts, "".clone()) }
+        return p3s_cli_tick(cli, dt)
+    }
+    if pkt.ptype == P3S_PT_WORLD_START {
+        let ws = pkt_world_start_read(dsr_new(pkt.payload.clone()), cli.rules_ver >= 20u32)
+        if ws.1 is .None { return (cli, pkts, "bad WorldStart payload".clone()) }
+        let w = ws.1 ?? WorldStartWire { template_json: std.json.Value.Null, sky: Vec.new<u8>(), weather: Vec.new<u8>(), start: LV2 { x: 0.0f32, y: 0.0f32 }, respawn: LV2 { x: 0.0f32, y: 0.0f32 }, respawn_in_world: false, props: std.json.Value.Null, gravity: Vec.new<DungF32>(), breathable: Vec.new<DungB>(), protected_ids: Vec.new<u16>(), client_id: 0u16, interp: false, perm_build: false, perm_interact: false, perm_containers: false }
+        return p3s_cli_start(cli, w.clone())
+    }
+    if pkt.ptype == P3S_PT_WORLD_STOP {
+        let rs = pkt_world_stop_read(dsr_new(pkt.payload.clone())).1 ?? "".clone()
+        cli.in_world = false
+        cli.stop_reason = rs.clone()
+        cli.wc = wcl_set_in_world(cli.wc.clone(), false)
+        cli.events.push("world.stop:${rs}")
+        return (cli, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_CENTRAL_STRUCT {
+        let cs = pkt_central_structure_read(dsr_new(pkt.payload.clone()))
+        if cs.1 is .None { return (cli, pkts, "bad CentralStructureUpdate payload".clone()) }
+        cli.events.push("central.structure".clone())
+        return (cli, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_STEP_UPDATE {
+        let t = pkt_step_update_read(dsr_new(pkt.payload.clone()), cli.rules_ver == 0u32)
+        if t.1 is .Some(tv) { cli.time = tv.clone() }
+        return (cli, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_TILE_ARRAY {
+        let r = p3s_cli_apply_tiles(cli.clone(), pkt.payload.clone())
+        return (r.0.clone(), pkts, r.1.clone())
+    }
+    if pkt.ptype == P3S_PT_ENTITY_CREATE {
+        let e = pkt_entity_create_read(dsr_new(pkt.payload.clone()))
+        if e.1 is .None { return (cli, pkts, "bad EntityCreate payload".clone()) }
+        let v = e.1 ?? (0u8, Vec.new<u8>(), Vec.new<u8>(), 0i64)
+        let et = v.0.clone().to_i64()
+        let spec = p3s_spec_at(et.clone(), 0.0, 0.0, WSV_CEM_SLAVE_ONLY)
+        let r = wcl_handle_entity_create(cli.wc.clone(), spec, et.clone(), v.1.clone(), v.2.clone(), v.3.clone(), p3s_write, p3s_read, p3s_load, p3s_destroy, p3s_uninit)
+        cli.wc = r.0.clone()
+        if r.1.ok == false { return (cli, pkts, wsv_what(r.1.err.clone())) }
+        cli.events.push("entity.create:${v.3}:${et}")
+        return (cli, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_ENTITY_UPDATE_SET {
+        let u = pkt_entity_update_set_read(dsr_new(pkt.payload.clone()))
+        if u.1 is .None { return (cli, pkts, "bad EntityUpdateSet payload".clone()) }
+        let v = u.1 ?? (0u64, Vec.new<EntDelta>())
+        let r = wcl_handle_entity_update_set(cli.wc.clone(), v.0.clone(), v.1.clone(), cli.lead_time.clone(), p3s_read)
+        cli.wc = r.0.clone()
+        if r.1.ok == false { return (cli, pkts, wsv_what(r.1.err.clone())) }
+        cli.events.push("entity.update_set:${v.0}:${v.1.len()}")
+        return (cli, pkts, "".clone())
+    }
+    if pkt.ptype == P3S_PT_ENTITY_DESTROY {
+        let d = pkt_entity_destroy_read(dsr_new(pkt.payload.clone()))
+        if d.1 is .None { return (cli, pkts, "bad EntityDestroy payload".clone()) }
+        let v = d.1 ?? (0i64, Vec.new<u8>(), false)
+        let r = wcl_handle_entity_destroy(cli.wc.clone(), v.0.clone(), v.1.clone(), v.2.clone(), cli.lead_time.clone(), p3s_write, p3s_read, p3s_destroy, p3s_uninit)
+        cli.wc = r.0.clone()
+        if r.1.ok == false { return (cli, pkts, wsv_what(r.1.err.clone())) }
+        let k = 0u64
+        while k < r.1.out.destroys.len() {
+            pkts.push(p3s_pkt_of_destroy(r.1.out.destroys[k].clone()))
+            k = k + 1u64
+        }
+        cli.events.push("entity.destroy:${v.0}:${v.2}")
+        return (cli, pkts, "".clone())
+    }
+    cli.events.push("ignore:${pkt.ptype}")
+    (cli, pkts, "".clone())
+}
+
+priv fn p3s_end_send(move e: P2aEnd, pkts: Vec<P3sPkt>, i: u64) -> P2aEnd {
+    if i >= pkts.len() { return e }
+    let p = pkts[i].clone()
+    let e2 = p2a_end_send(move e, p.ptype.clone(), p.payload.clone(), P2A_MODE_AUTO)
+    p3s_end_send(move e2, pkts.clone(), i + 1u64)
+}
+priv fn p3s_end_drain(move e: P2aEnd, acc: Vec<PktFrame>, wait_ns: u64) -> (P2aEnd, Vec<PktFrame>, str) {
+    let (e1, frs, st) = p2a_end_recv(move e, wait_ns.clone())
+    if frs.len() > 0u64 {
+        let out = acc.clone()
+        let i = 0u64
+        while i < frs.len() {
+            out.push(frs[i].clone())
+            i = i + 1u64
+        }
+        return p3s_end_drain(move e1, out.clone(), wait_ns.clone())
+    }
+    if st == "timeout" { return (e1, acc.clone(), "".clone()) }
+    (e1, acc.clone(), st.clone())
+}
+priv fn p3s_cli_frames(cli0: P3sCli, frs: Vec<PktFrame>, out0: Vec<P3sPkt>, rx0: Vec<u8>, i: u64) -> (P3sCli, Vec<P3sPkt>, Vec<u8>, str) {
+    if i >= frs.len() { return (cli0.clone(), out0.clone(), rx0.clone(), "".clone()) }
+    let fr = frs[i].clone()
+    let rx = rx0.clone()
+    rx.push(fr.ptype.clone())
+    let r = p3s_cli_on_packet(cli0.clone(), p3s_pkt(fr.ptype.clone(), fr.payload.clone()))
+    let out = out0.clone()
+    let k = 0u64
+    while k < r.1.len() {
+        out.push(r.1[k].clone())
+        k = k + 1u64
+    }
+    let rclo = r.0.clone()
+    if r.2 != "" { return (rclo.clone(), out.clone(), rx.clone(), r.2.clone()) }
+    p3s_cli_frames(rclo.clone(), frs.clone(), out.clone(), rx.clone(), i + 1u64)
+}
+priv fn p3s_cli_pump(move ce: P2aEnd, cli0: P3sCli, rx: Vec<u8>, wait_ns: u64) -> (P2aEnd, P3sCli, Vec<u8>, str) {
+    let (ce1, frs, st) = p3s_end_drain(move ce, Vec.new<PktFrame>(), wait_ns.clone())
+    if frs.len() == 0u64 { return (ce1, cli0.clone(), rx.clone(), st) }
+    let r = p3s_cli_frames(cli0.clone(), frs.clone(), Vec.new<P3sPkt>(), rx.clone(), 0u64)
+    let rcli = r.0.clone()
+    let rpkts = r.1.clone()
+    let rrx = r.2.clone()
+    let rerr = r.3.clone()
+    let ce2 = p3s_end_send(move ce1, rpkts.clone(), 0u64)
+    if rerr != "" { return (ce2, rcli.clone(), rrx.clone(), rerr.clone()) }
+    p3s_cli_pump(move ce2, rcli.clone(), rrx.clone(), wait_ns.clone())
+}
+priv fn p3s_srv_frames(srv0: P3sSrv, cid: u64, frs: Vec<PktFrame>, out0: Vec<P3sPkt>, rx0: Vec<u8>, i: u64) -> (P3sSrv, Vec<P3sPkt>, Vec<u8>, str) {
+    if i >= frs.len() { return (srv0.clone(), out0.clone(), rx0.clone(), "".clone()) }
+    let fr = frs[i].clone()
+    let rx = rx0.clone()
+    rx.push(fr.ptype.clone())
+    let r = p3s_srv_handle(srv0.clone(), cid.clone(), p3s_pkt(fr.ptype.clone(), fr.payload.clone()))
+    let out = out0.clone()
+    let k = 0u64
+    while k < r.1.len() {
+        out.push(r.1[k].clone())
+        k = k + 1u64
+    }
+    let rs = r.0.clone()
+    if r.2 != "" { return (rs.clone(), out.clone(), rx.clone(), r.2.clone()) }
+    p3s_srv_frames(rs.clone(), cid.clone(), frs.clone(), out.clone(), rx.clone(), i + 1u64)
+}
+priv fn p3s_srv_pump(move se: P2aEnd, srv0: P3sSrv, cid: u64, rx: Vec<u8>, wait_ns: u64) -> (P2aEnd, P3sSrv, Vec<u8>, str) {
+    let (se1, frs, st) = p3s_end_drain(move se, Vec.new<PktFrame>(), wait_ns.clone())
+    if frs.len() == 0u64 { return (se1, srv0.clone(), rx.clone(), st) }
+    let r = p3s_srv_frames(srv0.clone(), cid.clone(), frs.clone(), Vec.new<P3sPkt>(), rx.clone(), 0u64)
+    let rsrv = r.0.clone()
+    let rpkts = r.1.clone()
+    let rrx = r.2.clone()
+    let rerr = r.3.clone()
+    let se2 = p3s_end_send(move se1, rpkts.clone(), 0u64)
+    if rerr != "" { return (se2, rsrv.clone(), rrx.clone(), rerr.clone()) }
+    p3s_srv_pump(move se2, rsrv.clone(), cid.clone(), rrx.clone(), wait_ns.clone())
+}
+
+priv struct P3sSessOut {
+    accepted: bool,
+    client_id: u64,
+    srv: P3sSrv,
+    cli: P3sCli,
+    cli_rx: Vec<u8>,
+    srv_rx: Vec<u8>,
+    err: str,
+}
+
+priv fn p3s_session(p2srv: P2aServer, remote: bool, player: P2aPlayer, digest: Vec<u8>, allow_mismatch: bool, req_version: u32, wsrv0: P3sSrv, cfg: P3sCliCfg, ticks: u64, dt: f64) -> Option<P3sSessOut> needs { std.sys.Threads } {
+    let lr = p2a_session(p2srv, remote, player, digest, allow_mismatch, req_version)
+    match lr {
+        .Some(so) => p3s_session_world(so, wsrv0.clone(), cfg.clone(), ticks.clone(), dt.clone()),
+        .None => Option<P3sSessOut>.None,
+    }
+}
+// Injected: the universe login (p2a_session) ends and the world exchange runs on a fresh
+// P2a queue pair for the same client id; the original multiplexes both on one connection.
+priv fn p3s_session_world(so: P2aSessOut, wsrv0: P3sSrv, cfg: P3sCliCfg, ticks: u64, dt: f64) -> Option<P3sSessOut> {
+    if so.srv.accepted == false || so.cli.ok == false { return Option<P3sSessOut>.None }
+    let cid = so.cli.client_id.clone()
+    let (se0, ce0) = p2a_link()
+    let psp = wsv_conn_space(cid.clone())
+    let wsrv_seam = p3s_srv_seam(wsrv0.clone(), psp.0.clone(), p3s_spec_at(EF_TYPE_PLAYER, wsrv0.start.x.to_f64(), wsrv0.start.y.to_f64(), WSV_CEM_SLAVE_ONLY))
+    let cn = p3s_srv_connect(wsrv_seam, cid.clone(), true, true, true, "v21".clone(), true, 0.05, 0.1)
+    if cn.2 != "" {
+        let z1 = p2a_end_close(move se0)
+        let z2 = p2a_end_close(move ce0)
+        return Option<P3sSessOut>.None
+    }
+    let sz = p3t_grid_size(cn.0.grid.clone())
+    let cli1 = p3s_cli_new(cid.clone(), "v21".clone(), sz.0.clone(), sz.1.clone(), cfg.clone(), cn.0.window_border.clone(), cn.0.presence_border.clone(), cn.0.universe_time.clone())
+    let se1 = p3s_end_send(move se0, cn.1.clone(), 0u64)
+    let (ce2, cli2, cli_rx1, e1) = p3s_cli_pump(move ce0, cli1, Vec.new<u8>(), P2A_DRAIN_NS)
+    if e1 != "" {
+        let z1 = p2a_end_close(move se1)
+        let z2 = p2a_end_close(move ce2)
+        return Option<P3sSessOut>.None
+    }
+    let (se2, wsrv2, srv_rx1, e2) = p3s_srv_pump(move se1, cn.0.clone(), cid.clone(), Vec.new<u8>(), P2A_DRAIN_NS)
+    if e2 != "" {
+        let z1 = p2a_end_close(move se2)
+        let z2 = p2a_end_close(move ce2)
+        return Option<P3sSessOut>.None
+    }
+    p3s_sess_loop(move se2, move ce2, wsrv2, cli2, cid, ticks.clone(), dt.clone(), cli_rx1, srv_rx1)
+}
+priv fn p3s_sess_loop(move se: P2aEnd, move ce: P2aEnd, srv0: P3sSrv, cli0: P3sCli, cid: u64, left: u64, dt: f64, cli_rx0: Vec<u8>, srv_rx0: Vec<u8>) -> Option<P3sSessOut> {
+    if left == 0u64 {
+        let dc = p3s_srv_disconnect(srv0.clone(), cid.clone())
+        let se1 = p3s_end_send(move se, dc.1.clone(), 0u64)
+        let (ce1, cli1, cli_rx1, e1) = p3s_cli_pump(move ce, cli0.clone(), cli_rx0.clone(), P2A_DRAIN_NS)
+        let z1 = p2a_end_close(move se1)
+        let z2 = p2a_end_close(move ce1)
+        return .Some(P3sSessOut { accepted: true, client_id: cid.clone(), srv: dc.0.clone(), cli: cli1.clone(), cli_rx: cli_rx1.clone(), srv_rx: srv_rx0.clone(), err: e1.clone() })
+    }
+    let tk = p3s_srv_tick(srv0.clone(), dt.clone(), cid.clone())
+    if tk.2 != "" {
+        let z1 = p2a_end_close(move se)
+        let z2 = p2a_end_close(move ce)
+        return .Some(P3sSessOut { accepted: true, client_id: cid.clone(), srv: tk.0.clone(), cli: cli0.clone(), cli_rx: cli_rx0.clone(), srv_rx: srv_rx0.clone(), err: tk.2.clone() })
+    }
+    let se1 = p3s_end_send(move se, tk.1.clone(), 0u64)
+    let (ce1, cli1, cli_rx1, e1) = p3s_cli_pump(move ce, cli0.clone(), cli_rx0.clone(), P2A_DRAIN_NS)
+    if e1 != "" {
+        let z1 = p2a_end_close(move se1)
+        let z2 = p2a_end_close(move ce1)
+        return .Some(P3sSessOut { accepted: true, client_id: cid.clone(), srv: tk.0.clone(), cli: cli1.clone(), cli_rx: cli_rx1.clone(), srv_rx: srv_rx0.clone(), err: e1.clone() })
+    }
+    let (se2, srv1, srv_rx1, e2) = p3s_srv_pump(move se1, tk.0.clone(), cid.clone(), srv_rx0.clone(), P2A_DRAIN_NS)
+    if e2 != "" {
+        let z1 = p2a_end_close(move se2)
+        let z2 = p2a_end_close(move ce1)
+        return .Some(P3sSessOut { accepted: true, client_id: cid.clone(), srv: srv1.clone(), cli: cli1.clone(), cli_rx: cli_rx1.clone(), srv_rx: srv_rx1.clone(), err: e2.clone() })
+    }
+    p3s_sess_loop(move se2, move ce1, srv1, cli1, cid, left - 1u64, dt, cli_rx1, srv_rx1)
+}
+// P3a-3 tests: sector request and chunk delivery, player spawn, entity exchange, universe
+// clock ticks and the in-process P2a session. Vectors: StarWorldServer.cpp:459-489,2328-2449,
+// StarWorldClient.cpp:948-1009,2052-2075, StarWorldClientState.cpp:58-92.
+
+priv fn p3s_t_count(xs: Vec<u8>, v: u8) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == v { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+priv fn p3s_t_tiles_eq(a: ServerTile, b: ServerTile) -> bool {
+    a.fg == b.fg && a.fg_hue == b.fg_hue && a.fg_var == b.fg_var && a.fg_mod == b.fg_mod && a.fg_mod_hue == b.fg_mod_hue
+        && a.bg == b.bg && a.bg_hue == b.bg_hue && a.bg_var == b.bg_var && a.bg_mod == b.bg_mod && a.bg_mod_hue == b.bg_mod_hue
+        && a.collision == b.collision && a.block_biome == b.block_biome && a.env_biome == b.env_biome
+        && a.liq == b.liq && a.liq_level == b.liq_level && a.dungeon == b.dungeon
+}
+priv fn p3s_t_has_sub(vs: Vec<str>, needle: str) -> bool {
+    let i = 0u64
+    while i < vs.len() {
+        if contains_str(vs[i].clone(), needle.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn p3s_t_srv(wsrv: P3sSrv) -> P3sSrv {
+    let s = wsrv.clone()
+    s.window_border = 16i64
+    s.presence_border = 4i64
+    s.clone()
+}
+priv fn p3s_t_sess_blank(wsrv: P3sSrv) -> P3sSessOut {
+    P3sSessOut {
+        accepted: false, client_id: 0u64, srv: wsrv.clone(),
+        cli: p3s_cli_new(1u64, "v21".clone(), 64i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 0.0),
+        cli_rx: Vec.new<u8>(), srv_rx: Vec.new<u8>(), err: "".clone(),
+    }
+}
+priv fn p3s_t_feed(cli0: P3sCli, pkts: Vec<P3sPkt>, i: u64, acc: Vec<P3sPkt>) -> (P3sCli, Vec<P3sPkt>, str) {
+    if i >= pkts.len() { return (cli0.clone(), acc.clone(), "".clone()) }
+    let r = p3s_cli_on_packet(cli0.clone(), pkts[i].clone())
+    let out = acc.clone()
+    let k = 0u64
+    while k < r.1.len() {
+        out.push(r.1[k].clone())
+        k = k + 1u64
+    }
+    let rclo = r.0.clone()
+    if r.2 != "" { return (rclo.clone(), out.clone(), r.2.clone()) }
+    p3s_t_feed(rclo.clone(), pkts.clone(), i + 1u64, out.clone())
+}
+
+test "bloodbound.P3s client state regions and delta" {
+    let cs0 = p3s_cs_new(16i64, 4i64)
+    assert cs0.version == 0u64 && p3s_rect_eq(cs0.window.clone(), p3s_rect_empty())
+    let cs1 = p3s_cs_set_window(cs0.clone(), p3s_rect_with_center(40i64, 40i64, 16i64, 16i64))
+    assert cs1.window.x0 == 32i64 && cs1.window.y0 == 32i64 && cs1.window.x1 == 48i64 && cs1.window.y1 == 48i64
+    let cs2 = p3s_cs_set_player(cs1.clone(), -65536i64)
+    let wr = p3s_cs_write_delta(cs2.clone())
+    assert wr.0.version == 1u64 && wr.1.len() > 1u64 && wr.1[0u64] == 2u8
+    let rd = p3s_cs_read_delta(cs0.clone(), wr.1.clone())
+    assert rd.1 && p3s_rect_eq(rd.0.window.clone(), cs2.window.clone()) && rd.0.player_id == -65536i64
+    let wr2 = p3s_cs_write_delta(wr.0.clone())
+    assert wr2.0.version == 2u64 && wr2.1.len() == 1u64 && wr2.1[0u64] == 0u8
+
+    let bounds = Vec.new<(i64, RectI)>()
+    bounds.push((-65536i64, RectI { x0: 39i64, y0: 40i64, x1: 41i64, y1: 42i64 }))
+    let regs = p3s_cs_monitoring_regions(cs2.clone(), bounds.clone())
+    assert regs.len() == 2u64
+    assert regs[0u64].x0 == 16i64 && regs[0u64].y0 == 16i64 && regs[0u64].x1 == 64i64 && regs[0u64].y1 == 64i64
+    assert regs[1u64].x0 == 16i64 && regs[1u64].x1 == 64i64 && regs[1u64].y0 == 17i64 && regs[1u64].y1 == 65i64
+    let cs3 = p3s_cs_set_presence(cs2.clone(), [-7i64].to_vec())
+    let bounds3 = bounds.clone()
+    bounds3.push((-7i64, RectI { x0: 10i64, y0: 10i64, x1: 12i64, y1: 12i64 }))
+    let regs3 = p3s_cs_monitoring_regions(cs3.clone(), bounds3.clone())
+    assert regs3.len() == 3u64
+    assert regs3[2u64].x0 == 6i64 && regs3[2u64].y0 == 6i64 && regs3[2u64].x1 == 16i64 && regs3[2u64].y1 == 16i64
+    let cs4 = p3s_cs_set_player(p3s_cs_new(16i64, 4i64), -65536i64)
+    let regs4 = p3s_cs_monitoring_regions(cs4.clone(), bounds.clone())
+    assert regs4.len() == 1u64 && regs4[0u64].x0 == 24i64 && regs4[0u64].y0 == 25i64 && regs4[0u64].x1 == 56i64 && regs4[0u64].y1 == 57i64
+    let cs5 = p3s_cs_set_presence(p3s_cs_set_window(cs0.clone(), p3s_rect_with_center(40i64, 40i64, 16i64, 16i64)), [-7i64].to_vec())
+    let wr3 = p3s_cs_write_delta(cs5.clone())
+    assert wr3.1[0u64] == 2u8
+    let rd3 = p3s_cs_read_delta(cs0.clone(), wr3.1.clone())
+    assert rd3.1 && rd3.0.presence.len() == 1u64 && rd3.0.presence[0u64] == -7i64
+
+    let rbad = p3s_cs_read_delta(cs0.clone(), [9u8].to_vec())
+    assert rbad.1 == false
+    let rbad2 = p3s_cs_read_delta(cs0.clone(), [1u8, 7u8].to_vec())
+    assert rbad2.1 == false
+    let rbad3 = p3s_cs_read_delta(cs0.clone(), [1u8, 1u8, 0u8].to_vec())
+    assert rbad3.1 == false
+}
+
+test "bloodbound.P3s sector request and chunk delivery" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let s0 = p3s_srv_new(64i64, 64i64, t.clone(), db.clone(), 16.0f32, 16.0f32, 1234.5)
+    let s0b = s0.clone()
+    s0b.window_border = 8i64
+    s0b.presence_border = 4i64
+    let cn = p3s_srv_connect(s0b.clone(), 1u64, true, true, true, "v21".clone(), true, 0.05, 0.1)
+    assert cn.2 == "" && cn.1.len() == 2u64
+    assert cn.1[0u64].ptype == P3S_PT_WORLD_START && cn.1[1u64].ptype == P3S_PT_CENTRAL_STRUCT
+    let ws = pkt_world_start_read(dsr_new(cn.1[0u64].payload.clone()), true)
+    assert ws.1 is .Some(_)
+    let wsv = ws.1 ?? WorldStartWire { template_json: std.json.Value.Null, sky: Vec.new<u8>(), weather: Vec.new<u8>(), start: LV2 { x: 0.0f32, y: 0.0f32 }, respawn: LV2 { x: 0.0f32, y: 0.0f32 }, respawn_in_world: false, props: std.json.Value.Null, gravity: Vec.new<DungF32>(), breathable: Vec.new<DungB>(), protected_ids: Vec.new<u16>(), client_id: 0u16, interp: false, perm_build: false, perm_interact: false, perm_containers: false }
+    assert wsv.client_id == 1u16 && wsv.start.x == 16.0f32 && wsv.start.y == 16.0f32 && wsv.respawn.x == 16.0f32
+    assert wsv.interp && wsv.perm_build && wsv.perm_interact && wsv.perm_containers
+    assert wsv.respawn_in_world == false && wsv.protected_ids.len() == 0u64
+
+    let cs_a = p3s_cs_set_window(p3s_cs_new(8i64, 4i64), p3s_rect_with_center(16i64, 16i64, 16i64, 16i64))
+    let csd = p3s_cs_write_delta(cs_a.clone())
+    let st_before = p3s_srv_handle(cn.0.clone(), 1u64, p3s_pkt(P3S_PT_CLIENT_STATE, pkt_world_client_state_write(Vec.new<u8>(), csd.1.clone())))
+    assert st_before.2 == "" && st_before.1.len() == 0u64
+    assert st_before.0.conns[0u64].pending.len() == 0u64
+    assert st_before.0.events[st_before.0.events.len() - 1u64] == "ignore:not-started:1".clone()
+
+    let ack = p3s_srv_handle(st_before.0.clone(), 1u64, p3s_pkt(P3S_PT_START_ACK, pkt_world_start_ack_write(Vec.new<u8>())))
+    assert ack.2 == "" && ack.0.conns[0u64].started
+    let st1 = p3s_srv_handle(ack.0.clone(), 1u64, p3s_pkt(P3S_PT_CLIENT_STATE, pkt_world_client_state_write(Vec.new<u8>(), csd.1.clone())))
+    assert st1.2 == "" && st1.0.conns[0u64].active.len() == 1u64 && st1.0.conns[0u64].pending.len() == 1u64
+    assert st1.0.conns[0u64].active[0u64].x == 0i64 && st1.0.conns[0u64].active[0u64].y == 0i64
+
+    let tk1 = p3s_srv_tick(st1.0.clone(), 0.05, 1u64)
+    assert tk1.2 == "" && tk1.1.len() == 4u64
+    assert tk1.1[0u64].ptype == P3S_PT_UNIVERSE_TIME && tk1.1[1u64].ptype == P3S_PT_STEP_UPDATE
+    assert tk1.1[2u64].ptype == P3S_PT_TILE_ARRAY && tk1.1[3u64].ptype == P3S_PT_ENTITY_UPDATE_SET
+    let ut = pkt_universe_time_read(dsr_new(tk1.1[0u64].payload.clone())).1 ?? -1.0
+    assert ut > 1234.54 && ut < 1234.56
+    let step_t = pkt_step_update_read(dsr_new(tk1.1[1u64].payload.clone()), false).1 ?? -1.0
+    assert step_t > 0.0499 && step_t < 0.0501
+    let ta = pkt_tile_array_read(dsr_new(tk1.1[2u64].payload.clone()))
+    assert ta.1 is .Some(_)
+    let tav = ta.1 ?? (Vec2IPair { x: 0i64, y: 0i64 }, 0u64, 0u64, Vec.new<NetTile>())
+    assert tav.0.x == 0i64 && tav.0.y == 0i64 && tav.1 == 32u64 && tav.2 == 32u64 && tav.3.len() == 1024u64
+    let s1 = tk1.0.clone()
+    assert p3t_grid_sector_loaded(s1.grid.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert p3s_t_tiles_eq(p3s_tile_from_net(tav.3[5u64 * 32u64 + 3u64].clone()), p3t_grid_tile(s1.grid.clone(), 3i64, 5i64))
+    assert p3s_t_tiles_eq(p3s_tile_from_net(tav.3[31u64 * 32u64 + 31u64].clone()), p3t_grid_tile(s1.grid.clone(), 31i64, 31i64))
+    assert p3t_grid_tile(s1.grid.clone(), 3i64, 5i64).fg != 65534u16
+    assert s1.conns[0u64].pending.len() == 0u64
+
+    let tk2 = p3s_srv_tick(s1.clone(), 0.05, 1u64)
+    assert tk2.2 == "" && tk2.1.len() == 3u64
+    assert tk2.1[0u64].ptype == P3S_PT_UNIVERSE_TIME && tk2.1[1u64].ptype == P3S_PT_STEP_UPDATE && tk2.1[2u64].ptype == P3S_PT_ENTITY_UPDATE_SET
+
+    let csd2 = p3s_cs_write_delta(p3s_cs_set_window(csd.0.clone(), p3s_rect_with_center(48i64, 16i64, 16i64, 16i64)))
+    let st2 = p3s_srv_handle(tk2.0.clone(), 1u64, p3s_pkt(P3S_PT_CLIENT_STATE, pkt_world_client_state_write(Vec.new<u8>(), csd2.1.clone())))
+    assert st2.2 == "" && st2.0.conns[0u64].pending.len() == 1u64
+    assert st2.0.conns[0u64].pending[0u64].x == 1i64 && st2.0.conns[0u64].pending[0u64].y == 0i64
+    let tk3 = p3s_srv_tick(st2.0.clone(), 0.05, 1u64)
+    assert tk3.2 == "" && tk3.1.len() == 4u64
+    assert tk3.1[2u64].ptype == P3S_PT_TILE_ARRAY && tk3.1[3u64].ptype == P3S_PT_ENTITY_UPDATE_SET
+    let ta5 = pkt_tile_array_read(dsr_new(tk3.1[2u64].payload.clone()))
+    let tav5 = ta5.1 ?? (Vec2IPair { x: 0i64, y: 0i64 }, 0u64, 0u64, Vec.new<NetTile>())
+    assert tav5.0.x == 32i64 && tav5.0.y == 0i64 && tav5.3.len() == 1024u64
+    assert p3s_t_tiles_eq(p3s_tile_from_net(tav5.3[7u64 * 32u64 + 2u64].clone()), p3t_grid_tile(tk3.0.grid.clone(), 34i64, 7i64))
+}
+
+test "bloodbound.P3s player spawn and entity exchange" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let s0 = p3s_srv_new(64i64, 64i64, t.clone(), db.clone(), 16.0f32, 16.0f32, 0.0)
+    let s0b = s0.clone()
+    s0b.window_border = 0i64
+    s0b.presence_border = 0i64
+    let cn = p3s_srv_connect(s0b.clone(), 1u64, true, true, true, "v21".clone(), true, 0.05, 0.1)
+    let cli0 = p3s_cli_new(1u64, "v21".clone(), 64i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 0.0)
+    assert cli0.in_world == false && cli0.player_id == 0i64
+    let st = p3s_cli_on_packet(cli0.clone(), cn.1[0u64].clone())
+    assert st.2 == "" && st.0.in_world && st.0.player_id == -65536i64
+    assert st.1.len() == 2u64 && st.1[0u64].ptype == P3S_PT_START_ACK && st.1[1u64].ptype == P3S_PT_ENTITY_CREATE
+    let pl = em_entity(st.0.wc.map.clone(), -65536i64)
+    assert pl is .Some(_)
+    let plv = pl ?? em_entity_new(0i64, 0i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, Option<str>.None)
+    assert plv.ent_type == EF_TYPE_PLAYER && plv.mode is .Some(pm) && pm == WSV_MODE_MASTER
+    assert st.0.wc.master_net_version.len() == 1u64 && st.0.wc.master_net_version[0u64].0 == -65536i64
+    let ec = pkt_entity_create_read(dsr_new(st.1[1u64].payload.clone()))
+    assert ec.1 is .Some(_)
+    let ecv = ec.1 ?? (0u8, Vec.new<u8>(), Vec.new<u8>(), 0i64)
+    assert ecv.0 == 9u8 && ecv.3 == -65536i64
+    assert p2a_bytes_eq(ecv.1.clone(), std.bytes.of_str("s:-65536:v21".clone()))
+    let cs = p3s_cli_on_packet(st.0.clone(), cn.1[1u64].clone())
+    assert cs.2 == "" && cs.0.events[cs.0.events.len() - 1u64] == "central.structure".clone()
+
+    let s1 = p3s_srv_seam(cn.0.clone(), -65536i64, p3s_spec_at(EF_TYPE_PLAYER, 16.0, 16.0, WSV_CEM_SLAVE_ONLY))
+    let h1 = p3s_srv_handle(s1.clone(), 1u64, st.1[0u64].clone())
+    assert h1.2 == "" && h1.0.conns[0u64].started
+    let h2 = p3s_srv_handle(h1.0.clone(), 1u64, st.1[1u64].clone())
+    assert h2.2 == "" && h2.0.wsv.map.entries.len() == 1u64
+    let pe = em_entity(h2.0.wsv.map.clone(), -65536i64)
+    assert pe is .Some(_)
+    let pev = pe ?? em_entity_new(0i64, 0i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, Option<str>.None)
+    assert pev.ent_type == EF_TYPE_PLAYER && pev.mode is .Some(pm2) && pm2 == WSV_MODE_SLAVE
+    assert h2.0.wsv.roles[0u64].id == -65536i64 && h2.0.wsv.roles[0u64].origin_connection == 1u64
+
+    let ad = p3s_srv_add_entity(h2.0.clone(), p3s_spec_at(EF_TYPE_NPC, 18.0, 18.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    assert ad.2 == "" && ad.1 == 1i64
+    let tc = p3s_cli_on_packet(cs.0.clone(), p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), 0.05)))
+    assert tc.2 == "" && tc.0.tick == 1u64 && tc.1.len() == 3u64
+    assert tc.1[0u64].ptype == P3S_PT_STEP_UPDATE && tc.1[1u64].ptype == P3S_PT_CLIENT_STATE && tc.1[2u64].ptype == P3S_PT_ENTITY_UPDATE_SET
+    let g1 = p3s_srv_handle(ad.0.clone(), 1u64, tc.1[0u64].clone())
+    let g2 = p3s_srv_handle(g1.0.clone(), 1u64, tc.1[1u64].clone())
+    let g3 = p3s_srv_handle(g2.0.clone(), 1u64, tc.1[2u64].clone())
+    assert g3.2 == "" && g3.0.conns[0u64].pending.len() == 1u64
+    assert g3.0.wsv.events.len() > 0u64
+
+    let tk = p3s_srv_tick(g3.0.clone(), 0.05, 1u64)
+    assert tk.2 == "" && tk.1.len() == 5u64
+    assert tk.1[2u64].ptype == P3S_PT_TILE_ARRAY && tk.1[3u64].ptype == P3S_PT_ENTITY_CREATE && tk.1[4u64].ptype == P3S_PT_ENTITY_UPDATE_SET
+    let npc = pkt_entity_create_read(dsr_new(tk.1[3u64].payload.clone()))
+    let npcv = npc.1 ?? (0u8, Vec.new<u8>(), Vec.new<u8>(), 0i64)
+    assert npcv.0 == 8u8 && npcv.3 == 1i64
+
+    let fed = p3s_t_feed(tc.0.clone(), tk.1.clone(), 0u64, Vec.new<P3sPkt>())
+    assert fed.2 == "" && fed.0.chunks == 1u64 && fed.0.tick == 1u64
+    let ne = em_entity(fed.0.wc.map.clone(), 1i64)
+    assert ne is .Some(_)
+    let nev = ne ?? em_entity_new(0i64, 0i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, Option<str>.None)
+    assert nev.ent_type == EF_TYPE_NPC && nev.mode is .Some(nm) && nm == WSV_MODE_SLAVE
+    assert p3s_t_has_sub(fed.0.wc.events.clone(), "read:1:".clone())
+    assert p3s_t_tiles_eq(p3t_grid_tile(fed.0.grid.clone(), 12i64, 10i64), p3t_grid_tile(tk.0.grid.clone(), 12i64, 10i64))
+    assert fed.0.grid.chunks.len() == 1u64
+}
+
+test "bloodbound.P3s universe clock drives ticks" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let s0 = p3s_t_srv(p3s_srv_new(96i64, 64i64, t.clone(), db.clone(), 40.0f32, 40.0f32, 10.0))
+    let cn = p3s_srv_connect(s0.clone(), 1u64, true, true, true, "v21".clone(), true, 0.05, 0.1)
+    let cli0 = p3s_cli_new(1u64, "v21".clone(), 96i64, 64i64, p3s_cli_cfg(), 16i64, 4i64, 10.0)
+    let a = p3s_cli_on_packet(cli0.clone(), p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), 10.5)))
+    assert a.2 == "" && a.0.tick == 0u64 && a.0.clock == 10.5 && a.0.clock_updates == 1u64 && a.1.len() == 0u64
+    let st = p3s_cli_on_packet(a.0.clone(), cn.1[0u64].clone())
+    assert st.2 == "" && st.1[0u64].ptype == P3S_PT_START_ACK
+    let b = p3s_cli_on_packet(st.0.clone(), p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), 11.0)))
+    assert b.2 == "" && b.0.tick == 1u64 && b.0.step == 1u64 && b.0.clock_updates == 2u64
+    assert b.0.time > 0.499 && b.0.time < 0.501 && b.1[0u64].ptype == P3S_PT_STEP_UPDATE
+    let su = pkt_step_update_read(dsr_new(b.1[0u64].payload.clone()), false).1 ?? -1.0
+    assert su > 0.499 && su < 0.501
+    let c = p3s_cli_on_packet(b.0.clone(), p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), 11.0)))
+    assert c.2 == "" && c.0.tick == 1u64 && c.0.clock_updates == 3u64 && c.1.len() == 0u64
+    let d = p3s_cli_on_packet(c.0.clone(), p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), 10.0)))
+    assert d.0.tick == 1u64 && d.0.clock == 10.0
+    let e = p3s_cli_on_packet(d.0.clone(), p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), 10.25)))
+    assert e.0.tick == 2u64 && e.0.time > 0.749 && e.0.time < 0.751
+    let f = p3s_cli_on_packet(e.0.clone(), p3s_pkt(P3S_PT_STEP_UPDATE, pkt_step_update_write(Vec.new<u8>(), 7.5, false)))
+    assert f.0.tick == 2u64 && f.0.time == 7.5
+    let g = p3s_cli_on_packet(f.0.clone(), p3s_pkt(P3S_PT_WORLD_STOP, pkt_world_stop_write(Vec.new<u8>(), "Removed".clone())))
+    assert g.2 == "" && g.0.in_world == false && g.0.stop_reason == "Removed".clone()
+    let h = p3s_cli_on_packet(g.0.clone(), p3s_pkt(P3S_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), 10.5)))
+    assert h.0.tick == 2u64 && h.0.clock_updates == 6u64
+    let ig = p3s_cli_on_packet(h.0.clone(), p3s_pkt(99u8, Vec.new<u8>()))
+    assert ig.2 == "" && ig.0.events[ig.0.events.len() - 1u64] == "ignore:99".clone()
+}
+
+test "bloodbound.P3s session over p2a link" {
+    provide { std.sys.Threads.Live } {
+        let prof = p2a_test_profile("".clone(), "".clone())
+        let pl = p2a_player_load(prof.clone()) ?? p2a_test_player_blank()
+        let psrv = p2a_srv_new()
+        let t = p3t_t_template()
+        let wsrv0 = p3s_srv_new(64i64, 64i64, t.clone(), p3t_mat_db_new(), 16.0f32, 16.0f32, 1234.5)
+        wsrv0.window_border = 0i64
+        wsrv0.presence_border = 0i64
+        let o = p3s_session(psrv.clone(), false, pl.clone(), psrv.assets_digest.clone(), false, protocol_version(), wsrv0.clone(), p3s_cli_cfg(), 3u64, 0.05)
+        assert o is .Some(_)
+        let so = o ?? p3s_t_sess_blank(wsrv0.clone())
+        assert so.accepted && so.client_id == 1u64 && so.err == ""
+        assert so.cli.chunks == 1u64 && so.cli.tick == 3u64 && so.cli.clock_updates == 3u64
+        assert so.cli.in_world == false && so.cli.stop_reason == "Removed".clone()
+        assert so.cli.grid.chunks.len() == 1u64
+        assert so.cli_rx[0u64] == P3S_PT_WORLD_START && so.cli_rx[1u64] == P3S_PT_CENTRAL_STRUCT
+        let last = so.cli_rx.len() - 1u64
+        assert so.cli_rx[last] == P3S_PT_WORLD_STOP
+        assert p3s_t_count(so.cli_rx.clone(), P3S_PT_TILE_ARRAY) == 1u64
+        assert p3s_t_count(so.cli_rx.clone(), P3S_PT_UNIVERSE_TIME) == 3u64
+        assert p3s_t_count(so.cli_rx.clone(), P3S_PT_STEP_UPDATE) >= 3u64
+        assert so.srv_rx[0u64] == P3S_PT_START_ACK && so.srv_rx[1u64] == P3S_PT_ENTITY_CREATE
+        assert p3s_t_count(so.srv_rx.clone(), P3S_PT_CLIENT_STATE) == 3u64
+        assert p3s_t_count(so.srv_rx.clone(), P3S_PT_ENTITY_UPDATE_SET) == 3u64
+        assert p3s_t_has_sub(so.srv.events.clone(), "create:-65536:9:v21".clone())
+        assert p3s_t_has_sub(so.cli.events.clone(), "world.start:1:-65536:16,16".clone())
+        assert so.srv.conns.len() == 0u64 && so.srv.wsv.clients.len() == 0u64
+        assert so.srv.wsv.map.entries.len() == 0u64
+        assert p3s_t_tiles_eq(p3t_grid_tile(so.cli.grid.clone(), 12i64, 9i64), p3t_grid_tile(so.srv.grid.clone(), 12i64, 9i64))
+        assert p3s_t_tiles_eq(p3t_grid_tile(so.cli.grid.clone(), 5i64, 7i64), p3t_grid_tile(so.srv.grid.clone(), 5i64, 7i64))
+        assert so.cli.events.len() > 0u64 && so.srv.events.len() > 0u64
+    }
+}
