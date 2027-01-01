@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { scanText } from "./check-comments.mjs";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const BLOOD = process.env.BLOOD_EXE || "D:/Projects/BloodStarBound/.blood-0.0.28/bin/blood.exe";
@@ -234,6 +235,29 @@ function runScenario(name, opts) {
   return failed.length ? 1 : 0;
 }
 
+function checkParts(files) {
+  if (!files.length) {
+    console.error("playable parts: name at least one part file");
+    return 64;
+  }
+  let bad = 0;
+  for (const file of files) {
+    if (!existsSync(file)) {
+      console.error(`playable parts: missing ${file}`);
+      bad += 1;
+      continue;
+    }
+    const findings = scanText(readFileSync(file, "utf8"));
+    for (const f of findings) {
+      console.error(`${file}:${f.line}: ${f.rule}: ${f.text.trim()}`);
+    }
+    bad += findings.length;
+    if (!findings.length) console.log(`ok   ${file}`);
+  }
+  if (bad) console.error(`parts comment hygiene: ${bad} finding(s)`);
+  return bad ? 1 : 0;
+}
+
 function notYet(name) {
   console.error(`playable ${name}: сценарий ещё не создан (P0 создаёт только baseline)`);
   return 2;
@@ -241,6 +265,7 @@ function notYet(name) {
 
 function usage() {
   console.log("usage: bun scripts/playable.mjs <baseline|title|session|enter|release> [--seed N] [--out DIR] [--skip-gates] [--timeout-ms N]");
+  console.log("       bun scripts/playable.mjs parts <file>...   (comment hygiene on sandbox parts before append)");
 }
 
 const argv = process.argv.slice(2);
@@ -260,10 +285,11 @@ if (argv.includes("--help") || argv.includes("-h")) {
   usage();
   process.exit(0);
 }
-if (!(command in SCENARIOS)) {
+if (command !== "parts" && !(command in SCENARIOS)) {
   console.error(`playable: unknown command ${command}`);
   usage();
   process.exit(64);
 }
+if (command === "parts") process.exit(checkParts(argv.slice(1).filter((a) => !a.startsWith("-"))));
 if (SCENARIOS[command].checks.length === 0) process.exit(notYet(command));
 process.exit(runScenario(command, opts));

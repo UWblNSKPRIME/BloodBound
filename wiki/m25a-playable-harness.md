@@ -4,6 +4,8 @@ Plan: `docs/playable-release-plan.md` §P0. Harness: `scripts/playable.mjs` — 
 
 ## Interface
 
+`bun scripts/playable.mjs parts <file>...` — comment hygiene for sandbox parts before an append (same scan as the repo gate).
+
 `bun scripts/playable.mjs <baseline|title|session|enter|release> [--seed N] [--out DIR] [--skip-gates] [--timeout-ms N]`
 
 - `baseline` (scenario r1) runs the P0a checks in order and writes `manifest.json`, `results.json`, `report.md` and `logs/<check>.log`.

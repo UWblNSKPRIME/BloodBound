@@ -188,7 +188,7 @@ Warnings print `warning <rule-id>` and keep exit 0; they do not block.
 
 The git pre-commit hook `.githooks/pre-commit` runs the checker and blocks commits on errors. Install it once per clone: `bash scripts/install-hooks.sh` (sets `git config core.hooksPath .githooks`). `--no-verify` is allowed only in an emergency and must be recorded in `coord/action-log.jsonl`.
 
-Comment hygiene: `bun scripts/check-comments.mjs --root . main.blood` flags code comments that fail the no-comments rules (exit 1 on findings, `--json` for machine output); the checker runs it as rule `comments` and its own tests live in `scripts/check-comments.test.mjs`.
+Comment hygiene: `bun scripts/check-comments.mjs --root . main.blood` flags code comments that fail the no-comments rules (exit 1 on findings, `--json` for machine output); the checker runs it as rule `comments` and its own tests live in `scripts/check-comments.test.mjs`. Before appending a sandbox part, run `bun scripts/playable.mjs parts <impl> <tests>` — it applies the same scan to the parts and exits 1 on findings.
 
 Self-test: `bun scripts/test-check-workflow.mjs` copies the checked files (including `.git`) to a temp dir, requires exit 0 on the clean copy, then seeds one violation per rule and requires each one to fail with its rule id.
 
