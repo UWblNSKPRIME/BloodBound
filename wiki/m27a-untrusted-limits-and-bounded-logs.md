@@ -20,3 +20,7 @@ Frames-file discovery has no `default.frames`/upward walk (`StarAssets.cpp:1038-
 | full suite | 735/735, failed=0 |
 | lint / release build / preview | 0 `: error lint` · ok · `OK 102 sources` |
 | `playable.mjs title --skip-gates` | 5/5 |
+
+## Verification note
+
+An overflowing exponent (`1e999`) parses without a fault and yields no double: it becomes a `Number` no float query can read, so `BtjFault.NonFinite` is not reached by that input; `BtjFault.Missing` is never constructed (a missing asset is reported before parsing). Probe limits confirmed: 70 `[` plus an escaped quote parses clean; the node limit trips at 32 768 and passes at 32 767.
