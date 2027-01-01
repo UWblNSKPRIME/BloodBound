@@ -159441,3 +159441,884 @@ test "bloodbound.P1bc run without quit ends with exit one" {
         let _ = e218c_rm(dir.clone())
     }
 }
+
+// P3a-2: terrain generation from a WltTemplate (WltParams) into P3tGrid sector chunks by generation level.
+// Originals: StarWorldGeneration.cpp:670-686 generateSectorLevel, 895-1019 generateCaveLiquid,
+// 1021-1132 prepareSector, 1133-1181 placeBiomeGrass, 731-781 replaceBiomeBlocks,
+// 1448-1526 caveLiquidSeeds/determineLiquidLevel/levelCluster; StarWorldStorage.cpp:620-660 sector levels.
+// Injected: material collision kinds (P3gMatDb) replace the MaterialDatabase.
+// Deferred: MicroDungeons level (dungeon generator, E223c), biome item placement and plants.
+// Divergence: tiles never carry Biome*MaterialId placeholders, so replaceBiomeBlocks takes only its
+// missing-biome branch; the generation queue and adjacent-sector step-down are not modelled.
+
+priv const P3G_LEVEL_NONE: i64 = 0i64
+priv const P3G_LEVEL_BASE_TILES: i64 = 1i64
+priv const P3G_LEVEL_MICRO_DUNGEONS: i64 = 2i64
+priv const P3G_LEVEL_CAVE_LIQUID: i64 = 3i64
+priv const P3G_LEVEL_FINALIZE: i64 = 4i64
+priv const P3G_NO_DUNGEON: u16 = 65535u16
+priv const P3G_BIOME_MICRO_DUNGEON: u16 = 65533u16
+priv const P3G_FIRST_META_DUNGEON: u16 = 65520u16
+priv const P3G_COLLISION_NONE: u8 = 1u8
+priv const P3G_COLLISION_PLATFORM: u8 = 2u8
+priv const P3G_COLLISION_SLIPPERY: u8 = 4u8
+priv const P3G_COLLISION_BLOCK: u8 = 5u8
+priv const P3G_MAT_BIOME: u16 = 65527u16
+priv const P3G_MAT_BIOME1: u16 = 65528u16
+priv const P3G_MAT_BIOME5: u16 = 65532u16
+priv const P3G_MOD_BIOME: u16 = 65534u16
+priv const P3G_MOD_UNDERGROUND_BIOME: u16 = 65533u16
+priv const P3G_PAD: i64 = 31i64
+
+/// materialCollisionKind (StarMaterialDatabase.cpp) as an injected table: empty is non-colliding and
+/// a material outside the table is Block, which is how an unloaded default tile behaves in the fill.
+priv struct P3gMatDb { collision: Vec<(u16, u8)> }
+priv fn p3g_mat_db_new() -> P3gMatDb { P3gMatDb { collision: Vec.new<(u16, u8)>() } }
+priv fn p3g_mat_db_set(db0: P3gMatDb, material: u16, kind: u8) -> P3gMatDb {
+    let db = db0.clone()
+    let i = 0u64
+    while i < db.collision.len() {
+        if db.collision[i].clone().0 == material.clone() {
+            db.collision[i] = (material.clone(), kind.clone())
+            return db.clone()
+        }
+        i = i + 1u64
+    }
+    db.collision.push((material.clone(), kind.clone()))
+    db.clone()
+}
+priv fn p3g_mat_collision(db: P3gMatDb, material: u16) -> u8 {
+    if material == P3T_MAT_EMPTY { return P3G_COLLISION_NONE }
+    let i = 0u64
+    while i < db.collision.len() {
+        if db.collision[i].clone().0 == material.clone() { return db.collision[i].clone().1 }
+        i = i + 1u64
+    }
+    P3G_COLLISION_BLOCK
+}
+/// BlockCollisionSet (StarCollisionBlock.hpp:59) = {Slippery, Block}.
+priv fn p3g_is_block_collision(kind: u8) -> bool { kind == P3G_COLLISION_SLIPPERY || kind == P3G_COLLISION_BLOCK }
+/// isRealDungeon (StarGameTypes.hpp:195-197).
+priv fn p3g_is_real_dungeon(dungeon: u16) -> bool { dungeon < P3G_FIRST_META_DUNGEON }
+/// isPreservedTileCollisionOverride (StarWorldGeneration.cpp:35-39).
+priv fn p3g_collision_preserved(kind: u8) -> bool {
+    kind == P3G_COLLISION_NONE || kind == P3G_COLLISION_PLATFORM || kind == P3G_COLLISION_BLOCK
+}
+/// biomeForegroundCollision (StarWorldGeneration.cpp:41-49).
+priv fn p3g_fg_collision(db: P3gMatDb, old_fg: u16, new_fg: u16, cur: u8) -> u8 {
+    let old_c = p3g_mat_collision(db.clone(), old_fg.clone())
+    let new_c = p3g_mat_collision(db.clone(), new_fg.clone())
+    if cur != old_c && p3g_collision_preserved(cur.clone()) { return cur }
+    new_c
+}
+
+priv fn p3g_rect_has(r: RectI, x: i64, y: i64) -> bool {
+    x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1
+}
+/// Rect::center (StarRect.hpp:452): (max + min) / 2 with the inclusive max.
+priv fn p3g_rect_center(r: RectI) -> (i64, i64) {
+    ((r.x0 + r.x1 - 1i64) / 2i64, (r.y0 + r.y1 - 1i64) / 2i64)
+}
+priv fn p3g_clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo.clone() }
+    if v > hi { return hi.clone() }
+    v
+}
+priv fn p3g_floor_div(a: i64, b: i64) -> i64 { std.f64.floor(a.to_f64() / b.to_f64()).to_i64() }
+/// staticRandomFloat(seed, x, y) (StarStaticRandom.hpp:69-72): i32 x, i32 y, u64 seed bytes.
+priv fn p3g_sr_float(seed: u64, x: i64, y: i64) -> f32 {
+    let key = wly_bytes_u64le(seed.clone(), Vec.new<u8>())
+    key = wly_bytes_i32le(x.clone(), key.clone())
+    key = wly_bytes_i32le(y.clone(), key.clone())
+    bps_sr_float(bps_xxh32_seeded(key, 2938728349u32))
+}
+
+/// (i64, i64) points kept ascending by x then y, the Set<Vec2I> iteration order (StarVector.hpp).
+priv fn p3g_pt_lt(a: (i64, i64), b: (i64, i64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+priv fn p3g_pt_eq(a: (i64, i64), b: (i64, i64)) -> bool { a.0 == b.0 && a.1 == b.1 }
+priv fn p3g_set_has(s: Vec<(i64, i64)>, p: (i64, i64)) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if p3g_pt_eq(s[i].clone(), p.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn p3g_set_add(s0: Vec<(i64, i64)>, p: (i64, i64)) -> Vec<(i64, i64)> {
+    if p3g_set_has(s0.clone(), p.clone()) { return s0.clone() }
+    let out = Vec.new<(i64, i64)>()
+    let done = false
+    let i = 0u64
+    while i < s0.len() {
+        if done == false && p3g_pt_lt(p.clone(), s0[i].clone()) {
+            out.push(p.clone())
+            done = true
+        }
+        out.push(s0[i].clone())
+        i = i + 1u64
+    }
+    if done == false { out.push(p.clone()) }
+    out.clone()
+}
+priv fn p3g_set_del(s0: Vec<(i64, i64)>, p: (i64, i64)) -> Vec<(i64, i64)> {
+    let out = Vec.new<(i64, i64)>()
+    let i = 0u64
+    while i < s0.len() {
+        if p3g_pt_eq(s0[i].clone(), p.clone()) == false { out.push(s0[i].clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p3g_map_set(m0: Vec<((i64, i64), f32)>, k: (i64, i64), v: f32) -> Vec<((i64, i64), f32)> {
+    let out = Vec.new<((i64, i64), f32)>()
+    let done = false
+    let i = 0u64
+    while i < m0.len() {
+        let e = m0[i].clone()
+        if p3g_pt_eq(e.0.clone(), k.clone()) {
+            if done == false {
+                out.push((k.clone(), v.clone()))
+                done = true
+            }
+        } else {
+            if done == false && p3g_pt_lt(k.clone(), e.0.clone()) {
+                out.push((k.clone(), v.clone()))
+                done = true
+            }
+            out.push(e.clone())
+        }
+        i = i + 1u64
+    }
+    if done == false { out.push((k.clone(), v.clone())) }
+    out.clone()
+}
+
+/// WorldStorage sector generation levels (StarWorldStorage.cpp:620-660) over one P3tGrid.
+priv struct P3gLevel { sector: WsSector, level: i64 }
+priv struct P3gWorld { template: WltTemplate, db: P3tMatDb, matdb: P3gMatDb, grid: P3tGrid, levels: Vec<P3gLevel> }
+
+priv fn p3g_world_new(t: WltTemplate, db: P3tMatDb, matdb: P3gMatDb) -> P3gWorld {
+    P3gWorld { template: t.clone(), db: db.clone(), matdb: matdb.clone(), grid: p3t_grid_new(t.world_w.to_i64(), t.world_h.to_i64()), levels: Vec.new<P3gLevel>() }
+}
+/// WorldTemplate(params, ...) (StarWorldTemplate.cpp:310-340) and the storage sized from it.
+priv fn p3g_world_from_params(params: WltParams, sky: std.json.Value, seed: u64, template_config: std.json.Value, env: WltEnv, db: P3tMatDb, matdb: P3gMatDb) -> (P3gWorld, str) {
+    let tr = wlt_template_new(.Some(params.clone()), sky.clone(), seed.clone(), template_config.clone(), env.clone())
+    (p3g_world_new(tr.0.clone(), db.clone(), matdb.clone()), tr.1.clone())
+}
+priv fn p3g_world_sector_level(w: P3gWorld, s: WsSector) -> i64 {
+    let i = 0u64
+    while i < w.levels.len() {
+        if ws_sector_eq(w.levels[i].clone().sector.clone(), s.clone()) { return w.levels[i].clone().level }
+        i = i + 1u64
+    }
+    P3G_LEVEL_NONE
+}
+priv fn p3g_world_set_level(w0: P3gWorld, s: WsSector, level: i64) -> P3gWorld {
+    let w = w0.clone()
+    let i = 0u64
+    while i < w.levels.len() {
+        if ws_sector_eq(w.levels[i].clone().sector.clone(), s.clone()) {
+            w.levels[i] = P3gLevel { sector: s.clone(), level: level.clone() }
+            return w.clone()
+        }
+        i = i + 1u64
+    }
+    w.levels.push(P3gLevel { sector: s.clone(), level: level.clone() })
+    w.clone()
+}
+/// generateSectorToLevel (StarWorldStorage.cpp:620-660): each level up to target, once per sector.
+priv fn p3g_world_generate_sector(w0: P3gWorld, s: WsSector, target: i64) -> P3gWorld {
+    let w = w0.clone()
+    if p3t_grid_sector_valid(w.grid.clone(), s.clone()) == false { return w.clone() }
+    let limit = if target > P3G_LEVEL_FINALIZE { P3G_LEVEL_FINALIZE } else { target.clone() }
+    let lv = p3g_world_sector_level(w.clone(), s.clone()) + 1i64
+    while lv <= limit.clone() {
+        if lv == P3G_LEVEL_BASE_TILES { w = p3g_gen_base_tiles(w.clone(), s.clone()) }
+        if lv == P3G_LEVEL_MICRO_DUNGEONS { w = p3g_world_set_level(w.clone(), s.clone(), lv.clone()) }
+        if lv == P3G_LEVEL_CAVE_LIQUID { w = p3g_gen_cave_liquid(w.clone(), s.clone()) }
+        if lv == P3G_LEVEL_FINALIZE { w = p3g_gen_finalize(w.clone(), s.clone()) }
+        w = p3g_world_set_level(w.clone(), s.clone(), lv.clone())
+        lv = lv + 1i64
+    }
+    w.clone()
+}
+priv fn p3g_world_generate_region(w0: P3gWorld, r: RectI, target: i64) -> P3gWorld {
+    let w = w0.clone()
+    let secs = ws_sectors_for_region(w.grid.w.clone(), w.grid.h.clone(), r.clone())
+    let i = 0u64
+    while i < secs.len() {
+        w = p3g_world_generate_sector(w.clone(), secs[i].clone(), target.clone())
+        i = i + 1u64
+    }
+    w.clone()
+}
+priv fn p3g_world_generate_all(w0: P3gWorld, target: i64) -> P3gWorld {
+    let r = RectI { x0: 0i64, y0: 0i64, x1: w0.grid.w.clone(), y1: w0.grid.h.clone() }
+    p3g_world_generate_region(w0.clone(), r, target.clone())
+}
+
+/// BaseTiles (StarWorldGeneration.cpp:783-840): tiles from the template block info through P3a-1.
+priv fn p3g_gen_base_tiles(w0: P3gWorld, s: WsSector) -> P3gWorld {
+    let w = w0.clone()
+    w.grid = p3t_fill_sector(w.template.clone(), w.db.clone(), w.grid.clone(), s.clone())
+    w.clone()
+}
+/// Highest non-empty foreground tile at or below yTop, -1 when the column is empty or unloaded.
+priv fn p3g_column_surface(g: P3tGrid, x: i64, y_top: i64) -> i64 {
+    let y = y_top
+    while y >= 0i64 {
+        if p3t_grid_tile_loaded(g.clone(), x.clone(), y.clone()) == false { return -1i64 }
+        if p3t_grid_tile(g.clone(), x.clone(), y.clone()).fg != P3T_MAT_EMPTY { return y.clone() }
+        y = y - 1i64
+    }
+    -1i64
+}
+
+priv fn p3g_biome_at(t: WltTemplate, biome_index: u8) -> Option<BiomeM> {
+    if t.layout is .Some(lay) { return wlt_biome_at(lay.clone(), biome_index.clone()) }
+    Option<BiomeM>.None
+}
+priv fn p3g_is_biome_material(m: u16) -> bool {
+    m == P3G_MAT_BIOME || (m >= P3G_MAT_BIOME1 && m <= P3G_MAT_BIOME5)
+}
+priv fn p3g_is_biome_mod(m: u16) -> bool { m == P3G_MOD_BIOME || m == P3G_MOD_UNDERGROUND_BIOME }
+priv fn p3g_sub_block(b: BiomeM, idx: u64) -> u16 {
+    if b.sub_blocks.len() == 0u64 { return b.main_block.to_u16() }
+    b.sub_blocks[idx % b.sub_blocks.len()].to_u16()
+}
+priv fn p3g_biome_main_block(t: WltTemplate, biome_index: u8) -> u16 {
+    let bo = p3g_biome_at(t.clone(), biome_index.clone())
+    if bo is .Some(b) { return b.main_block.to_u16() }
+    P3T_MAT_EMPTY
+}
+/// replaceBiomeBlocks (StarWorldGeneration.cpp:731-781) with the collision update at line 781.
+priv fn p3g_replace_biome_blocks(w: P3gWorld, tile0: ServerTile) -> ServerTile {
+    let tile = tile0.clone()
+    let old_fg = tile.fg.clone()
+    let bo = p3g_biome_at(w.template.clone(), tile.block_biome.clone())
+    if bo is .Some(b) {
+        if tile.fg == P3G_MAT_BIOME {
+            tile.fg = b.main_block.to_u16()
+            tile.fg_hue = p3t_hue_material(w.template.clone(), tile.block_biome.clone(), tile.fg.clone())
+        } else if tile.fg >= P3G_MAT_BIOME1 && tile.fg <= P3G_MAT_BIOME5 {
+            tile.fg = p3g_sub_block(b.clone(), (tile.fg.clone() - P3G_MAT_BIOME1).to_u64())
+            tile.fg_hue = p3t_hue_material(w.template.clone(), tile.block_biome.clone(), tile.fg.clone())
+        }
+        if tile.bg == P3G_MAT_BIOME {
+            tile.bg = b.main_block.to_u16()
+            tile.bg_hue = p3t_hue_material(w.template.clone(), tile.block_biome.clone(), tile.bg.clone())
+        } else if tile.bg >= P3G_MAT_BIOME1 && tile.bg <= P3G_MAT_BIOME5 {
+            tile.bg = p3g_sub_block(b.clone(), (tile.bg.clone() - P3G_MAT_BIOME1).to_u64())
+            tile.bg_hue = p3t_hue_material(w.template.clone(), tile.block_biome.clone(), tile.bg.clone())
+        }
+    } else {
+        if p3g_is_biome_material(tile.fg.clone()) {
+            tile.fg = P3T_MAT_EMPTY
+            tile.fg_hue = 0u8
+        }
+        if p3g_is_biome_mod(tile.fg_mod.clone()) {
+            tile.fg_mod = P3T_NO_MOD
+            tile.fg_mod_hue = 0u8
+        }
+        if p3g_is_biome_material(tile.bg.clone()) {
+            tile.bg = P3T_MAT_EMPTY
+            tile.bg_hue = 0u8
+        }
+        if p3g_is_biome_mod(tile.bg_mod.clone()) {
+            tile.bg_mod = P3T_NO_MOD
+            tile.bg_mod_hue = 0u8
+        }
+    }
+    tile.collision = p3g_fg_collision(w.matdb.clone(), old_fg.clone(), tile.fg.clone(), tile.collision.clone())
+    tile.clone()
+}
+/// placeBiomeGrass (StarWorldGeneration.cpp:1133-1181).
+priv fn p3g_place_biome_grass(w: P3gWorld, tile0: ServerTile, x: i64, y: i64) -> ServerTile {
+    let tile = tile0.clone()
+    let bo = p3g_biome_at(w.template.clone(), tile.block_biome.clone())
+    if bo is .Some(biome) {
+        let fg_layer = tile.fg != P3T_MAT_EMPTY
+        let cur_mod = if fg_layer { tile.fg_mod.clone() } else { tile.bg_mod.clone() }
+        if cur_mod == P3G_MOD_BIOME || cur_mod == P3G_MOD_UNDERGROUND_BIOME || (tile.dungeon == P3G_NO_DUNGEON && cur_mod == P3T_NO_MOD) {
+            let above = p3t_grid_tile(w.grid.clone(), x.clone(), y.clone() + 1i64)
+            let below = p3t_grid_tile(w.grid.clone(), x.clone(), y.clone() - 1i64)
+            let is_floor = (tile.fg != P3T_MAT_EMPTY && above.fg == P3T_MAT_EMPTY) || (tile.bg != P3T_MAT_EMPTY && above.bg == P3T_MAT_EMPTY)
+            let is_ceiling = is_floor == false && ((tile.fg != P3T_MAT_EMPTY && below.fg == P3T_MAT_EMPTY) || (tile.bg != P3T_MAT_EMPTY && below.bg == P3T_MAT_EMPTY))
+            let underground = (is_floor && above.bg != P3T_MAT_EMPTY) || (is_ceiling && below.bg != P3T_MAT_EMPTY)
+            let pl = if underground { biome.underground.clone() } else { biome.surface.clone() }
+            let grass_mod: u16 = P3T_NO_MOD
+            if is_floor {
+                let chance = p3g_sr_float(w.template.seed.clone(), x.clone(), y.clone())
+                if p3t_mod_is_real(pl.grass_mod.to_u16()) && chance <= pl.grass_density.clone() { grass_mod = pl.grass_mod.to_u16() }
+            } else if is_ceiling {
+                let chance = p3g_sr_float(w.template.seed.clone(), x.clone(), y.clone())
+                if p3t_mod_is_real(pl.ceiling_mod.to_u16()) && chance <= pl.ceiling_density.clone() { grass_mod = pl.ceiling_mod.to_u16() }
+            }
+            if fg_layer {
+                tile.fg_mod = grass_mod.clone()
+                tile.bg_mod = P3T_NO_MOD
+            } else {
+                tile.fg_mod = P3T_NO_MOD
+                tile.bg_mod = grass_mod.clone()
+            }
+        }
+        tile.fg_mod_hue = p3t_hue_mod(w.template.clone(), tile.block_biome.clone(), tile.fg_mod.clone())
+        tile.bg_mod_hue = p3t_hue_mod(w.template.clone(), tile.block_biome.clone(), tile.bg_mod.clone())
+    }
+    tile.clone()
+}
+/// prepareSector tile body (StarWorldGeneration.cpp:1035-1060) without biome items and plants.
+priv fn p3g_finalize_tile(w: P3gWorld, tile0: ServerTile, x: i64, y: i64) -> ServerTile {
+    let tile = tile0.clone()
+    if tile.liq_source.clone() {
+        let b = wlt_block_info(w.template.clone(), x.clone(), y.clone())
+        if p3g_is_real_dungeon(tile.dungeon.clone()) == false && tile.bg != P3T_MAT_EMPTY { tile.liq_source = false }
+        if b.ocean_liquid.clone() != 0u8 && y.clone() < b.ocean_liquid_level.clone() {
+            tile.liq_pressure = (b.ocean_liquid_level.clone() - y.clone()).to_f32()
+        }
+    }
+    if p3t_mat_is_real(tile.fg.clone()) == false { tile.fg_var = 0u8 }
+    if p3t_mat_is_real(tile.bg.clone()) == false { tile.bg_var = 0u8 }
+    let rb = p3g_replace_biome_blocks(w.clone(), tile.clone())
+    let mk = p3g_place_biome_grass(w.clone(), rb.clone(), x.clone(), y.clone())
+    mk.collision = p3g_fg_collision(w.matdb.clone(), mk.fg.clone(), mk.fg.clone(), mk.collision.clone())
+    mk.clone()
+}
+/// Finalize (StarWorldGeneration.cpp:1021-1060 tile loop): FixupTiles, biome blocks, grass, collision.
+priv fn p3g_gen_finalize(w0: P3gWorld, s: WsSector) -> P3gWorld {
+    let w = w0.clone()
+    let r = ws_sector_region(w.grid.w.clone(), w.grid.h.clone(), s.clone())
+    let x = r.x0.clone()
+    while x < r.x1.clone() {
+        let y = r.y0.clone()
+        while y < r.y1.clone() {
+            let t = p3t_grid_tile(w.grid.clone(), x.clone(), y.clone())
+            w.grid = p3t_grid_set_tile(w.grid.clone(), x.clone(), y.clone(), p3g_finalize_tile(w.clone(), t.clone(), x.clone(), y.clone()))
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    w.clone()
+}
+
+/// Cave liquid fill state of generateCaveLiquid (StarWorldGeneration.cpp:895-1019).
+priv struct P3gCaveLiquid { open: Vec<(i64, i64)>, bad: Vec<(i64, i64)>, cand: Vec<(i64, i64)> }
+
+/// caveLiquidSeeds (StarWorldGeneration.cpp:1448-1466): a frequency grid inside the sector region.
+priv fn p3g_cave_liquid_seeds(r: RectI, density: f32) -> Vec<(i64, i64)> {
+    let nodes = Vec.new<(i64, i64)>()
+    if density <= 0.0f32 { return nodes }
+    let freq = (100.0f64 / density.to_f64()).to_i64()
+    if freq < 1i64 { return nodes }
+    let y = freq * p3g_floor_div(r.y0.clone(), freq)
+    while y < r.y1.clone() - 1i64 {
+        let x = freq * p3g_floor_div(r.x0.clone(), freq)
+        while x < r.x1.clone() - 1i64 {
+            if x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 { nodes = p3g_set_add(nodes, (x.clone(), y.clone())) }
+            x = x + freq
+        }
+        y = y + freq
+    }
+    nodes.clone()
+}
+/// The propose lambda of generateCaveLiquid (StarWorldGeneration.cpp:938-962).
+priv fn p3g_cave_propose(w: P3gWorld, bounds: RectI, fill_liquid: u8, fill_micro: bool, enclose: bool, st0: P3gCaveLiquid, p: (i64, i64)) -> P3gCaveLiquid {
+    let st = st0.clone()
+    if p3g_rect_has(bounds.clone(), p.0.clone(), p.1.clone()) == false { return st.clone() }
+    if p3g_set_has(st.cand.clone(), p.clone()) { return st.clone() }
+    if p3g_set_has(st.bad.clone(), p.clone()) { return st.clone() }
+    let tile = p3t_grid_tile(w.grid.clone(), p.0.clone(), p.1.clone())
+    if tile.fg != P3T_MAT_EMPTY {
+        if p3g_is_block_collision(p3g_mat_collision(w.matdb.clone(), tile.fg.clone())) == false { st.bad = p3g_set_add(st.bad.clone(), p.clone()) }
+        return st.clone()
+    }
+    let dungeon_bad = tile.dungeon != P3G_NO_DUNGEON && (fill_micro == false || tile.dungeon != P3G_BIOME_MICRO_DUNGEON)
+    if dungeon_bad || (enclose == false && tile.bg == P3T_MAT_EMPTY) || (tile.liq != fill_liquid && tile.liq != 0u8) {
+        st.bad = p3g_set_add(st.bad.clone(), p.clone())
+        return st.clone()
+    }
+    st.cand = p3g_set_add(st.cand.clone(), p.clone())
+    st.open = p3g_set_add(st.open.clone(), p.clone())
+    st.clone()
+}
+/// The poison lambda of generateCaveLiquid (StarWorldGeneration.cpp:971-981).
+priv fn p3g_cave_poison(w: P3gWorld, bounds: RectI, bad0: Vec<(i64, i64)>, vis0: Vec<(i64, i64)>, p: (i64, i64)) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) {
+    if p3g_rect_has(bounds.clone(), p.0.clone(), p.1.clone()) == false { return (bad0.clone(), vis0.clone()) }
+    if p3g_set_has(vis0.clone(), p.clone()) { return (bad0.clone(), vis0.clone()) }
+    let vis = p3g_set_add(vis0.clone(), p.clone())
+    let tile = p3t_grid_tile(w.grid.clone(), p.0.clone(), p.1.clone())
+    if tile.fg != P3T_MAT_EMPTY { return (bad0.clone(), vis.clone()) }
+    (p3g_set_add(bad0.clone(), p.clone()), vis.clone())
+}
+/// levelCluster (StarWorldGeneration.cpp:1502-1526).
+priv fn p3g_level_cluster(cluster: Vec<(i64, i64)>, filled: Vec<(i64, i64)>, results0: Vec<((i64, i64), f32)>) -> Vec<((i64, i64), f32)> {
+    let results = results0.clone()
+    let max_y: i64 = 0i64 - 2147483648i64
+    let min_y: i64 = 2147483647i64
+    let i = 0u64
+    while i < cluster.len() {
+        let d = cluster[i].clone()
+        if p3g_set_has(filled.clone(), (d.0.clone() + 1i64, d.1.clone())) && p3g_set_has(filled.clone(), (d.0.clone() - 1i64, d.1.clone())) && p3g_set_has(filled.clone(), (d.0.clone(), d.1.clone() - 1i64)) {
+            if d.1 > max_y { max_y = d.1.clone() }
+            if p3g_set_has(filled.clone(), (d.0.clone(), d.1.clone() + 1i64)) == false {
+                if d.1 <= min_y { min_y = d.1.clone() }
+            }
+        } else {
+            if d.1 <= min_y { min_y = d.1 - 1i64 }
+        }
+        i = i + 1u64
+    }
+    let level = if max_y < min_y { max_y.clone() } else { min_y.clone() }
+    let j = 0u64
+    while j < cluster.len() {
+        let d = cluster[j].clone()
+        let pressure = level.clone() - d.1.clone()
+        if pressure >= 0i64 { results = p3g_map_set(results, d.clone(), (1.0f64 + pressure.to_f64()).to_f32()) }
+        j = j + 1u64
+    }
+    results.clone()
+}
+/// determineLiquidLevel (StarWorldGeneration.cpp:1468-1497) over sorted points; x wraps as geometry.xwrap.
+priv fn p3g_determine_liquid_level(world_w: i64, spots: Vec<(i64, i64)>, filled: Vec<(i64, i64)>) -> Vec<((i64, i64), f32)> {
+    let open = spots.clone()
+    let results = Vec.new<((i64, i64), f32)>()
+    while open.len() > 0u64 {
+        let cluster = Vec.new<(i64, i64)>()
+        let open_cluster = p3g_set_add(Vec.new<(i64, i64)>(), open[0u64].clone())
+        while open_cluster.len() > 0u64 {
+            let node = open_cluster[0u64].clone()
+            open_cluster = p3g_set_del(open_cluster.clone(), node.clone())
+            if p3g_set_has(open.clone(), node.clone()) {
+                open = p3g_set_del(open.clone(), node.clone())
+                cluster = p3g_set_add(cluster.clone(), node.clone())
+                open_cluster = p3g_set_add(open_cluster.clone(), (ws_pmod(node.0.clone(), world_w.clone()), node.1.clone() + 1i64))
+                open_cluster = p3g_set_add(open_cluster.clone(), (ws_pmod(node.0.clone(), world_w.clone()), node.1.clone() - 1i64))
+                open_cluster = p3g_set_add(open_cluster.clone(), (ws_pmod(node.0.clone() + 1i64, world_w.clone()), node.1.clone()))
+                open_cluster = p3g_set_add(open_cluster.clone(), (ws_pmod(node.0.clone() - 1i64, world_w.clone()), node.1.clone()))
+            }
+        }
+        results = p3g_level_cluster(cluster.clone(), filled.clone(), results.clone())
+    }
+    results.clone()
+}
+/// CaveLiquid (StarWorldGeneration.cpp:895-1019): seed flood, bad-node poison, leveling, liquid fill.
+priv fn p3g_gen_cave_liquid(w0: P3gWorld, s: WsSector) -> P3gWorld {
+    let w = w0.clone()
+    let r = ws_sector_region(w.grid.w.clone(), w.grid.h.clone(), s.clone())
+    let cp = p3g_rect_center(r.clone())
+    let b = wlt_block_info(w.template.clone(), cp.0.clone(), cp.1.clone())
+    let fill_liquid = b.cave_liquid.clone()
+    let seeds = p3g_cave_liquid_seeds(r.clone(), b.cave_liquid_seed_density.clone())
+    if seeds.len() == 0u64 { return w.clone() }
+    let by0 = p3g_clamp_i(r.y0.clone() - P3G_PAD, 0i64, w.grid.h.clone() - 1i64)
+    let by1 = p3g_clamp_i(r.y1.clone() - 1i64 + P3G_PAD, 0i64, w.grid.h.clone() - 1i64) + 1i64
+    let bounds = RectI { x0: r.x0.clone() - P3G_PAD, y0: by0.clone(), x1: r.x1.clone() + P3G_PAD, y1: by1.clone() }
+    let st = P3gCaveLiquid { open: seeds.clone(), bad: Vec.new<(i64, i64)>(), cand: Vec.new<(i64, i64)>() }
+    let bx = bounds.x0.clone()
+    while bx < bounds.x1.clone() {
+        st.bad = p3g_set_add(st.bad.clone(), (bx.clone(), bounds.y0.clone()))
+        st.bad = p3g_set_add(st.bad.clone(), (bx.clone(), bounds.y1.clone() - 1i64))
+        bx = bx + 1i64
+    }
+    let by = bounds.y0.clone()
+    while by < bounds.y1.clone() {
+        st.bad = p3g_set_add(st.bad.clone(), (bounds.x0.clone(), by.clone()))
+        st.bad = p3g_set_add(st.bad.clone(), (bounds.x1.clone() - 1i64, by.clone()))
+        by = by + 1i64
+    }
+    while st.open.len() > 0u64 {
+        let node = st.open[0u64].clone()
+        st.open = p3g_set_del(st.open.clone(), node.clone())
+        st = p3g_cave_propose(w.clone(), bounds.clone(), fill_liquid.clone(), b.fill_microdungeons.clone(), b.enclose_liquids.clone(), st.clone(), (node.0.clone() - 1i64, node.1.clone()))
+        st = p3g_cave_propose(w.clone(), bounds.clone(), fill_liquid.clone(), b.fill_microdungeons.clone(), b.enclose_liquids.clone(), st.clone(), (node.0.clone() + 1i64, node.1.clone()))
+        st = p3g_cave_propose(w.clone(), bounds.clone(), fill_liquid.clone(), b.fill_microdungeons.clone(), b.enclose_liquids.clone(), st.clone(), (node.0.clone(), node.1.clone() - 1i64))
+    }
+    let vis = Vec.new<(i64, i64)>()
+    while st.bad.len() > 0u64 {
+        let node = st.bad[0u64].clone()
+        st.bad = p3g_set_del(st.bad.clone(), node.clone())
+        st.cand = p3g_set_del(st.cand.clone(), node.clone())
+        let p1 = p3g_cave_poison(w.clone(), bounds.clone(), st.bad.clone(), vis.clone(), (node.0.clone() - 1i64, node.1.clone()))
+        st.bad = p1.0.clone()
+        vis = p1.1.clone()
+        let p2 = p3g_cave_poison(w.clone(), bounds.clone(), st.bad.clone(), vis.clone(), (node.0.clone() + 1i64, node.1.clone()))
+        st.bad = p2.0.clone()
+        vis = p2.1.clone()
+        let p3 = p3g_cave_poison(w.clone(), bounds.clone(), st.bad.clone(), vis.clone(), (node.0.clone(), node.1.clone() + 1i64))
+        st.bad = p3.0.clone()
+        vis = p3.1.clone()
+    }
+    let filled = st.cand.clone()
+    let ci = 0u64
+    while ci < st.cand.len() {
+        let p = st.cand[ci].clone()
+        let q1 = (p.0.clone() + 1i64, p.1.clone())
+        let q2 = (p.0.clone() - 1i64, p.1.clone())
+        let q3 = (p.0.clone(), p.1.clone() + 1i64)
+        let q4 = (p.0.clone(), p.1.clone() - 1i64)
+        if p3t_grid_tile(w.grid.clone(), q1.0.clone(), q1.1.clone()).fg != P3T_MAT_EMPTY { filled = p3g_set_add(filled.clone(), q1.clone()) }
+        if p3t_grid_tile(w.grid.clone(), q2.0.clone(), q2.1.clone()).fg != P3T_MAT_EMPTY { filled = p3g_set_add(filled.clone(), q2.clone()) }
+        if p3t_grid_tile(w.grid.clone(), q3.0.clone(), q3.1.clone()).fg != P3T_MAT_EMPTY { filled = p3g_set_add(filled.clone(), q3.clone()) }
+        if p3t_grid_tile(w.grid.clone(), q4.0.clone(), q4.1.clone()).fg != P3T_MAT_EMPTY { filled = p3g_set_add(filled.clone(), q4.clone()) }
+        ci = ci + 1u64
+    }
+    let biome_block = p3g_biome_main_block(w.template.clone(), p3t_grid_tile(w.grid.clone(), cp.0.clone(), cp.1.clone()).block_biome.clone())
+    let drops = p3g_determine_liquid_level(w.grid.w.clone(), st.cand.clone(), filled.clone())
+    let di = 0u64
+    while di < drops.len() {
+        let k = drops[di].clone().0
+        let pressure = drops[di].clone().1
+        let tile = p3t_grid_tile(w.grid.clone(), k.0.clone(), k.1.clone())
+        if pressure != 0.0f32 {
+            tile.liq = fill_liquid.clone()
+            tile.liq_level = 1.0f32
+            tile.liq_pressure = pressure.clone()
+            tile.liq_source = false
+        }
+        if b.enclose_liquids.clone() && tile.bg == P3T_MAT_EMPTY { tile.bg = biome_block.clone() }
+        w.grid = p3t_grid_set_tile(w.grid.clone(), k.0.clone(), k.1.clone(), tile.clone())
+        di = di + 1u64
+    }
+    w.clone()
+}
+
+priv fn p3g_t_jp(s: str) -> std.json.Value { star_json_parse_value(s.clone()) ?? std.json.Value.Null }
+priv fn p3g_t_db_add(db0: TlrDb, cfg: str, kind: str) -> TlrDb {
+    let r = tlr_db_register(db0.clone(), kind.clone(), p3g_t_jp(cfg.clone()))
+    r.0.clone()
+}
+priv fn p3g_t_db() -> TlrDb {
+    let db = tlr_db_new()
+    db = p3g_t_db_add(db.clone(), "{\"name\":\"zero\",\"value\":0.0}".clone(), "constant".clone())
+    db = p3g_t_db_add(db.clone(), "{\"name\":\"solid\",\"value\":1.0}".clone(), "constant".clone())
+    db = p3g_t_db_add(db.clone(), "{\"name\":\"flat\",\"type\":\"flatSurface\"}".clone(), "terrain".clone())
+    db = p3g_t_db_add(db.clone(), "{\"name\":\"ridge\",\"type\":\"max\",\"sources\":[{\"type\":\"flatSurface\"},{\"type\":\"perlin\",\"function\":\"perlin\",\"octaves\":1,\"freq\":0.05,\"amp\":8,\"bias\":0}]}".clone(), "terrain".clone())
+    db.clone()
+}
+priv fn p3g_t_biome(name: str, main_block: i64, hue: i64) -> BiomeM {
+    let b = biome_new()
+    b.base_name = name.clone()
+    b.main_block = main_block.clone()
+    b.material_hue = hue.clone()
+    b.clone()
+}
+priv fn p3g_t_factory() -> WlyBiomeFactory {
+    let f = wly_biome_factory_new()
+    let dirt = p3g_t_biome("dirt".clone(), 200i64, 9i64)
+    let grass = p3g_t_biome("grass".clone(), 100i64, 7i64)
+    let s = grass.surface.clone()
+    s.grass_mod = 300i64
+    s.grass_density = 1.0f32
+    s.ceiling_mod = 303i64
+    s.ceiling_density = 1.0f32
+    grass.surface = s.clone()
+    let u = grass.underground.clone()
+    u.grass_mod = 301i64
+    u.grass_density = 1.0f32
+    u.ceiling_mod = 304i64
+    u.ceiling_density = 1.0f32
+    grass.underground = u.clone()
+    let air = p3g_t_biome("air".clone(), 500i64, 13i64)
+    f = wly_biome_factory_add(f.clone(), "dirt".clone(), dirt.clone())
+    f = wly_biome_factory_add(f.clone(), "grass".clone(), grass.clone())
+    f = wly_biome_factory_add(f.clone(), "air".clone(), air.clone())
+    f.clone()
+}
+priv fn p3g_t_env() -> WltEnv {
+    let bs = Vec.new<WltBiomeEntry>()
+    bs.push(wlt_t_biome_entry("dirt".clone(), false, Vec.new<str>(), std.json.Value.Null, false, std.json.Value.Null, Vec.new<(str, std.json.Value)>(), std.json.Value.Null))
+    bs.push(wlt_t_biome_entry("grass".clone(), false, Vec.new<str>(), std.json.Value.Null, false, std.json.Value.Null, Vec.new<(str, std.json.Value)>(), std.json.Value.Null))
+    bs.push(wlt_t_biome_entry("air".clone(), false, Vec.new<str>(), std.json.Value.Null, false, std.json.Value.Null, Vec.new<(str, std.json.Value)>(), std.json.Value.Null))
+    wlt_env_new(wly_env_new(p3g_t_factory(), p3g_t_db(), true, 20i64), p3g_t_jp("{}".clone()), bs.clone(), Vec.new<(str, str)>())
+}
+priv fn p3g_t_matdb() -> P3gMatDb {
+    let db = p3g_mat_db_new()
+    db = p3g_mat_db_set(db.clone(), 100u16, P3G_COLLISION_BLOCK)
+    db = p3g_mat_db_set(db.clone(), 200u16, P3G_COLLISION_BLOCK)
+    db.clone()
+}
+/// 20x50 terrestrial fixture: core and subsurface dirt, surface grass from y=20 with sky above, air layers.
+priv fn p3g_t_terr(surf_sel: str, cave_density: f32, enclose: bool, ocean: bool) -> WltTerrestrial {
+    let core_r = wlt_t_wregion("dirt".clone(), if ocean { "zero".clone() } else { "solid".clone() }, "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone())
+    core_r.ocean_liquid = if ocean { 2u8 } else { 0u8 }
+    core_r.ocean_liquid_level = 15i64
+    core_r.enclose_liquids = false
+    let sub_r = wlt_t_wregion("dirt".clone(), "solid".clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone())
+    sub_r.cave_liquid = 1u8
+    sub_r.cave_liquid_seed_density = cave_density.clone()
+    sub_r.enclose_liquids = enclose.clone()
+    let surf_r = wlt_t_wregion("grass".clone(), surf_sel.clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone())
+    let atmo_r = wlt_t_wregion("grass".clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone(), "zero".clone())
+    WltTerrestrial { common: wlt_t_wcommon(20u64, 50u64), primary_biome: "grass".clone(), primary_surface_liquid: 0u8, size_name: "tiny".clone(), hue_shift: 0.0f32, sky_coloring: wlt_sky_coloring_new(), day_length: 100.0f32, block_noise_config: std.json.Value.Null, blend_noise_config: std.json.Value.Null, blend_size: 2.0f32, space_layer: wlt_t_wlayer(45i64, 48i64, atmo_r.clone()), atmosphere_layer: wlt_t_wlayer(40i64, 45i64, atmo_r.clone()), surface_layer: wlt_t_wlayer(20i64, 30i64, surf_r.clone()), subsurface_layer: wlt_t_wlayer(10i64, 15i64, sub_r.clone()), underground_layers: Vec.new<WltTerrLayer>(), core_layer: wlt_t_wlayer(0i64, 5i64, core_r.clone()) }
+}
+priv fn p3g_t_world(surf_sel: str, cave_density: f32, enclose: bool, ocean: bool) -> (P3gWorld, str) {
+    let p = wlt_params_terr(p3g_t_terr(surf_sel.clone(), cave_density.clone(), enclose.clone(), ocean.clone()))
+    p3g_world_from_params(p.clone(), p3g_t_jp("{\"seed\":1}".clone()), 42u64, wlt_t_tcfg(), p3g_t_env(), p3t_mat_db_new(), p3g_t_matdb())
+}
+/// Carve a rectangle to air with the given background; fg 65535 leaves an open tile.
+priv fn p3g_t_carve(w0: P3gWorld, x0: i64, y0: i64, x1: i64, y1: i64, bg: u16) -> P3gWorld {
+    let w = w0.clone()
+    let x = x0
+    while x < x1.clone() {
+        let y = y0.clone()
+        while y < y1.clone() {
+            let t = p3t_grid_tile(w.grid.clone(), x.clone(), y.clone())
+            t.fg = 65535u16
+            t.bg = bg.clone()
+            t.fg_mod = 65535u16
+            t.bg_mod = 65535u16
+            w.grid = p3t_grid_set_tile(w.grid.clone(), x.clone(), y.clone(), t.clone())
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    w.clone()
+}
+/// Empty the foreground only, keeping the background: a hole with background behind it.
+priv fn p3g_t_hole(w0: P3gWorld, x: i64, y: i64) -> P3gWorld {
+    let w = w0.clone()
+    let t = p3t_grid_tile(w.grid.clone(), x.clone(), y.clone())
+    t.fg = 65535u16
+    t.fg_mod = 65535u16
+    w.grid = p3t_grid_set_tile(w.grid.clone(), x.clone(), y.clone(), t.clone())
+    w.clone()
+}
+priv fn p3g_t_liquid_count(g: P3tGrid, x0: i64, y0: i64, x1: i64, y1: i64) -> u64 {
+    let n = 0u64
+    let x = x0
+    while x < x1.clone() {
+        let y = y0.clone()
+        while y < y1.clone() {
+            if p3t_grid_tile(g.clone(), x.clone(), y.clone()).liq != 0u8 { n = n + 1u64 }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    n
+}
+
+test "bloodbound.P3g sector generation levels" {
+    let s0 = WsSector { x: 0i64, y: 0i64 }
+    let tr = p3g_t_world("flat".clone(), 0.0f32, true, false)
+    assert tr.1 == ""
+    let w0 = tr.0.clone()
+    assert w0.grid.w == 20i64 && w0.grid.h == 50i64
+    assert p3g_world_sector_level(w0.clone(), s0.clone()) == P3G_LEVEL_NONE
+
+    let w1 = p3g_world_generate_sector(w0.clone(), s0.clone(), P3G_LEVEL_BASE_TILES)
+    assert p3g_world_sector_level(w1.clone(), s0.clone()) == P3G_LEVEL_BASE_TILES
+    let top = p3t_grid_tile(w1.grid.clone(), 3i64, 29i64)
+    assert top.fg == 100u16 && top.bg == 100u16 && top.fg_hue == 7u8 && top.bg_hue == 7u8
+    assert top.fg_mod == 65535u16 && top.bg_mod == 65535u16 && top.collision == 0u8
+    assert top.block_biome == wlt_block_biome_index(w1.template.clone(), 3i64, 29i64)
+    assert p3t_grid_tile(w1.grid.clone(), 3i64, 30i64).fg == 65535u16
+    let mid = p3t_grid_tile(w1.grid.clone(), 3i64, 15i64)
+    assert mid.fg == 200u16 && mid.bg == 200u16 && mid.fg_hue == 9u8
+    assert p3t_grid_tile(w1.grid.clone(), 3i64, 31i64).fg == 65535u16
+
+    let w1b = p3g_world_generate_sector(w1.clone(), s0.clone(), P3G_LEVEL_BASE_TILES)
+    assert p3g_world_sector_level(w1b.clone(), s0.clone()) == P3G_LEVEL_BASE_TILES
+    assert stv_eq(p3t_grid_tile(w1b.grid.clone(), 3i64, 29i64), top.clone())
+
+    let w2 = p3g_world_generate_sector(w1b.clone(), s0.clone(), P3G_LEVEL_MICRO_DUNGEONS)
+    assert p3g_world_sector_level(w2.clone(), s0.clone()) == P3G_LEVEL_MICRO_DUNGEONS
+    let w3 = p3g_world_generate_sector(w2.clone(), s0.clone(), P3G_LEVEL_CAVE_LIQUID)
+    assert p3g_world_sector_level(w3.clone(), s0.clone()) == P3G_LEVEL_CAVE_LIQUID
+    assert p3t_grid_tile(w3.grid.clone(), 3i64, 29i64).collision == 0u8
+
+    let w4 = p3g_world_generate_sector(w3.clone(), s0.clone(), P3G_LEVEL_FINALIZE)
+    assert p3g_world_sector_level(w4.clone(), s0.clone()) == P3G_LEVEL_FINALIZE
+    let ft = p3t_grid_tile(w4.grid.clone(), 3i64, 29i64)
+    assert ft.fg_mod == 300u16 && ft.fg_mod_hue == 7u8 && ft.bg_mod == 65535u16
+    assert ft.collision == 5u8
+    assert p3t_grid_tile(w4.grid.clone(), 3i64, 15i64).fg_mod == 65535u16
+    assert p3t_grid_tile(w4.grid.clone(), 3i64, 30i64).collision == 1u8
+    let w4b = p3g_world_generate_sector(w4.clone(), s0.clone(), P3G_LEVEL_FINALIZE)
+    assert stv_eq(p3t_grid_tile(w4b.grid.clone(), 3i64, 29i64), ft.clone())
+
+    let wbad = p3g_world_generate_sector(w0.clone(), WsSector { x: 1i64, y: 0i64 }, 99i64)
+    assert p3g_world_sector_level(wbad.clone(), WsSector { x: 1i64, y: 0i64 }) == P3G_LEVEL_NONE
+    assert p3t_grid_loaded_sectors(wbad.grid.clone()).len() == 0u64
+    let wcap = p3g_world_generate_sector(w0.clone(), WsSector { x: 0i64, y: 1i64 }, 99i64)
+    assert p3g_world_sector_level(wcap.clone(), WsSector { x: 0i64, y: 1i64 }) == P3G_LEVEL_FINALIZE
+    assert p3t_grid_tile(wcap.grid.clone(), 3i64, 35i64).fg == 65535u16
+    assert p3t_grid_tile(wcap.grid.clone(), 3i64, 35i64).collision == 1u8
+    let all = p3g_world_generate_all(w0.clone(), P3G_LEVEL_FINALIZE)
+    assert p3t_grid_loaded_sectors(all.grid.clone()).len() == 2u64
+    assert p3g_world_sector_level(all.clone(), s0.clone()) == P3G_LEVEL_FINALIZE
+}
+
+test "bloodbound.P3g surface by biome selector" {
+    let w0 = p3g_t_world("ridge".clone(), 0.0f32, true, false)
+    assert w0.1 == ""
+    let ws = p3g_world_generate_all(w0.0.clone(), P3G_LEVEL_BASE_TILES)
+    let heights = Vec.new<i64>()
+    let x = 0i64
+    while x < 20i64 {
+        let y = p3g_column_surface(ws.grid.clone(), x.clone(), 45i64)
+        assert y >= 29i64 && y <= 44i64
+        let st = p3t_grid_tile(ws.grid.clone(), x.clone(), y.clone())
+        assert st.fg == 100u16 && st.bg == 100u16
+        assert st.block_biome == wlt_block_biome_index(ws.template.clone(), x.clone(), y.clone())
+        assert p3g_biome_main_block(ws.template.clone(), st.block_biome.clone()) == 100u16
+        assert p3t_grid_tile(ws.grid.clone(), x.clone(), y.clone() + 1i64).fg == 65535u16
+        assert wlt_block_info(ws.template.clone(), x.clone(), y.clone()).terrain == true
+        assert wlt_block_info(ws.template.clone(), x.clone(), y.clone() + 1i64).terrain == false
+        let yy = y + 1i64
+        while yy < 45i64 {
+            assert p3t_grid_tile(ws.grid.clone(), x.clone(), yy.clone()).fg == 65535u16
+            yy = yy + 1i64
+        }
+        let yd = 10i64
+        while yd < 20i64 {
+            let d = p3t_grid_tile(ws.grid.clone(), x.clone(), yd.clone())
+            assert d.fg == 200u16 && d.bg == 200u16
+            assert p3g_biome_main_block(ws.template.clone(), d.block_biome.clone()) == 200u16
+            yd = yd + 1i64
+        }
+        if p3g_set_has_heights(heights.clone(), y.clone()) == false { heights.push(y.clone()) }
+        x = x + 1i64
+    }
+    assert heights.len() >= 2u64
+    assert p3g_column_surface(ws.grid.clone(), 3i64, 49i64) >= 29i64
+    assert p3g_column_surface(p3t_grid_new(20i64, 50i64), 3i64, 49i64) == -1i64
+}
+priv fn p3g_set_has_heights(hs: Vec<i64>, v: i64) -> bool {
+    let i = 0u64
+    while i < hs.len() {
+        if hs[i].clone() == v.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+test "bloodbound.P3g cave liquid levels" {
+    let cl = Vec.new<(i64, i64)>()
+    cl.push((2i64, 3i64)); cl.push((2i64, 4i64)); cl.push((3i64, 3i64)); cl.push((3i64, 4i64)); cl.push((4i64, 3i64)); cl.push((4i64, 4i64))
+    let fl = cl.clone()
+    fl = p3g_set_add(fl.clone(), (1i64, 3i64)); fl = p3g_set_add(fl.clone(), (5i64, 3i64))
+    fl = p3g_set_add(fl.clone(), (1i64, 4i64)); fl = p3g_set_add(fl.clone(), (5i64, 4i64))
+    fl = p3g_set_add(fl.clone(), (2i64, 2i64)); fl = p3g_set_add(fl.clone(), (3i64, 2i64)); fl = p3g_set_add(fl.clone(), (4i64, 2i64))
+    fl = p3g_set_add(fl.clone(), (2i64, 5i64)); fl = p3g_set_add(fl.clone(), (3i64, 5i64)); fl = p3g_set_add(fl.clone(), (4i64, 5i64))
+    let res = p3g_level_cluster(cl.clone(), fl.clone(), Vec.new<((i64, i64), f32)>())
+    assert res.len() == 6u64
+    assert res[0u64].clone().0.0 == 2i64 && res[0u64].clone().0.1 == 3i64 && res[0u64].clone().1 == 2.0f32
+    assert res[1u64].clone().0.1 == 4i64 && res[1u64].clone().1 == 1.0f32
+    assert res[5u64].clone().0.0 == 4i64 && res[5u64].clone().0.1 == 4i64 && res[5u64].clone().1 == 1.0f32
+
+    let leaky = Vec.new<(i64, i64)>()
+    leaky.push((2i64, 3i64)); leaky.push((4i64, 3i64))
+    let lf = leaky.clone()
+    lf = p3g_set_add(lf.clone(), (1i64, 3i64)); lf = p3g_set_add(lf.clone(), (5i64, 3i64))
+    lf = p3g_set_add(lf.clone(), (2i64, 2i64)); lf = p3g_set_add(lf.clone(), (4i64, 2i64))
+    lf = p3g_set_add(lf.clone(), (2i64, 4i64)); lf = p3g_set_add(lf.clone(), (4i64, 4i64))
+    let lres = p3g_level_cluster(leaky.clone(), lf.clone(), Vec.new<((i64, i64), f32)>())
+    assert lres.len() == 0u64
+
+    let shaft = Vec.new<(i64, i64)>()
+    shaft.push((2i64, 5i64)); shaft.push((2i64, 6i64))
+    let sf = shaft.clone()
+    sf = p3g_set_add(sf.clone(), (1i64, 5i64)); sf = p3g_set_add(sf.clone(), (3i64, 5i64))
+    sf = p3g_set_add(sf.clone(), (1i64, 6i64)); sf = p3g_set_add(sf.clone(), (3i64, 6i64))
+    sf = p3g_set_add(sf.clone(), (2i64, 4i64))
+    let sres = p3g_level_cluster(shaft.clone(), sf.clone(), Vec.new<((i64, i64), f32)>())
+    assert sres.len() == 2u64
+    assert sres[0u64].clone().1 == 2.0f32 && sres[1u64].clone().1 == 1.0f32
+
+    let spots = Vec.new<(i64, i64)>()
+    spots.push((0i64, 0i64)); spots.push((1i64, 0i64)); spots.push((5i64, 0i64))
+    let filled = spots.clone()
+    filled = p3g_set_add(filled.clone(), (-1i64, 0i64)); filled = p3g_set_add(filled.clone(), (2i64, 0i64))
+    filled = p3g_set_add(filled.clone(), (4i64, 0i64)); filled = p3g_set_add(filled.clone(), (6i64, 0i64))
+    filled = p3g_set_add(filled.clone(), (0i64, 1i64)); filled = p3g_set_add(filled.clone(), (0i64, -1i64))
+    filled = p3g_set_add(filled.clone(), (1i64, 1i64)); filled = p3g_set_add(filled.clone(), (1i64, -1i64))
+    filled = p3g_set_add(filled.clone(), (5i64, 1i64)); filled = p3g_set_add(filled.clone(), (5i64, -1i64))
+    let dres = p3g_determine_liquid_level(20i64, spots.clone(), filled.clone())
+    assert dres.len() == 3u64
+    assert dres[0u64].clone().0.0 == 0i64 && dres[0u64].clone().1 == 1.0f32
+    assert dres[1u64].clone().0.0 == 1i64 && dres[1u64].clone().1 == 1.0f32
+    assert dres[2u64].clone().0.0 == 5i64 && dres[2u64].clone().1 == 1.0f32
+}
+
+test "bloodbound.P3g cave liquid in sector" {
+    let s0 = WsSector { x: 0i64, y: 0i64 }
+    let w0 = p3g_t_world("flat".clone(), 20.0f32, true, false)
+    assert w0.1 == ""
+    let w1 = p3g_world_generate_sector(w0.0.clone(), s0.clone(), P3G_LEVEL_BASE_TILES)
+    let w2 = p3g_t_carve(w1.clone(), 3i64, 10i64, 9i64, 15i64, 200u16)
+    assert p3t_grid_tile(w2.grid.clone(), 5i64, 12i64).fg == 65535u16
+    let w3 = p3g_world_generate_sector(w2.clone(), s0.clone(), P3G_LEVEL_CAVE_LIQUID)
+    assert p3g_world_sector_level(w3.clone(), s0.clone()) == P3G_LEVEL_CAVE_LIQUID
+    let t = p3t_grid_tile(w3.grid.clone(), 3i64, 10i64)
+    assert t.liq == 1u8 && t.liq_level == 1.0f32 && t.liq_pressure == 5.0f32 && t.liq_source == false
+    assert p3t_grid_tile(w3.grid.clone(), 8i64, 14i64).liq_pressure == 1.0f32
+    assert p3t_grid_tile(w3.grid.clone(), 5i64, 12i64).liq_pressure == 3.0f32
+    assert p3t_grid_tile(w3.grid.clone(), 2i64, 10i64).liq == 0u8
+    assert p3t_grid_tile(w3.grid.clone(), 9i64, 10i64).liq == 0u8
+    assert p3g_t_liquid_count(w3.grid.clone(), 0i64, 0i64, 20i64, 50i64) == 30u64
+
+    let we = p3g_world_generate_sector(p3g_t_carve(w1.clone(), 3i64, 10i64, 9i64, 15i64, 65535u16), s0.clone(), P3G_LEVEL_CAVE_LIQUID)
+    let te = p3t_grid_tile(we.grid.clone(), 3i64, 10i64)
+    assert te.liq == 1u8 && te.liq_pressure == 5.0f32 && te.bg == 200u16
+
+    let wo = p3g_t_world("flat".clone(), 20.0f32, false, false)
+    let wv = p3g_world_generate_sector(wo.0.clone(), s0.clone(), P3G_LEVEL_BASE_TILES)
+    let wv = p3g_world_generate_sector(p3g_t_carve(wv.clone(), 3i64, 10i64, 9i64, 15i64, 65535u16), s0.clone(), P3G_LEVEL_CAVE_LIQUID)
+    assert p3t_grid_tile(wv.grid.clone(), 3i64, 10i64).liq == 0u8
+    assert p3t_grid_tile(wv.grid.clone(), 3i64, 10i64).bg == 65535u16
+
+    let wd0 = p3g_t_world("flat".clone(), 0.0f32, true, false)
+    let wd1 = p3g_world_generate_sector(wd0.0.clone(), s0.clone(), P3G_LEVEL_BASE_TILES)
+    let wd = p3g_world_generate_sector(p3g_t_carve(wd1.clone(), 3i64, 10i64, 9i64, 15i64, 200u16), s0.clone(), P3G_LEVEL_FINALIZE)
+    assert p3t_grid_tile(wd.grid.clone(), 5i64, 12i64).liq == 0u8
+}
+
+test "bloodbound.P3g finalize grass ocean and collision" {
+    let s0 = WsSector { x: 0i64, y: 0i64 }
+    let w0 = p3g_t_world("flat".clone(), 0.0f32, true, false)
+    assert w0.1 == ""
+    let w1 = p3g_world_generate_sector(w0.0.clone(), s0.clone(), P3G_LEVEL_BASE_TILES)
+    let w2 = p3g_t_carve(w1.clone(), 4i64, 25i64, 5i64, 26i64, 65535u16)
+    let w2 = p3g_t_hole(w2.clone(), 6i64, 25i64)
+    let w3 = p3g_world_generate_sector(w2.clone(), s0.clone(), P3G_LEVEL_FINALIZE)
+    let s = p3t_grid_tile(w3.grid.clone(), 3i64, 29i64)
+    assert s.fg_mod == 300u16 && s.fg_mod_hue == 7u8 && s.bg_mod == 65535u16 && s.bg_mod_hue == 0u8
+    assert s.collision == 5u8
+    let mdb = p3g_t_matdb()
+    assert p3g_fg_collision(mdb.clone(), 100u16, 100u16, 0u8) == 5u8
+    assert p3g_fg_collision(mdb.clone(), 65535u16, 100u16, 5u8) == 5u8
+    assert p3g_fg_collision(mdb.clone(), 100u16, 65535u16, 5u8) == 1u8
+    assert p3g_fg_collision(mdb.clone(), 200u16, 100u16, 2u8) == 2u8
+    assert p3g_fg_collision(mdb.clone(), 65535u16, 200u16, 4u8) == 5u8
+    assert p3g_mat_collision(mdb.clone(), 65535u16) == 1u8
+    assert p3g_mat_collision(mdb.clone(), 777u16) == 5u8
+    assert p3t_grid_tile(w3.grid.clone(), 3i64, 28i64).fg_mod == 65535u16
+    let ceil1 = p3t_grid_tile(w3.grid.clone(), 4i64, 26i64)
+    assert ceil1.fg_mod == 303u16 && ceil1.fg_mod_hue == 7u8
+    let floor1 = p3t_grid_tile(w3.grid.clone(), 4i64, 24i64)
+    assert floor1.fg_mod == 300u16 && floor1.fg_mod_hue == 7u8 && floor1.collision == 5u8
+    assert p3t_grid_tile(w3.grid.clone(), 4i64, 25i64).fg_mod == 65535u16
+    assert p3t_grid_tile(w3.grid.clone(), 4i64, 25i64).bg_mod == 65535u16
+    let ceil2 = p3t_grid_tile(w3.grid.clone(), 6i64, 26i64)
+    assert ceil2.fg_mod == 304u16 && ceil2.fg_mod_hue == 7u8
+    let floor2 = p3t_grid_tile(w3.grid.clone(), 6i64, 24i64)
+    assert floor2.fg_mod == 301u16 && floor2.fg_mod_hue == 7u8
+    assert p3t_grid_tile(w3.grid.clone(), 3i64, 15i64).collision == 5u8
+    assert p3t_grid_tile(w3.grid.clone(), 3i64, 30i64).collision == 1u8
+
+    let wo = p3g_t_world("flat".clone(), 0.0f32, true, true)
+    assert wo.1 == ""
+    let wb = p3g_world_generate_sector(wo.0.clone(), s0.clone(), P3G_LEVEL_BASE_TILES)
+    let ow = p3t_grid_tile(wb.grid.clone(), 1i64, 3i64)
+    assert ow.fg == 65535u16 && ow.bg == 65535u16 && ow.liq == 2u8
+    assert ow.liq_source == true && ow.liq_level == 1.0f32 && ow.liq_pressure == 12.0f32
+    let wc = wb.clone()
+    let bt = p3t_grid_tile(wc.grid.clone(), 2i64, 4i64)
+    bt.bg = 100u16
+    wc.grid = p3t_grid_set_tile(wc.grid.clone(), 2i64, 4i64, bt.clone())
+    let wf = p3g_world_generate_sector(wc.clone(), s0.clone(), P3G_LEVEL_FINALIZE)
+    let keep = p3t_grid_tile(wf.grid.clone(), 1i64, 3i64)
+    assert keep.liq_source == true && keep.liq_pressure == 12.0f32
+    let cut = p3t_grid_tile(wf.grid.clone(), 2i64, 4i64)
+    assert cut.liq_source == false && cut.liq_pressure == 11.0f32 && cut.liq == 2u8
+}
