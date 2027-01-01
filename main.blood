@@ -158109,3 +158109,682 @@ test "P2b disconnect mid exchange over tcp" {
     }
 }
 
+// P3a-1: sector tile grid, template block-info fill, tile render quads on the E12r tape.
+// Originals: StarWorldGeneration.cpp:783-840 prepareTiles, StarWorldTiles.hpp:16-57 WorldTile,
+// StarTilePainter.cpp:170-345 terrain primitives, StarTilePainter.cpp:150-168 camera transform,
+// StarWorldClient.cpp:689-708 RenderTile, StarWorldTemplate.cpp:392-410 biome hue shifts,
+// StarGameTypes.hpp:111-118 TilePixels/WorldSectorSize.
+// Injected: material render profiles and tile crops (P3tAtlas) replace the MaterialDatabase.
+// Deferred: tile damage/light, texture group atlas, neighbour piece matching, chunk cache hash.
+// Divergence: layer order is background then foreground (material zLevel not modelled);
+// E223b WLT_NO_MOD_ID (0) maps to tile NoModId (65535).
+
+priv const P3T_SECTOR_SIZE: i64 = 32i64
+priv const P3T_RENDER_CHUNK: i64 = 16i64
+priv const P3T_TILE_PIXELS: f32 = 8.0f32
+priv const P3T_MAT_EMPTY: u16 = 65535u16
+priv const P3T_MAT_NULL: u16 = 65534u16
+priv const P3T_NO_MOD: u16 = 65535u16
+priv const P3T_FIRST_META_MATERIAL: u16 = 65500u16
+priv const P3T_FIRST_META_MOD: u16 = 65520u16
+
+priv struct P3tChunk { sector: WsSector, tiles: Vec<ServerTile> }
+priv fn p3t_chunk_new(sector: WsSector) -> P3tChunk {
+    let tiles = Vec.new<ServerTile>()
+    let i = 0u64
+    while i < 1024u64 {
+        tiles.push(stv_default())
+        i = i + 1u64
+    }
+    P3tChunk { sector: sector.clone(), tiles: tiles.clone() }
+}
+priv fn p3t_chunk_index(lx: i64, ly: i64) -> u64 { (ly * P3T_SECTOR_SIZE + lx).to_u64() }
+priv fn p3t_chunk_tile(c: P3tChunk, lx: i64, ly: i64) -> ServerTile { c.tiles[p3t_chunk_index(lx, ly)].clone() }
+priv fn p3t_chunk_set_tile(c0: P3tChunk, lx: i64, ly: i64, t: ServerTile) -> P3tChunk {
+    let c = c0.clone()
+    c.tiles[p3t_chunk_index(lx, ly)] = t.clone()
+    c.clone()
+}
+
+priv struct P3tGrid { w: i64, h: i64, default_tile: ServerTile, chunks: Vec<P3tChunk> }
+priv fn p3t_grid_new(w: i64, h: i64) -> P3tGrid {
+    P3tGrid { w: w, h: h, default_tile: stv_default(), chunks: Vec.new<P3tChunk>() }
+}
+priv fn p3t_grid_size(g: P3tGrid) -> (i64, i64) { (g.w.clone(), g.h.clone()) }
+priv fn p3t_grid_default_tile(g: P3tGrid) -> ServerTile { g.default_tile.clone() }
+priv fn p3t_grid_wrap_x(g: P3tGrid, x: i64) -> i64 { ws_pmod(x.clone(), g.w.clone()) }
+priv fn p3t_grid_sector_for(g: P3tGrid, x: i64, y: i64) -> WsSector { ws_sector_for(g.w.clone(), g.h.clone(), x.clone(), y.clone()) }
+priv fn p3t_grid_sector_valid(g: P3tGrid, s: WsSector) -> bool { ws_sector_valid(g.w.clone(), g.h.clone(), s.clone()) }
+priv fn p3t_grid_chunk_index(g: P3tGrid, s: WsSector) -> i64 {
+    let i = 0u64
+    while i < g.chunks.len() {
+        if ws_sector_eq(g.chunks[i].sector.clone(), s.clone()) { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn p3t_grid_sector_loaded(g: P3tGrid, s: WsSector) -> bool { p3t_grid_chunk_index(g.clone(), s.clone()) >= 0i64 }
+priv fn p3t_grid_load_default(g0: P3tGrid, s: WsSector) -> P3tGrid {
+    let g = g0.clone()
+    if !p3t_grid_sector_valid(g.clone(), s.clone()) { return g.clone() }
+    if p3t_grid_sector_loaded(g.clone(), s.clone()) { return g.clone() }
+    g.chunks.push(p3t_chunk_new(s.clone()))
+    g.clone()
+}
+priv fn p3t_grid_load_chunk(g0: P3tGrid, c: P3tChunk) -> P3tGrid {
+    let g = g0.clone()
+    let idx = p3t_grid_chunk_index(g.clone(), c.sector.clone())
+    if idx >= 0i64 {
+        g.chunks[idx.to_u64()] = c.clone()
+    } else {
+        g.chunks.push(c.clone())
+    }
+    g.clone()
+}
+priv fn p3t_grid_unload(g0: P3tGrid, s: WsSector) -> (P3tGrid, bool) {
+    let g = g0.clone()
+    let out = Vec.new<P3tChunk>()
+    let removed = false
+    let i = 0u64
+    while i < g.chunks.len() {
+        if ws_sector_eq(g.chunks[i].sector.clone(), s.clone()) { removed = true } else { out.push(g.chunks[i].clone()) }
+        i = i + 1u64
+    }
+    g.chunks = out.clone()
+    (g.clone(), removed.clone())
+}
+priv fn p3t_grid_loaded_sectors(g: P3tGrid) -> Vec<WsSector> {
+    let out = Vec.new<WsSector>()
+    let i = 0u64
+    while i < g.chunks.len() {
+        out.push(g.chunks[i].sector.clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p3t_grid_tile_loaded(g: P3tGrid, x: i64, y: i64) -> bool {
+    p3t_grid_sector_loaded(g.clone(), p3t_grid_sector_for(g.clone(), x.clone(), y.clone()))
+}
+priv fn p3t_grid_tile(g: P3tGrid, x: i64, y: i64) -> ServerTile {
+    let s = p3t_grid_sector_for(g.clone(), x.clone(), y.clone())
+    let idx = p3t_grid_chunk_index(g.clone(), s.clone())
+    if idx < 0i64 { return g.default_tile.clone() }
+    let c = g.chunks[idx.to_u64()].clone()
+    let lx = p3t_grid_wrap_x(g.clone(), x.clone()) - c.sector.x.clone() * P3T_SECTOR_SIZE
+    let ly = y.clone() - c.sector.y.clone() * P3T_SECTOR_SIZE
+    if lx < 0i64 || lx >= P3T_SECTOR_SIZE || ly < 0i64 || ly >= P3T_SECTOR_SIZE { return g.default_tile.clone() }
+    p3t_chunk_tile(c.clone(), lx.clone(), ly.clone())
+}
+priv fn p3t_grid_set_tile(g0: P3tGrid, x: i64, y: i64, t: ServerTile) -> P3tGrid {
+    let g = g0.clone()
+    let s = p3t_grid_sector_for(g.clone(), x.clone(), y.clone())
+    let idx = p3t_grid_chunk_index(g.clone(), s.clone())
+    if idx < 0i64 { return g.clone() }
+    let c = g.chunks[idx.to_u64()].clone()
+    let lx = p3t_grid_wrap_x(g.clone(), x.clone()) - c.sector.x.clone() * P3T_SECTOR_SIZE
+    let ly = y.clone() - c.sector.y.clone() * P3T_SECTOR_SIZE
+    if lx < 0i64 || lx >= P3T_SECTOR_SIZE || ly < 0i64 || ly >= P3T_SECTOR_SIZE { return g.clone() }
+    g.chunks[idx.to_u64()] = p3t_chunk_set_tile(c, lx.clone(), ly.clone(), t.clone())
+    g.clone()
+}
+
+priv struct P3tMatDb { mods_off: Vec<u16> }
+priv fn p3t_mat_db_new() -> P3tMatDb { P3tMatDb { mods_off: Vec.new<u16>() } }
+priv fn p3t_mat_db_disable_mods(db0: P3tMatDb, material: u16) -> P3tMatDb {
+    let db = db0.clone()
+    let i = 0u64
+    while i < db.mods_off.len() {
+        if db.mods_off[i] == material { return db.clone() }
+        i = i + 1u64
+    }
+    db.mods_off.push(material.clone())
+    db.clone()
+}
+priv fn p3t_mat_db_no_mods(db: P3tMatDb, material: u16) -> bool {
+    let i = 0u64
+    while i < db.mods_off.len() {
+        if db.mods_off[i] == material { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn p3t_mat_is_real(m: u16) -> bool { m < P3T_FIRST_META_MATERIAL }
+priv fn p3t_mod_is_real(m: u16) -> bool { m < P3T_FIRST_META_MOD }
+priv fn p3t_supports_mod(db: P3tMatDb, material: u16, mod: u16) -> bool {
+    if mod == P3T_NO_MOD { return true }
+    if !p3t_mat_is_real(material.clone()) { return false }
+    if !p3t_mod_is_real(mod.clone()) { return false }
+    !p3t_mat_db_no_mods(db.clone(), material.clone())
+}
+priv fn p3t_mod_from_block(m: i64) -> u16 {
+    if m == WLT_NO_MOD_ID { P3T_NO_MOD } else { m.to_u16() }
+}
+
+/// biomeMaterialHueShift (StarWorldTemplate.cpp:392-400).
+priv fn p3t_hue_material(t: WltTemplate, biome_index: u8, material: u16) -> u8 {
+    if biome_index == WLY_NULL_BIOME_INDEX { return 0u8 }
+    if t.layout is .Some(lay) {
+        let bo = wlt_biome_at(lay.clone(), biome_index.clone())
+        if bo is .Some(b) {
+            if material.to_i64() == b.main_block { return b.material_hue.to_u8() }
+        }
+    }
+    0u8
+}
+/// biomeModHueShift (StarWorldTemplate.cpp:402-410).
+priv fn p3t_hue_mod(t: WltTemplate, biome_index: u8, mod: u16) -> u8 {
+    if biome_index == WLY_NULL_BIOME_INDEX { return 0u8 }
+    if t.layout is .Some(lay) {
+        let bo = wlt_biome_at(lay.clone(), biome_index.clone())
+        if bo is .Some(b) {
+            let m = mod.to_i64()
+            if m == b.surface.grass_mod || m == b.surface.ceiling_mod || m == b.underground.grass_mod || m == b.underground.ceiling_mod {
+                return b.material_hue.to_u8()
+            }
+        }
+    }
+    0u8
+}
+
+/// prepareTiles per-tile body (StarWorldGeneration.cpp:798-836).
+priv fn p3t_prepare_tile(t: WltTemplate, db: P3tMatDb, tile0: ServerTile, x: i64, y: i64) -> ServerTile {
+    let tile = tile0.clone()
+    let b = wlt_block_info(t.clone(), x.clone(), y.clone())
+    tile.block_biome = b.block_biome_index.clone()
+    tile.env_biome = b.environment_biome_index.clone()
+    tile.biome_transition = b.biome_transition.clone()
+    if tile.fg == P3T_MAT_NULL {
+        tile.fg = b.foreground.clone().to_u16()
+        tile.fg_var = 0u8
+        tile.fg_hue = p3t_hue_material(t.clone(), tile.block_biome.clone(), tile.fg.clone())
+        let fgm = p3t_mod_from_block(b.foreground_mod.clone())
+        if p3t_supports_mod(db.clone(), tile.fg.clone(), fgm.clone()) {
+            tile.fg_mod = fgm.clone()
+            tile.fg_mod_hue = p3t_hue_mod(t.clone(), tile.block_biome.clone(), tile.fg_mod.clone())
+        }
+    }
+    if tile.bg == P3T_MAT_NULL {
+        tile.bg = b.background.clone().to_u16()
+        tile.bg_var = 0u8
+        tile.bg_hue = p3t_hue_material(t.clone(), tile.block_biome.clone(), tile.bg.clone())
+        let bgm = p3t_mod_from_block(b.background_mod.clone())
+        if p3t_supports_mod(db.clone(), tile.bg.clone(), bgm.clone()) {
+            tile.bg_mod = bgm.clone()
+            tile.bg_mod_hue = p3t_hue_mod(t.clone(), tile.block_biome.clone(), tile.bg_mod.clone())
+        }
+    }
+    if tile.fg != P3T_MAT_EMPTY {
+        tile.liq = 0u8
+        tile.liq_level = 0.0f32
+        tile.liq_pressure = 0.0f32
+        tile.liq_source = false
+    } else if b.ocean_liquid.clone() != 0u8 && y.clone() < b.ocean_liquid_level.clone() {
+        let pressure = (b.ocean_liquid_level.clone() - y.clone()).to_f32()
+        if tile.bg == P3T_MAT_EMPTY {
+            let ls = liq_store_endless(b.ocean_liquid.clone().to_i64(), pressure.clone())
+            tile.liq = ls.liquid.to_u8()
+            tile.liq_level = ls.level.clone()
+            tile.liq_pressure = ls.pressure.clone()
+            tile.liq_source = ls.source.clone()
+        } else if b.enclose_liquids.clone() {
+            let ls = liq_store_filled(b.ocean_liquid.clone().to_i64(), 1.0f32, .Some(pressure.clone()))
+            tile.liq = ls.liquid.to_u8()
+            tile.liq_level = ls.level.clone()
+            tile.liq_pressure = ls.pressure.clone()
+            tile.liq_source = ls.source.clone()
+        }
+    }
+    tile.clone()
+}
+
+/// prepareTiles over a rectangle (StarWorldGeneration.cpp:783-840); sectors are loaded with the default tile.
+priv fn p3t_fill_rect(t: WltTemplate, db: P3tMatDb, g0: P3tGrid, r: RectI) -> P3tGrid {
+    let g = g0.clone()
+    let x0 = if r.x0 < 0i64 { 0i64 } else if r.x0 > g.w.clone() { g.w.clone() } else { r.x0.clone() }
+    let x1 = if r.x1 < 0i64 { 0i64 } else if r.x1 > g.w.clone() { g.w.clone() } else { r.x1.clone() }
+    let y0 = if r.y0 < 0i64 { 0i64 } else if r.y0 > g.h.clone() { g.h.clone() } else { r.y0.clone() }
+    let y1 = if r.y1 < 0i64 { 0i64 } else if r.y1 > g.h.clone() { g.h.clone() } else { r.y1.clone() }
+    if x1 <= x0 || y1 <= y0 { return g.clone() }
+    let secs = ws_sectors_for_region(g.w.clone(), g.h.clone(), RectI { x0: x0.clone(), y0: y0.clone(), x1: x1.clone(), y1: y1.clone() })
+    let si = 0u64
+    while si < secs.len() {
+        g = p3t_grid_load_default(g.clone(), secs[si].clone())
+        si = si + 1u64
+    }
+    let x = x0
+    while x < x1 {
+        let y = y0
+        while y < y1 {
+            let cur = p3t_grid_tile(g.clone(), x.clone(), y.clone())
+            g = p3t_grid_set_tile(g.clone(), x.clone(), y.clone(), p3t_prepare_tile(t.clone(), db.clone(), cur.clone(), x.clone(), y.clone()))
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    g.clone()
+}
+priv fn p3t_fill_sector(t: WltTemplate, db: P3tMatDb, g0: P3tGrid, s: WsSector) -> P3tGrid {
+    p3t_fill_rect(t.clone(), db.clone(), g0.clone(), ws_sector_region(g0.w.clone(), g0.h.clone(), s.clone()))
+}
+
+/// RenderTile from a tile (StarWorldClient.cpp:689-708); damage stays Protected (Deferred).
+priv fn p3t_render_tile(s: ServerTile) -> RenderTile {
+    RenderTile {
+        fg: s.fg.clone(), fg_mod: s.fg_mod.clone(), fg_hue: s.fg_hue.clone(), fg_mod_hue: s.fg_mod_hue.clone(), fg_var: s.fg_var.clone(),
+        fg_dmg_level: 0u8, fg_dmg_type: 0u8,
+        bg: s.bg.clone(), bg_mod: s.bg_mod.clone(), bg_hue: s.bg_hue.clone(), bg_mod_hue: s.bg_mod_hue.clone(), bg_var: s.bg_var.clone(),
+        bg_dmg_level: 0u8, bg_dmg_type: 0u8,
+        liq_id: s.liq.clone(), liq_level: float_to_byte_f32(s.liq_level.clone(), false),
+    }
+}
+
+priv struct P3tAtlasEntry { material: u16, u0: f32, v0: f32, u1: f32, v1: f32, occludes: bool }
+priv struct P3tAtlas { tex: RdTexture, entries: Vec<P3tAtlasEntry> }
+priv fn p3t_atlas_new(tex: RdTexture) -> P3tAtlas { P3tAtlas { tex: tex.clone(), entries: Vec.new<P3tAtlasEntry>() } }
+priv fn p3t_atlas_add(a0: P3tAtlas, material: u16, u0: f32, v0: f32, u1: f32, v1: f32, occludes: bool) -> P3tAtlas {
+    let a = a0.clone()
+    a.entries.push(P3tAtlasEntry { material: material.clone(), u0: u0.clone(), v0: v0.clone(), u1: u1.clone(), v1: v1.clone(), occludes: occludes.clone() })
+    a.clone()
+}
+priv fn p3t_atlas_find(a: P3tAtlas, material: u16) -> Option<P3tAtlasEntry> {
+    let i = 0u64
+    while i < a.entries.len() {
+        if a.entries[i].material == material { return .Some(a.entries[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn p3t_atlas_count(a: P3tAtlas) -> u64 { a.entries.len() }
+priv fn p3t_entry_occludes(e: Option<P3tAtlasEntry>) -> bool {
+    if e is .Some(x) { return x.occludes.clone() }
+    false
+}
+
+priv struct P3tLayerColors { background: (u8, u8, u8, u8), foreground: (u8, u8, u8, u8) }
+priv fn p3t_layer_colors_new(background: (u8, u8, u8, u8), foreground: (u8, u8, u8, u8)) -> P3tLayerColors {
+    P3tLayerColors { background: background.clone(), foreground: foreground.clone() }
+}
+
+/// Terrain quad (StarTilePainter.cpp:302-311): world-space tile square with the crop in texture pixels.
+priv fn p3t_material_quad(tex: RdTexture, e: P3tAtlasEntry, x: i64, y: i64, color: (u8, u8, u8, u8)) -> RdQuad {
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    rd_quad_tex_uv(tex.clone(),
+        LV2 { x: fx.clone(), y: fy.clone() }, LV2 { x: e.u0.clone(), y: e.v0.clone() },
+        LV2 { x: fx.clone() + 1.0f32, y: fy.clone() }, LV2 { x: e.u1.clone(), y: e.v0.clone() },
+        LV2 { x: fx.clone() + 1.0f32, y: fy.clone() + 1.0f32 }, LV2 { x: e.u1.clone(), y: e.v1.clone() },
+        LV2 { x: fx.clone(), y: fy.clone() + 1.0f32 }, LV2 { x: e.u0.clone(), y: e.v1.clone() },
+        color.clone(), 1.0f32)
+}
+
+/// Terrain render buffer for a tile rectangle (StarTilePainter.cpp:170-197): background then foreground.
+priv fn p3t_terrain_buffer(g: P3tGrid, r: RectI, atlas: P3tAtlas, colors: P3tLayerColors) -> RdRenderBuffer {
+    let buf = rd_render_buffer_new()
+    let x = r.x0.clone()
+    while x < r.x1.clone() {
+        let y = r.y0.clone()
+        while y < r.y1.clone() {
+            let rt = p3t_render_tile(p3t_grid_tile(g.clone(), x.clone(), y.clone()))
+            if !p3t_entry_occludes(p3t_atlas_find(atlas.clone(), rt.fg.clone())) {
+                let bge = p3t_atlas_find(atlas.clone(), rt.bg.clone())
+                if bge is .Some(e) {
+                    buf.primitives.push(rd_prim_quad(p3t_material_quad(atlas.tex.clone(), e.clone(), x.clone(), y.clone(), colors.background.clone())))
+                }
+            }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    let x2 = r.x0.clone()
+    while x2 < r.x1.clone() {
+        let y2 = r.y0.clone()
+        while y2 < r.y1.clone() {
+            let rt = p3t_render_tile(p3t_grid_tile(g.clone(), x2.clone(), y2.clone()))
+            let fge = p3t_atlas_find(atlas.clone(), rt.fg.clone())
+            if fge is .Some(e) {
+                buf.primitives.push(rd_prim_quad(p3t_material_quad(atlas.tex.clone(), e.clone(), x2.clone(), y2.clone(), colors.foreground.clone())))
+            }
+            y2 = y2 + 1i64
+        }
+        x2 = x2 + 1i64
+    }
+    buf.clone()
+}
+/// Render chunk of RenderChunkSize tiles (StarTilePainter.cpp:176-186).
+priv fn p3t_render_chunk_buffer(g: P3tGrid, cx: i64, cy: i64, atlas: P3tAtlas, colors: P3tLayerColors) -> RdRenderBuffer {
+    let x0 = cx.clone() * P3T_RENDER_CHUNK
+    let y0 = cy.clone() * P3T_RENDER_CHUNK
+    p3t_terrain_buffer(g.clone(), RectI { x0: x0.clone(), y0: y0.clone(), x1: x0.clone() + P3T_RENDER_CHUNK, y1: y0.clone() + P3T_RENDER_CHUNK }, atlas.clone(), colors.clone())
+}
+
+/// Camera transform (StarTilePainter.cpp:158-161): translate(-worldMin), scale(TilePixels*pixelRatio), translate(tileMinScreen).
+priv fn p3t_view_transform(world_min_x: i64, world_min_y: i64, screen_x: f32, screen_y: f32, scale: f32) -> RdMat3F {
+    let t0 = rd_mat3f_translation(-world_min_x.to_f32(), -world_min_y.to_f32())
+    let s = rd_mat3f_scaling_uniform(scale.clone(), 0.0f32, 0.0f32)
+    let t1 = rd_mat3f_translation(screen_x.clone(), screen_y.clone())
+    rd_mat3f_mul(t1.clone(), rd_mat3f_mul(s.clone(), t0.clone()))
+}
+
+/// renderTerrainChunks (StarTilePainter.cpp:150-168): one buffer replay plus a flush.
+priv fn p3t_render_rect(r0: RdRenderer, g: P3tGrid, atlas: P3tAtlas, colors: P3tLayerColors, r: RectI, transform: RdMat3F) -> RdRenderer {
+    let buf = p3t_terrain_buffer(g.clone(), r.clone(), atlas.clone(), colors.clone())
+    let r1 = rd_renderer_render_buffer(r0.clone(), buf.clone(), transform.clone())
+    rd_renderer_flush_default(r1.clone())
+}
+// P3a-1 tests: sector grid, block-info fill, tile render quads on the E12r tape (headless).
+// Vectors: StarWorldGeneration.cpp:783-840 prepareTiles, StarWorldTemplate.cpp:392-410 hue
+// shifts, StarTilePainter.cpp:150-197,302-311 terrain quads and camera transform,
+// StarWorldClient.cpp:689-708 RenderTile.
+
+priv fn p3t_t_biome(name: str, main_block: i64, hue: i64, grass: i64) -> BiomeM {
+    let b = biome_new()
+    b.base_name = name.clone()
+    b.main_block = main_block.clone()
+    b.material_hue = hue.clone()
+    let s = b.surface.clone()
+    s.grass_mod = grass.clone()
+    b.surface = s.clone()
+    b.clone()
+}
+priv fn p3t_t_factory() -> WlyBiomeFactory {
+    let f = wly_biome_factory_new()
+    let a = p3t_t_biome("alpha".clone(), 100i64, 7i64, 0i64)
+    let b = p3t_t_biome("beta".clone(), 200i64, 9i64, 300i64)
+    let sb = Vec.new<i64>()
+    sb.push(201i64)
+    sb.push(202i64)
+    b.sub_blocks = sb.clone()
+    let ores = Vec.new<(i64, f32)>()
+    ores.push((300i64, 0.5f32))
+    ores.push((301i64, 0.25f32))
+    b.ores = ores.clone()
+    let c = p3t_t_biome("coreB".clone(), 400i64, 11i64, 0i64)
+    let d = p3t_t_biome("atmoB".clone(), 500i64, 13i64, 0i64)
+    f = wly_biome_factory_add(f.clone(), "alpha".clone(), a.clone())
+    f = wly_biome_factory_add(f.clone(), "beta".clone(), b.clone())
+    f = wly_biome_factory_add(f.clone(), "coreB".clone(), c.clone())
+    f = wly_biome_factory_add(f.clone(), "atmoB".clone(), d.clone())
+    f.clone()
+}
+priv fn p3t_t_env() -> WltEnv {
+    wlt_env_new(wly_env_new(p3t_t_factory(), wlt_t_db_f(), true, 20i64), wlt_t_jp("{}".clone()), wlt_t_biomes_f(), Vec.new<(str, str)>())
+}
+priv fn p3t_t_template() -> WltTemplate {
+    let tr = wlt_template_new(.Some(wlt_params_terr(wlt_t_wterr_f())), wlt_t_jp("{\"seed\":1}".clone()), 42u64, wlt_t_tcfg(), p3t_t_env())
+    tr.0
+}
+priv fn p3t_t_open_ocean_template() -> WltTemplate {
+    let p = wlt_t_wterr_f()
+    p.core_layer.primary_region.enclose_liquids = false
+    let tr = wlt_template_new(.Some(wlt_params_terr(p.clone())), wlt_t_jp("{\"seed\":1}".clone()), 42u64, wlt_t_tcfg(), p3t_t_env())
+    tr.0
+}
+
+test "bloodbound.P3a1 sector grid chunks" {
+    let g0 = p3t_grid_new(20i64, 50i64)
+    let sz = p3t_grid_size(g0.clone())
+    assert sz.0 == 20i64 && sz.1 == 50i64
+    let dt = p3t_grid_default_tile(g0.clone())
+    assert dt.fg == 65534u16 && dt.bg == 65534u16 && dt.fg_mod == 65535u16 && dt.liq == 0u8
+    assert p3t_grid_sector_loaded(g0.clone(), WsSector { x: 0i64, y: 0i64 }) == false
+    assert p3t_grid_tile_loaded(g0.clone(), 3i64, 3i64) == false
+    assert p3t_grid_tile(g0.clone(), 3i64, 3i64).fg == 65534u16
+    assert p3t_grid_sector_valid(g0.clone(), WsSector { x: 0i64, y: 1i64 }) == true
+    assert p3t_grid_sector_valid(g0.clone(), WsSector { x: 1i64, y: 0i64 }) == false
+    assert p3t_grid_sector_valid(g0.clone(), WsSector { x: 0i64, y: 2i64 }) == false
+    assert ws_sector_eq(p3t_grid_sector_for(g0.clone(), -1i64, 5i64), WsSector { x: 0i64, y: 0i64 })
+    assert ws_sector_eq(p3t_grid_sector_for(g0.clone(), 19i64, 40i64), WsSector { x: 0i64, y: 1i64 })
+    assert p3t_grid_wrap_x(g0.clone(), -1i64) == 19i64 && p3t_grid_wrap_x(g0.clone(), 21i64) == 1i64
+
+    let g1 = p3t_grid_load_default(g0.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert p3t_grid_loaded_sectors(g1.clone()).len() == 1u64
+    assert p3t_grid_sector_loaded(g1.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert p3t_grid_load_default(g1.clone(), WsSector { x: 0i64, y: 0i64 }).chunks.len() == 1u64
+    assert p3t_grid_load_default(g1.clone(), WsSector { x: 5i64, y: 5i64 }).chunks.len() == 1u64
+
+    let tile = stv_default()
+    tile.fg = 100u16
+    tile.bg = 100u16
+    tile.fg_hue = 7u8
+    let g2 = p3t_grid_set_tile(g1.clone(), -1i64, 3i64, tile.clone())
+    assert p3t_grid_tile_loaded(g2.clone(), -1i64, 3i64)
+    assert p3t_grid_tile(g2.clone(), -1i64, 3i64).fg == 100u16
+    assert p3t_grid_tile(g2.clone(), 19i64, 3i64).fg == 100u16
+    assert p3t_grid_tile(g2.clone(), 19i64, 3i64).fg_hue == 7u8
+    assert p3t_grid_tile(g2.clone(), 18i64, 3i64).fg == 65534u16
+    assert p3t_chunk_index(19i64, 3i64) == 115u64
+    assert p3t_chunk_index(0i64, 31i64) == 992u64
+    assert p3t_chunk_index(31i64, 31i64) == 1023u64
+    assert p3t_grid_tile(g2.clone(), 19i64, 40i64).fg == 65534u16
+    assert p3t_grid_tile_loaded(g2.clone(), 19i64, 40i64) == false
+
+    let c1 = p3t_chunk_new(WsSector { x: 7i64, y: 8i64 })
+    assert c1.tiles.len() == 1024u64
+    let c2 = p3t_chunk_set_tile(c1.clone(), 2i64, 4i64, tile.clone())
+    assert p3t_chunk_tile(c1.clone(), 2i64, 4i64).fg == 65534u16
+    assert p3t_chunk_tile(c2.clone(), 2i64, 4i64).fg == 100u16
+    let g5 = p3t_grid_load_chunk(g2.clone(), c2.clone())
+    assert g5.chunks.len() == 2u64 && p3t_grid_chunk_index(g5.clone(), WsSector { x: 7i64, y: 8i64 }) == 1i64
+    let g6 = p3t_grid_load_chunk(g5.clone(), p3t_chunk_new(WsSector { x: 7i64, y: 8i64 }))
+    assert g6.chunks.len() == 2u64 && p3t_chunk_tile(g6.chunks[1u64].clone(), 2i64, 4i64).fg == 65534u16
+
+    let u = p3t_grid_unload(g2.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert u.1 == true && p3t_grid_loaded_sectors(u.0.clone()).len() == 0u64
+    assert p3t_grid_tile(u.0.clone(), 19i64, 3i64).fg == 65534u16
+    let u2 = p3t_grid_unload(u.0.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert u2.1 == false
+    let g3 = p3t_grid_load_default(u.0.clone(), WsSector { x: 0i64, y: 1i64 })
+    assert p3t_grid_loaded_sectors(g3.clone()).len() == 1u64
+    assert p3t_grid_tile_loaded(g3.clone(), 5i64, 40i64) == true
+    let g4 = p3t_grid_set_tile(g3.clone(), 5i64, 5i64, tile.clone())
+    assert p3t_grid_tile_loaded(g4.clone(), 5i64, 5i64) == false
+}
+
+test "bloodbound.P3a1 block info fill" {
+    let t = p3t_t_template()
+    assert t.world_w == 20u64 && t.world_h == 50u64
+    let db = p3t_mat_db_new()
+    let g0 = p3t_grid_new(20i64, 50i64)
+    let g = p3t_fill_sector(t.clone(), db.clone(), g0.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert p3t_grid_loaded_sectors(g.clone()).len() == 1u64
+    assert p3t_grid_tile_loaded(g.clone(), 19i64, 31i64) == true
+    assert p3t_grid_tile_loaded(g.clone(), 0i64, 32i64) == false
+
+    let bs = wlt_block_info(t.clone(), 3i64, 25i64)
+    assert bs.terrain == true && bs.foreground == 100i64 && bs.background == 100i64
+    let s = p3t_grid_tile(g.clone(), 3i64, 25i64)
+    assert s.fg == 100u16 && s.bg == 100u16 && s.fg_mod == 65535u16 && s.bg_mod == 65535u16
+    assert s.fg_hue == 7u8 && s.bg_hue == 7u8 && s.fg_mod_hue == 0u8 && s.bg_mod_hue == 0u8
+    assert s.fg_var == 0u8 && s.bg_var == 0u8 && s.liq == 0u8
+    assert s.block_biome == bs.block_biome_index && s.env_biome == bs.environment_biome_index
+    assert p3t_grid_tile(g.clone(), 19i64, 25i64).fg == 100u16
+
+    let bsub = wlt_block_info(t.clone(), 3i64, 15i64)
+    assert bsub.foreground_cave == true && bsub.background_cave == false && bsub.foreground == 65535i64 && bsub.background == 201i64 && bsub.background_mod == 300i64
+    let sub = p3t_grid_tile(g.clone(), 3i64, 15i64)
+    assert sub.fg == 65535u16 && sub.bg == 201u16
+    assert sub.fg_mod == 65535u16 && sub.bg_mod == 300u16
+    assert sub.bg_mod_hue == 9u8 && sub.bg_hue == 0u8 && sub.fg_hue == 0u8
+    assert sub.block_biome == 6u8 && sub.block_biome == bsub.block_biome_index
+
+    let bcore = wlt_block_info(t.clone(), 3i64, 2i64)
+    assert bcore.ocean_liquid == 2u8 && bcore.ocean_liquid_level == 15i64 && bcore.enclose_liquids == true
+    let core = p3t_grid_tile(g.clone(), 3i64, 2i64)
+    assert core.fg == 65535u16 && core.bg == 400u16 && core.bg_hue == 11u8
+    assert core.liq == 2u8 && core.liq_level == 1.0f32 && core.liq_pressure == 13.0f32 && core.liq_source == false
+    assert core.block_biome == bcore.block_biome_index && core.env_biome == bcore.environment_biome_index
+
+    // a block with NoModId (E223b 0) lands as tile NoModId 65535; mods on a disabled material are dropped
+    let db2 = p3t_mat_db_disable_mods(db.clone(), 201u16)
+    let gd = p3t_fill_sector(t.clone(), db2.clone(), g0.clone(), WsSector { x: 0i64, y: 0i64 })
+    let subd = p3t_grid_tile(gd.clone(), 3i64, 15i64)
+    assert subd.bg == 201u16 && subd.bg_mod == 65535u16 && subd.bg_mod_hue == 0u8
+    assert p3t_supports_mod(db.clone(), 201u16, 300u16) == true
+    assert p3t_supports_mod(db2.clone(), 201u16, 300u16) == false
+    assert p3t_supports_mod(db2.clone(), 201u16, 65535u16) == true
+    assert p3t_supports_mod(db2.clone(), 65535u16, 300u16) == false
+    assert p3t_supports_mod(db2.clone(), 201u16, 65520u16) == false
+    assert p3t_mat_is_real(201u16) == true && p3t_mat_is_real(65500u16) == false
+    assert p3t_mod_is_real(300u16) == true && p3t_mod_is_real(65520u16) == false
+
+    // a rectangle spanning both y sectors loads two chunks and fills the clamped range
+    let gr = p3t_fill_rect(t.clone(), db.clone(), g0.clone(), RectI { x0: -5i64, y0: 20i64, x1: 30i64, y1: 60i64 })
+    assert p3t_grid_loaded_sectors(gr.clone()).len() == 2u64
+    assert p3t_grid_tile_loaded(gr.clone(), 0i64, 49i64) == true
+    assert p3t_grid_tile(gr.clone(), 3i64, 25i64).fg == 100u16
+    let atm = p3t_grid_tile(gr.clone(), 3i64, 42i64)
+    assert atm.fg == 65535u16 && atm.bg == 65535u16 && atm.liq == 0u8
+    assert p3t_grid_tile(gr.clone(), 0i64, 10i64).fg == 65534u16
+    let gout = p3t_fill_rect(t.clone(), db.clone(), g0.clone(), RectI { x0: -9i64, y0: -9i64, x1: -1i64, y1: -1i64 })
+    assert p3t_grid_loaded_sectors(gout.clone()).len() == 0u64
+}
+
+test "bloodbound.P3a1 ocean liquid fill" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let g = p3t_fill_sector(t.clone(), db.clone(), p3t_grid_new(20i64, 50i64), WsSector { x: 0i64, y: 0i64 })
+    let c9 = p3t_grid_tile(g.clone(), 3i64, 9i64)
+    assert c9.bg == 400u16 && c9.fg == 65535u16
+    assert c9.liq_level == 1.0f32 && c9.liq_pressure == 6.0f32 && c9.liq_source == false
+    let c10 = p3t_grid_tile(g.clone(), 3i64, 10i64)
+    assert c10.bg == 201u16 && c10.liq == 0u8 && c10.liq_pressure == 0.0f32 && c10.bg_mod == 300u16
+
+    let t2 = p3t_t_open_ocean_template()
+    let g2 = p3t_fill_sector(t2.clone(), db.clone(), p3t_grid_new(20i64, 50i64), WsSector { x: 0i64, y: 0i64 })
+    let o2 = p3t_grid_tile(g2.clone(), 3i64, 2i64)
+    assert o2.fg == 65535u16 && o2.bg == 65535u16
+    assert o2.liq == 2u8 && o2.liq_level == 1.0f32 && o2.liq_pressure == 13.0f32 && o2.liq_source == true
+    let o9 = p3t_grid_tile(g2.clone(), 3i64, 9i64)
+    assert o9.liq == 2u8 && o9.liq_pressure == 6.0f32 && o9.liq_source == true
+    let o10 = p3t_grid_tile(g2.clone(), 3i64, 10i64)
+    assert o10.bg == 201u16 && o10.liq == 0u8 && o10.liq_level == 0.0f32
+}
+
+test "bloodbound.P3a1 render tile and camera transform" {
+    let t = p3t_t_template()
+    let g = p3t_fill_sector(t.clone(), p3t_mat_db_new(), p3t_grid_new(20i64, 50i64), WsSector { x: 0i64, y: 0i64 })
+    let rc = p3t_render_tile(p3t_grid_tile(g.clone(), 3i64, 2i64))
+    assert rc.fg == 65535u16 && rc.bg == 400u16 && rc.bg_hue == 11u8
+    assert rc.liq_id == 2u8 && rc.liq_level == 255u8
+    assert rc.fg_dmg_level == 0u8 && rc.fg_dmg_type == 0u8 && rc.bg_dmg_level == 0u8 && rc.bg_dmg_type == 0u8
+
+    let tile = stv_default()
+    tile.fg = 100u16
+    tile.fg_mod = 300u16
+    tile.fg_hue = 7u8
+    tile.fg_mod_hue = 9u8
+    tile.bg = 201u16
+    tile.bg_mod = 301u16
+    tile.bg_hue = 5u8
+    tile.bg_mod_hue = 3u8
+    let rt = p3t_render_tile(tile.clone())
+    assert rt.fg == 100u16 && rt.fg_mod == 300u16 && rt.fg_hue == 7u8 && rt.fg_mod_hue == 9u8
+    assert rt.bg == 201u16 && rt.bg_mod == 301u16 && rt.bg_hue == 5u8 && rt.bg_mod_hue == 3u8
+    assert rt.liq_id == 0u8 && rt.liq_level == 0u8
+
+    let tf = p3t_view_transform(0i64, 25i64, 16.0f32, 8.0f32, 8.0f32)
+    let p0 = rd_mat3f_vec2(tf.clone(), LV2 { x: 0.0f32, y: 25.0f32 })
+    assert p0.x == 16.0f32 && p0.y == 8.0f32
+    let p1 = rd_mat3f_vec2(tf.clone(), LV2 { x: 2.5f32, y: 27.5f32 })
+    assert p1.x == 36.0f32 && p1.y == 28.0f32
+    let tf2 = p3t_view_transform(4i64, 25i64, 0.0f32, 0.0f32, 16.0f32)
+    let q1 = rd_mat3f_vec2(tf2.clone(), LV2 { x: 5.0f32, y: 26.0f32 })
+    assert q1.x == 16.0f32 && q1.y == 16.0f32
+    assert P3T_TILE_PIXELS == 8.0f32 && P3T_RENDER_CHUNK == 16i64 && P3T_SECTOR_SIZE == 32i64
+}
+
+test "bloodbound.P3a1 tile render tape" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let g = p3t_fill_sector(t.clone(), db.clone(), p3t_grid_new(20i64, 50i64), WsSector { x: 0i64, y: 0i64 })
+    let tex = rd_texture_make(9u64, 128u64, 64u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let atlas = p3t_atlas_new(tex.clone())
+    atlas = p3t_atlas_add(atlas.clone(), 100u16, 16.0f32, 0.0f32, 32.0f32, 16.0f32, false)
+    atlas = p3t_atlas_add(atlas.clone(), 201u16, 0.0f32, 16.0f32, 16.0f32, 32.0f32, false)
+    atlas = p3t_atlas_add(atlas.clone(), 400u16, 32.0f32, 0.0f32, 48.0f32, 16.0f32, false)
+    assert p3t_atlas_count(atlas.clone()) == 3u64
+    assert p3t_atlas_find(atlas.clone(), 100u16) is .Some(_)
+    assert p3t_atlas_find(atlas.clone(), 999u16).is_none()
+    let colors = p3t_layer_colors_new((10u8, 20u8, 30u8, 255u8), (200u8, 100u8, 50u8, 255u8))
+
+    let rect = RectI { x0: 4i64, y0: 25i64, x1: 7i64, y1: 27i64 }
+    let buf = p3t_terrain_buffer(g.clone(), rect.clone(), atlas.clone(), colors.clone())
+    assert buf.primitives.len() == 12u64
+    let p0 = buf.primitives[0u64].clone()
+    assert p0.kind == RD_PRIM_QUAD
+    assert p0.quad.a.clone().screen.x == 4.0f32 && p0.quad.a.clone().screen.y == 25.0f32
+    assert p0.quad.b.clone().screen.x == 5.0f32 && p0.quad.b.clone().screen.y == 25.0f32
+    assert p0.quad.c.clone().screen.x == 5.0f32 && p0.quad.c.clone().screen.y == 26.0f32
+    assert p0.quad.d.clone().screen.x == 4.0f32 && p0.quad.d.clone().screen.y == 26.0f32
+    assert p0.quad.a.clone().tex.x == 16.0f32 && p0.quad.a.clone().tex.y == 0.0f32
+    assert p0.quad.c.clone().tex.x == 32.0f32 && p0.quad.c.clone().tex.y == 16.0f32
+    assert p0.quad.a.clone().color.0 == 10u8 && p0.quad.a.clone().color.1 == 20u8 && p0.quad.a.clone().color.2 == 30u8 && p0.quad.a.clone().color.3 == 255u8
+    assert p0.quad.a.clone().param1 == 1.0f32
+    let p1 = buf.primitives[1u64].clone()
+    assert p1.quad.a.clone().screen.x == 4.0f32 && p1.quad.a.clone().screen.y == 26.0f32
+    let p6 = buf.primitives[6u64].clone()
+    assert p6.quad.a.clone().screen.x == 4.0f32 && p6.quad.a.clone().screen.y == 25.0f32
+    assert p6.quad.a.clone().color.0 == 200u8 && p6.quad.a.clone().color.1 == 100u8 && p6.quad.a.clone().color.2 == 50u8
+    let i = 0u64
+    while i < 6u64 {
+        assert buf.primitives[i.clone()].clone().quad.a.clone().color.0 == 10u8
+        assert buf.primitives[i.clone() + 6u64].clone().quad.a.clone().color.0 == 200u8
+        i = i + 1u64
+    }
+
+    let atlas_occ = p3t_atlas_new(tex.clone())
+    atlas_occ = p3t_atlas_add(atlas_occ.clone(), 100u16, 16.0f32, 0.0f32, 32.0f32, 16.0f32, true)
+    let buf_occ = p3t_terrain_buffer(g.clone(), rect.clone(), atlas_occ.clone(), colors.clone())
+    assert buf_occ.primitives.len() == 6u64
+    assert buf_occ.primitives[0u64].clone().quad.a.clone().color.0 == 200u8
+
+    let atlas201 = p3t_atlas_new(tex.clone())
+    atlas201 = p3t_atlas_add(atlas201.clone(), 201u16, 0.0f32, 16.0f32, 16.0f32, 32.0f32, false)
+    let buf_sub = p3t_terrain_buffer(g.clone(), RectI { x0: 4i64, y0: 15i64, x1: 6i64, y1: 16i64 }, atlas201.clone(), colors.clone())
+    assert buf_sub.primitives.len() == 2u64
+    assert buf_sub.primitives[0u64].clone().quad.a.clone().tex.y == 16.0f32
+    assert buf_sub.primitives[0u64].clone().quad.a.clone().color.0 == 10u8
+
+    let atlas100 = p3t_atlas_new(tex.clone())
+    atlas100 = p3t_atlas_add(atlas100.clone(), 100u16, 16.0f32, 0.0f32, 32.0f32, 16.0f32, false)
+    let buf_empty = p3t_terrain_buffer(g.clone(), RectI { x0: 4i64, y0: 2i64, x1: 6i64, y1: 4i64 }, atlas100.clone(), colors.clone())
+    assert buf_empty.primitives.len() == 0u64
+    let buf_empty2 = p3t_terrain_buffer(g.clone(), RectI { x0: 0i64, y0: 40i64, x1: 2i64, y1: 42i64 }, atlas100.clone(), colors.clone())
+    assert buf_empty2.primitives.len() == 0u64
+
+    let chunk_rect = RectI { x0: 0i64, y0: 16i64, x1: 16i64, y1: 32i64 }
+    let cb = p3t_render_chunk_buffer(g.clone(), 0i64, 1i64, atlas.clone(), colors.clone())
+    let rb = p3t_terrain_buffer(g.clone(), chunk_rect.clone(), atlas.clone(), colors.clone())
+    assert cb.primitives.len() == rb.primitives.len() && cb.primitives.len() == 432u64
+    assert cb.primitives[0u64].clone().quad.a.clone().screen.y == 16.0f32
+    assert cb.primitives[0u64].clone().quad.a.clone().color.0 == 10u8
+    assert cb.primitives[0u64].clone().quad.a.clone().tex.y == 16.0f32
+
+    let r0 = rd_renderer_new("p3a1".clone(), 320u64, 180u64)
+    let tf = p3t_view_transform(4i64, 25i64, 10.0f32, 20.0f32, 8.0f32)
+    let r1 = p3t_render_rect(r0.clone(), g.clone(), atlas.clone(), colors.clone(), rect.clone(), tf.clone())
+    let tape = rd_renderer_tape(r1.clone())
+    assert rd_renderer_tape_len(r0.clone()) == 0u64
+    assert tape.len() == 1u64
+    assert tape[0u64].clone().source == RD_TAPE_BUFFER
+    assert tape[0u64].clone().primitives.len() == 12u64
+    assert rd_mat3f_eq(tape[0u64].clone().transform.clone(), tf.clone())
+    let s0 = rd_mat3f_vec2(tape[0u64].clone().transform.clone(), LV2 { x: 4.0f32, y: 25.0f32 })
+    assert s0.x == 10.0f32 && s0.y == 20.0f32
+    let s1 = rd_mat3f_vec2(tape[0u64].clone().transform.clone(), LV2 { x: 7.0f32, y: 27.0f32 })
+    assert s1.x == 34.0f32 && s1.y == 36.0f32
+    let q = tape[0u64].clone().primitives[0u64].clone().quad
+    if q.texture is .Some(tx) {
+        assert tx.id == 9u64 && tx.w == 128u64 && tx.h == 64u64
+    } else {
+        assert false
+    }
+
+    let r2 = p3t_render_rect(r0.clone(), g.clone(), atlas100.clone(), colors.clone(), RectI { x0: 4i64, y0: 2i64, x1: 6i64, y1: 4i64 }, tf.clone())
+    assert rd_renderer_tape_len(r2.clone()) == 0u64
+    let r3 = p3t_render_rect(r0.clone(), g.clone(), atlas.clone(), colors.clone(), rect.clone(), tf.clone())
+    let r4 = p3t_render_rect(r0.clone(), g.clone(), atlas.clone(), colors.clone(), rect.clone(), tf.clone())
+    assert rd_renderer_tape_len(r4.clone()) == 1u64
+    assert rd_mat3f_eq(rd_renderer_tape(r3.clone())[0u64].clone().transform.clone(), rd_renderer_tape(r4.clone())[0u64].clone().transform.clone())
+}
+
