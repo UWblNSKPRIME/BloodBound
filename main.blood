@@ -161716,3 +161716,1142 @@ test "bloodbound.P3s session over p2a link" {
         assert so.cli.events.len() > 0u64 && so.srv.events.len() > 0u64
     }
 }
+// P3a-4: world.* Lua bindings dispatched through the lua53x_* host bridge (E216f) on new
+// _bb ops. Originals: StarWorldLuaBindings.cpp:50-225,612-617,1328-1333,2002-2014;
+// StarWorldServer.cpp:1144-1153,2794-2812; StarEntity.cpp:14-25.
+
+priv const P3L_PERM_BUILD: i64 = 0i64
+priv const P3L_PERM_INTERACT: i64 = 1i64
+priv const P3L_Q_GLOBAL: i64 = 0i64
+priv const P3L_Q_LINE: i64 = 1i64
+priv const P3L_Q_POLY: i64 = 2i64
+priv const P3L_Q_RECT: i64 = 3i64
+priv const P3L_Q_RADIUS: i64 = 4i64
+priv const P3L_BOUND_META: i64 = 0i64
+priv const P3L_BOUND_COLLISION: i64 = 1i64
+priv const P3L_BOUND_POSITION: i64 = 2i64
+
+priv struct P3lCtx {
+    srv: P3sSrv,
+    caller: u64,
+    rng: RandSrc,
+    scripts: Vec<(i64, str, str)>,
+    calls: Vec<str>,
+    warns: Vec<str>,
+}
+priv struct P3lQuery {
+    kind: i64,
+    line: Line2,
+    poly: PolyD,
+    rect: RectD,
+    center: V2,
+    radius: f64,
+    has_types: bool,
+    types: Vec<i64>,
+    without: Option<i64>,
+    call_script: Option<str>,
+    call_args: str,
+    call_result: str,
+    bound_mode: i64,
+    order: Option<str>,
+}
+priv struct P3lRes { ctx: P3lCtx, err: str, json: str }
+
+priv fn p3l_ctx_new(srv: P3sSrv, caller: u64, seed: u64) -> P3lCtx {
+    P3lCtx {
+        srv: srv.clone(), caller: caller, rng: rs_new(seed),
+        scripts: Vec.new<(i64, str, str)>(), calls: Vec.new<str>(), warns: Vec.new<str>(),
+    }
+}
+priv fn p3l_ctx_script(c0: P3lCtx, entity: i64, func: str, result_json: str) -> P3lCtx {
+    let c = c0.clone()
+    c.scripts.push((entity, func.clone(), result_json.clone()))
+    c
+}
+priv fn p3l_ok(ctx: P3lCtx, json: str) -> P3lRes { P3lRes { ctx: ctx.clone(), err: "".clone(), json: json.clone() } }
+priv fn p3l_fail(ctx: P3lCtx, err: str) -> P3lRes { P3lRes { ctx: ctx.clone(), err: err.clone(), json: "".clone() } }
+
+priv fn p3l_join(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push(sep.clone()) }
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+priv fn p3l_in_i64(xs: Vec<i64>, v: i64) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == v { return true }
+        i = i + 1u64
+    }
+    false
+}
+priv fn p3l_key(v: std.json.Value, key: str) -> Option<std.json.Value> { star_json_get_key(v.clone(), key.clone()) }
+priv fn p3l_num(v: std.json.Value) -> Option<f64> {
+    if v is .Number { .. } { return star_json_opt_double(v.clone()) }
+    Option<f64>.None
+}
+priv fn p3l_int(v: std.json.Value) -> Option<i64> {
+    if v is .Number { .. } { return star_json_opt_int(v.clone()) }
+    Option<i64>.None
+}
+priv fn p3l_str(v: std.json.Value) -> Option<str> {
+    if v is .Str { value } { return .Some(value.clone()) }
+    Option<str>.None
+}
+priv fn p3l_bool(v: std.json.Value) -> Option<bool> {
+    if v is .Bool { value } { return .Some(value.clone()) }
+    Option<bool>.None
+}
+priv fn p3l_vec2(v: std.json.Value) -> Option<V2> {
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 2u64 { return Option<V2>.None }
+    let x = p3l_num(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    let y = p3l_num(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    if x is .Some(xv) {
+        if y is .Some(yv) { return .Some(V2 { x: xv.clone(), y: yv.clone() }) }
+    }
+    Option<V2>.None
+}
+priv fn p3l_rect(v: std.json.Value) -> Option<RectD> {
+    let n = star_json_size(v.clone()) ?? 0u64
+    if n != 4u64 { return Option<RectD>.None }
+    let x0 = p3l_num(star_json_at(v.clone(), 0u64) ?? std.json.Value.Null)
+    let y0 = p3l_num(star_json_at(v.clone(), 1u64) ?? std.json.Value.Null)
+    let x1 = p3l_num(star_json_at(v.clone(), 2u64) ?? std.json.Value.Null)
+    let y1 = p3l_num(star_json_at(v.clone(), 3u64) ?? std.json.Value.Null)
+    if x0 is .Some(a) {
+        if y0 is .Some(b) {
+            if x1 is .Some(c) {
+                if y1 is .Some(d) {
+                    return .Some(RectD { mn: V2 { x: a.clone(), y: b.clone() }, mx: V2 { x: c.clone(), y: d.clone() } })
+                }
+            }
+        }
+    }
+    Option<RectD>.None
+}
+priv fn p3l_poly(v: std.json.Value) -> Option<PolyD> {
+    let n = star_json_size(v.clone()) ?? 0u64
+    let verts = Vec.new<V2>()
+    let i = 0u64
+    while i < n {
+        let p = p3l_vec2(star_json_at(v.clone(), i) ?? std.json.Value.Null)
+        if p is .None { return Option<PolyD>.None }
+        verts.push(p ?? V2 { x: 0.0, y: 0.0 })
+        i = i + 1u64
+    }
+    .Some(PolyD { verts: verts })
+}
+// Polygon(Rect) vertex order (StarPoly.hpp:236-239).
+priv fn p3l_poly_from_rect(r: RectD) -> PolyD {
+    let v = Vec.new<V2>()
+    v.push(r.mn.clone())
+    v.push(V2 { x: r.mx.x, y: r.mn.y })
+    v.push(r.mx.clone())
+    v.push(V2 { x: r.mn.x, y: r.mx.y })
+    PolyD { verts: v }
+}
+priv fn p3l_type_from_name(name: str) -> Option<i64> {
+    if ef_ci_eq(name.clone(), "plant") { return .Some(EF_TYPE_PLANT) }
+    if ef_ci_eq(name.clone(), "object") { return .Some(EF_TYPE_OBJECT) }
+    if ef_ci_eq(name.clone(), "vehicle") { return .Some(EF_TYPE_VEHICLE) }
+    if ef_ci_eq(name.clone(), "itemdrop") { return .Some(EF_TYPE_ITEM_DROP) }
+    if ef_ci_eq(name.clone(), "plantdrop") { return .Some(EF_TYPE_PLANT_DROP) }
+    if ef_ci_eq(name.clone(), "projectile") { return .Some(EF_TYPE_PROJECTILE) }
+    if ef_ci_eq(name.clone(), "stagehand") { return .Some(EF_TYPE_STAGEHAND) }
+    if ef_ci_eq(name.clone(), "monster") { return .Some(EF_TYPE_MONSTER) }
+    if ef_ci_eq(name.clone(), "npc") { return .Some(EF_TYPE_NPC) }
+    if ef_ci_eq(name.clone(), "player") { return .Some(EF_TYPE_PLAYER) }
+    Option<i64>.None
+}
+
+priv fn p3l_query_new() -> P3lQuery {
+    P3lQuery {
+        kind: P3L_Q_GLOBAL,
+        line: Line2 { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } },
+        poly: PolyD { verts: Vec.new<V2>() },
+        rect: RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } },
+        center: V2 { x: 0.0, y: 0.0 },
+        radius: 0.0,
+        has_types: false,
+        types: Vec.new<i64>(),
+        without: Option<i64>.None,
+        call_script: Option<str>.None,
+        call_args: "[".clone(),
+        call_result: "true".clone(),
+        bound_mode: P3L_BOUND_COLLISION,
+        order: Option<str>.None,
+    }
+}
+
+// entityQueryImpl option order (StarWorldLuaBindings.cpp:51-95).
+priv fn p3l_parse_query(opt: std.json.Value) -> (P3lQuery, str) {
+    let q = p3l_query_new()
+    if opt is .Null { return (q, "".clone()) }
+    if (opt is .Object { .. }) == false {
+        return (q, "Cannot call get with key on Json type ${star_json_type_name(opt.clone())}, must be Object type".clone())
+    }
+    let g0 = p3l_key(opt.clone(), "withoutEntityId".clone())
+    if g0 is .Some(v0) {
+        if !(v0.clone() is .Null) {
+            let i = p3l_int(v0.clone())
+            if i is .None { return (q, luab_conv_error("EntityId".clone())) }
+            q.without = .Some(i ?? 0i64)
+        }
+    }
+    let g1 = p3l_key(opt.clone(), "includedTypes".clone())
+    if g1 is .Some(v1) {
+        if !(v1.clone() is .Null) {
+            let n = star_json_size(v1.clone()) ?? 0u64
+            if n == 0u64 && (v1.clone() is .List { .. }) == false { return (q, luab_conv_error("LuaTable".clone())) }
+            q.has_types = true
+            let k = 0u64
+            while k < n {
+                let s = p3l_str(star_json_at(v1.clone(), k) ?? std.json.Value.Null)
+                if s is .None { return (q, luab_conv_error("String".clone())) }
+                let name = s ?? ""
+                if name == "mobile" {
+                    q.types.push(EF_TYPE_PLAYER)
+                    q.types.push(EF_TYPE_MONSTER)
+                    q.types.push(EF_TYPE_NPC)
+                    q.types.push(EF_TYPE_PROJECTILE)
+                    q.types.push(EF_TYPE_ITEM_DROP)
+                    q.types.push(EF_TYPE_PLANT_DROP)
+                    q.types.push(EF_TYPE_VEHICLE)
+                } else if name == "creature" {
+                    q.types.push(EF_TYPE_PLAYER)
+                    q.types.push(EF_TYPE_MONSTER)
+                    q.types.push(EF_TYPE_NPC)
+                } else {
+                    let t = p3l_type_from_name(name.clone())
+                    if t is .None { return (q, "(InvalidMaybeAccessException)".clone()) }
+                    q.types.push(t ?? 0i64)
+                }
+                k = k + 1u64
+            }
+        }
+    }
+    let g2 = p3l_key(opt.clone(), "callScript".clone())
+    if g2 is .Some(v2) {
+        if !(v2.clone() is .Null) {
+            let s = p3l_str(v2.clone())
+            if s is .None { return (q, luab_conv_error("String".clone())) }
+            q.call_script = .Some(s ?? "")
+        }
+    }
+    let g3 = p3l_key(opt.clone(), "callScriptArgs".clone())
+    if g3 is .Some(v3) {
+        if !(v3.clone() is .Null) {
+            let n = star_json_size(v3.clone()) ?? 0u64
+            let items = Vec.new<str>()
+            let k = 0u64
+            while k < n {
+                items.push(std.json.Value.encode(star_json_at(v3.clone(), k) ?? std.json.Value.Null))
+                k = k + 1u64
+            }
+            q.call_args = "[${p3l_join(items.clone(), ",".clone())}]"
+        }
+    }
+    let g4 = p3l_key(opt.clone(), "callScriptResult".clone())
+    if g4 is .Some(v4) {
+        if !(v4.clone() is .Null) { q.call_result = std.json.Value.encode(v4.clone()) }
+    }
+    let gl = p3l_key(opt.clone(), "line".clone())
+    if gl is .Some(vl) {
+        if !(vl.clone() is .Null) {
+            let a = p3l_vec2(star_json_at(vl.clone(), 0u64) ?? std.json.Value.Null)
+            let b = p3l_vec2(star_json_at(vl.clone(), 1u64) ?? std.json.Value.Null)
+            if a is .None || b is .None { return (q, luab_conv_error("Line2F".clone())) }
+            if q.kind == P3L_Q_GLOBAL {
+                q.line = Line2 { mn: a ?? V2 { x: 0.0, y: 0.0 }, mx: b ?? V2 { x: 0.0, y: 0.0 } }
+                q.kind = P3L_Q_LINE
+            }
+        }
+    }
+    let gp = p3l_key(opt.clone(), "poly".clone())
+    if gp is .Some(vp) {
+        if !(vp.clone() is .Null) {
+            let poly = p3l_poly(vp.clone())
+            if poly is .None { return (q, luab_conv_error("PolyF".clone())) }
+            if q.kind == P3L_Q_GLOBAL {
+                q.poly = poly ?? PolyD { verts: Vec.new<V2>() }
+                q.kind = P3L_Q_POLY
+            }
+        }
+    }
+    let gr = p3l_key(opt.clone(), "rect".clone())
+    if gr is .Some(vr) {
+        if !(vr.clone() is .Null) {
+            let rect = p3l_rect(vr.clone())
+            if rect is .None { return (q, luab_conv_error("RectF".clone())) }
+            if q.kind == P3L_Q_GLOBAL {
+                q.rect = rect ?? RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } }
+                q.kind = P3L_Q_RECT
+            }
+        }
+    }
+    let grad = p3l_key(opt.clone(), "radius".clone())
+    if grad is .Some(vr) {
+        if !(vr.clone() is .Null) {
+            let rad = p3l_num(vr.clone())
+            if rad is .None { return (q, luab_conv_error("float".clone())) }
+            let gc = p3l_key(opt.clone(), "center".clone())
+            let cen = if gc is .Some(vc) { p3l_vec2(vc.clone()) } else { Option<V2>.None }
+            if cen is .None { return (q, "No such key in Json::get(\"center\")".clone()) }
+            if q.kind == P3L_Q_GLOBAL {
+                q.center = cen ?? V2 { x: 0.0, y: 0.0 }
+                q.radius = rad ?? 0.0
+                q.kind = P3L_Q_RADIUS
+            }
+        }
+    }
+    let gb = p3l_key(opt.clone(), "boundMode".clone())
+    if gb is .Some(vb) {
+        if !(vb.clone() is .Null) {
+            let s = p3l_str(vb.clone())
+            if s is .None { return (q, luab_conv_error("String".clone())) }
+            let name = s ?? ""
+            if name == "MetaBoundBox" { q.bound_mode = P3L_BOUND_META }
+            else if name == "CollisionArea" { q.bound_mode = P3L_BOUND_COLLISION }
+            else if name == "Position" { q.bound_mode = P3L_BOUND_POSITION }
+            else { return (q, "(InvalidMaybeAccessException)".clone()) }
+        }
+    }
+    let go = p3l_key(opt.clone(), "order".clone())
+    if go is .Some(vo) {
+        if !(vo.clone() is .Null) {
+            let s = p3l_str(vo.clone())
+            if s is .None { return (q, luab_conv_error("String".clone())) }
+            q.order = .Some(s ?? "")
+        }
+    }
+    (q, "".clone())
+}
+
+priv fn p3l_query_candidates(m: EmMap, q: P3lQuery) -> Vec<i64> {
+    if q.kind == P3L_Q_GLOBAL { return em_ids(m.clone()) }
+    if q.kind == P3L_Q_RECT { return em_query_rect(m.clone(), q.rect.clone()) }
+    if q.kind == P3L_Q_RADIUS {
+        let c = q.center.clone()
+        let r = q.radius.clone()
+        let zone = RectD { mn: V2 { x: c.x - r, y: c.y - r }, mx: V2 { x: c.x + r, y: c.y + r } }
+        return em_query_rect(m.clone(), zone)
+    }
+    if q.kind == P3L_Q_LINE { return em_query_rect(m.clone(), em_bound_box_of(q.line.mn.clone(), q.line.mx.clone())) }
+    if q.kind == P3L_Q_POLY { return em_query_rect(m.clone(), poly_bound_box(q.poly.clone())) }
+    Vec.new<i64>()
+}
+
+priv fn p3l_script_result(ctx: P3lCtx, id: i64, func: str) -> Option<str> {
+    let i = 0u64
+    while i < ctx.scripts.len() {
+        if ctx.scripts[i].0 == id && ctx.scripts[i].1 == func.clone() { return .Some(ctx.scripts[i].2.clone()) }
+        i = i + 1u64
+    }
+    Option<str>.None
+}
+
+// EmEntity carries only metaBoundBox; collisionArea is absent in E220h, so the
+// CollisionArea bound mode falls back to it as the original does when null.
+priv fn p3l_entity_area(e: EmEntity) -> RectD {
+    let px = e.pos.x.to_f64()
+    let py = e.pos.y.to_f64()
+    RectD {
+        mn: V2 { x: px + e.box_mn.x.to_f64(), y: py + e.box_mn.y.to_f64() },
+        mx: V2 { x: px + e.box_mx.x.to_f64(), y: py + e.box_mx.y.to_f64() },
+    }
+}
+
+priv fn p3l_query_keep(g: WorldGeom, ctx: P3lCtx, q: P3lQuery, e: EmEntity) -> bool {
+    if q.has_types && !p3l_in_i64(q.types.clone(), e.ent_type.clone()) { return false }
+    if q.without is .Some(w) {
+        if w.clone() == e.id { return false }
+    }
+    if q.call_script is .Some(f) {
+        if !wsv_ent_is_master(e.clone()) { return false }
+        let res = p3l_script_result(ctx.clone(), e.id.clone(), f.clone())
+        if res is .None { return false }
+        let got = live53_json(res ?? "null")
+        let exp = live53_json(q.call_result.clone())
+        if got is .None || exp is .None { return false }
+        if !star_json_equal(got ?? std.json.Value.Null, exp ?? std.json.Value.Null) { return false }
+    }
+    if q.kind == P3L_Q_GLOBAL { return true }
+    let pos = V2 { x: e.pos.x.to_f64(), y: e.pos.y.to_f64() }
+    let area = p3l_entity_area(e.clone())
+    if q.bound_mode == P3L_BOUND_META {
+        if q.kind == P3L_Q_RADIUS { return wgeo_rect_intersects_circle(g.clone(), area, q.center.clone(), q.radius.clone()) }
+        return true
+    }
+    if q.bound_mode == P3L_BOUND_COLLISION {
+        if q.kind == P3L_Q_LINE { return wgeo_line_intersects_rect(g.clone(), q.line.clone(), area) }
+        if q.kind == P3L_Q_POLY { return wgeo_poly_intersects_poly(g.clone(), q.poly.clone(), p3l_poly_from_rect(area)) }
+        if q.kind == P3L_Q_RECT { return wgeo_rect_intersects_rect(g.clone(), q.rect.clone(), area) }
+        if q.kind == P3L_Q_RADIUS { return wgeo_rect_intersects_circle(g.clone(), area, q.center.clone(), q.radius.clone()) }
+        return false
+    }
+    if q.kind == P3L_Q_LINE {
+        let pt = RectD { mn: pos.clone(), mx: pos.clone() }
+        return wgeo_line_intersects_rect(g.clone(), q.line.clone(), pt)
+    }
+    if q.kind == P3L_Q_POLY { return wgeo_poly_contains(g.clone(), q.poly.clone(), pos) }
+    if q.kind == P3L_Q_RECT { return wgeo_rect_contains(g.clone(), q.rect.clone(), pos) }
+    if q.kind == P3L_Q_RADIUS { return v2_mag(wg_point_diff(g.clone(), q.center.clone(), pos)) <= q.radius }
+    false
+}
+
+priv fn p3l_nearest_target(q: P3lQuery) -> V2 {
+    if q.kind == P3L_Q_LINE { return q.line.mn.clone() }
+    if q.kind == P3L_Q_POLY { return poly_center(q.poly.clone()) }
+    if q.kind == P3L_Q_RECT { return rect_center(q.rect.clone()) }
+    if q.kind == P3L_Q_RADIUS { return q.center.clone() }
+    V2 { x: 0.0, y: 0.0 }
+}
+
+// sortByComputedValue(entities, geometry().diff(position, nearest).magnitude())
+// (StarWorldLuaBindings.cpp:174-187); ties keep discovery order here where std::sort
+// leaves it unspecified.
+priv fn p3l_sort_nearest(m: EmMap, target: V2, ids: Vec<i64>) -> Vec<i64> {
+    let g = m.geom.clone()
+    let keys = Vec.new<f64>()
+    let i = 0u64
+    while i < ids.len() {
+        let oe = em_entity(m.clone(), ids[i])
+        let d = if oe is .Some(e) {
+            v2_mag(wg_point_diff(g.clone(), V2 { x: e.pos.x.to_f64(), y: e.pos.y.to_f64() }, target.clone()))
+        } else {
+            0.0
+        }
+        keys.push(d)
+        i = i + 1u64
+    }
+    let idx = Vec.new<u64>()
+    let k = 0u64
+    while k < ids.len() {
+        idx.push(k)
+        k = k + 1u64
+    }
+    let a = 1u64
+    while a < idx.len() {
+        let cur = idx[a]
+        let j = a
+        while j > 0u64 && keys[idx[j - 1u64]] > keys[cur] {
+            idx[j] = idx[j - 1u64]
+            j = j - 1u64
+        }
+        idx[j] = cur
+        a = a + 1u64
+    }
+    let out = Vec.new<i64>()
+    let z = 0u64
+    while z < idx.len() {
+        out.push(ids[idx[z]])
+        z = z + 1u64
+    }
+    out
+}
+
+// Injected: Random::shuffle (std::shuffle over Random::randu64) is replaced by a
+// Fisher-Yates over the injected RandSrc.
+priv fn p3l_shuffle(r0: RandSrc, ids: Vec<i64>) -> (Vec<i64>, RandSrc) {
+    let out = ids.clone()
+    let r = r0.clone()
+    if out.len() <= 1u64 { return (out, r) }
+    let i = out.len() - 1u64
+    while i > 0u64 {
+        let u = rs_randuint(r.clone(), i)
+        r = u.1.clone()
+        let j = u.0.clone()
+        let t = out[i].clone()
+        out[i] = out[j].clone()
+        out[j] = t
+        i = i - 1u64
+    }
+    (out, r)
+}
+
+priv fn p3l_order_ids(m: EmMap, q: P3lQuery, r0: RandSrc, ids: Vec<i64>) -> (Vec<i64>, RandSrc, str) {
+    if q.order is .None { return (ids.clone(), r0.clone(), "".clone()) }
+    let ord = q.order ?? ""
+    if ord == "nearest" { return (p3l_sort_nearest(m.clone(), p3l_nearest_target(q.clone()), ids.clone()), r0.clone(), "".clone()) }
+    if ord == "random" {
+        let sh = p3l_shuffle(r0.clone(), ids.clone())
+        return (sh.0.clone(), sh.1.clone(), "".clone())
+    }
+    (ids.clone(), r0.clone(), "(StarException) Unsupported query order ${ord}".clone())
+}
+
+priv fn p3l_entity_query(ctx0: P3lCtx, arg: str) -> P3lRes {
+    let ctx = ctx0.clone()
+    let .Some(opt) = live53_json(arg.clone()) else { return p3l_fail(ctx, "invalid world.entityQuery request".clone()) }
+    let pq = p3l_parse_query(opt.clone())
+    if pq.1 != "" { return p3l_fail(ctx, pq.1.clone()) }
+    let q = pq.0.clone()
+    let map = ctx.srv.wsv.map.clone()
+    let g = map.geom.clone()
+    let cands = p3l_query_candidates(map.clone(), q.clone())
+    let kept = Vec.new<i64>()
+    let i = 0u64
+    while i < cands.len() {
+        let oe = em_entity(map.clone(), cands[i])
+        if oe is .Some(e) {
+            if p3l_query_keep(g.clone(), ctx.clone(), q.clone(), e.clone()) { kept.push(e.id.clone()) }
+        }
+        i = i + 1u64
+    }
+    let ord = p3l_order_ids(map.clone(), q.clone(), ctx.rng.clone(), kept.clone())
+    if ord.2 != "" { return p3l_fail(ctx, ord.2.clone()) }
+    ctx.rng = ord.1.clone()
+    let items = std.buf.new<std.json.Value>()
+    let k = 0u64
+    while k < ord.0.len() {
+        items.push(std.json.Value.from_i64(ord.0[k]))
+        k = k + 1u64
+    }
+    p3l_ok(ctx, std.json.Value.encode(std.json.Value.List { items: move items }))
+}
+
+priv fn p3l_req_id(req: std.json.Value) -> Option<i64> {
+    let g = p3l_key(req.clone(), "id".clone())
+    if g is .Some(v) { return p3l_int(v.clone()) }
+    Option<i64>.None
+}
+
+priv fn p3l_entity_exists(ctx0: P3lCtx, arg: str) -> P3lRes {
+    let ctx = ctx0.clone()
+    let .Some(req) = live53_json(arg.clone()) else { return p3l_fail(ctx, "invalid world.entityExists request".clone()) }
+    let id = p3l_req_id(req.clone())
+    if id is .None { return p3l_fail(ctx, "No such key in Json::get(\"id\")".clone()) }
+    let found = em_contains(ctx.srv.wsv.map.clone(), id ?? 0i64)
+    p3l_ok(ctx, if found { "true".clone() } else { "false".clone() })
+}
+
+priv fn p3l_entity_position(ctx0: P3lCtx, arg: str) -> P3lRes {
+    let ctx = ctx0.clone()
+    let .Some(req) = live53_json(arg.clone()) else { return p3l_fail(ctx, "invalid world.entityPosition request".clone()) }
+    let id = p3l_req_id(req.clone())
+    if id is .None { return p3l_fail(ctx, "No such key in Json::get(\"id\")".clone()) }
+    let oe = em_entity(ctx.srv.wsv.map.clone(), id ?? 0i64)
+    if oe is .Some(e) {
+        return p3l_ok(ctx, std.json.Value.encode(spt_arr2_f64(e.pos.x.to_f64(), e.pos.y.to_f64())))
+    }
+    p3l_ok(ctx, "null".clone())
+}
+
+priv fn p3l_entity_type(ctx0: P3lCtx, arg: str) -> P3lRes {
+    let ctx = ctx0.clone()
+    let .Some(req) = live53_json(arg.clone()) else { return p3l_fail(ctx, "invalid world.entityType request".clone()) }
+    let id = p3l_req_id(req.clone())
+    if id is .None { return p3l_fail(ctx, "No such key in Json::get(\"id\")".clone()) }
+    let oe = em_entity(ctx.srv.wsv.map.clone(), id ?? 0i64)
+    if oe is .Some(e) {
+        let nm = ef_type_name(e.ent_type.clone())
+        if nm is .Some(n) { return p3l_ok(ctx, std.json.Value.encode(std.json.Value.Str { value: n.clone() })) }
+    }
+    p3l_ok(ctx, "null".clone())
+}
+
+// WorldServer::connectionHasPermission (StarWorldServer.cpp:2794-2812): server id and
+// unknown connections pass; admin or build grants every permission; the P3a-3 client
+// record carries one build flag for all permissions.
+priv fn p3l_has_permission(ctx: P3lCtx, conn: u64, perm: i64) -> bool {
+    let _ = perm
+    if conn == WSV_SERVER_CONNECTION { return true }
+    let i = wsv_client_index(ctx.srv.wsv.clients.clone(), conn)
+    if i < 0i64 { return true }
+    let c = ctx.srv.wsv.clients[i.to_u64()].clone()
+    if c.admin || c.can_modify { return true }
+    false
+}
+
+priv fn p3l_spawn_warn(tname: str, e: str) -> str {
+    "Could not spawn Entity of type '${tname}', exception caught: ${e}".clone()
+}
+
+priv fn p3l_cem_from_name(name: str) -> Option<i64> {
+    if name == "ClientSlaveOnly" { return .Some(WSV_CEM_SLAVE_ONLY) }
+    if name == "ClientMasterAllowed" { return .Some(WSV_CEM_MASTER_ALLOWED) }
+    if name == "ClientPresenceMaster" { return .Some(WSV_CEM_PRESENCE_MASTER) }
+    Option<i64>.None
+}
+
+// Injected seam: EntityFactory is deferred, so the spawn spec comes from the P3a-3
+// p3s_spec_at defaults overridden by the optional params table (boundBox, uniqueId,
+// clientEntityMode, masterOnly, shouldDestroy).
+priv fn p3l_spec_with_params(spec0: WsvEntSpec, params: Option<std.json.Value>) -> (WsvEntSpec, str) {
+    let spec = spec0.clone()
+    if params is .None { return (spec, "".clone()) }
+    let p = params ?? std.json.Value.Null
+    if p is .Null { return (spec, "".clone()) }
+    if (p is .Object { .. }) == false {
+        return (spec, "Improper conversion to JsonObject from ${star_json_type_name(p.clone())}".clone())
+    }
+    let mnx = spec.box_mn_x.clone()
+    let mny = spec.box_mn_y.clone()
+    let mxx = spec.box_mx_x.clone()
+    let mxy = spec.box_mx_y.clone()
+    let unique = spec.unique_id.clone()
+    let cem = spec.client_entity_mode.clone()
+    let master_only = spec.master_only.clone()
+    let should_destroy = spec.should_destroy.clone()
+    let gb = p3l_key(p.clone(), "boundBox".clone())
+    if gb is .Some(vb) {
+        if !(vb.clone() is .Null) {
+            let w = p3l_rect(vb.clone())
+            if w is .None { return (spec, luab_conv_error("RectF".clone())) }
+            let r = w ?? RectD { mn: V2 { x: 0.0, y: 0.0 }, mx: V2 { x: 0.0, y: 0.0 } }
+            mnx = r.mn.x.clone()
+            mny = r.mn.y.clone()
+            mxx = r.mx.x.clone()
+            mxy = r.mx.y.clone()
+        }
+    }
+    let gu = p3l_key(p.clone(), "uniqueId".clone())
+    if gu is .Some(vu) {
+        if !(vu.clone() is .Null) {
+            let s = p3l_str(vu.clone())
+            if s is .None { return (spec, luab_conv_error("String".clone())) }
+            unique = .Some(s ?? "")
+        }
+    }
+    let gc = p3l_key(p.clone(), "clientEntityMode".clone())
+    if gc is .Some(vc) {
+        if !(vc.clone() is .Null) {
+            let s = p3l_str(vc.clone())
+            if s is .None { return (spec, luab_conv_error("String".clone())) }
+            let cm = p3l_cem_from_name(s ?? "")
+            if cm is .None { return (spec, "(InvalidMaybeAccessException)".clone()) }
+            cem = cm ?? 0i64
+        }
+    }
+    let gm = p3l_key(p.clone(), "masterOnly".clone())
+    if gm is .Some(vm) {
+        if !(vm.clone() is .Null) {
+            let b = p3l_bool(vm.clone())
+            if b is .None { return (spec, luab_conv_error("bool".clone())) }
+            master_only = b ?? false
+        }
+    }
+    let gs = p3l_key(p.clone(), "shouldDestroy".clone())
+    if gs is .Some(vs) {
+        if !(vs.clone() is .Null) {
+            let b = p3l_bool(vs.clone())
+            if b is .None { return (spec, luab_conv_error("bool".clone())) }
+            should_destroy = b ?? false
+        }
+    }
+    (WsvEntSpec {
+        ent_type: spec.ent_type.clone(),
+        pos_x: spec.pos_x.clone(), pos_y: spec.pos_y.clone(),
+        box_mn_x: mnx, box_mn_y: mny, box_mx_x: mxx, box_mx_y: mxy,
+        unique_id: unique.clone(),
+        client_entity_mode: cem.clone(),
+        master_only: master_only.clone(),
+        should_destroy: should_destroy.clone(),
+    }, "".clone())
+}
+
+priv fn p3l_spawn_entity(ctx0: P3lCtx, arg: str) -> P3lRes {
+    let ctx = ctx0.clone()
+    let .Some(req) = live53_json(arg.clone()) else { return p3l_fail(ctx, "invalid world.spawnEntity request".clone()) }
+    let gt = p3l_key(req.clone(), "typeName".clone())
+    if gt is .None { return p3l_fail(ctx, "No such key in Json::get(\"typeName\")".clone()) }
+    let tn = p3l_str(gt ?? std.json.Value.Null)
+    if tn is .None { return p3l_fail(ctx, luab_conv_error("String".clone())) }
+    let tname = tn ?? ""
+    let gp = p3l_key(req.clone(), "pos".clone())
+    let pos = if gp is .Some(vp) { p3l_vec2(vp.clone()) } else { Option<V2>.None }
+    if pos is .None { return p3l_fail(ctx, "No such key in Json::get(\"pos\")".clone()) }
+    let pv = pos ?? V2 { x: 0.0, y: 0.0 }
+    let ent_type = p3l_type_from_name(tname.clone())
+    if ent_type is .None {
+        ctx.warns.push(p3l_spawn_warn(tname.clone(), "(InvalidMaybeAccessException)".clone()))
+        return p3l_ok(ctx, "null".clone())
+    }
+    let spec = p3s_spec_at(ent_type ?? 0i64, pv.x.clone(), pv.y.clone(), WSV_CEM_SLAVE_ONLY)
+    let params = p3l_key(req.clone(), "params".clone())
+    let sp = p3l_spec_with_params(spec.clone(), params)
+    if sp.1 != "" {
+        ctx.warns.push(p3l_spawn_warn(tname.clone(), sp.1.clone()))
+        return p3l_ok(ctx, "null".clone())
+    }
+    let r = p3s_srv_add_entity(ctx.srv.clone(), sp.0.clone(), ctx.caller.clone(), 0i64)
+    ctx.srv = r.0.clone()
+    if r.2 != "" {
+        ctx.warns.push(p3l_spawn_warn(tname.clone(), r.2.clone()))
+        return p3l_ok(ctx, "null".clone())
+    }
+    p3l_ok(ctx, num_i64_str(r.1.clone()))
+}
+
+priv fn p3l_protect_ids(srv0: P3sSrv, id: u16, protect: bool) -> P3sSrv {
+    let s = srv0.clone()
+    let out = Vec.new<u16>()
+    let i = 0u64
+    while i < s.protected_ids.len() {
+        let v = s.protected_ids[i]
+        if v != id { out.push(v) }
+        i = i + 1u64
+    }
+    if protect { out.push(id) }
+    let a = 1u64
+    while a < out.len() {
+        let cur = out[a]
+        let j = a
+        while j > 0u64 && out[j - 1u64] > cur {
+            out[j] = out[j - 1u64]
+            j = j - 1u64
+        }
+        out[j] = cur
+        a = a + 1u64
+    }
+    s.protected_ids = out.clone()
+    s
+}
+
+priv fn p3l_set_tile_protection(ctx0: P3lCtx, arg: str) -> P3lRes {
+    let ctx = ctx0.clone()
+    let .Some(req) = live53_json(arg.clone()) else { return p3l_fail(ctx, "invalid world.setTileProtection request".clone()) }
+    let gd = p3l_key(req.clone(), "dungeon".clone())
+    let di = if gd is .Some(vd) { p3l_int(vd.clone()) } else { Option<i64>.None }
+    if di is .None { return p3l_fail(ctx, "No such key in Json::get(\"dungeon\")".clone()) }
+    let gp = p3l_key(req.clone(), "protect".clone())
+    let pr = if gp is .Some(vp) { p3l_bool(vp.clone()) } else { Option<bool>.None }
+    if pr is .None { return p3l_fail(ctx, "No such key in Json::get(\"protect\")".clone()) }
+    if !p3l_has_permission(ctx.clone(), ctx.caller.clone(), P3L_PERM_BUILD) {
+        return p3l_ok(ctx, "ok".clone())
+    }
+    ctx.srv = p3l_protect_ids(ctx.srv.clone(), (di ?? 0i64).to_u16(), pr ?? false)
+    p3l_ok(ctx, "ok".clone())
+}
+
+priv fn p3l_call_scripted(ctx0: P3lCtx, arg: str) -> P3lRes {
+    let ctx = ctx0.clone()
+    let .Some(req) = live53_json(arg.clone()) else { return p3l_fail(ctx, "invalid world.callScriptedEntity request".clone()) }
+    let id = p3l_req_id(req.clone())
+    if id is .None { return p3l_fail(ctx, "No such key in Json::get(\"id\")".clone()) }
+    let gf = p3l_key(req.clone(), "func".clone())
+    let fnm = if gf is .Some(vf) { p3l_str(vf.clone()) } else { Option<str>.None }
+    if fnm is .None { return p3l_fail(ctx, "No such key in Json::get(\"func\")".clone()) }
+    let eid = id ?? 0i64
+    let oe = em_entity(ctx.srv.wsv.map.clone(), eid)
+    let is_master = false
+    if oe is .Some(ent) {
+        is_master = wsv_ent_is_master(ent.clone())
+    } else {
+        return p3l_fail(ctx, "(StarException) Entity ${eid} does not exist".clone())
+    }
+    if !is_master { return p3l_ok(ctx, "null".clone()) }
+    let origin = wsv_role_origin(ctx.srv.wsv.roles.clone(), eid)
+    if !p3l_has_permission(ctx.clone(), ctx.caller.clone(), P3L_PERM_INTERACT) {
+        if p3l_has_permission(ctx.clone(), origin.clone(), P3L_PERM_INTERACT) {
+            return p3l_ok(ctx, "null".clone())
+        }
+    }
+    let ga = p3l_key(req.clone(), "args".clone())
+    let args_json = if ga is .Some(va) { std.json.Value.encode(va.clone()) } else { "[]".clone() }
+    ctx.calls.push("${eid}:${fnm ?? ""}:${args_json}")
+    let res = p3l_script_result(ctx.clone(), eid, fnm ?? "")
+    if res is .Some(r) { return p3l_ok(ctx, r.clone()) }
+    p3l_ok(ctx, "null".clone())
+}
+
+priv fn p3l_dispatch(op: str, arg: str, ctx0: P3lCtx) -> P3lRes {
+    if op == "world.entityQuery" { return p3l_entity_query(ctx0.clone(), arg.clone()) }
+    if op == "world.entityExists" { return p3l_entity_exists(ctx0.clone(), arg.clone()) }
+    if op == "world.entityPosition" { return p3l_entity_position(ctx0.clone(), arg.clone()) }
+    if op == "world.entityType" { return p3l_entity_type(ctx0.clone(), arg.clone()) }
+    if op == "world.spawnEntity" { return p3l_spawn_entity(ctx0.clone(), arg.clone()) }
+    if op == "world.setTileProtection" { return p3l_set_tile_protection(ctx0.clone(), arg.clone()) }
+    if op == "world.callScriptedEntity" { return p3l_call_scripted(ctx0.clone(), arg.clone()) }
+    p3l_fail(ctx0.clone(), "unknown world host operation ${op}".clone())
+}
+
+priv fn p3l_host(op: str, arg: str, ctx0: P3lCtx, assets: LiveAssets, seconds: i64, mut state: Lua53XState, depth: u64) -> (P3lCtx, bool, Vec<u8>) needs { std.sys.Host, Lua53 } {
+    if filem_starts_with(op.clone(), "world.") {
+        let r = p3l_dispatch(op.clone(), arg.clone(), ctx0.clone())
+        if r.err != "" {
+            let e = lua53x_err(r.err.clone())
+            return (r.ctx, e.0, e.1)
+        }
+        let o = lua53x_ok(r.json.clone())
+        return (r.ctx, o.0, o.1)
+    }
+    let h = lua53x_host(op.clone(), arg.clone(), assets.clone(), seconds.clone(), mut state, depth.clone())
+    (ctx0.clone(), h.0, h.1)
+}
+
+priv fn p3l_world_lua() -> str {
+    let code = ""
+    code.push("local function _p3l_vec(v)\n")
+    code.push("  if type(v) ~= 'table' then error(\"Error converting LuaValue to type 'Vec2F'\") end\n")
+    code.push("  local x = v[1]\n")
+    code.push("  local y = v[2]\n")
+    code.push("  if type(x) ~= 'number' or type(y) ~= 'number' then error(\"Error converting LuaValue to type 'Vec2F'\") end\n")
+    code.push("  return {x, y}\n")
+    code.push("end\n")
+    code.push("world = {}\n")
+    code.push("world.entityQuery = function(pos1, pos2, options)\n")
+    code.push("  local p1 = _p3l_vec(pos1)\n")
+    code.push("  local opts = {}\n")
+    code.push("  if options ~= nil then opts = options end\n")
+    code.push("  if type(pos2) == 'number' then\n")
+    code.push("    opts['center'] = p1\n")
+    code.push("    opts['radius'] = pos2\n")
+    code.push("  else\n")
+    code.push("    local p2 = _p3l_vec(pos2)\n")
+    code.push("    opts['rect'] = {p1[1], p1[2], p2[1], p2[2]}\n")
+    code.push("  end\n")
+    code.push("  return _bb.decode(_bb.host('world.entityQuery', _bb.encode(opts)))\n")
+    code.push("end\n")
+    code.push("world.entityExists = function(entityId)\n")
+    code.push("  return _bb.host('world.entityExists', _bb.encode({id = entityId})) == 'true'\n")
+    code.push("end\n")
+    code.push("world.entityPosition = function(entityId)\n")
+    code.push("  return _bb.decode(_bb.host('world.entityPosition', _bb.encode({id = entityId})))\n")
+    code.push("end\n")
+    code.push("world.entityType = function(entityId)\n")
+    code.push("  return _bb.decode(_bb.host('world.entityType', _bb.encode({id = entityId})))\n")
+    code.push("end\n")
+    code.push("world.spawnEntity = function(entityType, position, params)\n")
+    code.push("  local p = _p3l_vec(position)\n")
+    code.push("  local req = {typeName = _bb.to_string(entityType), pos = {p[1], p[2]}}\n")
+    code.push("  if params ~= nil then req.params = params end\n")
+    code.push("  return _bb.decode(_bb.host('world.spawnEntity', _bb.encode(req)))\n")
+    code.push("end\n")
+    code.push("world.setTileProtection = function(dungeonId, isProtected)\n")
+    code.push("  _bb.host('world.setTileProtection', _bb.encode({dungeon = dungeonId, protect = isProtected and true or false}))\n")
+    code.push("end\n")
+    code.push("world.callScriptedEntity = function(entityId, functionName, ...)\n")
+    code.push("  local req = {id = entityId, func = _bb.to_string(functionName)}\n")
+    code.push("  local n = select('#', ...)\n")
+    code.push("  if n > 0 then\n")
+    code.push("    local args = {}\n")
+    code.push("    for i = 1, n do args[i] = select(i, ...) end\n")
+    code.push("    req.args = args\n")
+    code.push("  end\n")
+    code.push("  return _bb.decode(_bb.host('world.callScriptedEntity', _bb.encode(req)))\n")
+    code.push("end\n")
+    code
+}
+
+priv fn p3l_script(source: [u8]) -> str {
+    let code = lua53x_prelude()
+    code.push(p3l_world_lua())
+    code.push("_bb_co = coroutine.create(function()\n")
+    code.push("  local function _x_mod()\n")
+    code.push(std.text.from_utf8_slice(source) ?? "")
+    code.push("\n  end\n  _x_mod()\n")
+    code.push("  return _bb.encode(worldRun())\n")
+    code.push("end)\n")
+    code
+}
+
+priv fn p3l_run(source: [u8], ctx0: P3lCtx) -> (P3lCtx, Option<std.json.Value>, str) needs { std.sys.Host, Lua53 } {
+    let st = match Lua53.new_state() { .Some(s) => s, .None => return (ctx0.clone(), Option<std.json.Value>.None, "cannot create Lua state".clone()) }
+    defer Lua53.close_state(st)
+    let _ = Lua53.set_string(st, c"_bb_doc_json", bytes_of_str("{}".clone()).view_of())
+    let _ = Lua53.set_string(st, c"_bb_path", bytes_of_str("/world".clone()).view_of())
+    let _ = Lua53.set_i64(st, c"_bb_time", 0i64)
+    let state = Lua53XState { global: rs_new(1u64), sources: Vec.new<RandSrc>() }
+    let assets = LiveAssets { sources: [], order: [], dirs: [], names: [] }
+    let script = p3l_script(source)
+    let serr: [u8; 512] = [0u8; 512]
+    if Lua53.patch_start(st, bytes_of_str(script).view_of(), c"=world", mut serr) != 0i32 {
+        return (ctx0.clone(), Option<std.json.Value>.None, "lua53: ${live53_text(serr)}".clone())
+    }
+    let kind = 0i32
+    let answer = Vec.with_capacity_u8(16u64)
+    let ctx = ctx0.clone()
+    let done = false
+    let failed = ""
+    let result_json = ""
+    let steps = 0u64
+    while !done && steps < 4096u64 {
+        steps += 1u64
+        let need: u64 = 0u64
+        let rc = Lua53.patch_step(st, kind, answer.view_of(), mut need)
+        if rc < 0i32 { failed = "no active world coroutine".clone(); break }
+        let cap = need
+        if cap == 0u64 { failed = "empty world step".clone(); break }
+        let opb = std.bytes.Bytes.zeroed(cap)
+        let argb = std.bytes.Bytes.zeroed(cap)
+        let outb = std.bytes.Bytes.zeroed(cap)
+        let _ = Lua53.patch_fetch(st, mut opb, mut argb, mut outb)
+        if rc == 0i32 { result_json = live53_text(outb.view_of()); done = true; break }
+        if rc == 2i32 { failed = live53_text(outb.view_of()); break }
+        let op = live53_text(opb.view_of())
+        let arg = live53_text(argb.view_of())
+        let reply = p3l_host(op, arg, ctx.clone(), assets.clone(), 0i64, mut state, 0u64)
+        ctx = reply.0.clone()
+        kind = if reply.1 { 1i32 } else { 2i32 }
+        answer = Vec.with_capacity_u8(reply.2.len() + 1u64)
+        answer.push_bytes(reply.2.view_of())
+    }
+    if failed != "" { return (ctx, Option<std.json.Value>.None, failed.clone()) }
+    if !done { return (ctx, Option<std.json.Value>.None, "world step limit exceeded".clone()) }
+    (ctx, live53_json(result_json), "".clone())
+}
+// P3a-4 tests: world.* Lua bindings driven through the real Lua 5.3 host bridge.
+// Vectors: StarWorldLuaBindings.cpp:50-225,612-617,1328-1333,2002-2014;
+// StarWorldServer.cpp:2794-2812; StarEntity.cpp:14-25.
+
+priv fn p3l_t_eq(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn p3l_t_ids(out: std.json.Value, path: str) -> Vec<i64> {
+    let arr = star_json_opt_query_array(out.clone(), path.clone()) ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let v = Vec.new<i64>()
+    let i = 0u64
+    while i < n {
+        v.push(star_json_opt_int(star_json_at(arr.clone(), i) ?? std.json.Value.Null) ?? -999i64)
+        i = i + 1u64
+    }
+    v
+}
+priv fn p3l_t_f64s(out: std.json.Value, path: str) -> Vec<f64> {
+    let arr = star_json_opt_query_array(out.clone(), path.clone()) ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    let v = Vec.new<f64>()
+    let i = 0u64
+    while i < n {
+        v.push(star_json_opt_double(star_json_at(arr.clone(), i) ?? std.json.Value.Null) ?? -999.0)
+        i = i + 1u64
+    }
+    v
+}
+priv fn p3l_t_eq_f64(a: Vec<f64>, b: Vec<f64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+priv fn p3l_t_srv() -> P3sSrv {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    p3s_srv_new(64i64, 64i64, t.clone(), db.clone(), 16.0f32, 16.0f32, 1234.5)
+}
+priv fn p3l_t_has(vs: Vec<str>, needle: str) -> bool {
+    let i = 0u64
+    while i < vs.len() {
+        if vs[i] == needle.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+test "bloodbound.P3l entityQuery options" {
+    let s0 = p3l_t_srv()
+    let cn = p3s_srv_connect(s0.clone(), 1u64, false, true, true, "v21".clone(), true, 0.05, 0.1)
+    let e1 = p3s_srv_add_entity(cn.0.clone(), p3s_spec_at(EF_TYPE_MONSTER, 5.0, 5.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let e2 = p3s_srv_add_entity(e1.0.clone(), p3s_spec_at(EF_TYPE_NPC, 9.0, 5.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let e3 = p3s_srv_add_entity(e2.0.clone(), p3s_spec_at(EF_TYPE_MONSTER, 20.0, 5.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let e4 = p3s_srv_add_entity(e3.0.clone(), p3s_spec_at(EF_TYPE_PLAYER, 2.0, 2.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    assert e1.1 == 1i64 && e2.1 == 2i64 && e3.1 == 3i64 && e4.1 == 4i64
+    let ctx = p3l_ctx_new(e4.0.clone(), 1u64, 7u64)
+    let ctx2 = p3l_ctx_script(p3l_ctx_script(ctx.clone(), 1i64, "isActive".clone(), "true".clone()), 3i64, "isActive".clone(), "false".clone())
+    let lua = ""
+    lua.push("function worldRun()\n")
+    lua.push("  local r = {}\n")
+    lua.push("  r.all = world.entityQuery({0, 0}, 100)\n")
+    lua.push("  r.near = world.entityQuery({5, 5}, 2.5)\n")
+    lua.push("  r.rect = world.entityQuery({4, 4}, {10, 6})\n")
+    lua.push("  r.mon = world.entityQuery({0, 0}, 100, {includedTypes = {'monster'}})\n")
+    lua.push("  r.creature = world.entityQuery({0, 0}, 100, {includedTypes = {'creature'}})\n")
+    lua.push("  r.mobile = world.entityQuery({0, 0}, 100, {includedTypes = {'mobile', 'object'}})\n")
+    lua.push("  r.without = world.entityQuery({0, 0}, 100, {withoutEntityId = 1})\n")
+    lua.push("  r.nearest = world.entityQuery({0, 0}, 100, {order = 'nearest'})\n")
+    lua.push("  r.posnear = world.entityQuery({5, 5}, 4.5, {boundMode = 'Position'})\n")
+    lua.push("  r.meta = world.entityQuery({5, 5}, 0.5, {boundMode = 'MetaBoundBox'})\n")
+    lua.push("  r.sel = world.entityQuery({0, 0}, 100, {callScript = 'isActive'})\n")
+    lua.push("  r.sel2 = world.entityQuery({0, 0}, 100, {callScript = 'isActive', callScriptResult = false})\n")
+    lua.push("  r.exists = world.entityExists(1)\n")
+    lua.push("  r.missing = world.entityExists(99)\n")
+    lua.push("  r.p1 = world.entityPosition(1)\n")
+    lua.push("  r.p99 = world.entityPosition(99)\n")
+    lua.push("  r.t1 = world.entityType(1)\n")
+    lua.push("  r.t99 = world.entityType(99)\n")
+    lua.push("  local function strip(e) local m = string.match(e, ':%d+: (.*)$') if m ~= nil then return m end return e end\n")
+    lua.push("  r.badorder = strip(select(2, pcall(function() return world.entityQuery({0, 0}, 100, {order = 'sometimes'}) end)))\n")
+    lua.push("  r.badtype = strip(select(2, pcall(function() return world.entityQuery({0, 0}, 100, {includedTypes = {'blob'}}) end)))\n")
+    lua.push("  r.badbound = strip(select(2, pcall(function() return world.entityQuery({0, 0}, 100, {boundMode = 'Corner'}) end)))\n")
+    lua.push("  return r\n")
+    lua.push("end\n")
+    provide { std.sys.Host } {
+        let r = provide { Lua53 } { p3l_run(bytes_of_str(lua.clone()), ctx2.clone()) }
+        assert r.2 == ""
+        let out = r.1 ?? std.json.Value.Null
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "all"), [1i64, 2i64, 3i64, 4i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "near"), [1i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "rect"), [1i64, 2i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "mon"), [1i64, 3i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "creature"), [1i64, 2i64, 3i64, 4i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "mobile"), [1i64, 2i64, 3i64, 4i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "without"), [2i64, 3i64, 4i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "nearest"), [4i64, 1i64, 2i64, 3i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "posnear"), [1i64, 2i64, 4i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "meta"), [1i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "sel"), [1i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "sel2"), [3i64].to_vec())
+        assert star_json_opt_query_bool(out.clone(), "exists") == .Some(true)
+        assert star_json_opt_query_bool(out.clone(), "missing") == .Some(false)
+        assert p3l_t_eq_f64(p3l_t_f64s(out.clone(), "p1"), [5.0f64, 5.0f64].to_vec())
+        assert star_json_opt_query(out.clone(), "p99") is .None
+        assert star_json_opt_query_string(out.clone(), "t1") == .Some("monster".clone())
+        assert star_json_opt_query(out.clone(), "t99") is .None
+        assert star_json_opt_query_string(out.clone(), "badorder") == .Some("(StarException) Unsupported query order sometimes".clone())
+        assert star_json_opt_query_string(out.clone(), "badtype") == .Some("(InvalidMaybeAccessException)".clone())
+        assert star_json_opt_query_string(out.clone(), "badbound") == .Some("(InvalidMaybeAccessException)".clone())
+
+        let lua2 = "function worldRun()\n  local a = world.entityQuery({0, 0}, 100, {order = 'random'})\n  local b = world.entityQuery({0, 0}, 100, {order = 'random'})\n  table.sort(a)\n  table.sort(b)\n  return {a = a, b = b}\nend\n"
+        let r2 = provide { Lua53 } { p3l_run(bytes_of_str(lua2.clone()), ctx2.clone()) }
+        assert r2.2 == ""
+        let out2 = r2.1 ?? std.json.Value.Null
+        assert p3l_t_eq(p3l_t_ids(out2.clone(), "a"), [1i64, 2i64, 3i64, 4i64].to_vec())
+        assert p3l_t_eq(p3l_t_ids(out2.clone(), "b"), [1i64, 2i64, 3i64, 4i64].to_vec())
+    }
+}
+
+test "bloodbound.P3l spawn entity and tile protection" {
+    let s0 = p3l_t_srv()
+    let c1 = p3s_srv_connect(s0.clone(), 1u64, false, true, true, "v21".clone(), true, 0.05, 0.1)
+    let c2 = p3s_srv_connect(c1.0.clone(), 2u64, false, true, false, "v21".clone(), true, 0.05, 0.1)
+    let ctx = p3l_ctx_new(c2.0.clone(), 1u64, 3u64)
+    let lua = ""
+    lua.push("function worldRun()\n")
+    lua.push("  local r = {}\n")
+    lua.push("  r.id = world.spawnEntity('monster', {10, 20})\n")
+    lua.push("  r.id2 = world.spawnEntity('npc', {12, 20}, {uniqueId = 'npc-a', boundBox = {-1, -1, 1, 2}, masterOnly = true})\n")
+    lua.push("  r.bad = world.spawnEntity('blob', {1, 1})\n")
+    lua.push("  r.typed = world.entityType(r.id)\n")
+    lua.push("  r.pos = world.entityPosition(r.id)\n")
+    lua.push("  world.setTileProtection(7, true)\n")
+    lua.push("  world.setTileProtection(3, true)\n")
+    lua.push("  world.setTileProtection(7, false)\n")
+    lua.push("  return r\n")
+    lua.push("end\n")
+    provide { std.sys.Host } {
+        let r = provide { Lua53 } { p3l_run(bytes_of_str(lua.clone()), ctx.clone()) }
+        assert r.2 == ""
+        let out = r.1 ?? std.json.Value.Null
+        assert star_json_opt_query_int(out.clone(), "id") == .Some(1i64)
+        assert star_json_opt_query_int(out.clone(), "id2") == .Some(2i64)
+        assert star_json_opt_query(out.clone(), "bad") is .None
+        assert star_json_opt_query_string(out.clone(), "typed") == .Some("monster".clone())
+        assert p3l_t_eq_f64(p3l_t_f64s(out.clone(), "pos"), [10.0f64, 20.0f64].to_vec())
+        let c = r.0.clone()
+        assert c.warns.len() == 1u64
+        assert c.warns[0u64] == "Could not spawn Entity of type 'blob', exception caught: (InvalidMaybeAccessException)".clone()
+        assert c.srv.protected_ids.len() == 1u64 && c.srv.protected_ids[0u64] == 3u16
+        assert em_size(c.srv.wsv.map.clone()) == 2i64
+        assert wsv_role_origin(c.srv.wsv.roles.clone(), 1i64) == 1u64
+        assert c.srv.wsv.map.entries[0u64].ent_type == EF_TYPE_MONSTER && c.srv.wsv.map.entries[0u64].pos.x == 10.0f32
+        assert c.srv.wsv.map.entries[1u64].ent_type == EF_TYPE_NPC
+        let u = em_unique_entity(c.srv.wsv.map.clone(), "npc-a".clone())
+        assert u is .Some(_)
+        let ue = u ?? c.srv.wsv.map.entries[0u64].clone()
+        assert ue.id == 2i64 && ue.box_mn.x == -1.0f32 && ue.box_mn.y == -1.0f32 && ue.box_mx.x == 1.0f32 && ue.box_mx.y == 2.0f32
+        assert wsv_role_master_only(c.srv.wsv.roles.clone(), 2i64)
+
+        let ctx2 = p3l_ctx_new(c.srv.clone(), 2u64, 3u64)
+        let lua2 = "function worldRun()\n  world.setTileProtection(9, true)\n  return {exists = world.entityExists(1)}\nend\n"
+        let r2 = provide { Lua53 } { p3l_run(bytes_of_str(lua2.clone()), ctx2.clone()) }
+        assert r2.2 == ""
+        assert star_json_opt_query_bool(r2.1 ?? std.json.Value.Null, "exists") == .Some(true)
+        assert r2.0.srv.protected_ids.len() == 1u64 && r2.0.srv.protected_ids[0u64] == 3u16
+    }
+}
+
+test "bloodbound.P3l callScriptedEntity and permissions" {
+    let s0 = p3l_t_srv()
+    let c1 = p3s_srv_connect(s0.clone(), 1u64, false, true, true, "v21".clone(), true, 0.05, 0.1)
+    let c2 = p3s_srv_connect(c1.0.clone(), 2u64, false, true, false, "v21".clone(), true, 0.05, 0.1)
+    let slave = wsv_handle_entity_create(c2.0.clone().wsv.clone(), 1u64, p3s_spec_at(EF_TYPE_MONSTER, 30.0, 30.0, WSV_CEM_SLAVE_ONLY), EF_TYPE_MONSTER, bytes_of_str("s:-65536:v21".clone()), Vec.new<u8>(), -65536i64, p3s_write, p3s_read, p3s_load, p3s_destroy, p3s_uninit, p3s_tile_hook)
+    assert slave.1.ok && em_contains(slave.0.map.clone(), -65536i64)
+    let s1 = c2.0.clone()
+    s1.wsv = slave.0.clone()
+    let e1 = p3s_srv_add_entity(s1.clone(), p3s_spec_at(EF_TYPE_MONSTER, 5.0, 5.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let e2 = p3s_srv_add_entity(e1.0.clone(), p3s_spec_at(EF_TYPE_MONSTER, 6.0, 5.0, WSV_CEM_SLAVE_ONLY), 1u64, 0i64)
+    let e3 = p3s_srv_add_entity(e2.0.clone(), p3s_spec_at(EF_TYPE_MONSTER, 7.0, 5.0, WSV_CEM_SLAVE_ONLY), 2u64, 0i64)
+    assert e1.1 == 1i64 && e2.1 == 2i64 && e3.1 == 3i64
+    let ctx1 = p3l_ctx_new(e3.0.clone(), 1u64, 11u64)
+    let ctx1b = p3l_ctx_script(p3l_ctx_script(p3l_ctx_script(ctx1.clone(), 1i64, "greet".clone(), "\"hello\"".clone()), 2i64, "greet".clone(), "1".clone()), 3i64, "greet".clone(), "2".clone())
+    let lua = ""
+    lua.push("function worldRun()\n")
+    lua.push("  local r = {}\n")
+    lua.push("  r.hit = world.callScriptedEntity(1, 'greet', 'hi', 2)\n")
+    lua.push("  r.miss = world.callScriptedEntity(1, 'other')\n")
+    lua.push("  r.slave = world.callScriptedEntity(-65536, 'greet')\n")
+    lua.push("  local function strip(e) local m = string.match(e, ':%d+: (.*)$') if m ~= nil then return m end return e end\n")
+    lua.push("  r.gone = strip(select(2, pcall(function() return world.callScriptedEntity(42, 'greet') end)))\n")
+    lua.push("  return r\n")
+    lua.push("end\n")
+    provide { std.sys.Host } {
+        let r = provide { Lua53 } { p3l_run(bytes_of_str(lua.clone()), ctx1b.clone()) }
+        assert r.2 == ""
+        let out = r.1 ?? std.json.Value.Null
+        assert star_json_opt_query_string(out.clone(), "hit") == .Some("hello".clone())
+        assert star_json_opt_query(out.clone(), "miss") is .None
+        assert star_json_opt_query(out.clone(), "slave") is .None
+        assert star_json_opt_query_string(out.clone(), "gone") == .Some("(StarException) Entity 42 does not exist".clone())
+        assert r.0.calls.len() == 2u64
+        assert r.0.calls[0u64] == "1:greet:[\"hi\",2]".clone()
+        assert r.0.calls[1u64] == "1:other:[]".clone()
+
+        let ctx2 = p3l_ctx_new(r.0.srv.clone(), 2u64, 11u64)
+        let ctx2b = p3l_ctx_script(p3l_ctx_script(p3l_ctx_script(ctx2.clone(), 1i64, "greet".clone(), "\"hello\"".clone()), 2i64, "greet".clone(), "1".clone()), 3i64, "greet".clone(), "2".clone())
+        let lua2 = "function worldRun()\n  local r = {}\n  r.e1 = world.callScriptedEntity(1, 'greet')\n  r.e2 = world.callScriptedEntity(2, 'greet')\n  r.e3 = world.callScriptedEntity(3, 'greet')\n  return r\nend\n"
+        let r2 = provide { Lua53 } { p3l_run(bytes_of_str(lua2.clone()), ctx2b.clone()) }
+        assert r2.2 == ""
+        let out2 = r2.1 ?? std.json.Value.Null
+        assert star_json_opt_query(out2.clone(), "e1") is .None
+        assert star_json_opt_query(out2.clone(), "e2") is .None
+        assert star_json_opt_query_int(out2.clone(), "e3") == .Some(2i64)
+        assert r2.0.calls.len() == 1u64 && r2.0.calls[0u64] == "3:greet:[]".clone()
+    }
+}
+
+test "bloodbound.P3l world bindings share the lua53x host bridge" {
+    let s0 = p3l_t_srv()
+    let cn = p3s_srv_connect(s0.clone(), 1u64, false, true, true, "v21".clone(), true, 0.05, 0.1)
+    let e1 = p3s_srv_add_entity(cn.0.clone(), p3s_spec_at(EF_TYPE_OBJECT, 3.0, 3.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let ctx = p3l_ctx_new(e1.0.clone(), 1u64, 5u64)
+    let lua = ""
+    lua.push("function worldRun()\n")
+    lua.push("  local r = {}\n")
+    lua.push("  r.asset = assets.exists('/missing.config')\n")
+    lua.push("  r.merged = sb.jsonMerge({a = 1}, {b = 2})\n")
+    lua.push("  r.equal = sb.jsonEqual({a = 1}, {a = 1})\n")
+    lua.push("  sb.logInfo('world script')\n")
+    lua.push("  r.found = world.entityQuery({0, 0}, 10)\n")
+    lua.push("  r.made = world.spawnEntity('object', {4, 4})\n")
+    lua.push("  r.after = world.entityQuery({0, 0}, 10)\n")
+    lua.push("  return r\n")
+    lua.push("end\n")
+    provide { std.sys.Host } {
+        let r = provide { Lua53 } { p3l_run(bytes_of_str(lua.clone()), ctx.clone()) }
+        assert r.2 == ""
+        let out = r.1 ?? std.json.Value.Null
+        assert star_json_opt_query_bool(out.clone(), "asset") == .Some(false)
+        assert star_json_equal(star_json_opt_query_object(out.clone(), "merged") ?? std.json.Value.Null, std.json.Value.parse("{\"a\":1,\"b\":2}")?)
+        assert star_json_opt_query_bool(out.clone(), "equal") == .Some(true)
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "found"), [1i64].to_vec())
+        assert star_json_opt_query_int(out.clone(), "made") == .Some(2i64)
+        assert p3l_t_eq(p3l_t_ids(out.clone(), "after"), [1i64, 2i64].to_vec())
+        assert r.0.warns.len() == 0u64
+    }
+}
