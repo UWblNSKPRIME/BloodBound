@@ -20,3 +20,9 @@ Divergence: `pfrg_step` duplicates the body of `p13_run_frame` (the original loo
 | targeted `bloodbound.Perf` | 5/5 |
 | full suite | 740/740, failed=0 |
 | lint / release build / preview | 0 `: error lint` · ok · `OK 102 sources` |
+
+## Verification notes (independent pass)
+
+- The worst frame is the first frame that reaches the maximum, not the last.
+- `PFRG_METRIC_BOTH` is `p99_ok && over2x_ok`, so the owner's gate shape `p50 ≤ budget ∧ count(>2×) ≤ K` needs two verdicts today (`PFRG_METRIC_P50` + `PFRG_METRIC_OVER2X` with `over2x_max = K`) or a fifth metric value (carry into BLOO-64).
+- `pfrg_stats` declares an unused `over2x` and walks the ring twice; `pfrg_ring_at` takes the ring by value, so stats cost O(retained·cap) — the allocation-free property holds for the push path only (carry into BLOO-64).
