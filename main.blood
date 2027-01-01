@@ -157170,3 +157170,942 @@ test "P2a greet warp selection (injected world seam)" {
     assert p2a_warp_intent(srv_d.clone(), d.clone(), "apex".clone(), true) == "default".clone()
 }
 
+// P2b: P2a session exchange carried over a real loopback TCP socket, one process per side.
+// Original: core/StarSocket.cpp:164-296 writeData/readData, StarNetPacketSocket.cpp:149-269
+// receivePackets; the P2a state machines (StarUniverseServer.cpp:2093-2370) run unchanged over
+// P2bEnd. Injected: the peer process re-runs its own blood test index with
+// BLOODBOUND_P2B_ROLE=client because a test binary takes only a test index argument.
+// Deferred: zstd stream compression, IPv6, several clients on one listener.
+
+priv const P2B_WAIT_NS: u64 = 2000000000u64
+priv const P2B_DRAIN_NS: u64 = 100000000u64
+priv const P2B_RECV_MAX: u64 = 65536u64
+priv const P2B_ACCEPT_NS: u64 = 10000000000u64
+priv const P2B_CHILD_NS: u64 = 30000000000u64
+
+priv struct P2bEnd {
+    fd: std.os.Fd,
+    sock: PktSocket,
+    closed: bool,
+    recv_max: u64,
+    tx_all: Vec<u8>,
+    rx_all: Vec<u8>,
+    recvs: u64,
+}
+
+priv fn p2b_end_new(move fd: std.os.Fd, recv_max: u64) -> P2bEnd {
+    P2bEnd { fd: fd, sock: pktsock_new(), closed: false, recv_max: recv_max.clone(), tx_all: Vec.new<u8>(), rx_all: Vec.new<u8>(), recvs: 0u64 }
+}
+
+priv fn p2b_end_close(move e: P2bEnd) -> u64 needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move e.fd)
+    0u64
+}
+
+priv fn p2b_end_send(move e: P2bEnd, ptype: u8, payload: Vec<u8>, mode: i64) -> P2bEnd needs { std.sys.Net } {
+    if e.closed { return e }
+    let s1 = PktSocket.send_frame(e.sock.clone(), ptype.clone(), payload.clone(), mode)
+    let t = PktSocket.take_outgoing(move s1)
+    let ok = tcp_send_all(e.fd, t.1.clone())
+    P2bEnd { fd: e.fd, sock: t.0.clone(), closed: !ok, recv_max: e.recv_max.clone(), tx_all: ds_append(e.tx_all.clone(), t.1.clone()), rx_all: e.rx_all.clone(), recvs: e.recvs.clone() }
+}
+
+// The poll waits the whole slice on this host even when data is already queued, so a bounded
+// wait gates the first availability and the frame is then assembled by blocking reads.
+priv fn p2b_end_recv(move e: P2bEnd, timeout_ns: u64) -> (P2bEnd, Vec<PktFrame>, str) needs { std.sys.Net, std.sys.Poll } {
+    if e.closed { return (e, Vec.new<PktFrame>(), "closed".clone()) }
+    if timeout_ns == 0u64 { return (e, Vec.new<PktFrame>(), "timeout".clone()) }
+    let slice = if timeout_ns < 200000000u64 { timeout_ns.clone() } else { 200000000u64 }
+    let ready = tcp_wait_readable(e.fd, .Some(slice.clone()))
+    if ready == false { return p2b_end_recv(move e, timeout_ns - slice.clone()) }
+    p2b_end_fill(move e, 65536u64)
+}
+
+priv fn p2b_end_fill(move e: P2bEnd, budget: u64) -> (P2bEnd, Vec<PktFrame>, str) needs { std.sys.Net } {
+    if e.closed { return (e, Vec.new<PktFrame>(), "closed".clone()) }
+    if budget == 0u64 { return (e, Vec.new<PktFrame>(), "timeout".clone()) }
+    let chunk = tcp_recv_chunk(e.fd, e.recv_max.clone())
+    if chunk.len() == 0u64 {
+        let e2 = P2bEnd { fd: e.fd, sock: e.sock, closed: true, recv_max: e.recv_max.clone(), tx_all: e.tx_all.clone(), rx_all: e.rx_all.clone(), recvs: e.recvs.clone() }
+        return (e2, Vec.new<PktFrame>(), "closed".clone())
+    }
+    let fed = PktSocket.feed(e.sock, chunk.clone())
+    let rr = PktSocket.receive(move fed)
+    let e3 = P2bEnd { fd: e.fd, sock: rr.0.clone(), closed: false, recv_max: e.recv_max.clone(), tx_all: e.tx_all.clone(), rx_all: ds_append(e.rx_all.clone(), chunk.clone()), recvs: e.recvs.clone() + 1u64 }
+    if rr.1.len() > 0u64 { return (e3, rr.1.clone(), "".clone()) }
+    p2b_end_fill(move e3, budget - 1u64)
+}
+
+priv fn p2b_next(move e: P2bEnd, pending: Vec<PktFrame>, timeout_ns: u64) -> (P2bEnd, Vec<PktFrame>, Option<PktFrame>, str) needs { std.sys.Net, std.sys.Poll } {
+    if pending.len() > 0u64 {
+        let rest = Vec.new<PktFrame>()
+        let i = 1u64
+        while i < pending.len() { rest.push(pending[i].clone()); i = i + 1u64 }
+        return (e, rest.clone(), .Some(pending[0].clone()), "".clone())
+    }
+    let (e1, frs, st) = p2b_end_recv(move e, timeout_ns)
+    if frs.len() > 0u64 {
+        let rest = Vec.new<PktFrame>()
+        let i = 1u64
+        while i < frs.len() { rest.push(frs[i].clone()); i = i + 1u64 }
+        return (e1, rest.clone(), .Some(frs[0].clone()), "".clone())
+    }
+    (e1, Vec.new<PktFrame>(), .None, st.clone())
+}
+
+priv struct P2bSrvOut {
+    srv: P2aServer,
+    accepted: bool,
+    client_id: u64,
+    reason: str,
+    rx_types: Vec<u8>,
+    tx_types: Vec<u8>,
+    warp: str,
+    loaded_ctx: bool,
+    disconnected: bool,
+    players_after: u64,
+    err: str,
+    rx_all: Vec<u8>,
+    tx_all: Vec<u8>,
+    recvs: u64,
+}
+
+priv fn p2b_srv_done(move e: P2bEnd, srv: P2aServer, accepted: bool, client_id: u64, reason: str, rx_types: Vec<u8>, tx_types: Vec<u8>, warp: str, loaded: bool, disconnected: bool, players_after: u64, err: str) -> P2bSrvOut needs { std.sys.Net } {
+    let rx = e.rx_all.clone()
+    let tx = e.tx_all.clone()
+    let rc = e.recvs.clone()
+    let z = p2b_end_close(move e)
+    P2bSrvOut { srv: srv.clone(), accepted: accepted.clone(), client_id: client_id.clone(), reason: reason.clone(), rx_types: rx_types.clone(), tx_types: tx_types.clone(), warp: warp.clone(), loaded_ctx: loaded.clone(), disconnected: disconnected.clone(), players_after: players_after.clone(), err: err.clone(), rx_all: rx.clone(), tx_all: tx.clone(), recvs: rc.clone() }
+}
+
+priv fn p2b_srv_fail(move e: P2bEnd, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, msg: str) -> P2bSrvOut needs { std.sys.Net } {
+    let np = srv.clients.len()
+    let payload = pkt_connect_failure_write(Vec.new<u8>(), msg.clone())
+    let e2 = p2b_end_send(move e, P2A_PT_CONNECT_FAILURE, payload, P2A_MODE_AUTO)
+    let tx2 = tx_types.clone()
+    tx2.push(P2A_PT_CONNECT_FAILURE)
+    p2b_srv_done(move e2, srv, false, 0u64, msg.clone(), rx_types, tx2, "".clone(), false, false, np, "".clone())
+}
+
+priv fn p2b_srv_serve(move e: P2bEnd, pending: Vec<PktFrame>, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, client_id: u64, warp: str, loaded: bool) -> P2bSrvOut needs { std.sys.Net, std.sys.Poll } {
+    let (e1, pend1, f1, st1) = p2b_next(move e, pending, srv.wait_ns)
+    if f1 is .None {
+        return p2b_srv_disconnect(move e1, srv, rx_types, tx_types, client_id, "Disconnected due to connection lost".clone(), warp, loaded, st1.clone())
+    }
+    let fr = f1 ?? p2a_frame_blank()
+    let rx2 = rx_types.clone()
+    rx2.push(fr.ptype.clone())
+    if fr.ptype != P2A_PT_CLIENT_DISCONNECT_REQUEST {
+        return p2b_srv_serve(move e1, pend1, srv, rx2, tx_types, client_id, warp, loaded)
+    }
+    p2b_srv_disconnect(move e1, srv, rx2, tx_types, client_id, "".clone(), warp, loaded, "".clone())
+}
+
+// StarUniverseServer.cpp:2480-2560: save the client context, send ServerDisconnect, drop the
+// client. Deferred: the ClientContextUpdate before ServerDisconnect, ServerInfo to remaining clients.
+priv fn p2b_srv_disconnect(move e: P2bEnd, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, client_id: u64, reason: str, warp: str, loaded: bool, err: str) -> P2bSrvOut needs { std.sys.Net } {
+    let cur = p2a_client_at(srv.clients.clone(), client_id.clone())
+    if cur is .None {
+        let np = srv.clients.len()
+        return p2b_srv_done(move e, srv, true, client_id, reason, rx_types, tx_types, warp, loaded, false, np, err)
+    }
+    let cc = cur ?? P2aClientCtx { client_id: 0u64, uuid: Vec.new<u8>(), uuid_hex: "".clone(), name: "".clone(), account: "".clone(), species: "".clone(), admin: false, net: netcompat_default(), ship_chunks: Vec.new<BytesMaybeWire>(), upgrades: p2a_upg_default(), ctx: p2a_ctx_default(), warp: "".clone() }
+    let ctx2 = jp_obj_set(cc.ctx.clone(), "reviveWarp".clone(), p2a_ship_revive_warp(cc.uuid_hex.clone()))
+    let srv2 = srv.clone()
+    srv2.contexts = p2a_ctx_put(srv.contexts.clone(), cc.uuid_hex.clone(), ctx2.clone())
+    let e2 = p2b_end_send(move e, P2A_PT_SERVER_DISCONNECT, pkt_disconnect_write(Vec.new<u8>(), reason.clone()), P2A_MODE_AUTO)
+    let tx2 = tx_types.clone()
+    tx2.push(P2A_PT_SERVER_DISCONNECT)
+    srv2.clients = p2a_drop_client(srv.clients.clone(), client_id.clone())
+    let np = srv2.clients.len()
+    p2b_srv_done(move e2, srv2, true, client_id, reason, rx_types, tx2, warp, loaded, true, np, err)
+}
+
+// StarUniverseServer.cpp:2246-2370: duplicate/max players, context load, ConnectSuccess +
+// UniverseTimeUpdate + Pause, registration, warp target, ServerInfo.
+priv fn p2b_srv_accept(move e: P2bEnd, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, cc: ClientConnectWire, administrator: bool, legacy_client: bool) -> P2bSrvOut needs { std.sys.Net, std.sys.Poll } {
+    let rules = NetCompat { version: (if legacy_client { 0u32 } else { 1u32 }), admin: administrator.clone() }
+    let opv = star_json_opt_key_uint(cc.info.clone(), "openProtocolVersion".clone())
+    if opv is .Some(v) { rules = netcompat_set(rules.clone(), v.to_u32()) }
+    if star_json_opt_key_bool(cc.info.clone(), "legacy".clone()) ?? false { rules = netcompat_set(rules.clone(), 0u32) }
+    let srv0 = srv.clone()
+    let existing = p2a_find_client_id(srv.clients.clone(), cc.uuid.clone())
+    if existing is .Some(old_id) {
+        if administrator == false { return p2b_srv_fail(move e, srv, rx_types, tx_types, "Duplicate player UUID".clone()) }
+        srv0.clients = p2a_drop_client(srv.clients.clone(), old_id.clone())
+    }
+    if srv0.clients.len() + 1u64 > srv0.max_players && administrator == false {
+        return p2b_srv_fail(move e, srv0, rx_types, tx_types, "Max player connections".clone())
+    }
+    let client_id = srv0.next_id.clone()
+    srv0.next_id = client_id.clone() + 1u64
+    let uhex = uuid_to_hex(cc.uuid.clone())
+    let loadedj = p2a_ctx_lookup(srv0.contexts.clone(), uhex.clone())
+    let ctxj = p2a_ctx_default()
+    let loaded_ok = false
+    if loadedj is .Some(lj) {
+        let parsed = p2a_ctx_from_json(lj.clone())
+        if parsed is .Some(pj) { ctxj = pj.clone(); loaded_ok = true }
+    }
+    if administrator == false { ctxj = jp_obj_set(ctxj.clone(), "isAdmin".clone(), std.json.Value.Bool { value: false }) }
+    let warp = p2a_warp_intent(srv0.clone(), ctxj.clone(), cc.species.clone(), cc.intro.clone())
+    let cctx = P2aClientCtx { client_id: client_id.clone(), uuid: cc.uuid.clone(), uuid_hex: uhex.clone(), name: cc.name.clone(), account: cc.account.clone(), species: cc.species.clone(), admin: administrator.clone(), net: rules.clone(), ship_chunks: cc.chunks.clone(), upgrades: cc.upgrades.clone(), ctx: ctxj.clone(), warp: warp.clone() }
+    let e1 = p2b_end_send(move e, P2A_PT_CONNECT_SUCCESS, pkt_connect_success_write(Vec.new<u8>(), client_id.clone(), srv0.server_uuid.clone(), srv0.celestial.clone()), P2A_MODE_AUTO)
+    let tx1 = tx_types.clone()
+    tx1.push(P2A_PT_CONNECT_SUCCESS)
+    let e2 = p2b_end_send(move e1, P2A_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), srv0.universe_time.clone()), P2A_MODE_AUTO)
+    tx1.push(P2A_PT_UNIVERSE_TIME)
+    let e3 = p2b_end_send(move e2, P2A_PT_PAUSE, pkt_pause_write(Vec.new<u8>(), srv0.paused.clone(), srv0.timescale.clone(), legacy_client), P2A_MODE_AUTO)
+    tx1.push(P2A_PT_PAUSE)
+    srv0.clients.push(cctx)
+    let players = srv0.clients.len()
+    let e4 = p2b_end_send(move e3, P2A_PT_SERVER_INFO, pkt_server_info_write(Vec.new<u8>(), players.to_u16(), srv0.max_players.to_u16()), P2A_MODE_AUTO)
+    tx1.push(P2A_PT_SERVER_INFO)
+    p2b_srv_serve(move e4, Vec.new<PktFrame>(), srv0, rx_types, tx1, client_id, warp, loaded_ok)
+}
+
+// StarUniverseServer.cpp:2167-2250: version gate, digest, species, anonymous, account challenge.
+priv fn p2b_srv_login(move e: P2bEnd, pending: Vec<PktFrame>, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, legacy_client: bool, cc: ClientConnectWire, remote: bool) -> P2bSrvOut needs { std.sys.Net, std.sys.Poll } {
+    let opv = star_json_opt_key_uint(cc.info.clone(), "openProtocolVersion".clone()) ?? 0u64
+    if srv.require_latest_version && (legacy_client || opv < netcompat_protocol_version().to_u64()) {
+        return p2b_srv_fail(move e, srv, rx_types, tx_types, "OpenStarbound v0.0.28 or later is required.".clone())
+    }
+    if remote == false {
+        return p2b_srv_accept(move e, srv, rx_types, tx_types, cc.clone(), true, legacy_client)
+    }
+    if p2a_bytes_eq(cc.digest.clone(), srv.assets_digest.clone()) == false {
+        if srv.allow_assets_mismatch == false { return p2b_srv_fail(move e, srv, rx_types, tx_types, srv.assets_mismatch_message.clone()) }
+        if cc.allow_mismatch == false { return p2b_srv_fail(move e, srv, rx_types, tx_types, srv.client_assets_mismatch_message.clone()) }
+    }
+    if p2a_vec_has(srv.species_ships.clone(), cc.species.clone()) == false {
+        return p2b_srv_fail(move e, srv, rx_types, tx_types, "Unknown ship species".clone())
+    }
+    if cc.account.clone() == "".clone() {
+        if srv.allow_anonymous == false { return p2b_srv_fail(move e, srv, rx_types, tx_types, "Anonymous connections disallowed".clone()) }
+        let an = srv.anonymous_admin.clone()
+        return p2b_srv_accept(move e, srv, rx_types, tx_types, cc.clone(), an, legacy_client)
+    }
+    let salt = p2a_salt(srv.salt_seed.clone())
+    let srv_s = srv.clone()
+    srv_s.salt_seed = srv.salt_seed.clone() + 1u64
+    let ech = p2b_end_send(move e, P2A_PT_HANDSHAKE_CHALLENGE, pkt_handshake_challenge_write(Vec.new<u8>(), salt.clone()), P2A_MODE_AUTO)
+    let txh = tx_types.clone()
+    txh.push(P2A_PT_HANDSHAKE_CHALLENGE)
+    let (eh, pendh, fh, sth) = p2b_next(move ech, pending.clone(), srv_s.wait_ns)
+    if fh is .None { return p2b_srv_fail(move eh, srv_s, rx_types, txh, "Expected HandshakeResponsePacket.".clone()) }
+    let frh = fh ?? p2a_frame_blank()
+    let rxh = rx_types.clone()
+    rxh.push(frh.ptype.clone())
+    let bad_account = p2a_cat("No such account '".clone(), p2a_cat(cc.account.clone(), "' or incorrect password".clone()))
+    if frh.ptype != P2A_PT_HANDSHAKE_RESPONSE { return p2b_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    let hh = pkt_handshake_response_read(dsr_new(frh.payload.clone())).1
+    if hh is .None { return p2b_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    let user = p2a_user_find(srv_s.users.clone(), cc.account.clone())
+    if user is .None { return p2b_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    let u = user ?? P2aUser { account: "".clone(), password: "".clone(), admin: false }
+    let want = p2a_pass_hash(u.password.clone(), cc.account.clone(), salt.clone())
+    if p2a_bytes_eq(want.clone(), hh ?? Vec.new<u8>()) == false { return p2b_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    p2b_srv_accept(move eh, srv_s, rxh, txh, cc.clone(), u.admin.clone(), legacy_client)
+}
+
+priv fn p2b_srv_run(move e: P2bEnd, srv: P2aServer, remote: bool) -> P2bSrvOut needs { std.sys.Net, std.sys.Poll } {
+    let rx_types = Vec.new<u8>()
+    let tx_types = Vec.new<u8>()
+    let (e1, pend1, f1, ts1) = p2b_next(move e, Vec.new<PktFrame>(), srv.wait_ns)
+    if f1 is .None {
+        let np = srv.clients.len()
+        return p2b_srv_done(move e1, srv, false, 0u64, "aborted: no ProtocolRequest".clone(), rx_types, tx_types, "".clone(), false, false, np, ts1.clone())
+    }
+    let fr1 = f1 ?? p2a_frame_blank()
+    rx_types.push(fr1.ptype.clone())
+    if fr1.ptype != P2A_PT_PROTOCOL_REQUEST {
+        let np = srv.clients.len()
+        return p2b_srv_done(move e1, srv, false, 0u64, "client connection aborted, expected ProtocolRequestPacket".clone(), rx_types, tx_types, "".clone(), false, false, np, "".clone())
+    }
+    let pv = dsr_u32be(dsr_new(fr1.payload.clone())).1
+    if pv is .None {
+        let np = srv.clients.len()
+        return p2b_srv_done(move e1, srv, false, 0u64, "client connection aborted, bad ProtocolRequest payload".clone(), rx_types, tx_types, "".clone(), false, false, np, "".clone())
+    }
+    let request_version = pv ?? 0u32
+    let legacy_client = !fr1.compressed
+    let allowed = request_version == protocol_version()
+    let linfo = empty_json_obj()
+    linfo = jp_obj_set(linfo.clone(), "compression".clone(), std.json.Value.Str { value: "None".clone() })
+    linfo = jp_obj_set(linfo.clone(), "openProtocolVersion".clone(), std.json.Value.from_i64(netcompat_protocol_version().to_i64()))
+    let e2 = p2b_end_send(move e1, P2A_PT_PROTOCOL_RESPONSE, pkt_protocol_response_write(Vec.new<u8>(), allowed, linfo.clone(), legacy_client), P2A_MODE_ON)
+    tx_types.push(P2A_PT_PROTOCOL_RESPONSE)
+    if allowed == false {
+        let np = srv.clients.len()
+        return p2b_srv_done(move e2, srv, false, 0u64, "unsupported protocol version".clone(), rx_types, tx_types, "".clone(), false, false, np, "".clone())
+    }
+    let (e3, pend3, f3, ts3) = p2b_next(move e2, pend1.clone(), srv.wait_ns)
+    if f3 is .None { return p2b_srv_fail(move e3, srv, rx_types, tx_types, "connect timeout".clone()) }
+    let fr3 = f3 ?? p2a_frame_blank()
+    rx_types.push(fr3.ptype.clone())
+    let cc_opt = Option<ClientConnectWire>.None
+    if fr3.ptype == P2A_PT_CLIENT_CONNECT { cc_opt = pkt_client_connect_read(dsr_new(fr3.payload.clone()), legacy_client).1 }
+    if cc_opt is .None { return p2b_srv_fail(move e3, srv, rx_types, tx_types, "connect timeout".clone()) }
+    let cc = cc_opt ?? ClientConnectWire { digest: Vec.new<u8>(), allow_mismatch: false, uuid: Vec.new<u8>(), name: "".clone(), species: "".clone(), chunks: Vec.new<BytesMaybeWire>(), upgrades: p2a_upg_default(), intro: false, account: "".clone(), info: std.json.Value.Null }
+    p2b_srv_login(move e3, pend3.clone(), srv, rx_types, tx_types, legacy_client, cc.clone(), remote)
+}
+
+priv struct P2bCliArg {
+    end: P2bEnd,
+    player: P2aPlayer,
+    digest: Vec<u8>,
+    allow_mismatch: bool,
+    req_version: u32,
+    wait_ns: u64,
+    drop: bool,
+}
+
+priv struct P2bCliOut {
+    ok: bool,
+    reason: str,
+    sent: Vec<u8>,
+    got: Vec<u8>,
+    client_id: u64,
+    server_uuid: Vec<u8>,
+    celestial: CelBaseInfo,
+    universe_time: f64,
+    paused: bool,
+    timescale: f32,
+    players: u16,
+    max_players: u16,
+    disconnect_reason: str,
+    connected: bool,
+    legacy_rules: bool,
+    rx_all: Vec<u8>,
+    tx_all: Vec<u8>,
+    recvs: u64,
+}
+
+priv struct P2bCliSt { end: P2bEnd, pending: Vec<PktFrame>, got: Vec<u8>, out: P2bCliOut, legacy: bool, stop: bool, wait_ns: u64, drop: bool }
+
+priv fn p2b_cli_blank() -> P2bCliOut {
+    P2bCliOut { ok: false, reason: "".clone(), sent: Vec.new<u8>(), got: Vec.new<u8>(), client_id: 0u64, server_uuid: Vec.new<u8>(), celestial: p2a_cel_default(), universe_time: 0.0, paused: false, timescale: 1.0f32, players: 0u16, max_players: 0u16, disconnect_reason: "".clone(), connected: false, legacy_rules: false, rx_all: Vec.new<u8>(), tx_all: Vec.new<u8>(), recvs: 0u64 }
+}
+
+priv fn p2b_cli_done(move e: P2bEnd, got: Vec<u8>, out: P2bCliOut) -> P2bCliOut needs { std.sys.Net } {
+    let rx = e.rx_all.clone()
+    let tx = e.tx_all.clone()
+    let rc = e.recvs.clone()
+    let z = p2b_end_close(move e)
+    let o = out.clone()
+    o.got = got.clone()
+    o.rx_all = rx.clone()
+    o.tx_all = tx.clone()
+    o.recvs = rc.clone()
+    o
+}
+
+priv fn p2b_cli_handle(o0: P2bCliOut, fr: PktFrame, legacy: bool) -> (P2bCliOut, bool) {
+    let o = o0.clone()
+    let stop = false
+    if fr.ptype == P2A_PT_UNIVERSE_TIME {
+        let t = pkt_universe_time_read(dsr_new(fr.payload.clone())).1
+        o.universe_time = t ?? 0.0
+    } else if fr.ptype == P2A_PT_PAUSE {
+        let pz = pkt_pause_read(dsr_new(fr.payload.clone()), legacy)
+        if pz.1 is .Some(pv) { o.paused = pv.0.clone(); o.timescale = pv.1.clone() }
+    } else if fr.ptype == P2A_PT_SERVER_INFO {
+        let si = pkt_server_info_read(dsr_new(fr.payload.clone())).1
+        if si is .Some(sv) { o.players = sv.0.clone(); o.max_players = sv.1.clone() }
+    } else if fr.ptype == P2A_PT_SERVER_DISCONNECT {
+        let rs = pkt_disconnect_read(dsr_new(fr.payload.clone())).1 ?? "".clone()
+        o.disconnect_reason = rs.clone()
+        o.connected = false
+        stop = true
+    }
+    (o.clone(), stop.clone())
+}
+
+priv fn p2b_cli_drain(move st: P2bCliSt) -> P2bCliSt needs { std.sys.Net, std.sys.Poll } {
+    let (e1, pend1, f1, ts1) = p2b_next(move st.end, st.pending.clone(), P2B_DRAIN_NS)
+    if f1 is .None {
+        return P2bCliSt { end: e1, pending: pend1.clone(), got: st.got.clone(), out: st.out.clone(), legacy: st.legacy.clone(), stop: st.stop.clone(), wait_ns: st.wait_ns.clone(), drop: st.drop.clone() }
+    }
+    let fr = f1 ?? p2a_frame_blank()
+    let got2 = st.got.clone()
+    got2.push(fr.ptype.clone())
+    let h = p2b_cli_handle(st.out.clone(), fr.clone(), st.legacy.clone())
+    let st2 = P2bCliSt { end: e1, pending: pend1.clone(), got: got2.clone(), out: h.0.clone(), legacy: st.legacy.clone(), stop: h.1.clone(), wait_ns: st.wait_ns.clone(), drop: st.drop.clone() }
+    if h.1 { return st2 }
+    p2b_cli_drain(move st2)
+}
+
+// UniverseClient::disconnect (StarUniverseClient.cpp:225-245): send the request, read packets
+// until the server's ServerDisconnect arrives.
+priv fn p2b_cli_wait_disconnect(move st: P2bCliSt) -> P2bCliOut needs { std.sys.Net, std.sys.Poll } {
+    let (e1, pend1, f1, ts1) = p2b_next(move st.end, st.pending.clone(), st.wait_ns.clone())
+    if f1 is .None {
+        let o = st.out.clone()
+        o.disconnect_reason = p2a_cat("no ServerDisconnect (".clone(), p2a_cat(ts1.clone(), ")".clone()))
+        return p2b_cli_done(move e1, st.got.clone(), o)
+    }
+    let fr = f1 ?? p2a_frame_blank()
+    let got2 = st.got.clone()
+    got2.push(fr.ptype.clone())
+    let h = p2b_cli_handle(st.out.clone(), fr.clone(), st.legacy.clone())
+    if h.1 { return p2b_cli_done(move e1, got2.clone(), h.0.clone()) }
+    let st2 = P2bCliSt { end: e1, pending: pend1.clone(), got: got2.clone(), out: h.0.clone(), legacy: st.legacy.clone(), stop: false, wait_ns: st.wait_ns.clone(), drop: st.drop.clone() }
+    p2b_cli_wait_disconnect(move st2)
+}
+
+priv fn p2b_cli_disconnect(move st: P2bCliSt) -> P2bCliOut needs { std.sys.Net, std.sys.Poll } {
+    if st.stop { return p2b_cli_done(move st.end, st.got.clone(), st.out.clone()) }
+    let o = st.out.clone()
+    o.sent.push(P2A_PT_CLIENT_DISCONNECT_REQUEST)
+    let e2 = p2b_end_send(move st.end, P2A_PT_CLIENT_DISCONNECT_REQUEST, pkt_client_disconnect_req_write(Vec.new<u8>()), P2A_MODE_AUTO)
+    let st2 = P2bCliSt { end: e2, pending: st.pending.clone(), got: st.got.clone(), out: o.clone(), legacy: st.legacy.clone(), stop: false, wait_ns: st.wait_ns.clone(), drop: st.drop.clone() }
+    p2b_cli_wait_disconnect(move st2)
+}
+
+priv fn p2b_cli_after_connect(move st: P2bCliSt, fr: PktFrame) -> P2bCliOut needs { std.sys.Net, std.sys.Poll } {
+    if fr.ptype == P2A_PT_CONNECT_SUCCESS {
+        let cs = pkt_connect_success_read(dsr_new(fr.payload.clone())).1
+        if cs is .None {
+            let o = st.out.clone()
+            o.reason = "Join failed! Bad ConnectSuccess payload".clone()
+            return p2b_cli_done(move st.end, st.got.clone(), o)
+        }
+        let cv = cs ?? (0u64, Vec.new<u8>(), p2a_cel_default())
+        let o = st.out.clone()
+        o.ok = true
+        o.connected = true
+        o.client_id = cv.0.clone()
+        o.server_uuid = cv.1.clone()
+        o.celestial = cv.2.clone()
+        if st.drop {
+            o.disconnect_reason = "dropped".clone()
+            return p2b_cli_done(move st.end, st.got.clone(), o)
+        }
+        let st2 = P2bCliSt { end: st.end, pending: st.pending.clone(), got: st.got.clone(), out: o.clone(), legacy: st.legacy.clone(), stop: false, wait_ns: st.wait_ns.clone(), drop: st.drop.clone() }
+        let st3 = p2b_cli_drain(move st2)
+        return p2b_cli_disconnect(move st3)
+    }
+    if fr.ptype == P2A_PT_CONNECT_FAILURE {
+        let rs = pkt_connect_failure_read(dsr_new(fr.payload.clone())).1 ?? "".clone()
+        let o = st.out.clone()
+        o.ok = false
+        o.reason = rs.clone()
+        return p2b_cli_done(move st.end, st.got.clone(), o)
+    }
+    let o = st.out.clone()
+    o.reason = "Join failed! Expected ConnectSuccess/Failure".clone()
+    p2b_cli_done(move st.end, st.got.clone(), o)
+}
+
+priv fn p2b_cli_run(move arg: P2bCliArg) -> P2bCliOut needs { std.sys.Net, std.sys.Poll } {
+    let out0 = p2b_cli_blank()
+    out0.sent.push(P2A_PT_PROTOCOL_REQUEST)
+    let e1 = p2b_end_send(move arg.end, P2A_PT_PROTOCOL_REQUEST, ds_w_u32be(Vec.new<u8>(), arg.req_version.clone()), P2A_MODE_ON)
+    let (e2, pend2, f2, ts2) = p2b_next(move e1, Vec.new<PktFrame>(), arg.wait_ns)
+    if f2 is .None {
+        let o = out0.clone()
+        o.reason = "Join failed! Expected ProtocolResponse, but none received".clone()
+        return p2b_cli_done(move e2, Vec.new<u8>(), o)
+    }
+    let fr2 = f2 ?? p2a_frame_blank()
+    let got2 = Vec.new<u8>()
+    got2.push(fr2.ptype.clone())
+    if fr2.ptype != P2A_PT_PROTOCOL_RESPONSE {
+        let o = out0.clone()
+        o.reason = "Join failed! Expected ProtocolResponse".clone()
+        return p2b_cli_done(move e2, got2.clone(), o)
+    }
+    let legacy_server = !fr2.compressed
+    let allowed = dsr_bool(dsr_new(fr2.payload.clone())).1 ?? false
+    let rinfo = std.json.Value.Null
+    if legacy_server == false {
+        let rr = pkt_protocol_response_read(dsr_new(fr2.payload.clone()))
+        if rr.1 is .Some(rv) { allowed = rv.0.clone(); rinfo = rv.1.clone() }
+    }
+    if allowed == false {
+        let o = out0.clone()
+        o.reason = "Join failed! Server does not support connections with protocol version 747".clone()
+        return p2b_cli_done(move e2, got2.clone(), o)
+    }
+    let rules_v = 0u32
+    if legacy_server == false {
+        if star_json_opt_key_uint(rinfo.clone(), "openProtocolVersion".clone()) is .Some(opv) {
+            rules_v = opv.to_u32()
+            let cname = star_json_opt_key_string(rinfo.clone(), "compression".clone()) ?? "None".clone()
+            if cname != "None".clone() && cname != "Zstd".clone() {
+                let o = out0.clone()
+                o.reason = p2a_cat("Join failed! Unknown net stream connection type '".clone(), p2a_cat(cname.clone(), "'".clone()))
+                return p2b_cli_done(move e2, got2.clone(), o)
+            }
+        } else {
+            rules_v = 1u32
+        }
+    }
+    let legacy_rules = legacy_server || rules_v == 0u32
+    let info = empty_json_obj()
+    info = jp_obj_set(info.clone(), "brand".clone(), std.json.Value.Str { value: "OpenStarbound".clone() })
+    info = jp_obj_set(info.clone(), "openProtocolVersion".clone(), std.json.Value.from_i64(netcompat_protocol_version().to_i64()))
+    let cc = ClientConnectWire { digest: arg.digest.clone(), allow_mismatch: arg.allow_mismatch.clone(), uuid: arg.player.uuid.clone(), name: arg.player.name.clone(), species: arg.player.species.clone(), chunks: arg.player.ship_chunks.clone(), upgrades: arg.player.upgrades.clone(), intro: arg.player.intro_complete.clone(), account: arg.player.account.clone(), info: info.clone() }
+    let e3 = p2b_end_send(move e2, P2A_PT_CLIENT_CONNECT, pkt_client_connect_write(Vec.new<u8>(), cc.clone(), legacy_rules), P2A_MODE_AUTO)
+    let out3 = out0.clone()
+    out3.sent.push(P2A_PT_CLIENT_CONNECT)
+    let (e4, pend4, f4, ts4) = p2b_next(move e3, pend2.clone(), arg.wait_ns)
+    if f4 is .None {
+        let o = out3.clone()
+        o.reason = "Join failed! Expected ConnectSuccess/Failure, but none received".clone()
+        return p2b_cli_done(move e4, got2.clone(), o)
+    }
+    let fr4 = f4 ?? p2a_frame_blank()
+    let got4 = got2.clone()
+    got4.push(fr4.ptype.clone())
+    if fr4.ptype != P2A_PT_HANDSHAKE_CHALLENGE {
+        let st4 = P2bCliSt { end: e4, pending: pend4.clone(), got: got4.clone(), out: out3.clone(), legacy: legacy_rules, stop: false, wait_ns: arg.wait_ns, drop: arg.drop.clone() }
+        return p2b_cli_after_connect(move st4, fr4.clone())
+    }
+    let salt = pkt_handshake_challenge_read(dsr_new(fr4.payload.clone())).1 ?? Vec.new<u8>()
+    let e5 = p2b_end_send(move e4, P2A_PT_HANDSHAKE_RESPONSE, pkt_handshake_response_write(Vec.new<u8>(), p2a_pass_hash(arg.player.password.clone(), arg.player.account.clone(), salt.clone())), P2A_MODE_AUTO)
+    let out5 = out3.clone()
+    out5.sent.push(P2A_PT_HANDSHAKE_RESPONSE)
+    let (e6, pend6, f6, ts6) = p2b_next(move e5, pend4.clone(), arg.wait_ns)
+    if f6 is .None {
+        let o = out5.clone()
+        o.reason = "Join failed! Expected ConnectSuccess/Failure, but none received".clone()
+        return p2b_cli_done(move e6, got4.clone(), o)
+    }
+    let fr6 = f6 ?? p2a_frame_blank()
+    let got6 = got4.clone()
+    got6.push(fr6.ptype.clone())
+    let st6 = P2bCliSt { end: e6, pending: pend6.clone(), got: got6.clone(), out: out5.clone(), legacy: legacy_rules, stop: false, wait_ns: arg.wait_ns, drop: arg.drop.clone() }
+    p2b_cli_after_connect(move st6, fr6.clone())
+}
+// P2b tests. The reference streams are the P2a link bytes captured in the P2a probe
+// (/tmp/midori/p2b/ref): client->server 191 B sha256 c6dc818c03d846aa3c1f9352a3067f9e27b7a87dfe4316e07f1906a56c764c54,
+// server->client 135 B sha256 852320b015dca659380f57e9f2d649b41d8e700dc6d41ca4508db6c7ab2b3e3d.
+
+priv fn p2b_test_hex(bs: Vec<u8>) -> str {
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i].to_u64()
+        out.push_str(uuid_hex_digit(b / 16u64))
+        out.push_str(uuid_hex_digit(b % 16u64))
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn p2b_test_num(n: u64) -> str { num_i64_str(n.to_i64()) }
+
+priv fn p2b_test_bool(b: bool) -> str { if b { "1".clone() } else { "0".clone() } }
+
+priv fn p2b_test_csv(bs: Vec<u8>) -> str {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < bs.len() {
+        if i > 0u64 { b.push_str(",".clone()) }
+        b.push_str(num_i64_str(bs[i].to_i64()))
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+priv fn p2b_rep_add(out: str, key: str, val: str) -> str {
+    let s = out.clone()
+    s.push(key.clone())
+    s.push("=".clone())
+    s.push(val.clone())
+    s.push("\n".clone())
+    s.clone()
+}
+
+priv fn p2b_rep_get(text: str, key: str) -> str {
+    let lines = text.split("\n".clone())
+    let i = 0u64
+    while i < lines.len() {
+        let parts = lines[i].clone().split("=".clone())
+        if parts.len() >= 2u64 {
+            if parts[0u64].clone() == key.clone() {
+                let v = parts[1u64].clone()
+                let j = 2u64
+                while j < parts.len() { v.push("=".clone()); v.push(parts[j].clone()); j = j + 1u64 }
+                return v.clone()
+            }
+        }
+        i = i + 1u64
+    }
+    "".clone()
+}
+
+priv fn p2b_test_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn p2b_test_read(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => "".clone(),
+        std.Malformed => "".clone(),
+    }
+}
+
+priv fn p2b_test_rm(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn p2b_test_profile_body(account: str, password: str) -> str {
+    let t = "\"uuid\":\"00112233445566778899aabbccddeeff\",\"name\":\"P2a Tester\",\"species\":\"human\",\"account\":\"".clone()
+    t.push(account.clone())
+    t.push("\",\"password\":\"".clone())
+    t.push(password.clone())
+    t.push("\",\"log\":{\"deathCount\":0,\"playTime\":12.5,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}},\"shipUpgrades\":{\"shipLevel\":2,\"maxFuel\":400,\"crewSize\":1,\"fuelEfficiency\":1.25,\"shipSpeed\":3,\"capabilities\":[\"ship.beamup\",\"ship.teleport\"]},\"shipChunks\":[{\"key\":\"0102\",\"val\":\"aabb\"},{\"key\":\"03\"}]".clone())
+    t.clone()
+}
+
+priv struct P2bJob {
+    kase: str,
+    account: str,
+    password: str,
+    version: u32,
+    digest_hex: str,
+    allow_mismatch: bool,
+    drop: bool,
+    recv_max: u64,
+    srv_recv_max: u64,
+    remote: bool,
+}
+
+priv fn p2b_test_job(kase: str, srv: P2aServer, remote: bool) -> P2bJob {
+    P2bJob { kase: kase.clone(), account: "".clone(), password: "".clone(), version: protocol_version(), digest_hex: p2b_test_hex(srv.assets_digest.clone()), allow_mismatch: false, drop: false, recv_max: P2B_RECV_MAX, srv_recv_max: P2B_RECV_MAX, remote: remote }
+}
+
+priv fn p2b_test_job_text(port: u16, job: P2bJob) -> str {
+    let j = "{\"p2b_port\":".clone()
+    j.push(num_i64_str(port.to_i64()))
+    j.push(",\"p2b_recv_max\":".clone())
+    j.push(num_i64_str(job.recv_max.to_i64()))
+    j.push(",\"p2b_version\":".clone())
+    j.push(num_i64_str(job.version.to_i64()))
+    j.push(",\"p2b_digest\":\"".clone())
+    j.push(job.digest_hex.clone())
+    j.push("\",\"p2b_allow_mismatch\":".clone())
+    j.push(if job.allow_mismatch { "true".clone() } else { "false".clone() })
+    j.push(",\"p2b_drop\":".clone())
+    j.push(if job.drop { "true".clone() } else { "false".clone() })
+    j.push(",\"p2b_case\":\"".clone())
+    j.push(job.kase.clone())
+    j.push("\",".clone())
+    j.push(p2b_test_profile_body(job.account.clone(), job.password.clone()))
+    j.push("}".clone())
+    j.clone()
+}
+
+priv fn p2b_test_is_child() -> bool needs { std.sys.Env } {
+    (std.os.env("BLOODBOUND_P2B_JOB".clone()) ?? "".clone()) != "".clone()
+}
+
+priv fn p2b_test_child_run() needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let jt = std.os.env("BLOODBOUND_P2B_JOB".clone()) ?? "".clone()
+    let rp = std.os.env("BLOODBOUND_P2B_REPORT".clone()) ?? "".clone()
+    let job = star_json_parse_value(jt.clone()) ?? std.json.Value.Null
+    let port = (star_json_opt_key_uint(job.clone(), "p2b_port".clone()) ?? 0u64).to_u16()
+    let recv_max = star_json_opt_key_uint(job.clone(), "p2b_recv_max".clone()) ?? P2B_RECV_MAX
+    let ver = star_json_opt_key_uint(job.clone(), "p2b_version".clone()) ?? 0u64
+    let dhex = star_json_opt_key_string(job.clone(), "p2b_digest".clone()) ?? "".clone()
+    let am = star_json_opt_key_bool(job.clone(), "p2b_allow_mismatch".clone()) ?? false
+    let drop = star_json_opt_key_bool(job.clone(), "p2b_drop".clone()) ?? false
+    let pl = p2a_player_load(job.clone()) ?? p2a_test_player_blank()
+    match tcp_connect_localhost(port) {
+        .None => {
+            let r0 = p2b_rep_add("".clone(), "pid".clone(), p2b_test_num(std.sys.Process.pid().to_u64()))
+            let r1 = p2b_rep_add(r0.clone(), "connected".clone(), "0".clone())
+            let w = p2b_test_write(rp.clone(), r1.clone())
+            assert false
+        },
+        .Some(fd) => {
+            let e = p2b_end_new(move fd, recv_max)
+            let arg = P2bCliArg { end: e, player: pl.clone(), digest: png_hex_bytes(dhex.clone()), allow_mismatch: am, req_version: ver.to_u32(), wait_ns: P2B_WAIT_NS, drop: drop }
+            let o = p2b_cli_run(move arg)
+            let r0 = p2b_rep_add("".clone(), "pid".clone(), p2b_test_num(std.sys.Process.pid().to_u64()))
+            let r1 = p2b_rep_add(r0.clone(), "role".clone(), "client".clone())
+            let r2 = p2b_rep_add(r1.clone(), "connected".clone(), p2b_test_bool(o.connected.clone()))
+            let r3 = p2b_rep_add(r2.clone(), "ok".clone(), p2b_test_bool(o.ok.clone()))
+            let r4 = p2b_rep_add(r3.clone(), "reason".clone(), o.reason.clone())
+            let r5 = p2b_rep_add(r4.clone(), "sent".clone(), p2b_test_csv(o.sent.clone()))
+            let r6 = p2b_rep_add(r5.clone(), "got".clone(), p2b_test_csv(o.got.clone()))
+            let r7 = p2b_rep_add(r6.clone(), "rx_len".clone(), p2b_test_num(o.rx_all.len()))
+            let r8 = p2b_rep_add(r7.clone(), "tx_len".clone(), p2b_test_num(o.tx_all.len()))
+            let r9 = p2b_rep_add(r8.clone(), "rx_sha".clone(), p2b_test_hex(sha256_digest(o.rx_all.clone())))
+            let r10 = p2b_rep_add(r9.clone(), "tx_sha".clone(), p2b_test_hex(sha256_digest(o.tx_all.clone())))
+            let r11 = p2b_rep_add(r10.clone(), "recvs".clone(), p2b_test_num(o.recvs.clone()))
+            let r12 = p2b_rep_add(r11.clone(), "client_id".clone(), p2b_test_num(o.client_id.clone()))
+            let r13 = p2b_rep_add(r12.clone(), "players".clone(), p2b_test_num(o.players.to_u64()))
+            let r14 = p2b_rep_add(r13.clone(), "max_players".clone(), p2b_test_num(o.max_players.to_u64()))
+            let r15 = p2b_rep_add(r14.clone(), "paused".clone(), p2b_test_bool(o.paused.clone()))
+            let r16 = p2b_rep_add(r15.clone(), "time_ok".clone(), p2b_test_bool(o.universe_time > 1234.0 && o.universe_time < 1235.0))
+            let r17 = p2b_rep_add(r16.clone(), "ts_ok".clone(), p2b_test_bool(o.timescale == 1.0f32))
+            let r18 = p2b_rep_add(r17.clone(), "legacy".clone(), p2b_test_bool(o.legacy_rules.clone()))
+            let r19 = p2b_rep_add(r18.clone(), "disc".clone(), o.disconnect_reason.clone())
+            let r20 = p2b_rep_add(r19.clone(), "uuid_ok".clone(), p2b_test_bool(o.server_uuid.len() == 16u64))
+            let r21 = p2b_rep_add(r20.clone(), "cel_ok".clone(), p2b_test_bool(o.celestial.planet_levels == 1i64 && o.celestial.chunk_size == 8i64 && o.celestial.xy_hi.x == 3i64))
+            let w = p2b_test_write(rp.clone(), r21.clone())
+            assert w
+        },
+    }
+}
+
+priv struct P2bProcOut {
+    srv: P2bSrvOut,
+    child_ok: bool,
+    report: str,
+    port: u16,
+    port_free: bool,
+    err: str,
+}
+
+priv fn p2b_test_srv_blank() -> P2bSrvOut {
+    P2bSrvOut { srv: p2a_srv_new(), accepted: false, client_id: 0u64, reason: "".clone(), rx_types: Vec.new<u8>(), tx_types: Vec.new<u8>(), warp: "".clone(), loaded_ctx: false, disconnected: false, players_after: 0u64, err: "".clone(), rx_all: Vec.new<u8>(), tx_all: Vec.new<u8>(), recvs: 0u64 }
+}
+
+priv fn p2b_test_proc_blank() -> P2bProcOut {
+    P2bProcOut { srv: p2b_test_srv_blank(), child_ok: false, report: "".clone(), port: 0u16, port_free: false, err: "".clone() }
+}
+
+priv fn p2b_test_exit_ok(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code: c } => c == 0u8,
+        _ => false,
+    }
+}
+
+priv fn p2b_test_port_free(port: u16) -> bool needs { std.sys.Net } {
+    match tcp_connect_localhost(port) {
+        .Some(fd) => { std.sys.Net.close_quiet(move fd); false },
+        .None => true,
+    }
+}
+
+priv fn p2b_accept_within(listener: std.os.Fd, timeout_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    if timeout_ns == 0u64 { return Option<std.os.Fd>.None }
+    let slice = if timeout_ns < 200000000u64 { timeout_ns.clone() } else { 200000000u64 }
+    if tcp_wait_readable(listener, .Some(slice.clone())) {
+        match tcp_accept_nonblocking(listener) {
+            .Some(fd) => { return Option<std.os.Fd>.Some(fd) },
+            .None => (),
+        }
+    }
+    p2b_accept_within(listener, timeout_ns - slice.clone())
+}
+
+priv fn p2b_test_run_case(job: P2bJob, srv: P2aServer) -> P2bProcOut needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let out = p2b_test_proc_blank()
+    match tcp_listen_localhost(0u16) {
+        .None => { out.err = "listen".clone() },
+        .Some(l) => {
+            let port = tcp_local_port(l)
+            out.port = port.clone()
+            let rpath = p2a_cat(std.sys.temp_dir(), p2a_cat("/bloodbound-p2b-".clone(), p2a_cat(job.kase.clone(), ".txt".clone())))
+            let jobtext = p2b_test_job_text(port.clone(), job.clone())
+            let me = std.sys.Process.self_path() ?? "".clone()
+            let args = std.os.args()
+            let cmd = std.sys.command(me.clone())
+            if args.len() > 0u64 { std.sys.arg(mut cmd, args[0u64].clone()) }
+            let envs = Vec.new<str>()
+            let vs = std.sys.Env.vars()
+            let vi = 0u64
+            while vi < vs.len() { envs.push(p2a_cat(p2a_cat(vs[vi].0.clone(), "=".clone()), vs[vi].1.clone())); vi = vi + 1u64 }
+            envs.push(p2a_cat("BLOODBOUND_P2B_JOB=".clone(), jobtext.clone()))
+            envs.push(p2a_cat("BLOODBOUND_P2B_REPORT=".clone(), rpath.clone()))
+            cmd.env = .Some(envs.clone())
+            let ch = try {
+                Option<std.sys.IoChild>.Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+            } catch {
+                std.sys.IoError { .. } => Option<std.sys.IoChild>.None,
+            }
+            match ch {
+                .None => {
+                    out.err = "spawn".clone()
+                    std.sys.Net.close_quiet(move l)
+                },
+                .Some(c) => {
+                    let acc = p2b_accept_within(l, P2B_ACCEPT_NS)
+                    std.sys.Net.close_quiet(move l)
+                    match acc {
+                        .None => { out.err = "accept".clone() },
+                        .Some(fd) => {
+                            let res = p2b_srv_run(p2b_end_new(move fd, job.srv_recv_max.clone()), srv.clone(), job.remote.clone())
+                            out.srv = res.clone()
+                        },
+                    }
+                    let ex = try {
+                        std.sys.IoChild.wait_within(mut c, P2B_CHILD_NS)?
+                    } catch {
+                        std.sys.IoError { .. } => Option<std.sys.Exit>.None,
+                    }
+                    let exit_ok = match ex {
+                        .Some(e) => p2b_test_exit_ok(e.clone()),
+                        .None => false,
+                    }
+                    out.child_ok = exit_ok.clone()
+                    let z = try { std.sys.IoChild.close(move c)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone(), timed_out: false, elapsed_ms: 0u64 } }
+                    out.report = p2b_test_read(rpath.clone())
+                    let rm = p2b_test_rm(rpath.clone())
+                    out.port_free = p2b_test_port_free(port.clone())
+                },
+            }
+        },
+    }
+    out.clone()
+}
+
+test "P2b tcp loopback session" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        if p2b_test_is_child() { p2b_test_child_run() } else {
+            let srv0 = p2a_srv_new()
+            let r = p2b_test_run_case(p2b_test_job("session".clone(), srv0.clone(), false), srv0.clone())
+            assert r.err == "".clone()
+            assert r.srv.accepted && r.srv.client_id == 1u64 && r.srv.warp == "ship".clone()
+            assert r.srv.loaded_ctx == false && r.srv.disconnected && r.srv.players_after == 0u64
+            assert p2a_bytes_eq(r.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64, 14i64].to_vec()))
+            assert p2a_bytes_eq(r.srv.tx_types.clone(), p2a_test_u8([1i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+            assert r.srv.rx_all.len() == 191u64 && r.srv.tx_all.len() == 135u64
+            assert p2b_test_hex(sha256_digest(r.srv.rx_all.clone())) == "c6dc818c03d846aa3c1f9352a3067f9e27b7a87dfe4316e07f1906a56c764c54".clone()
+            assert p2b_test_hex(sha256_digest(r.srv.tx_all.clone())) == "852320b015dca659380f57e9f2d649b41d8e700dc6d41ca4508db6c7ab2b3e3d".clone()
+            let rep = r.report.clone()
+            assert p2b_rep_get(rep.clone(), "role".clone()) == "client".clone()
+            assert p2b_rep_get(rep.clone(), "ok".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "connected".clone()) == "0".clone()
+            assert p2b_rep_get(rep.clone(), "sent".clone()) == "0,13,14".clone()
+            assert p2b_rep_get(rep.clone(), "got".clone()) == "1,3,7,11,12,2".clone()
+            assert p2b_rep_get(rep.clone(), "rx_len".clone()) == "135".clone()
+            assert p2b_rep_get(rep.clone(), "tx_len".clone()) == "191".clone()
+            assert p2b_rep_get(rep.clone(), "rx_sha".clone()) == "852320b015dca659380f57e9f2d649b41d8e700dc6d41ca4508db6c7ab2b3e3d".clone()
+            assert p2b_rep_get(rep.clone(), "tx_sha".clone()) == "c6dc818c03d846aa3c1f9352a3067f9e27b7a87dfe4316e07f1906a56c764c54".clone()
+            assert p2b_rep_get(rep.clone(), "client_id".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "players".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "max_players".clone()) == "8".clone()
+            assert p2b_rep_get(rep.clone(), "time_ok".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "paused".clone()) == "0".clone()
+            assert p2b_rep_get(rep.clone(), "ts_ok".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "legacy".clone()) == "0".clone()
+            assert p2b_rep_get(rep.clone(), "uuid_ok".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "cel_ok".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "disc".clone()) == "".clone()
+            assert p2b_rep_get(rep.clone(), "pid".clone()) != p2b_test_num(std.sys.Process.pid().to_u64())
+            assert r.child_ok
+            assert r.port_free
+            assert r.srv.srv.clients.len() == 0u64 && r.srv.srv.next_id == 2u64 && r.srv.srv.contexts.len() == 1u64
+        }
+    }
+}
+
+test "P2b version refusal over tcp" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        if p2b_test_is_child() { p2b_test_child_run() } else {
+            let srv0 = p2a_srv_new()
+            let j = p2b_test_job("version".clone(), srv0.clone(), false)
+            j.version = 746u32
+            let r = p2b_test_run_case(j.clone(), srv0.clone())
+            assert r.err == "".clone()
+            assert r.srv.accepted == false && r.srv.reason == "unsupported protocol version".clone()
+            assert p2a_bytes_eq(r.srv.rx_types.clone(), p2a_test_u8([0i64].to_vec()))
+            assert p2a_bytes_eq(r.srv.tx_types.clone(), p2a_test_u8([1i64].to_vec()))
+            assert r.srv.srv.next_id == 1u64 && r.srv.srv.clients.len() == 0u64 && r.srv.srv.contexts.len() == 0u64
+            let rep = r.report.clone()
+            assert p2b_rep_get(rep.clone(), "ok".clone()) == "0".clone()
+            assert p2b_rep_get(rep.clone(), "connected".clone()) == "0".clone()
+            assert p2b_rep_get(rep.clone(), "reason".clone()) == "Join failed! Server does not support connections with protocol version 747".clone()
+            assert p2b_rep_get(rep.clone(), "got".clone()) == "1".clone()
+            assert r.child_ok
+            assert r.port_free
+        }
+    }
+}
+
+test "P2b digest and compression negotiation over tcp" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        if p2b_test_is_child() { p2b_test_child_run() } else {
+            let srv0 = p2a_srv_new()
+            let bad = p2b_test_job("digest_bad".clone(), srv0.clone(), true)
+            bad.digest_hex = "0909".clone()
+            let r1 = p2b_test_run_case(bad.clone(), srv0.clone())
+            assert r1.err == "".clone()
+            assert r1.srv.accepted == false && r1.srv.reason == srv0.assets_mismatch_message.clone()
+            assert p2a_bytes_eq(r1.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64].to_vec()))
+            assert p2a_bytes_eq(r1.srv.tx_types.clone(), p2a_test_u8([1i64, 4i64].to_vec()))
+            assert p2b_rep_get(r1.report.clone(), "reason".clone()) == srv0.assets_mismatch_message.clone()
+            assert r1.srv.srv.clients.len() == 0u64 && r1.srv.srv.next_id == 1u64
+            assert r1.child_ok && r1.port_free
+
+            let ok_job = p2b_test_job("digest_ok".clone(), srv0.clone(), true)
+            let r2 = p2b_test_run_case(ok_job.clone(), srv0.clone())
+            assert r2.err == "".clone()
+            assert r2.srv.accepted && r2.srv.client_id == 1u64 && r2.srv.disconnected && r2.srv.players_after == 0u64
+            assert p2a_bytes_eq(r2.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64, 14i64].to_vec()))
+            assert p2a_bytes_eq(r2.srv.tx_types.clone(), p2a_test_u8([1i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+            assert p2b_test_hex(sha256_digest(r2.srv.tx_all.clone())) == "852320b015dca659380f57e9f2d649b41d8e700dc6d41ca4508db6c7ab2b3e3d".clone()
+            let rep = r2.report.clone()
+            assert p2b_rep_get(rep.clone(), "legacy".clone()) == "0".clone()
+            assert p2b_rep_get(rep.clone(), "ts_ok".clone()) == "1".clone()
+            assert p2b_rep_get(rep.clone(), "paused".clone()) == "0".clone()
+            assert p2b_rep_get(rep.clone(), "ok".clone()) == "1".clone()
+            assert r2.child_ok && r2.port_free
+        }
+    }
+}
+
+test "P2b partial reads over tcp" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        if p2b_test_is_child() { p2b_test_child_run() } else {
+            let srv0 = p2a_srv_new()
+            let j = p2b_test_job("partial".clone(), srv0.clone(), false)
+            j.recv_max = 1u64
+            j.srv_recv_max = 3u64
+            let r = p2b_test_run_case(j.clone(), srv0.clone())
+            assert r.err == "".clone()
+            assert r.srv.accepted && r.srv.client_id == 1u64 && r.srv.disconnected
+            assert p2a_bytes_eq(r.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64, 14i64].to_vec()))
+            assert p2a_bytes_eq(r.srv.tx_types.clone(), p2a_test_u8([1i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+            assert p2b_test_hex(sha256_digest(r.srv.rx_all.clone())) == "c6dc818c03d846aa3c1f9352a3067f9e27b7a87dfe4316e07f1906a56c764c54".clone()
+            assert p2b_test_hex(sha256_digest(r.srv.tx_all.clone())) == "852320b015dca659380f57e9f2d649b41d8e700dc6d41ca4508db6c7ab2b3e3d".clone()
+            let rep = r.report.clone()
+            assert p2b_rep_get(rep.clone(), "got".clone()) == "1,3,7,11,12,2".clone()
+            assert p2b_rep_get(rep.clone(), "sent".clone()) == "0,13,14".clone()
+            assert p2b_rep_get(rep.clone(), "recvs".clone()) == "135".clone()
+            assert r.srv.recvs >= 60u64
+            assert r.child_ok && r.port_free
+        }
+    }
+}
+
+test "P2b disconnect mid exchange over tcp" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        if p2b_test_is_child() { p2b_test_child_run() } else {
+            let srv0 = p2a_srv_new()
+            let j = p2b_test_job("drop".clone(), srv0.clone(), false)
+            j.drop = true
+            let r = p2b_test_run_case(j.clone(), srv0.clone())
+            assert r.err == "".clone()
+            assert r.srv.accepted && r.srv.client_id == 1u64 && r.srv.disconnected
+            assert r.srv.reason == "Disconnected due to connection lost".clone()
+            assert r.srv.players_after == 0u64 && r.srv.srv.clients.len() == 0u64
+            assert r.srv.srv.next_id == 2u64 && r.srv.srv.contexts.len() == 1u64
+            assert p2a_bytes_eq(r.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64].to_vec()))
+            assert p2b_rep_get(r.report.clone(), "ok".clone()) == "1".clone()
+            assert p2b_rep_get(r.report.clone(), "got".clone()) == "1,3".clone()
+            assert p2b_rep_get(r.report.clone(), "disc".clone()) == "dropped".clone()
+            assert r.child_ok && r.port_free
+        }
+    }
+}
+
