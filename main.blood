@@ -154856,3 +154856,1241 @@ test "bloodbound.P1a4 live gl frame is owner gated" {
     assert live.checksum != 0u64
 }
 
+// P1b title screen: patched title.config resources, E225 text, cursor and menu input.
+// Originals: frontend/StarTitleScreen.cpp:47-111 render order, 114-126 TitleBack input,
+// 137-186 main menu from title.config, 248-267 right-anchored buttons, 489-534 switchState/back,
+// 536-550 renderCursor; interface/title/title.lua backdropImages placement;
+// windowing/StarButtonWidget.cpp:62-104 hover/pressed image, 107-141 press/release click;
+// windowing/StarPane.cpp:66-153 mouse over/click routing.
+// Injected: 5x7 bitmap glyph atlas in place of FreeType rasterization of the real hobo.ttf
+// (E225d Deferred). Divergence: keyboard focus Up/Down/Return added (the original title only
+// binds TitleBack/Esc); the char selection pane is a flat modeled pane (GuiReader Deferred).
+// Deferred: sky/planets/music (P7/P8) and the live SDL3 loop.
+
+priv const P1B_EXIT_OK: u8 = 0u8
+priv const P1B_EXIT_CONFIG: u8 = 2u8
+priv const P1B_EXIT_RESOURCE: u8 = 3u8
+
+priv const P1B_STATE_MAIN: i64 = 0i64
+priv const P1B_STATE_OPTIONS: i64 = 1i64
+priv const P1B_STATE_MODS: i64 = 2i64
+priv const P1B_STATE_SINGLE_SELECT: i64 = 3i64
+priv const P1B_STATE_SINGLE_CREATE: i64 = 4i64
+priv const P1B_STATE_MULTI_SELECT: i64 = 5i64
+priv const P1B_STATE_MULTI_CREATE: i64 = 6i64
+priv const P1B_STATE_MULTI_CONNECT: i64 = 7i64
+priv const P1B_STATE_START_SINGLE: i64 = 8i64
+priv const P1B_STATE_START_MULTI: i64 = 9i64
+priv const P1B_STATE_QUIT: i64 = 10i64
+
+priv const P1B_INPUT_KEY_DOWN: i64 = 0i64
+priv const P1B_INPUT_MOUSE_MOVE: i64 = 3i64
+priv const P1B_INPUT_MOUSE_DOWN: i64 = 4i64
+priv const P1B_INPUT_MOUSE_UP: i64 = 5i64
+priv const P1B_MOUSE_LEFT: i64 = 0i64
+priv const P1B_KEY_RETURN: i64 = 3i64
+priv const P1B_KEY_ESCAPE: i64 = 4i64
+priv const P1B_KEY_SPACE: i64 = 5i64
+priv const P1B_KEY_UP: i64 = 87i64
+priv const P1B_KEY_DOWN: i64 = 88i64
+
+priv const P1B_FONT_SIZE: i64 = 8i64
+priv const P1B_ADVANCE: i64 = 6i64
+priv const P1B_PANE_W: i64 = 112i64
+priv const P1B_PANE_H: i64 = 44i64
+priv const P1B_CAPTION_MAIN_X: i64 = 30i64
+priv const P1B_CAPTION_MAIN_Y: i64 = 6i64
+priv const P1B_HINT_MAIN_Y: i64 = 16i64
+
+priv struct P1bBackdropCfg { ox: f32, oy: f32, image: str, scale: f32, ax: f32, ay: f32, terry: bool }
+priv struct P1bBackdrop { cfg: P1bBackdropCfg, tex: RdTexture }
+priv struct P1bButtonCfg { key: str, button: str, hover: str, ox: i64, oy: i64, right_anchored: bool }
+priv struct P1bButton { key: str, ox: i64, oy: i64, right_anchored: bool, w: i64, h: i64, base: RdTexture, hover: RdTexture }
+priv struct P1bTitleConfig { backdrops: Vec<P1bBackdropCfg>, buttons: Vec<P1bButtonCfg>, darken: (u8, u8, u8, u8), scripts: Vec<str> }
+
+priv struct P1bLoad { ok: bool, msg: str, r: RdRenderer, gl: P14Gl, tex: RdTexture }
+
+priv struct P1bTitle {
+    w: u64,
+    h: u64,
+    backdrops: Vec<P1bBackdrop>,
+    buttons: Vec<P1bButton>,
+    darken: (u8, u8, u8, u8),
+    cursor: RdTexture,
+    cursor_ox: i64,
+    cursor_oy: i64,
+    press_dx: i64,
+    press_dy: i64,
+    state: i64,
+    mouse_x: i64,
+    mouse_y: i64,
+    hover_key: str,
+    pressed_key: str,
+    focus_key: str,
+    painter: TpPainter,
+    gl: P14Gl,
+    log: Vec<str>,
+    frame_no: i64
+}
+
+priv struct P1bInit { ok: bool, code: u8, msg: str, title: P1bTitle }
+priv struct P1bFrame { gl: P14Gl, pixels: Vec<u8>, w: u64, h: u64, digest: u64 }
+
+priv fn p1b_json_missing(key: str) -> str {
+    let e = "No such key in Json::get(\"".clone()
+    e.push(key.clone())
+    e.push("\")".clone())
+    e
+}
+
+// Json::getString(key) (StarJson.cpp:451-456): present non-string throws.
+priv fn p1b_json_str(obj: std.json.Value, key: str) -> (bool, str, str) {
+    let g = star_json_opt_key(obj.clone(), key.clone())
+    if g is .None { return (false, p1b_json_missing(key.clone()), "".clone()) }
+    let v = g ?? std.json.Value.Null
+    let r = spt_to_string(v.clone())
+    if r.1 != "" { return (false, r.1.clone(), "".clone()) }
+    (true, "".clone(), r.0.clone())
+}
+
+// Json::getBool(key, def) (StarJson.cpp:495-500): missing or null yields the default.
+priv fn p1b_json_bool_or(obj: std.json.Value, key: str, def: bool) -> (bool, str, bool) {
+    let g = star_json_opt_key(obj.clone(), key.clone())
+    if g is .None { return (true, "".clone(), def.clone()) }
+    let v = g ?? std.json.Value.Null
+    if v is .Null { return (true, "".clone(), def.clone()) }
+    let b = star_json_opt_bool(v.clone())
+    if b is .Some(x) { return (true, "".clone(), x.clone()) }
+    let e = "Cannot convert from ".clone()
+    e.push(star_json_type_name(v.clone()))
+    e.push(" to bool".clone())
+    (false, e.clone(), def)
+}
+
+priv fn p1b_button_key_ok(key: str) -> bool {
+    key == "singleplayer".clone() || key == "multiplayer".clone() || key == "options".clone() || key == "quit".clone() || key == "back".clone() || key == "mods".clone()
+}
+
+priv fn p1b_parse_button(v: std.json.Value) -> (bool, str, P1bButtonCfg) {
+    let zero = P1bButtonCfg { key: "".clone(), button: "".clone(), hover: "".clone(), ox: 0i64, oy: 0i64, right_anchored: false }
+    if (v is .Object { .. }) == false { return (false, tp_json_obj_err(v.clone()), zero) }
+    let k = p1b_json_str(v.clone(), "key".clone())
+    if !k.0 { return (false, k.1.clone(), zero) }
+    let b = p1b_json_str(v.clone(), "button".clone())
+    if !b.0 { return (false, b.1.clone(), zero) }
+    let h = p1b_json_str(v.clone(), "hover".clone())
+    if !h.0 { return (false, h.1.clone(), zero) }
+    let off_o = star_json_opt_key(v.clone(), "offset".clone())
+    if off_o is .None { return (false, p1b_json_missing("offset".clone()), zero) }
+    let off = spt_vec2i(off_o ?? std.json.Value.Null)
+    if off.1 != "" { return (false, off.1.clone(), zero) }
+    let ra = p1b_json_bool_or(v.clone(), "rightAnchored".clone(), false)
+    if !ra.0 { return (false, ra.1.clone(), zero) }
+    if p1b_button_key_ok(k.2.clone()) == false {
+        let e = "Key '".clone()
+        e.push(k.2.clone())
+        e.push("' not found in Map::get()".clone())
+        return (false, e.clone(), zero)
+    }
+    (true, "".clone(), P1bButtonCfg { key: k.2.clone(), button: b.2.clone(), hover: h.2.clone(), ox: off.0.0.clone(), oy: off.0.1.clone(), right_anchored: ra.2.clone() })
+}
+
+// title.lua render: offset, image, scale, origin default {0.5, 1.0}, misc.terry.
+priv fn p1b_parse_backdrop(v: std.json.Value) -> (bool, str, P1bBackdropCfg) {
+    let zero = P1bBackdropCfg { ox: 0.0f32, oy: 0.0f32, image: "".clone(), scale: 0.0f32, ax: 0.5f32, ay: 1.0f32, terry: false }
+    let a = spt_to_array(v.clone())
+    if a.1 != "" { return (false, a.1.clone(), zero) }
+    let arr = a.0 ?? std.json.Value.Null
+    let n = star_json_size(arr.clone()) ?? 0u64
+    if n < 3u64 {
+        let e = "Improper size ".clone()
+        e.push(num_i64_str(n.to_i64()))
+        e.push(" in title.config backdropImages entry".clone())
+        return (false, e.clone(), zero)
+    }
+    let off = spt_vec2f(star_json_at(arr.clone(), 0u64) ?? std.json.Value.Null)
+    if off.1 != "" { return (false, off.1.clone(), zero) }
+    let img = spt_to_string(star_json_at(arr.clone(), 1u64) ?? std.json.Value.Null)
+    if img.1 != "" { return (false, img.1.clone(), zero) }
+    let sc = star_json_opt_double(star_json_at(arr.clone(), 2u64) ?? std.json.Value.Null)
+    if sc is .None {
+        let e = "Cannot convert from ".clone()
+        e.push(star_json_type_name(star_json_at(arr.clone(), 2u64) ?? std.json.Value.Null))
+        e.push(" to double".clone())
+        return (false, e.clone(), zero)
+    }
+    let out = P1bBackdropCfg { ox: off.0.0.clone(), oy: off.0.1.clone(), image: img.0.clone(), scale: (sc ?? 1.0).to_f32(), ax: 0.5f32, ay: 1.0f32, terry: false }
+    if n >= 4u64 {
+        let ov = star_json_at(arr.clone(), 3u64) ?? std.json.Value.Null
+        if (ov is .Null) == false {
+            let o2 = spt_vec2f(ov.clone())
+            if o2.1 != "" { return (false, o2.1.clone(), zero) }
+            out.ax = o2.0.0.clone()
+            out.ay = o2.0.1.clone()
+        }
+    }
+    if n >= 5u64 {
+        let mv = star_json_at(arr.clone(), 4u64) ?? std.json.Value.Null
+        if mv is .Object { .. } {
+            let t = p1b_json_bool_or(mv.clone(), "terry".clone(), false)
+            if !t.0 { return (false, t.1.clone(), zero) }
+            out.terry = t.2.clone()
+        }
+    }
+    (true, "".clone(), out.clone())
+}
+
+priv fn p1b_cfg_default() -> P1bTitleConfig {
+    P1bTitleConfig { backdrops: Vec.new<P1bBackdropCfg>(), buttons: Vec.new<P1bButtonCfg>(), darken: (0u8, 0u8, 0u8, 0u8), scripts: Vec.new<str>() }
+}
+
+priv fn p1b_cfg_parse(doc: std.json.Value) -> (bool, str, P1bTitleConfig) {
+    let cfg = p1b_cfg_default()
+    if (doc is .Object { .. }) == false { return (false, tp_json_obj_err(doc.clone()), cfg) }
+    let mb = star_json_opt_key(doc.clone(), "mainMenuButtons".clone())
+    if mb is .None { return (false, p1b_json_missing("mainMenuButtons".clone()), cfg) }
+    let ma = spt_to_array(mb ?? std.json.Value.Null)
+    if ma.1 != "" { return (false, ma.1.clone(), cfg) }
+    let marr = ma.0 ?? std.json.Value.Null
+    let mn = star_json_size(marr.clone()) ?? 0u64
+    let i = 0u64
+    while i < mn {
+        let b = p1b_parse_button(star_json_at(marr.clone(), i) ?? std.json.Value.Null)
+        if !b.0 { return (false, b.1.clone(), cfg) }
+        cfg.buttons.push(b.2.clone())
+        i += 1u64
+    }
+    let bi = star_json_opt_key(doc.clone(), "backdropImages".clone())
+    if bi is .Some(bv) {
+        if (bv is .Null) == false {
+            let ba = spt_to_array(bv.clone())
+            if ba.1 != "" { return (false, ba.1.clone(), cfg) }
+            let barr = ba.0 ?? std.json.Value.Null
+            let bn = star_json_size(barr.clone()) ?? 0u64
+            let j = 0u64
+            while j < bn {
+                let d = p1b_parse_backdrop(star_json_at(barr.clone(), j) ?? std.json.Value.Null)
+                if !d.0 { return (false, d.1.clone(), cfg) }
+                cfg.backdrops.push(d.2.clone())
+                j += 1u64
+            }
+        }
+    }
+    let dk = star_json_opt_key(doc.clone(), "skyBackdropDarken".clone())
+    if dk is .None { return (false, p1b_json_missing("skyBackdropDarken".clone()), cfg) }
+    let col = hum_json_to_color(dk ?? std.json.Value.Null)
+    if !col.0 { return (false, col.1.clone(), cfg) }
+    cfg.darken = (col.2.clone(), col.3.clone(), col.4.clone(), col.5.clone())
+    let sc = star_json_opt_key(doc.clone(), "scripts".clone())
+    if sc is .Some(sv) {
+        if (sv is .Null) == false {
+            let sa = spt_to_array(sv.clone())
+            if sa.1 != "" { return (false, sa.1.clone(), cfg) }
+            let sarr = sa.0 ?? std.json.Value.Null
+            let sn = star_json_size(sarr.clone()) ?? 0u64
+            let k = 0u64
+            while k < sn {
+                let s = spt_to_string(star_json_at(sarr.clone(), k) ?? std.json.Value.Null)
+                if s.1 != "" { return (false, s.1.clone(), cfg) }
+                cfg.scripts.push(s.0.clone())
+                k += 1u64
+            }
+        }
+    }
+    (true, "".clone(), cfg)
+}
+
+priv fn p1b_hex_val(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i64() }
+    -1i64
+}
+
+priv fn p1b_font_alphabet() -> str { " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-=[]:./!?".clone() }
+
+priv fn p1b_font_table() -> str { "00000000007E1111117E7F494949363E414141227F4141221C7F494949417F090909013E4149497A7F0808087F00417F41002040413F017F081422417F404040407F020C027F7F0408107F3E4141413E7F090909063E4151215E7F09192946464949493101017F01013F4040403F1F2040201F3F4038403F6314081463070870080761514945433E5149453E00427F400042615149462141454B311814127F1027454545393C4A49493001710905033649494936064949291E080808080814141414147F4141000041417F000000363600000060600000201008040200005F00000201510906".clone() }
+
+// 5x7 glyph cell: glyph rows are stored bottom-up (texture row 0 = glyph bottom), column bytes
+// are the classic 5x7 table with bit 0 = top row.
+priv fn p1b_glyph_rgba(tb: Vec<u8>, gi: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let row = 0u64
+    while row < 7u64 {
+        let gy = 6u64 - row
+        let col = 0u64
+        while col < 5u64 {
+            let o = gi * 10u64 + col * 2u64
+            let v = p1b_hex_val(tb[o]) * 16i64 + p1b_hex_val(tb[o + 1u64])
+            let ink = ((v >> gy.to_i64()) & 1i64) == 1i64
+            if ink {
+                out.push(255u8); out.push(255u8); out.push(255u8); out.push(255u8)
+            } else {
+                out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+    out.clone()
+}
+
+priv fn p1b_font_init(r0: RdRenderer, gl0: P14Gl, font_name: str) -> (RdRenderer, P14Gl, TpPainter) {
+    let r = r0.clone()
+    let gl = gl0.clone()
+    let alpha = p1b_font_alphabet()
+    let table = p1b_font_table()
+    let ab = bytes_of_str(alpha.clone())
+    let tb = bytes_of_str(table.clone())
+    let f = font_load(false, P1B_FONT_SIZE)
+    let advs = Vec.new<TpAdv>()
+    let i = 0u64
+    while i < ab.len() {
+        let c = ab[i].to_i64()
+        f.glyph_chars.push(c.clone())
+        advs.push(TpAdv { c: c.clone(), advance: P1B_ADVANCE * 65536i64 })
+        i += 1u64
+    }
+    let mut_p = tp_painter_new(r.clone())
+    let p1 = tp_add_font(mut_p.clone(), font_name.clone(), f.clone(), advs.clone())
+    let p2 = tp_set_fixed_fonts(p1.clone(), font_name.clone(), font_name.clone(), font_name.clone())
+    let painter = p2.clone()
+    let j = 0u64
+    while j < ab.len() {
+        let c = ab[j].to_i64()
+        if c != 32i64 {
+            let rgba = p1b_glyph_rgba(tb.clone(), j)
+            let img = StarImage { w: 5u64, h: 7u64, pf: 1i64, data: rgba.clone(), fdata: Vec.new<f32>() }
+            let cr = rd_renderer_create_texture_default(r.clone(), img)
+            r = cr.0.clone()
+            gl = p14_gl_upload_rgba(gl.clone(), cr.1.id, 5u64, 7u64, rgba.clone(), P14_GL_CLAMP_TO_EDGE, P14_GL_NEAREST)
+            painter = tp_register_glyph(painter.clone(), font_name.clone(), c.clone(), P1B_FONT_SIZE, "".clone(), cr.1.clone(), false, LV2 { x: 0.0f32, y: 0.0f32 })
+        }
+        j += 1u64
+    }
+    painter.renderer = r.clone()
+    (r.clone(), gl.clone(), painter.clone())
+}
+
+priv fn p1b_img_load(assets: LiveAssets, r0: RdRenderer, gl0: P14Gl, path: str) -> P1bLoad needs { std.sys.Host } {
+    let bad_tex = rd_texture_make(0u64, 0u64, 0u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP)
+    let got = live_asset(assets.clone(), path.clone())
+    if got.1 != "" {
+        let m = "BloodBound: missing required title resource ".clone()
+        m.push(path.clone())
+        m.push(" - ".clone())
+        m.push(got.1.clone())
+        return P1bLoad { ok: false, msg: m.clone(), r: r0.clone(), gl: gl0.clone(), tex: bad_tex.clone() }
+    }
+    let bytes = got.0.clone()
+    let dec = p14_png_rgba(bytes.view_of(), path.clone())
+    if !dec.ok {
+        let m = "BloodBound: cannot decode title resource ".clone()
+        m.push(path.clone())
+        m.push(" - ".clone())
+        m.push(dec.msg.clone())
+        return P1bLoad { ok: false, msg: m.clone(), r: r0.clone(), gl: gl0.clone(), tex: bad_tex.clone() }
+    }
+    let img = StarImage { w: dec.w, h: dec.h, pf: 1i64, data: dec.rgba.clone(), fdata: Vec.new<f32>() }
+    let cr = rd_renderer_create_texture_default(r0.clone(), img)
+    let gl1 = p14_gl_upload_rgba(gl0.clone(), cr.1.id, dec.w, dec.h, dec.rgba.clone(), P14_GL_CLAMP_TO_EDGE, P14_GL_NEAREST)
+    P1bLoad { ok: true, msg: "".clone(), r: cr.0.clone(), gl: gl1.clone(), tex: cr.1.clone() }
+}
+
+priv fn p1b_title_bare() -> P1bTitle {
+    P1bTitle {
+        w: 1u64, h: 1u64,
+        backdrops: Vec.new<P1bBackdrop>(),
+        buttons: Vec.new<P1bButton>(),
+        darken: (0u8, 0u8, 0u8, 0u8),
+        cursor: rd_texture_make(0u64, 0u64, 0u64, RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP),
+        cursor_ox: 0i64, cursor_oy: 0i64, press_dx: 0i64, press_dy: 0i64,
+        state: P1B_STATE_MAIN, mouse_x: 0i64, mouse_y: 0i64,
+        hover_key: "".clone(), pressed_key: "".clone(), focus_key: "".clone(),
+        painter: tp_painter_new(rd_renderer_new("p1b_bare".clone(), 1u64, 1u64)),
+        gl: p14_gl_new(1u64, 1u64),
+        log: Vec.new<str>(), frame_no: 0i64
+    }
+}
+
+priv fn p1b_fail(code: u8, msg: str) -> P1bInit {
+    P1bInit { ok: false, code: code.clone(), msg: msg.clone(), title: p1b_title_bare() }
+}
+
+priv fn p1b_cfg_fail(err: str) -> P1bInit {
+    let m = "BloodBound: title screen config /interface/windowconfig/title.config failed - ".clone()
+    m.push(err.clone())
+    p1b_fail(P1B_EXIT_CONFIG, m.clone())
+}
+
+priv fn p1b_title_load(assets: LiveAssets, w: u64, h: u64, seconds: i64) -> P1bInit needs { std.sys.Host, Lua53 } {
+    let g0 = rs_new(1u64)
+    let iconf = live_json_v2(assets.clone(), "/interface.config".clone(), seconds, mut g0, 0u64)
+    if iconf.1 != "" {
+        let m = "BloodBound: title screen config /interface.config failed - ".clone()
+        m.push(iconf.1.clone())
+        return p1b_fail(P1B_EXIT_CONFIG, m.clone())
+    }
+    let cursor_path = star_json_opt_query_string(iconf.0.clone(), "defaultCursor".clone()) ?? "/cursors/pointer.cursor".clone()
+    let font_name = star_json_opt_query_string(iconf.0.clone(), "font.defaultFont".clone()) ?? "hobo".clone()
+    let press_x = 1i64
+    let press_y = -1i64
+    let pv = star_json_opt_query_array(iconf.0.clone(), "buttonPressedOffset".clone())
+    if pv is .Some(parr) {
+        let p2 = spt_vec2i(parr.clone())
+        if p2.1 == "" { press_x = p2.0.0.clone(); press_y = p2.0.1.clone() }
+    }
+    let g1 = rs_new(1u64)
+    let tconf = live_json_v2(assets.clone(), "/interface/windowconfig/title.config".clone(), seconds, mut g1, 0u64)
+    if tconf.1 != "" { return p1b_cfg_fail(tconf.1.clone()) }
+    let parsed = p1b_cfg_parse(tconf.0.clone())
+    if !parsed.0 { return p1b_cfg_fail(parsed.1.clone()) }
+    let cfg = parsed.2.clone()
+    let g2 = rs_new(1u64)
+    let cconf = live_json_v2(assets.clone(), cursor_path.clone(), seconds, mut g2, 0u64)
+    if cconf.1 != "" {
+        let m = "BloodBound: missing required title resource ".clone()
+        m.push(cursor_path.clone())
+        m.push(" - ".clone())
+        m.push(cconf.1.clone())
+        return p1b_fail(P1B_EXIT_RESOURCE, m.clone())
+    }
+    let cur_img_o = star_json_opt_key(cconf.0.clone(), "image".clone())
+    if cur_img_o is .None { return p1b_fail(P1B_EXIT_RESOURCE, p1b_json_missing("image".clone())) }
+    let cur_img = spt_to_string(cur_img_o ?? std.json.Value.Null)
+    if cur_img.1 != "" { return p1b_fail(P1B_EXIT_RESOURCE, cur_img.1.clone()) }
+    let cur_off_o = star_json_opt_key(cconf.0.clone(), "offset".clone())
+    if cur_off_o is .None { return p1b_fail(P1B_EXIT_RESOURCE, p1b_json_missing("offset".clone())) }
+    let cur_off = spt_vec2i(cur_off_o ?? std.json.Value.Null)
+    if cur_off.1 != "" { return p1b_fail(P1B_EXIT_RESOURCE, cur_off.1.clone()) }
+    let gl = p14_gl_init(w, h)
+    let r = rd_renderer_new("p1b".clone(), w, h)
+    let cur = p1b_img_load(assets.clone(), r.clone(), gl.clone(), cur_img.0.clone())
+    if !cur.ok { return p1b_fail(P1B_EXIT_RESOURCE, cur.msg.clone()) }
+    let r1 = cur.r.clone()
+    let gl1 = cur.gl.clone()
+    let backdrops = Vec.new<P1bBackdrop>()
+    let i = 0u64
+    while i < cfg.backdrops.len() {
+        let bc = cfg.backdrops[i].clone()
+        let loaded = p1b_img_load(assets.clone(), r1.clone(), gl1.clone(), bc.image.clone())
+        if !loaded.ok { return p1b_fail(P1B_EXIT_RESOURCE, loaded.msg.clone()) }
+        r1 = loaded.r.clone()
+        gl1 = loaded.gl.clone()
+        backdrops.push(P1bBackdrop { cfg: bc.clone(), tex: loaded.tex.clone() })
+        i += 1u64
+    }
+    let buttons = Vec.new<P1bButton>()
+    let j = 0u64
+    while j < cfg.buttons.len() {
+        let bc = cfg.buttons[j].clone()
+        let base = p1b_img_load(assets.clone(), r1.clone(), gl1.clone(), bc.button.clone())
+        if !base.ok { return p1b_fail(P1B_EXIT_RESOURCE, base.msg.clone()) }
+        r1 = base.r.clone()
+        gl1 = base.gl.clone()
+        let hov = p1b_img_load(assets.clone(), r1.clone(), gl1.clone(), bc.hover.clone())
+        if !hov.ok { return p1b_fail(P1B_EXIT_RESOURCE, hov.msg.clone()) }
+        r1 = hov.r.clone()
+        gl1 = hov.gl.clone()
+        buttons.push(P1bButton {
+            key: bc.key.clone(), ox: bc.ox.clone(), oy: bc.oy.clone(), right_anchored: bc.right_anchored.clone(),
+            w: base.tex.w.to_i64(), h: base.tex.h.to_i64(), base: base.tex.clone(), hover: hov.tex.clone()
+        })
+        j += 1u64
+    }
+    let font = p1b_font_init(r1.clone(), gl1.clone(), font_name.clone())
+    let title = P1bTitle {
+        w: w, h: h,
+        backdrops: backdrops.clone(),
+        buttons: buttons.clone(),
+        darken: cfg.darken.clone(),
+        cursor: cur.tex.clone(),
+        cursor_ox: cur_off.0.0.clone(),
+        cursor_oy: cur_off.0.1.clone(),
+        press_dx: press_x.clone(),
+        press_dy: press_y.clone(),
+        state: P1B_STATE_MAIN,
+        mouse_x: 0i64, mouse_y: 0i64,
+        hover_key: "".clone(), pressed_key: "".clone(), focus_key: "".clone(),
+        painter: font.2.clone(),
+        gl: font.1.clone(),
+        log: Vec.new<str>(),
+        frame_no: 0i64
+    }
+    P1bInit { ok: true, code: P1B_EXIT_OK, msg: "".clone(), title: title.clone() }
+}
+
+priv fn p1b_state_name(st: i64) -> str {
+    if st == P1B_STATE_MAIN { return "Main".clone() }
+    if st == P1B_STATE_OPTIONS { return "Options".clone() }
+    if st == P1B_STATE_MODS { return "Mods".clone() }
+    if st == P1B_STATE_SINGLE_SELECT { return "SinglePlayerSelectCharacter".clone() }
+    if st == P1B_STATE_SINGLE_CREATE { return "SinglePlayerCreateCharacter".clone() }
+    if st == P1B_STATE_MULTI_SELECT { return "MultiPlayerSelectCharacter".clone() }
+    if st == P1B_STATE_MULTI_CREATE { return "MultiPlayerCreateCharacter".clone() }
+    if st == P1B_STATE_MULTI_CONNECT { return "MultiPlayerConnect".clone() }
+    if st == P1B_STATE_START_SINGLE { return "StartSinglePlayer".clone() }
+    if st == P1B_STATE_START_MULTI { return "StartMultiPlayer".clone() }
+    "Quit".clone()
+}
+
+priv fn p1b_caption_text(st: i64) -> str {
+    if st == P1B_STATE_MAIN { return "MAIN MENU".clone() }
+    if st == P1B_STATE_OPTIONS { return "OPTIONS".clone() }
+    if st == P1B_STATE_MODS { return "MODS".clone() }
+    if st == P1B_STATE_SINGLE_SELECT { return "SELECT CHARACTER".clone() }
+    if st == P1B_STATE_SINGLE_CREATE { return "CREATE CHARACTER".clone() }
+    if st == P1B_STATE_MULTI_SELECT { return "SELECT CHARACTER".clone() }
+    if st == P1B_STATE_MULTI_CREATE { return "CREATE CHARACTER".clone() }
+    if st == P1B_STATE_MULTI_CONNECT { return "CONNECT".clone() }
+    if st == P1B_STATE_START_SINGLE { return "START SINGLE PLAYER".clone() }
+    if st == P1B_STATE_START_MULTI { return "START MULTIPLAYER".clone() }
+    "QUIT".clone()
+}
+
+priv fn p1b_button_pos(b: P1bButton, w: u64) -> (i64, i64) {
+    if b.right_anchored { return (w.to_i64() + b.ox.clone(), b.oy.clone()) }
+    (b.ox.clone(), b.oy.clone())
+}
+
+priv fn p1b_button_rect(b: P1bButton, w: u64) -> (i64, i64, i64, i64) {
+    let p = p1b_button_pos(b.clone(), w)
+    (p.0.clone(), p.1.clone(), p.0.clone() + b.w.clone(), p.1.clone() + b.h.clone())
+}
+
+priv fn p1b_visible(t: P1bTitle, b: P1bButton) -> bool {
+    if t.state == P1B_STATE_MAIN { return b.key != "back".clone() }
+    b.key == "back".clone()
+}
+
+priv fn p1b_hit(t: P1bTitle, x: i64, y: i64) -> str {
+    let i = t.buttons.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = t.buttons[i].clone()
+        if p1b_visible(t.clone(), b.clone()) {
+            let r = p1b_button_rect(b.clone(), t.w.clone())
+            if x >= r.0.clone() && x < r.2.clone() && y >= r.1.clone() && y < r.3.clone() { return b.key.clone() }
+        }
+    }
+    "".clone()
+}
+
+priv fn p1b_focus_move(t0: P1bTitle, down: bool) -> P1bTitle {
+    let t = t0.clone()
+    let vis = Vec.new<str>()
+    let i = 0u64
+    while i < t.buttons.len() {
+        let b = t.buttons[i].clone()
+        if p1b_visible(t.clone(), b.clone()) { vis.push(b.key.clone()) }
+        i += 1u64
+    }
+    if vis.len() == 0u64 { return t }
+    let cur = -1i64
+    let k = 0u64
+    while k < vis.len() {
+        if vis[k].clone() == t.focus_key.clone() { cur = k.to_i64() }
+        k += 1u64
+    }
+    let idx = 0i64
+    if down {
+        if cur < 0i64 { idx = 0i64 } else { idx = (cur.clone() + 1i64) % vis.len().to_i64() }
+    } else {
+        if cur < 0i64 { idx = vis.len().to_i64() - 1i64 } else if cur == 0i64 { idx = vis.len().to_i64() - 1i64 } else { idx = cur.clone() - 1i64 }
+    }
+    t.focus_key = vis[idx.to_u64()].clone()
+    let fl = "focus ".clone()
+    fl.push(t.focus_key.clone())
+    t.log.push(fl.clone())
+    t
+}
+
+priv fn p1b_switch_state(t0: P1bTitle, st: i64) -> P1bTitle {
+    let t = t0.clone()
+    if t.state == st { return t }
+    t.hover_key = "".clone()
+    t.pressed_key = "".clone()
+    t.focus_key = "".clone()
+    t.state = st.clone()
+    let l = "state ".clone()
+    l.push(p1b_state_name(st.clone()))
+    t.log.push(l.clone())
+    t
+}
+
+priv fn p1b_back(t0: P1bTitle) -> P1bTitle {
+    let t = t0.clone()
+    if t.state == P1B_STATE_OPTIONS { return p1b_switch_state(t, P1B_STATE_MAIN) }
+    if t.state == P1B_STATE_MODS { return p1b_switch_state(t, P1B_STATE_MAIN) }
+    if t.state == P1B_STATE_SINGLE_SELECT { return p1b_switch_state(t, P1B_STATE_MAIN) }
+    if t.state == P1B_STATE_SINGLE_CREATE { return p1b_switch_state(t, P1B_STATE_SINGLE_SELECT) }
+    if t.state == P1B_STATE_MULTI_SELECT { return p1b_switch_state(t, P1B_STATE_MAIN) }
+    if t.state == P1B_STATE_MULTI_CREATE { return p1b_switch_state(t, P1B_STATE_MULTI_SELECT) }
+    if t.state == P1B_STATE_MULTI_CONNECT { return p1b_switch_state(t, P1B_STATE_MULTI_SELECT) }
+    t
+}
+
+priv fn p1b_activate(t0: P1bTitle, key: str) -> P1bTitle {
+    let t = t0.clone()
+    let l = "activate ".clone()
+    l.push(key.clone())
+    t.log.push(l.clone())
+    if key == "singleplayer".clone() { return p1b_switch_state(t, P1B_STATE_SINGLE_SELECT) }
+    if key == "multiplayer".clone() { return p1b_switch_state(t, P1B_STATE_MULTI_SELECT) }
+    if key == "options".clone() { return p1b_switch_state(t, P1B_STATE_OPTIONS) }
+    if key == "mods".clone() { return p1b_switch_state(t, P1B_STATE_MODS) }
+    if key == "quit".clone() { return p1b_switch_state(t, P1B_STATE_QUIT) }
+    if key == "back".clone() { return p1b_back(t) }
+    t
+}
+
+priv fn p1b_send_mouse(t0: P1bTitle, ev: InputEv) -> P1bTitle {
+    let t = t0.clone()
+    t.mouse_x = ev.x.to_i64()
+    t.mouse_y = ev.y.to_i64()
+    let was_pressed = t.pressed_key.clone()
+    if ev.kind.clone() == P1B_INPUT_MOUSE_UP { t.pressed_key = "".clone() }
+    let hit = p1b_hit(t.clone(), t.mouse_x.clone(), t.mouse_y.clone())
+    if t.hover_key != hit {
+        if t.hover_key != "".clone() {
+            let o = "hover_off ".clone()
+            o.push(t.hover_key.clone())
+            t.log.push(o.clone())
+        }
+        t.hover_key = hit.clone()
+        if hit != "".clone() {
+            let o = "hover ".clone()
+            o.push(hit.clone())
+            t.log.push(o.clone())
+        }
+    }
+    if ev.kind.clone() == P1B_INPUT_MOUSE_DOWN && ev.button.clone() == P1B_MOUSE_LEFT {
+        if hit != "".clone() {
+            if t.pressed_key != hit {
+                let o = "press ".clone()
+                o.push(hit.clone())
+                t.log.push(o.clone())
+            }
+            t.pressed_key = hit.clone()
+            t.focus_key = hit.clone()
+        } else {
+            t.pressed_key = "".clone()
+        }
+    }
+    if ev.kind.clone() == P1B_INPUT_MOUSE_UP {
+        if was_pressed != "".clone() && was_pressed == hit {
+            t = p1b_activate(t, was_pressed.clone())
+            let hit2 = p1b_hit(t.clone(), t.mouse_x.clone(), t.mouse_y.clone())
+            t.hover_key = hit2.clone()
+        }
+    }
+    t
+}
+
+priv fn p1b_event_log(t0: P1bTitle, ev: InputEv) -> P1bTitle {
+    let t = t0.clone()
+    let l = "input ".clone()
+    if ev.kind.clone() == P1B_INPUT_KEY_DOWN {
+        l.push("key_down key=".clone()); l.push(num_i64_str(ev.key.clone()))
+    } else if ev.kind.clone() == P1B_INPUT_MOUSE_MOVE {
+        l.push("mouse_move x=".clone()); l.push(num_i64_str(ev.x.to_i64())); l.push(" y=".clone()); l.push(num_i64_str(ev.y.to_i64()))
+    } else if ev.kind.clone() == P1B_INPUT_MOUSE_DOWN {
+        l.push("mouse_down button=".clone()); l.push(num_i64_str(ev.button.clone())); l.push(" x=".clone()); l.push(num_i64_str(ev.x.to_i64())); l.push(" y=".clone()); l.push(num_i64_str(ev.y.to_i64()))
+    } else if ev.kind.clone() == P1B_INPUT_MOUSE_UP {
+        l.push("mouse_up button=".clone()); l.push(num_i64_str(ev.button.clone())); l.push(" x=".clone()); l.push(num_i64_str(ev.x.to_i64())); l.push(" y=".clone()); l.push(num_i64_str(ev.y.to_i64()))
+    } else {
+        l.push("kind=".clone()); l.push(num_i64_str(ev.kind.clone()))
+    }
+    t.log.push(l.clone())
+    t
+}
+
+priv fn p1b_title_event(t0: P1bTitle, ev: InputEv) -> P1bTitle {
+    let t = p1b_event_log(t0.clone(), ev.clone())
+    if ev.kind.clone() == P1B_INPUT_KEY_DOWN {
+        if ev.key.clone() == P1B_KEY_ESCAPE {
+            t.log.push("title_back".clone())
+            return p1b_back(t)
+        }
+        if ev.key.clone() == P1B_KEY_DOWN { return p1b_focus_move(t, true) }
+        if ev.key.clone() == P1B_KEY_UP { return p1b_focus_move(t, false) }
+        if ev.key.clone() == P1B_KEY_RETURN || ev.key.clone() == P1B_KEY_SPACE {
+            if t.focus_key != "".clone() {
+                let k = t.focus_key.clone()
+                return p1b_activate(t, k)
+            }
+            return t
+        }
+        return t
+    }
+    if ev.kind.clone() == P1B_INPUT_MOUSE_MOVE || ev.kind.clone() == P1B_INPUT_MOUSE_DOWN || ev.kind.clone() == P1B_INPUT_MOUSE_UP {
+        return p1b_send_mouse(t, ev)
+    }
+    t
+}
+
+// TitleScreen::finishedState 155-166: Start* and Quit end the title screen.
+priv fn p1b_title_finished(t: P1bTitle) -> bool {
+    t.state == P1B_STATE_QUIT || t.state == P1B_STATE_START_SINGLE || t.state == P1B_STATE_START_MULTI
+}
+
+priv fn p1b_title_exit(t: P1bTitle) -> u8 {
+    if t.state == P1B_STATE_QUIT { return 0u8 }
+    1u8
+}
+
+// title.lua render: centered drawable at window*origin + offset - imageSize*(origin-0.5).
+priv fn p1b_backdrop_rect(b: P1bBackdrop, w: u64, h: u64) -> (f32, f32, f32, f32) {
+    let iw = b.tex.w.to_f32() * b.cfg.scale
+    let ih = b.tex.h.to_f32() * b.cfg.scale
+    let x0 = w.to_f32() * b.cfg.ax + b.cfg.ox - iw * b.cfg.ax
+    let y0 = h.to_f32() * b.cfg.ay + b.cfg.oy - ih * b.cfg.ay
+    (x0.clone(), y0.clone(), x0 + iw, y0 + ih)
+}
+
+priv fn p1b_title_frame(t0: P1bTitle) -> (P1bTitle, P1bFrame) {
+    let t = t0.clone()
+    let w = t.w
+    let h = t.h
+    let r0 = rd_renderer_new("p1b_frame".clone(), w, h)
+    let dark = rd_prim_quad(rd_quad_rect(rd_rectf(0.0f32, 0.0f32, w.to_f32(), h.to_f32()), t.darken.clone(), 0.0f32))
+    let r1 = rd_renderer_render(r0.clone(), dark.clone())
+    let i = 0u64
+    while i < t.backdrops.len() {
+        let b = t.backdrops[i].clone()
+        let rr = p1b_backdrop_rect(b.clone(), w, h)
+        let q = rd_quad_tex_rect(b.tex.clone(), rd_rectf(rr.0, rr.1, rr.2, rr.3), rd_color_white(), 0.0f32)
+        r1 = rd_renderer_render(r1.clone(), rd_prim_quad(q))
+        i += 1u64
+    }
+    let j = 0u64
+    while j < t.buttons.len() {
+        let b = t.buttons[j].clone()
+        if p1b_visible(t.clone(), b.clone()) {
+            let pos = p1b_button_pos(b.clone(), w)
+            let bx = pos.0.clone()
+            let by = pos.1.clone()
+            let pressed = t.pressed_key == b.key.clone()
+            if pressed { bx = bx + t.press_dx.clone(); by = by + t.press_dy.clone() }
+            let lit = pressed || b.key.clone() == t.hover_key.clone() || b.key.clone() == t.focus_key.clone()
+            let tex = if lit { b.hover.clone() } else { b.base.clone() }
+            let q = rd_quad_tex_rect(tex, rd_rectf(bx.to_f32(), by.to_f32(), (bx.clone() + b.w.clone()).to_f32(), (by.clone() + b.h.clone()).to_f32()), rd_color_white(), 0.0f32)
+            r1 = rd_renderer_render(r1.clone(), rd_prim_quad(q))
+        }
+        j += 1u64
+    }
+    let cap_x = P1B_CAPTION_MAIN_X.to_f32()
+    let cap_y = P1B_CAPTION_MAIN_Y.to_f32()
+    let r7 = r1.clone()
+    if t.state != P1B_STATE_MAIN {
+        let px0 = (w.to_i64() - P1B_PANE_W) / 2i64
+        let py0 = (h.to_i64() - P1B_PANE_H) / 2i64
+        let pane = rd_prim_quad(rd_quad_rect(rd_rectf(px0.to_f32(), py0.to_f32(), (px0 + P1B_PANE_W).to_f32(), (py0 + P1B_PANE_H).to_f32()), (16u8, 20u8, 28u8, 230u8), 0.0f32))
+        r7 = rd_renderer_render(r1.clone(), pane)
+        cap_x = (px0 + 6i64).to_f32()
+        cap_y = (py0 + 6i64).to_f32()
+    }
+    let p = t.painter.clone()
+    p.renderer = r7.clone()
+    p = tp_set_font_size(p.clone(), P1B_FONT_SIZE)
+    p = tp_set_font_color(p.clone(), (255u8, 255u8, 255u8, 255u8))
+    let rt = tp_render_text(p.clone(), p1b_caption_text(t.state.clone()), tp_positioning(LV2 { x: cap_x.clone(), y: cap_y.clone() }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None))
+    p = rt.0.clone()
+    if t.state == P1B_STATE_MAIN {
+        let rh = tp_render_text(p.clone(), "ENTER=OK ESC=BACK".clone(), tp_positioning(LV2 { x: P1B_CAPTION_MAIN_X.to_f32(), y: P1B_HINT_MAIN_Y.to_f32() }, TP_HANCHOR_LEFT, TP_VANCHOR_BOTTOM, .None, .None))
+        p = rh.0.clone()
+    }
+    let r8 = tp_painter_renderer(p.clone())
+    let cw = t.cursor.w.to_i64()
+    let ch = t.cursor.h.to_i64()
+    let cpx = t.mouse_x.clone() - t.cursor_ox.clone()
+    let cpy = t.mouse_y.clone() - (ch.clone() - t.cursor_oy.clone())
+    let cq = rd_prim_quad(rd_quad_tex_rect(t.cursor.clone(), rd_rectf(cpx.to_f32(), cpy.to_f32(), (cpx.clone() + cw.clone()).to_f32(), (cpy.clone() + ch.clone()).to_f32()), rd_color_white(), 0.0f32))
+    let r9 = rd_renderer_render(r8.clone(), cq)
+    let flushed = rd_renderer_flush_default(r9.clone())
+    let g1 = p14_gl_clear(p14_gl_clear_color(t.gl.clone(), 0u8, 0u8, 0u8, 255u8))
+    let g2 = p14_render_tape(g1.clone(), flushed.clone())
+    let read = p14_gl_read_pixels(g2.clone(), 0u64, 0u64, w, h)
+    let px = read.1.clone()
+    let digest = p14_bytes_digest(px.clone())
+    t.gl = read.0.clone()
+    t.frame_no = t.frame_no.clone() + 1i64
+    let fl = "frame ".clone()
+    fl.push(num_i64_str(t.frame_no.clone()))
+    fl.push(" ".clone())
+    fl.push(p1b_state_name(t.state.clone()))
+    fl.push(" ".clone())
+    fl.push(fmt_hex_str(digest.clone()))
+    t.log.push(fl.clone())
+    (t.clone(), P1bFrame { gl: read.0.clone(), pixels: px.clone(), w: w, h: h, digest: digest.clone() })
+}
+
+priv fn p1b_frame_png(f: P1bFrame) -> Option<Vec<u8>> {
+    let img = StarImage { w: f.w.clone(), h: f.h.clone(), pf: 1i64, data: f.pixels.clone(), fdata: Vec.new<f32>() }
+    png_write(img)
+}
+
+priv fn p1b_save_frame(path: str, f: P1bFrame) -> (bool, str) needs { std.sys.Host, std.sys.Fs } {
+    let png = p1b_frame_png(f.clone())
+    if png is .None { return (false, "PNG encode failed".clone()) }
+    let bytes = png ?? Vec.new<u8>()
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(path.clone(), bytes.clone())?) } catch { e => .Err(e) }
+    if r is .Err(_) {
+        let m = "Cannot write ".clone()
+        m.push(path.clone())
+        return (false, m.clone())
+    }
+    (true, "".clone())
+}
+
+priv fn p1b_log_text(lines: Vec<str>) -> str {
+    let s = "".clone()
+    let i = 0u64
+    while i < lines.len() {
+        s.push(lines[i].clone())
+        s.push("\n".clone())
+        i += 1u64
+    }
+    s.clone()
+}
+
+priv fn p1b_save_log(path: str, lines: Vec<str>) -> (bool, str) needs { std.sys.Host, std.sys.Fs } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(path.clone(), bytes_of_str(p1b_log_text(lines.clone())))?) } catch { e => .Err(e) }
+    if r is .Err(_) {
+        let m = "Cannot write ".clone()
+        m.push(path.clone())
+        return (false, m.clone())
+    }
+    (true, "".clone())
+}
+
+// Interface cursor drawable placement (StarTitleScreen.cpp:536-550): non-centered drawable at
+// (mouse - offset*scale, mouseY - (height - offsetY)*scale) with scale = interfaceScale 1.
+priv fn p1b_cursor_rect(t: P1bTitle) -> (i64, i64, i64, i64) {
+    let cw = t.cursor.w.to_i64()
+    let ch = t.cursor.h.to_i64()
+    let x0 = t.mouse_x.clone() - t.cursor_ox.clone()
+    let y0 = t.mouse_y.clone() - (ch.clone() - t.cursor_oy.clone())
+    (x0.clone(), y0.clone(), x0.clone() + cw.clone(), y0.clone() + ch.clone())
+}
+// P1b tests: title screen over synthetic asset directories (real patch chain, real PNG decode,
+// P14 software framebuffer). Vectors: title.lua backdrop placement, StarTitleScreen.cpp:47-111
+// draw order, 137-186 menu buttons, StarButtonWidget.cpp:107-141 press/release.
+
+priv fn p1b_test_solid_png(w: u64, h: u64, r: u8, gg: u8, b: u8, a: u8) -> Vec<u8> {
+    let data = Vec.new<u8>()
+    let n = w * h
+    let i = 0u64
+    while i < n {
+        data.push(r.clone()); data.push(gg.clone()); data.push(b.clone()); data.push(a.clone())
+        i += 1u64
+    }
+    let img = StarImage { w: w.clone(), h: h.clone(), pf: 1i64, data: data.clone(), fdata: Vec.new<f32>() }
+    png_write(img) ?? Vec.new<u8>()
+}
+
+priv fn p1b_test_logo_png() -> Vec<u8> {
+    let data = Vec.new<u8>()
+    data.push(0u8); data.push(0u8); data.push(255u8); data.push(255u8)
+    data.push(255u8); data.push(255u8); data.push(255u8); data.push(255u8)
+    data.push(255u8); data.push(0u8); data.push(0u8); data.push(255u8)
+    data.push(0u8); data.push(255u8); data.push(0u8); data.push(255u8)
+    let img = StarImage { w: 2u64, h: 2u64, pf: 1i64, data: data.clone(), fdata: Vec.new<f32>() }
+    png_write(img) ?? Vec.new<u8>()
+}
+
+priv fn p1b_test_write(dir: str, rel: str, bytes: Vec<u8>) -> bool needs { std.sys.Host } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(apath_cat(dir.clone(), rel.clone()), bytes.clone())?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+
+priv fn p1b_test_base_config() -> str {
+    "{\"mainMenuButtons\":[{\"key\":\"singleplayer\",\"button\":\"/interface/title/sp.png\",\"hover\":\"/interface/title/spover.png\",\"offset\":[4,40]},{\"key\":\"multiplayer\",\"button\":\"/interface/title/mp.png\",\"hover\":\"/interface/title/mpover.png\",\"offset\":[4,32]},{\"key\":\"options\",\"button\":\"/interface/title/op.png\",\"hover\":\"/interface/title/opover.png\",\"offset\":[4,24]},{\"key\":\"mods\",\"button\":\"/interface/title/mo.png\",\"hover\":\"/interface/title/moover.png\",\"offset\":[4,16]},{\"key\":\"quit\",\"button\":\"/interface/title/qu.png\",\"hover\":\"/interface/title/quover.png\",\"offset\":[4,8]},{\"key\":\"back\",\"button\":\"/interface/title/ba.png\",\"hover\":\"/interface/title/baover.png\",\"offset\":[4,4]}],\"backdropImages\":[[[0,0],\"/interface/title/logo.png\",0.25,[0.5,0.5],{\"terry\":false}]],\"skyBackdropDarken\":[0,0,0,255]}".clone()
+}
+
+priv fn p1b_test_patch_lua() -> str {
+    "function patch(data)\n  for i, v in pairs(data.mainMenuButtons) do\n    v.offset[2] = v.offset[2] + 10\n  end\n  data.skyBackdropDarken = jarray{255, 0, 0, 128}\n  data.backdropImages = jarray{ jarray{ jarray{0, 0}, \"/interface/title/logo.png\", 1, jarray{0.5, 0.5}, { terry = false } } }\n  data.scripts = jarray{\"/interface/title/title.lua\"}\n  return data\nend\n".clone()
+}
+
+priv fn p1b_test_mkassets(dir: str, with_logo: bool) -> bool needs { std.sys.Host } {
+    let m: std.Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(apath_cat(dir.clone(), "/interface/title".clone()))?
+        std.sys.Fs.make_dir_all(apath_cat(dir.clone(), "/interface/windowconfig".clone()))?
+        std.sys.Fs.make_dir_all(apath_cat(dir.clone(), "/cursors".clone()))?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if m is .Err(_) { return false }
+    let ok = true
+    if !p1b_test_write(dir.clone(), "/interface.config".clone(), bytes_of_str("{\"defaultCursor\":\"/cursors/pointer.cursor\",\"buttonPressedOffset\":[1,-1],\"font\":{\"defaultFont\":\"hobo\"}}".clone())) { return false }
+    if !p1b_test_write(dir.clone(), "/cursors/pointer.cursor".clone(), bytes_of_str("{\"offset\":[1,0],\"image\":\"/cursors/cursors.png\"}".clone())) { return false }
+    if !p1b_test_write(dir.clone(), "/cursors/cursors.png".clone(), p1b_test_solid_png(4u64, 4u64, 10u8, 20u8, 30u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/windowconfig/title.config".clone(), bytes_of_str(p1b_test_base_config())) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/windowconfig/title.config.patch.lua".clone(), bytes_of_str(p1b_test_patch_lua())) { return false }
+    if with_logo {
+        if !p1b_test_write(dir.clone(), "/interface/title/logo.png".clone(), p1b_test_logo_png()) { return false }
+    }
+    if !p1b_test_write(dir.clone(), "/interface/title/sp.png".clone(), p1b_test_solid_png(20u64, 4u64, 40u8, 80u8, 120u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/spover.png".clone(), p1b_test_solid_png(20u64, 4u64, 200u8, 200u8, 200u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/mp.png".clone(), p1b_test_solid_png(20u64, 4u64, 41u8, 81u8, 121u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/mpover.png".clone(), p1b_test_solid_png(20u64, 4u64, 201u8, 201u8, 201u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/op.png".clone(), p1b_test_solid_png(20u64, 4u64, 42u8, 82u8, 122u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/opover.png".clone(), p1b_test_solid_png(20u64, 4u64, 202u8, 202u8, 202u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/mo.png".clone(), p1b_test_solid_png(20u64, 4u64, 43u8, 83u8, 123u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/moover.png".clone(), p1b_test_solid_png(20u64, 4u64, 203u8, 203u8, 203u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/qu.png".clone(), p1b_test_solid_png(20u64, 4u64, 44u8, 84u8, 124u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/quover.png".clone(), p1b_test_solid_png(20u64, 4u64, 204u8, 204u8, 204u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/ba.png".clone(), p1b_test_solid_png(20u64, 4u64, 70u8, 70u8, 70u8, 255u8)) { return false }
+    if !p1b_test_write(dir.clone(), "/interface/title/baover.png".clone(), p1b_test_solid_png(20u64, 4u64, 210u8, 210u8, 210u8, 255u8)) { return false }
+    ok
+}
+
+priv fn p1b_test_log_has(lines: Vec<str>, needle: str) -> bool {
+    let i = 0u64
+    while i < lines.len() {
+        if contains_str(lines[i].clone(), needle.clone()) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn p1b_test_rgb_near(c: (u8, u8, u8, u8), r: i64, g: i64, b: i64) -> bool {
+    let dr = c.0.to_i64() - r
+    let dg = c.1.to_i64() - g
+    let db = c.2.to_i64() - b
+    let er = if dr < 0i64 { -dr } else { dr }
+    let eg = if dg < 0i64 { -dg } else { dg }
+    let eb = if db < 0i64 { -db } else { db }
+    er <= 2i64 && eg <= 2i64 && eb <= 2i64
+}
+
+test "bloodbound.P1b title config patch chain and parse" {
+    provide { std.sys.Host } {
+        let dir = "_p1b_a1"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok && init.code == P1B_EXIT_OK && init.msg == "".clone()
+            let t = init.title.clone()
+            assert t.backdrops.len() == 1u64
+            assert t.backdrops[0].cfg.image == "/interface/title/logo.png".clone()
+            assert t.backdrops[0].cfg.scale == 1.0f32
+            assert t.backdrops[0].cfg.ax == 0.5f32 && t.backdrops[0].cfg.ay == 0.5f32
+            assert t.backdrops[0].tex.w == 2u64 && t.backdrops[0].tex.h == 2u64
+            assert t.buttons.len() == 6u64
+            assert t.buttons[0].key == "singleplayer".clone() && t.buttons[0].oy == 50i64 && t.buttons[0].ox == 4i64
+            assert t.buttons[4].key == "quit".clone() && t.buttons[4].oy == 18i64
+            assert t.buttons[5].key == "back".clone() && t.buttons[5].oy == 14i64
+            assert t.buttons[0].w == 20i64 && t.buttons[0].h == 4i64
+            assert t.darken == (255u8, 0u8, 0u8, 128u8)
+            assert t.state == P1B_STATE_MAIN
+            assert t.cursor.w == 4u64 && t.cursor.h == 4u64
+            assert t.cursor_ox == 1i64 && t.cursor_oy == 0i64
+            assert t.press_dx == 1i64 && t.press_dy == -1i64
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+test "bloodbound.P1b first frame backdrop darken text and cursor" {
+    provide { std.sys.Host } {
+        let dir = "_p1b_a2"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok
+            let t = init.title.clone()
+            let fr = p1b_title_frame(t.clone())
+            let px = fr.1.pixels.clone()
+            assert fr.0.frame_no == 1i64 && p1b_test_log_has(fr.0.log.clone(), "frame 1 Main".clone())
+            // skyBackdropDarken [255,0,0,128] over the black clear
+            assert p14_test_px(px.clone(), 160u64, 0u64, 0u64) == (128u8, 0u8, 0u8, 191u8)
+            // 2x2 logo centered at (80,40): bottom blue/white, top red/green
+            assert p14_test_px(px.clone(), 160u64, 79u64, 39u64) == (0u8, 0u8, 255u8, 255u8)
+            assert p14_test_px(px.clone(), 160u64, 80u64, 39u64) == (255u8, 255u8, 255u8, 255u8)
+            assert p14_test_px(px.clone(), 160u64, 79u64, 40u64) == (255u8, 0u8, 0u8, 255u8)
+            assert p14_test_px(px.clone(), 160u64, 80u64, 40u64) == (0u8, 255u8, 0u8, 255u8)
+            // caption "MAIN MENU" at (30,6): M column 0 = 0x7F ink, column 1 row 0 empty
+            assert p14_test_px(px.clone(), 160u64, 30u64, 6u64) == (255u8, 255u8, 255u8, 255u8)
+            assert p14_test_px(px.clone(), 160u64, 31u64, 6u64) == (128u8, 0u8, 0u8, 191u8)
+            // hint "ENTER=OK ESC=BACK" at (30,16): E column 0 = 0x7F
+            assert p14_test_px(px.clone(), 160u64, 30u64, 16u64) == (255u8, 255u8, 255u8, 255u8)
+            // singleplayer base image at (4,50)-(24,54)
+            assert p14_test_px(px.clone(), 160u64, 12u64, 52u64) == (40u8, 80u8, 120u8, 255u8)
+            // cursor starts off-screen (mouse 0,0)
+            assert p14_test_px(px.clone(), 160u64, 0u64, 0u64) == (128u8, 0u8, 0u8, 191u8)
+            // mouse (100,60) -> cursor rect (99,56)-(103,60)
+            let t1 = p1b_title_event(fr.0.clone(), inev_mouse_move(0.0, 0.0, 100.0, 60.0))
+            let fr1 = p1b_title_frame(t1.clone())
+            let px1 = fr1.1.pixels.clone()
+            assert p14_test_px(px1.clone(), 160u64, 99u64, 56u64) == (10u8, 20u8, 30u8, 255u8)
+            assert p14_test_px(px1.clone(), 160u64, 79u64, 39u64) == (0u8, 0u8, 255u8, 255u8)
+            assert fr1.1.digest != fr.1.digest
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+test "bloodbound.P1b mouse hover click opens character select back and quit" {
+    provide { std.sys.Host } {
+        let dir = "_p1b_a3"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok
+            let t = init.title.clone()
+            t = p1b_title_event(t.clone(), inev_mouse_move(0.0, 0.0, 12.0, 52.0))
+            assert t.hover_key == "singleplayer".clone()
+            assert p1b_test_log_has(t.log.clone(), "hover singleplayer".clone())
+            let fh = p1b_title_frame(t.clone())
+            assert p14_test_px(fh.1.pixels.clone(), 160u64, 5u64, 51u64) == (200u8, 200u8, 200u8, 255u8)
+            // press: hover image at pressed offset (1,-1)
+            t = p1b_title_event(t.clone(), inev_mouse_button(4i64, 0i64, 12.0, 52.0))
+            assert t.pressed_key == "singleplayer".clone()
+            let fp = p1b_title_frame(t.clone())
+            let pxp = fp.1.pixels.clone()
+            assert p14_test_px(pxp.clone(), 160u64, 4u64, 50u64) == (128u8, 0u8, 0u8, 191u8)
+            assert p14_test_px(pxp.clone(), 160u64, 5u64, 51u64) == (200u8, 200u8, 200u8, 255u8)
+            // release inside: click fires on release
+            t = p1b_title_event(t.clone(), inev_mouse_button(5i64, 0i64, 12.0, 52.0))
+            assert t.state == P1B_STATE_SINGLE_SELECT
+            assert t.pressed_key == "".clone()
+            assert p1b_test_log_has(t.log.clone(), "activate singleplayer".clone())
+            assert p1b_test_log_has(t.log.clone(), "state SinglePlayerSelectCharacter".clone())
+            let fs = p1b_title_frame(t.clone())
+            let pxs = fs.1.pixels.clone()
+            // main menu gone, back button (4,14)-(24,18) and the state pane are drawn
+            assert p14_test_px(pxs.clone(), 160u64, 12u64, 52u64) == (128u8, 0u8, 0u8, 191u8)
+            assert p14_test_px(pxs.clone(), 160u64, 12u64, 16u64) == (70u8, 70u8, 70u8, 255u8)
+            assert p14_test_px(pxs.clone(), 160u64, 30u64, 24u64) == (255u8, 255u8, 255u8, 255u8)
+            assert p1b_test_rgb_near(p14_test_px(pxs.clone(), 160u64, 26u64, 20u64), 27i64, 18i64, 25i64)
+            // Esc (TitleBack) returns to Main
+            t = p1b_title_event(t.clone(), inev_key_down(4i64, 0i64))
+            assert t.state == P1B_STATE_MAIN
+            assert p1b_test_log_has(t.log.clone(), "title_back".clone())
+            t = p1b_title_event(t.clone(), inev_mouse_move(0.0, 0.0, 12.0, 20.0))
+            assert t.hover_key == "quit".clone()
+            t = p1b_title_event(t.clone(), inev_mouse_button(4i64, 0i64, 12.0, 20.0))
+            t = p1b_title_event(t.clone(), inev_mouse_button(5i64, 0i64, 12.0, 20.0))
+            assert t.state == P1B_STATE_QUIT
+            assert p1b_title_finished(t.clone()) && p1b_title_exit(t.clone()) == 0u8
+            assert p1b_test_log_has(t.log.clone(), "activate quit".clone())
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+test "bloodbound.P1b keyboard focus opens character select back and quit" {
+    provide { std.sys.Host } {
+        let dir = "_p1b_a4"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok
+            let t = init.title.clone()
+            t = p1b_title_event(t.clone(), inev_key_down(88i64, 0i64))
+            assert t.focus_key == "singleplayer".clone()
+            assert p1b_test_log_has(t.log.clone(), "focus singleplayer".clone())
+            let ff = p1b_title_frame(t.clone())
+            assert p14_test_px(ff.1.pixels.clone(), 160u64, 5u64, 51u64) == (200u8, 200u8, 200u8, 255u8)
+            t = p1b_title_event(t.clone(), inev_key_down(88i64, 0i64))
+            assert t.focus_key == "multiplayer".clone()
+            t = p1b_title_event(t.clone(), inev_key_down(87i64, 0i64))
+            assert t.focus_key == "singleplayer".clone()
+            t = p1b_title_event(t.clone(), inev_key_down(3i64, 0i64))
+            assert t.state == P1B_STATE_SINGLE_SELECT
+            assert t.focus_key == "".clone()
+            t = p1b_title_event(t.clone(), inev_key_down(4i64, 0i64))
+            assert t.state == P1B_STATE_MAIN
+            t = p1b_title_event(t.clone(), inev_key_down(87i64, 0i64))
+            assert t.focus_key == "quit".clone()
+            t = p1b_title_event(t.clone(), inev_key_down(3i64, 0i64))
+            assert t.state == P1B_STATE_QUIT
+            assert p1b_title_finished(t.clone()) && p1b_title_exit(t.clone()) == 0u8
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+test "bloodbound.P1b missing resource is refused with explanation" {
+    provide { std.sys.Host } {
+        let dir = "_p1b_b"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), false)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert !init.ok && init.code == P1B_EXIT_RESOURCE
+            assert contains_str(init.msg.clone(), "/interface/title/logo.png".clone())
+            assert contains_str(init.msg.clone(), "Asset not found".clone())
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+        // missing title.config keeps the asset-layer message
+        let dir2 = "_p1b_c"
+        let _ = e218c_rm(dir2.clone())
+        let m: std.Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(apath_cat(dir2.clone(), "/interface".clone()))?
+        .Ok(()) } catch { e => .Err(e) }
+        assert m is .Ok(_)
+        assert p1b_test_write(dir2.clone(), "/interface.config".clone(), bytes_of_str("{\"defaultCursor\":\"/cursors/pointer.cursor\"}".clone()))
+        let assets2 = e218c_blank_assets()
+        assert live_open(vec_str1(dir2.clone()), mut assets2) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets2.clone(), 160u64, 80u64, 5i64)
+            assert !init.ok && init.code == P1B_EXIT_CONFIG
+            assert contains_str(init.msg.clone(), "No such asset '/interface/windowconfig/title.config'".clone())
+        }
+        e218c_live_close(assets2)
+        let _ = e218c_rm(dir2.clone())
+        // broken config: missing mainMenuButtons, then an unknown button key
+        let dir3 = "_p1b_d"
+        let _ = e218c_rm(dir3.clone())
+        assert p1b_test_mkassets(dir3.clone(), true)
+        assert p1b_test_write(dir3.clone(), "/interface/windowconfig/title.config".clone(), bytes_of_str("{\"backdropImages\":[]}".clone()))
+        std.sys.Fs.remove(apath_cat(dir3.clone(), "/interface/windowconfig/title.config.patch.lua".clone()))?
+        let assets3 = e218c_blank_assets()
+        assert live_open(vec_str1(dir3.clone()), mut assets3) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets3.clone(), 160u64, 80u64, 5i64)
+            assert !init.ok && init.code == P1B_EXIT_CONFIG
+            assert contains_str(init.msg.clone(), "mainMenuButtons".clone())
+        }
+        e218c_live_close(assets3)
+        assert p1b_test_write(dir3.clone(), "/interface/windowconfig/title.config".clone(), bytes_of_str("{\"mainMenuButtons\":[{\"key\":\"bogus\",\"button\":\"/interface/title/sp.png\",\"hover\":\"/interface/title/spover.png\",\"offset\":[0,0]}],\"skyBackdropDarken\":[0,0,0,64]}".clone()))
+        let assets4 = e218c_blank_assets()
+        assert live_open(vec_str1(dir3.clone()), mut assets4) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets4.clone(), 160u64, 80u64, 5i64)
+            assert !init.ok && init.code == P1B_EXIT_CONFIG
+            assert contains_str(init.msg.clone(), "Key 'bogus' not found in Map::get()".clone())
+        }
+        e218c_live_close(assets4)
+        let _ = e218c_rm(dir3.clone())
+        // corrupt PNG is a resource refusal naming the decode error
+        let dir4 = "_p1b_e"
+        let _ = e218c_rm(dir4.clone())
+        assert p1b_test_mkassets(dir4.clone(), true)
+        assert p1b_test_write(dir4.clone(), "/interface/title/logo.png".clone(), bytes_of_str("not a png".clone()))
+        let assets5 = e218c_blank_assets()
+        assert live_open(vec_str1(dir4.clone()), mut assets5) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets5.clone(), 160u64, 80u64, 5i64)
+            assert !init.ok && init.code == P1B_EXIT_RESOURCE
+            assert contains_str(init.msg.clone(), "/interface/title/logo.png".clone())
+            assert contains_str(init.msg.clone(), "is not a png image".clone())
+        }
+        e218c_live_close(assets5)
+        let _ = e218c_rm(dir4.clone())
+    }
+}
+
+test "bloodbound.P1b frames and event journal are saved" {
+    provide { std.sys.Host } {
+        let dir = "_p1b_a5"
+        let out = "_p1b_out5"
+        let _ = e218c_rm(dir.clone())
+        let _ = e218c_rm(out.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let m: std.Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(apath_cat(out.clone(), "/frames".clone()))?
+        .Ok(()) } catch { e => .Err(e) }
+        assert m is .Ok(_)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok
+            let t = init.title.clone()
+            let f0 = p1b_title_frame(t.clone())
+            t = f0.0.clone()
+            let s0 = p1b_save_frame(apath_cat(out.clone(), "/frames/000-main.png".clone()), f0.1.clone())
+            assert s0.0
+            t = p1b_title_event(t.clone(), inev_mouse_move(0.0, 0.0, 12.0, 52.0))
+            let f1 = p1b_title_frame(t.clone())
+            t = f1.0.clone()
+            let s1 = p1b_save_frame(apath_cat(out.clone(), "/frames/001-hover.png".clone()), f1.1.clone())
+            assert s1.0
+            t = p1b_title_event(t.clone(), inev_mouse_button(4i64, 0i64, 12.0, 52.0))
+            t = p1b_title_event(t.clone(), inev_mouse_button(5i64, 0i64, 12.0, 52.0))
+            let f2 = p1b_title_frame(t.clone())
+            t = f2.0.clone()
+            let s2 = p1b_save_frame(apath_cat(out.clone(), "/frames/002-select.png".clone()), f2.1.clone())
+            assert s2.0
+            let sl = p1b_save_log(apath_cat(out.clone(), "/events.log".clone()), t.log.clone())
+            assert sl.0
+            // saved PNG decodes back to the frame: screen y is the bottom-up row index
+            let png0 = std.sys.Fs.read(apath_cat(out.clone(), "/frames/000-main.png".clone()))?
+            let dec0 = apng_decode(png0.view_of(), "000-main.png".clone())
+            assert dec0.image is .Some(_)
+            let img0 = dec0.image ?? StarImage { w: 0u64, h: 0u64, pf: 0i64, data: Vec.new<u8>(), fdata: Vec.new<f32>() }
+            assert img0.w == 160u64 && img0.h == 80u64
+            assert p14_test_px(img0.data.clone(), 160u64, 79u64, 39u64) == (0u8, 0u8, 255u8, 255u8)
+            assert p14_test_px(img0.data.clone(), 160u64, 30u64, 6u64) == (255u8, 255u8, 255u8, 255u8)
+            assert p14_test_px(img0.data.clone(), 160u64, 12u64, 52u64) == (40u8, 80u8, 120u8, 255u8)
+            let png1 = std.sys.Fs.read(apath_cat(out.clone(), "/frames/001-hover.png".clone()))?
+            let dec1 = apng_decode(png1.view_of(), "001-hover.png".clone())
+            let img1 = dec1.image ?? StarImage { w: 0u64, h: 0u64, pf: 0i64, data: Vec.new<u8>(), fdata: Vec.new<f32>() }
+            assert p14_test_px(img1.data.clone(), 160u64, 5u64, 51u64) == (200u8, 200u8, 200u8, 255u8)
+            let png2 = std.sys.Fs.read(apath_cat(out.clone(), "/frames/002-select.png".clone()))?
+            let dec2 = apng_decode(png2.view_of(), "002-select.png".clone())
+            let img2 = dec2.image ?? StarImage { w: 0u64, h: 0u64, pf: 0i64, data: Vec.new<u8>(), fdata: Vec.new<f32>() }
+            assert p14_test_px(img2.data.clone(), 160u64, 12u64, 16u64) == (70u8, 70u8, 70u8, 255u8)
+            let log_text = std.sys.Fs.read_text(apath_cat(out.clone(), "/events.log".clone()))?
+            assert contains_str(log_text.clone(), "frame 1 Main".clone())
+            assert contains_str(log_text.clone(), "hover singleplayer".clone())
+            assert contains_str(log_text.clone(), "activate singleplayer".clone())
+            assert contains_str(log_text.clone(), "state SinglePlayerSelectCharacter".clone())
+            assert contains_str(log_text.clone(), "frame 3 SinglePlayerSelectCharacter".clone())
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+        let _ = e218c_rm(out.clone())
+    }
+}
+
+test "bloodbound.P1b real title config and backdrop when present" {
+    provide { std.sys.Host } {
+        let ref = "D:/Projects/BloodStarBound/.playable-runs/20261231T200355Z-42/references/_interface_windowconfig_title.config.json".clone()
+        let png = "D:/Projects/BloodStarBound/OpenStarbound/assets/opensb/interface/title/starbound.png".clone()
+        if !live_exists(ref.clone()) || !live_exists(png.clone()) { return }
+        let text = std.sys.Fs.read_text(ref.clone())?
+        let doc = star_json_parse(text.clone()) ?? std.json.Value.Null
+        let parsed = p1b_cfg_parse(doc.clone())
+        assert parsed.0
+        let cfg = parsed.2.clone()
+        assert cfg.backdrops.len() == 1u64
+        assert cfg.backdrops[0].image == "/interface/title/starbound.png".clone()
+        assert cfg.backdrops[0].scale == 0.5f32 && cfg.backdrops[0].ax == 0.5f32 && cfg.backdrops[0].ay == 0.5f32
+        assert cfg.buttons.len() == 6u64
+        assert cfg.buttons[0].key == "singleplayer".clone() && cfg.buttons[0].oy == 125i64
+        assert cfg.buttons[1].key == "multiplayer".clone() && cfg.buttons[1].oy == 100i64
+        assert cfg.buttons[4].key == "quit".clone() && cfg.buttons[4].oy == 5i64
+        assert cfg.buttons[5].key == "back".clone() && cfg.buttons[5].oy == 25i64
+        assert cfg.darken == (0u8, 0u8, 0u8, 64u8)
+        assert cfg.scripts.len() == 1u64 && cfg.scripts[0] == "/interface/title/title.lua".clone()
+        let bytes = std.sys.Fs.read(png.clone())?
+        let dec = p14_png_rgba(bytes.view_of(), png.clone())
+        assert dec.ok && dec.w == 1200u64 && dec.h == 420u64
+        // title.lua placement on 800x600: x0 = 800*0.5 - 1200*0.5*0.5, y0 = 600*0.5 - 420*0.5*0.5
+        let bd = P1bBackdrop { cfg: cfg.backdrops[0].clone(), tex: rd_texture_make(1u64, dec.w.clone(), dec.h.clone(), RD_TEX_FILTERING_NEAREST, RD_TEX_ADDRESSING_CLAMP) }
+        let rr = p1b_backdrop_rect(bd.clone(), 800u64, 600u64)
+        assert rr.0 == 100.0f32 && rr.1 == 195.0f32 && rr.2 == 700.0f32 && rr.3 == 405.0f32
+    }
+}
+
+
