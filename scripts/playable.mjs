@@ -3,7 +3,7 @@
 // directory: manifest, per-check logs, results and a short report. See docs/playable-release-plan.md.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { scanText } from "./check-comments.mjs";
@@ -46,11 +46,18 @@ const SCENARIOS = {
   },
   title: {
     command: "title",
-    revision: 1,
+    revision: 2,
     checks: [
       { id: "entry.noargs", kind: "exe", args: [], expect: /SDL_CreateWindow failed/, expectNonZero: true },
       { id: "entry.help", kind: "exe", args: ["--help"], expect: /--workshop DIR/ },
       { id: "entry.preview", kind: "exe", args: ["--check", "--workshop", WORKSHOP], expect: /OK \d+ sources/ },
+      {
+        id: "title.run",
+        kind: "exe",
+        args: (runDir) => ["--title-run", path.join(runDir, "title"), "--workshop", WORKSHOP],
+        expect: /BloodBound: title session frames=9 saved=9 exit=0 state=Quit/,
+      },
+      { id: "title.frames", kind: "frames", dir: "title" },
     ],
   },
   session: { command: "session", revision: 0, checks: [] },
@@ -108,10 +115,74 @@ function referenceDocument(output) {
   }
 }
 
+const TITLE_LOG_LINES = [
+  "hover singleplayer",
+  "press singleplayer",
+  "activate singleplayer",
+  "state SinglePlayerSelectCharacter",
+  "title_back",
+  "activate quit",
+  "state Quit",
+  "Application: quit requested",
+  "Application: stopped gracefully",
+];
+
+function titleFramesProblems(dir, log) {
+  const problems = [];
+  const framesDir = path.join(dir, "frames");
+  const names = existsSync(framesDir) ? readdirSync(framesDir).filter((f) => f.endsWith(".png")).sort() : [];
+  const frames = [];
+  if (names.length !== 9) problems.push(`frames ${names.length}`);
+  for (const name of names) {
+    const buf = readFileSync(path.join(framesDir, name));
+    const signature = buf.subarray(0, 8).toString("hex") === "89504e470d0a1a0a";
+    const width = buf.length >= 24 ? buf.readUInt32BE(16) : 0;
+    const height = buf.length >= 24 ? buf.readUInt32BE(20) : 0;
+    if (!signature) problems.push(`${name} signature`);
+    if (width !== 800 || height !== 600) problems.push(`${name} ${width}x${height}`);
+    frames.push({ name, bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") });
+  }
+  const byName = (name) => frames.find((f) => f.name === name);
+  if (byName("000-main.png")?.sha256 === byName("001-main.png")?.sha256) problems.push("frames 1 and 2 identical");
+  if (byName("008-quit.png")?.sha256 !== byName("007-quit.png")?.sha256) problems.push("quit frame is not a repeat");
+  const crc = (n) => new RegExp(`^frame ${n} Main ([0-9a-f]+)$`, "m").exec(log)?.[1];
+  if (!crc(1) || !crc(2)) problems.push("frame 1/2 crc missing");
+  else if (crc(1) === crc(2)) problems.push("frame 1/2 crc equal");
+  const box = /diff 2 \((\d+),(\d+)\)-\((\d+),(\d+)\)/.exec(log);
+  if (!box) problems.push("diff 2 box missing");
+  else {
+    const [x0, y0, x1, y1] = box.slice(1).map(Number);
+    if (!(x1 > 0 && y1 > 0 && x1 - x0 < 800 && y1 - y0 < 600)) problems.push(`diff 2 box ${box[0]}`);
+  }
+  if (!log.includes("diff 3 (")) problems.push("diff 3 missing");
+  if (!log.includes("diff 9 none")) problems.push("diff 9 none missing");
+  for (const line of TITLE_LOG_LINES) if (!log.includes(line)) problems.push(`missing ${line}`);
+  return { problems, frames };
+}
+
 function runCheck(check, runDir, timeoutMs) {
   const logFile = path.join(runDir, "logs", `${check.id}.log`);
   const started = Date.now();
-  const r = check.kind === "exe" || check.kind === "reference" ? exe(check.args, timeoutMs, check.env) : blood(check.args, logFile, timeoutMs);
+  if (check.kind === "frames") {
+    const dir = path.join(runDir, check.dir);
+    const logPath = path.join(dir, "events.log");
+    const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+    const { problems, frames } = titleFramesProblems(dir, log);
+    writeFileSync(logFile, `${frames.map((f) => `${f.name} ${f.bytes} ${f.sha256}`).join("\n")}\n`);
+    return {
+      id: check.id,
+      ok: problems.length === 0,
+      exitCode: 0,
+      timedOut: false,
+      durationMs: Date.now() - started,
+      log: path.relative(runDir, logFile),
+      expected: "9 PNG 800x600, frame 1/2 differ, diff boxes and journal lines",
+      actual: problems.length ? problems.join("; ").slice(0, 300) : `frames ${frames.length}`,
+      frames,
+    };
+  }
+  const args = typeof check.args === "function" ? check.args(runDir) : check.args;
+  const r = check.kind === "exe" || check.kind === "reference" ? exe(args, timeoutMs, check.env) : blood(args, logFile, timeoutMs);
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
   writeFileSync(logFile, output);
   const exitCode = r.status ?? (r.error ? 1 : 0);
@@ -139,7 +210,7 @@ function runCheck(check, runDir, timeoutMs) {
       parsed: Boolean(doc),
       bytes: Buffer.byteLength(line),
       sha256: createHash("sha256").update(line).digest("hex"),
-      command: `${path.basename(EXE)} ${check.args.join(" ")}`,
+      command: `${path.basename(EXE)} ${args.join(" ")}`,
     };
     if (!doc) ok = false;
     result.ok = ok;
