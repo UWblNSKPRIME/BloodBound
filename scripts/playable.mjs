@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { scanText } from "./check-comments.mjs";
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -235,13 +236,21 @@ function runScenario(name, opts) {
   return failed.length ? 1 : 0;
 }
 
+function nativePath(p) {
+  if (p.startsWith("/tmp/")) return path.join(tmpdir(), p.slice(5));
+  const drive = /^\/([a-zA-Z])\//.exec(p);
+  if (drive) return `${drive[1].toUpperCase()}:/${p.slice(3)}`;
+  return p;
+}
+
 function checkParts(files) {
   if (!files.length) {
     console.error("playable parts: name at least one part file");
     return 64;
   }
   let bad = 0;
-  for (const file of files) {
+  for (const raw of files) {
+    const file = nativePath(raw);
     if (!existsSync(file)) {
       console.error(`playable parts: missing ${file}`);
       bad += 1;

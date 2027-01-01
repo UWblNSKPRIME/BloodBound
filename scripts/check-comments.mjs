@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // check-comments.mjs — heuristic comment-hygiene gate for BloodBound .blood files.
-// Rules: separator, commented-out-code, label, restatement.
+// Rules: separator, commented-out-code, label, restatement, narrative-keyword, narrative-block.
 // Exit 1 when findings exist. Provenance citations (file:line, Star*.cpp/hpp, Deferred/
 // Injected/Divergence, report/vector refs) are never flagged.
 //
@@ -56,6 +56,24 @@ function isRestatement(s, nextLine) {
   return words.every((w) => code.includes(w));
 }
 
+const NARRATIVE_KEY = /\b(Policy|Exit codes|C ABI shim|Wiring applied|Source of truth)\s*:/;
+const CITATION = /(:\d|Star[A-Za-z0-9_]+\.[a-z]+|main\.blood:\d)/;
+
+function isProseSentence(line) {
+  const b = commentText(line);
+  const words = (b.match(/[A-Za-z]{2,}/g) || []).length;
+  return words >= 9 && (b.endsWith(".") || b.endsWith(","));
+}
+
+// Maximal run of consecutive comment-only lines starting at i, or null.
+function commentRun(lines, i) {
+  if (!lines[i] || !lines[i].trim().startsWith("//")) return null;
+  if (i > 0 && lines[i - 1].trim().startsWith("//")) return null;
+  let j = i;
+  while (j < lines.length && lines[j].trim().startsWith("//")) j++;
+  return { start: i, end: j };
+}
+
 export function scanText(text) {
   const lines = text.split("\n");
   const findings = [];
@@ -64,8 +82,25 @@ export function scanText(text) {
     const s = line.trim();
     if (!s.startsWith("//")) continue;
     const lineno = i + 1;
+    const run = commentRun(lines, i);
+    if (run) {
+      const block = lines.slice(run.start, run.end);
+      if (
+        block.length >= 4 &&
+        block.filter(isProseSentence).length >= 3 &&
+        !block.some((l) => CITATION.test(commentText(l)))
+      ) {
+        findings.push({ line: run.start + 1, rule: "narrative-block", text: block[0].trim() });
+        i = run.end - 1;
+        continue;
+      }
+    }
     if (SEPARATOR.test(s)) {
       findings.push({ line: lineno, rule: "separator", text: s });
+      continue;
+    }
+    if (NARRATIVE_KEY.test(commentText(s))) {
+      findings.push({ line: lineno, rule: "narrative-keyword", text: s });
       continue;
     }
     if (CODE_HEAD.test(commentText(s)) || s === "//" || commentText(s) === "") {

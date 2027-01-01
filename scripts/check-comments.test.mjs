@@ -30,3 +30,31 @@ test("multi-line comment blocks are not treated as labels", () => {
   const src = ["// restore state", "// after init", "let a = reset()"].join("\n");
   expect(rules(src)).toEqual([]);
 });
+
+test("narrative-keyword flags policy and exit-code sheets", () => {
+  const src = [
+    "// ----- P1a-2: dynamic SDL3 loader, window + GL context bring-up -----",
+    "// Policy: wiki/m23g-window-gpu-backend.md (SDL3.dll search exe dir -> PATH)",
+    "// Exit codes: 0 ok, 2 SDL3.dll unavailable, 3 symbols missing.",
+  ].join("\n");
+  expect(rules(src)).toContain("2:narrative-keyword");
+  expect(rules(src)).toContain("3:narrative-keyword");
+});
+
+test("narrative-block flags a citation-free prose paragraph", () => {
+  const src = [
+    "// Pak sources open through PakhIndex and live_json runs the pord patch planner.",
+    "// addSource registers the .patch of the base pak and the .patch.lua of the second pak.",
+    "// The registry applies the patches in the order the sources were registered.",
+    "// The plan is deterministic for a fixed source list and target set.",
+  ].join("\n");
+  expect(rules(src)).toContain("1:narrative-block");
+});
+
+test("single provenance line beside code is kept", () => {
+  const src = [
+    "// P1a-3: run/processEvents loop; application/StarMainApplication_sdl.cpp:646-797,1074-1160.",
+    "let x = 1",
+  ].join("\n");
+  expect(rules(src)).toEqual([]);
+});
