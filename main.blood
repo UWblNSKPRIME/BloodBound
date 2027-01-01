@@ -156094,3 +156094,1079 @@ test "bloodbound.P1b real title config and backdrop when present" {
 }
 
 
+// P2a local session: game/StarUniverseServer.cpp:2093-2370 acceptConnection, :2480-2560
+// doDisconnection, game/StarUniverseClient.cpp:106-217 connect, :224-245 disconnect,
+// game/StarUniverseConnection.cpp:49-172 send/receive queues.
+// Injected: an in-process queue pair carries the PktSocket frame bytes P2b sends over TCP; the
+// asset digest, CelestialBaseInformation and post-login warp target stand in for Root databases
+// and world servers. Deferred: ChatProcessor, ClientContextUpdate, zstd stream, world servers.
+
+priv const P2A_PT_PROTOCOL_REQUEST: u8 = 0u8
+priv const P2A_PT_PROTOCOL_RESPONSE: u8 = 1u8
+priv const P2A_PT_SERVER_DISCONNECT: u8 = 2u8
+priv const P2A_PT_CONNECT_SUCCESS: u8 = 3u8
+priv const P2A_PT_CONNECT_FAILURE: u8 = 4u8
+priv const P2A_PT_HANDSHAKE_CHALLENGE: u8 = 5u8
+priv const P2A_PT_UNIVERSE_TIME: u8 = 7u8
+priv const P2A_PT_PAUSE: u8 = 11u8
+priv const P2A_PT_SERVER_INFO: u8 = 12u8
+priv const P2A_PT_CLIENT_CONNECT: u8 = 13u8
+priv const P2A_PT_CLIENT_DISCONNECT_REQUEST: u8 = 14u8
+priv const P2A_PT_HANDSHAKE_RESPONSE: u8 = 15u8
+priv const P2A_MODE_ON: i64 = 1i64
+priv const P2A_MODE_AUTO: i64 = 2i64
+priv const P2A_CLIENT_WAIT_NS: u64 = 2000000000u64
+priv const P2A_DRAIN_NS: u64 = 100000000u64
+priv const P2A_SALT_LEN: u64 = 16u64
+
+priv fn p2a_cat(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b.clone())
+    s.clone()
+}
+
+priv fn p2a_vec_has(xs: Vec<str>, s: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i].clone() == s.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// Injected: one Sink/Channel pair per direction replaces the TCP PacketSocket of P2b; the queued
+// bytes are the frames PktSocket.send_frame makes (StarNetPacketSocket.cpp:149-269).
+priv struct P2aEnd { out: std.sync.Sink<Vec<u8>>, inp: std.sync.Channel<Vec<u8>>, sock: PktSocket, closed: bool }
+
+priv fn p2a_end_new(move out: std.sync.Sink<Vec<u8>>, move inp: std.sync.Channel<Vec<u8>>) -> P2aEnd {
+    P2aEnd { out: move out, inp: move inp, sock: pktsock_new(), closed: false }
+}
+
+priv fn p2a_end_send(move e: P2aEnd, ptype: u8, payload: Vec<u8>, mode: i64) -> P2aEnd {
+    if e.closed { return e }
+    let s1 = PktSocket.send_frame(e.sock.clone(), ptype.clone(), payload.clone(), mode)
+    let t = PktSocket.take_outgoing(move s1)
+    let r = e.out.try_send(t.1.clone())
+    let sent = match r { .Ok(_) => true, .Err(_) => false }
+    let cl = e.closed || !sent
+    P2aEnd { out: e.out, inp: e.inp, sock: t.0.clone(), closed: cl }
+}
+
+priv fn p2a_end_recv(move e: P2aEnd, timeout_ns: u64) -> (P2aEnd, Vec<PktFrame>, str) {
+    if e.closed { return (e, Vec.new<PktFrame>(), "closed".clone()) }
+    let r = e.inp.recv_timeout(timeout_ns)
+    match r {
+        .Ok(chunk) => {
+            let fed = PktSocket.feed(e.sock, chunk.clone())
+            let rr = PktSocket.receive(move fed)
+            (P2aEnd { out: e.out, inp: e.inp, sock: rr.0.clone(), closed: false }, rr.1.clone(), "".clone())
+        },
+        .Err(err) => match err {
+            .Timeout => (e, Vec.new<PktFrame>(), "timeout".clone()),
+            .Closed => (P2aEnd { out: e.out, inp: e.inp, sock: e.sock, closed: true }, Vec.new<PktFrame>(), "closed".clone()),
+        },
+    }
+}
+
+priv fn p2a_end_close(move e: P2aEnd) -> u64 {
+    std.sync.Sink.close(e.out)
+    std.sync.Channel.close(e.inp)
+    std.sync.Sink.release(move e.out)
+    std.sync.Channel.release(move e.inp)
+    0u64
+}
+
+priv fn p2a_next(move e: P2aEnd, pending: Vec<PktFrame>, timeout_ns: u64) -> (P2aEnd, Vec<PktFrame>, Option<PktFrame>, str) {
+    if pending.len() > 0u64 {
+        let rest = Vec.new<PktFrame>()
+        let i = 1u64
+        while i < pending.len() { rest.push(pending[i].clone()); i = i + 1u64 }
+        return (e, rest.clone(), .Some(pending[0].clone()), "".clone())
+    }
+    let (e1, frs, st) = p2a_end_recv(move e, timeout_ns)
+    if frs.len() > 0u64 {
+        let rest = Vec.new<PktFrame>()
+        let i = 1u64
+        while i < frs.len() { rest.push(frs[i].clone()); i = i + 1u64 }
+        return (e1, rest.clone(), .Some(frs[0].clone()), "".clone())
+    }
+    (e1, Vec.new<PktFrame>(), .None, st.clone())
+}
+
+// game/StarPlayerTypes.cpp:33-43 ShipUpgrades(Json): shipLevel, maxFuel, crewSize, fuelEfficiency,
+// shipSpeed, capabilities.
+priv fn p2a_upgrades_from_json(j: std.json.Value) -> ShipUpg {
+    let lvl = star_json_opt_key_uint(j.clone(), "shipLevel".clone()) ?? 0u64
+    let mf = star_json_opt_key_uint(j.clone(), "maxFuel".clone()) ?? 0u64
+    let cs = star_json_opt_key_uint(j.clone(), "crewSize".clone()) ?? 0u64
+    let fe = star_json_opt_key_double(j.clone(), "fuelEfficiency".clone()) ?? 1.0
+    let ss = star_json_opt_key_uint(j.clone(), "shipSpeed".clone()) ?? 0u64
+    let caps = Vec.new<str>()
+    let a = star_json_opt_key_array(j.clone(), "capabilities".clone())
+    if a is .Some(av) {
+        let n = star_json_size(av.clone()) ?? 0u64
+        let i = 0u64
+        while i < n {
+            let ev = star_json_at(av.clone(), i)
+            if ev is .Some(evv) {
+                let s = star_json_opt_string(evv.clone())
+                if s is .Some(sv) { caps.push(sv.clone()) }
+            }
+            i = i + 1u64
+        }
+    }
+    ShipUpg { level: lvl.to_u32(), max_fuel: mf.to_u32(), crew: cs.to_u32(), fuel_eff: fe.to_f32(), ship_speed: ss.to_u32().to_f32(), caps: caps.clone() }
+}
+
+priv fn p2a_chunks_from_json(j: std.json.Value) -> Option<Vec<BytesMaybeWire>> {
+    if star_json_is_null(j.clone()) { return .Some(Vec.new<BytesMaybeWire>()) }
+    if (j is .List { .. }) == false { return .None }
+    let out = Vec.new<BytesMaybeWire>()
+    let n = star_json_size(j.clone()) ?? 0u64
+    let i = 0u64
+    while i < n {
+        let e = star_json_at(j.clone(), i)
+        if e is .None { return .None }
+        let ev = e ?? std.json.Value.Null
+        let ks = star_json_opt_key_string(ev.clone(), "key".clone())
+        if ks is .None { return .None }
+        let key = png_hex_bytes(ks ?? "")
+        let hasj = star_json_opt_key(ev.clone(), "val".clone())
+        if hasj is .None {
+            out.push(BytesMaybeWire { key: key.clone(), has: false, val: Vec.new<u8>() })
+        } else {
+            let vs = star_json_opt_string(hasj ?? std.json.Value.Null)
+            if vs is .None { return .None }
+            out.push(BytesMaybeWire { key: key.clone(), has: true, val: png_hex_bytes(vs ?? "") })
+        }
+        i = i + 1u64
+    }
+    .Some(out.clone())
+}
+
+// Injected: the test character comes from a JSON profile (uuid, identity, PlayerLog, ShipUpgrades,
+// shipworld chunks) where the original reads EntityFactory disk saves (StarPlayerStorage.cpp:19-98,
+// :242-258); diskLoadEntity and the binary shipworld format are Deferred.
+priv struct P2aPlayer {
+    uuid: Vec<u8>,
+    name: str,
+    species: str,
+    intro_complete: bool,
+    upgrades: ShipUpg,
+    ship_chunks: Vec<BytesMaybeWire>,
+    account: str,
+    password: str,
+}
+
+priv fn p2a_player_load(j: std.json.Value) -> Option<P2aPlayer> {
+    let us = star_json_opt_key_string(j.clone(), "uuid".clone())
+    if us is .None { return .None }
+    let hex = us ?? ""
+    if hex.len() != 32u64 { return .None }
+    let ub = png_hex_bytes(hex.clone())
+    if ub.len() != 16u64 { return .None }
+    let nm = star_json_opt_key_string(j.clone(), "name".clone())
+    if nm is .None { return .None }
+    let sp = star_json_opt_key_string(j.clone(), "species".clone())
+    if sp is .None { return .None }
+    let logj = star_json_opt_key_object(j.clone(), "log".clone())
+    if logj is .None { return .None }
+    let lg = plog_from_json(logj ?? std.json.Value.Null)
+    if lg.1 != "" { return .None }
+    let upj = star_json_opt_key_object(j.clone(), "shipUpgrades".clone())
+    let up = if upj is .Some(_) { p2a_upgrades_from_json(upj ?? std.json.Value.Null) } else { p2a_upgrades_from_json(empty_json_obj()) }
+    let chj = star_json_opt_key(j.clone(), "shipChunks".clone()) ?? std.json.Value.Null
+    let ch = p2a_chunks_from_json(chj.clone())
+    if ch is .None { return .None }
+    let acc = star_json_opt_key_string(j.clone(), "account".clone()) ?? "".clone()
+    let pw = star_json_opt_key_string(j.clone(), "password".clone()) ?? "".clone()
+    .Some(P2aPlayer { uuid: ub.clone(), name: nm ?? "".clone(), species: sp ?? "".clone(), intro_complete: lg.0.intro_complete.clone(), upgrades: up.clone(), ship_chunks: ch ?? Vec.new<BytesMaybeWire>(), account: acc.clone(), password: pw.clone() })
+}
+
+// ServerClientContext::loadServerData/storeServerData keys (StarServerClientContext.cpp:404-423).
+priv fn p2a_ctx_default() -> std.json.Value {
+    let o = empty_json_obj()
+    o = jp_obj_set(o.clone(), "shipCoordinate".clone(), std.json.Value.Null)
+    o = jp_obj_set(o.clone(), "systemLocation".clone(), std.json.Value.Null)
+    o = jp_obj_set(o.clone(), "isAdmin".clone(), std.json.Value.Bool { value: false })
+    o = jp_obj_set(o.clone(), "team".clone(), std.json.Value.Null)
+    o = jp_obj_set(o.clone(), "reviveWarp".clone(), std.json.Value.Null)
+    o = jp_obj_set(o.clone(), "returnWarp".clone(), std.json.Value.Null)
+    o.clone()
+}
+
+priv fn p2a_ctx_from_json(j: std.json.Value) -> Option<std.json.Value> {
+    if (j is .Object { .. }) == false { return .None }
+    if star_json_contains_key(j.clone(), "shipCoordinate".clone()) == false { return .None }
+    if star_json_contains_key(j.clone(), "systemLocation".clone()) == false { return .None }
+    if star_json_contains_key(j.clone(), "isAdmin".clone()) == false { return .None }
+    if star_json_contains_key(j.clone(), "team".clone()) == false { return .None }
+    if star_json_contains_key(j.clone(), "reviveWarp".clone()) == false { return .None }
+    if star_json_contains_key(j.clone(), "returnWarp".clone()) == false { return .None }
+    if (star_json_opt_key_bool(j.clone(), "isAdmin".clone()) is .None) && (star_json_opt_key(j.clone(), "isAdmin".clone()) is .Some(_)) { return .None }
+    .Some(j.clone())
+}
+
+priv fn p2a_ctx_lookup(cs: Vec<(str, std.json.Value)>, key: str) -> Option<std.json.Value> {
+    let i = 0u64
+    while i < cs.len() {
+        if cs[i].0.clone() == key.clone() { return .Some(cs[i].1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn p2a_ctx_put(cs: Vec<(str, std.json.Value)>, key: str, val: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    let i = 0u64
+    let done = false
+    while i < cs.len() {
+        if cs[i].0.clone() == key.clone() {
+            out.push((key.clone(), val.clone()))
+            done = true
+        } else {
+            out.push(cs[i].clone())
+        }
+        i = i + 1u64
+    }
+    if done == false { out.push((key.clone(), val.clone())) }
+    out.clone()
+}
+
+priv fn p2a_ship_revive_warp(uuid_hex: str) -> std.json.Value {
+    let o = empty_json_obj()
+    o = jp_obj_set(o.clone(), "world".clone(), std.json.Value.Str { value: p2a_cat("ClientShipWorld:".clone(), uuid_hex.clone()) })
+    o = jp_obj_set(o.clone(), "target".clone(), std.json.Value.Null)
+    o.clone()
+}
+
+// Injected: secureRandomBytes stand-in, deterministic per salt_seed.
+priv fn p2a_salt(seed: u64) -> Vec<u8> {
+    let d = sha256_digest(std.bytes.of_str(p2a_cat("p2a-salt:".clone(), num_i64_str(seed.to_i64()))))
+    let o = Vec.new<u8>()
+    let i = 0u64
+    while i < P2A_SALT_LEN && i < d.len() { o.push(d[i].clone()); i = i + 1u64 }
+    o.clone()
+}
+
+priv fn p2a_cel_default() -> CelBaseInfo {
+    CelBaseInfo { planet_levels: 0i64, satellite_levels: 0i64, chunk_size: 0i64, xy_lo: Vec2IPair { x: 0i64, y: 0i64 }, xy_hi: Vec2IPair { x: 0i64, y: 0i64 }, z_lo: Vec2IPair { x: 0i64, y: 0i64 }, z_hi: Vec2IPair { x: 0i64, y: 0i64 } }
+}
+
+priv fn p2a_upg_default() -> ShipUpg {
+    ShipUpg { level: 0u32, max_fuel: 0u32, crew: 0u32, fuel_eff: 1.0f32, ship_speed: 0.0f32, caps: Vec.new<str>() }
+}
+
+priv fn p2a_frame_blank() -> PktFrame {
+    PktFrame { ptype: 0u8, payload: Vec.new<u8>(), compressed: false }
+}
+
+priv struct P2aUser { account: str, password: str, admin: bool }
+
+priv struct P2aClientCtx {
+    client_id: u64,
+    uuid: Vec<u8>,
+    uuid_hex: str,
+    name: str,
+    account: str,
+    species: str,
+    admin: bool,
+    net: NetCompat,
+    ship_chunks: Vec<BytesMaybeWire>,
+    upgrades: ShipUpg,
+    ctx: std.json.Value,
+    warp: str,
+}
+
+priv struct P2aServer {
+    next_id: u64,
+    max_players: u64,
+    server_uuid: Vec<u8>,
+    assets_digest: Vec<u8>,
+    allow_assets_mismatch: bool,
+    allow_anonymous: bool,
+    anonymous_admin: bool,
+    require_latest_version: bool,
+    species_ships: Vec<str>,
+    users: Vec<P2aUser>,
+    celestial: CelBaseInfo,
+    universe_time: f64,
+    paused: bool,
+    timescale: f32,
+    wait_ns: u64,
+    intro_instances: Vec<(str, str)>,
+    default_revive_warp: str,
+    assets_mismatch_message: str,
+    client_assets_mismatch_message: str,
+    clients: Vec<P2aClientCtx>,
+    contexts: Vec<(str, std.json.Value)>,
+    salt_seed: u64,
+}
+
+priv fn p2a_srv_new() -> P2aServer {
+    let uuid = Vec.new<u8>()
+    let i = 0u64
+    while i < 16u64 { uuid.push(16u8 + i.to_u8()); i = i + 1u64 }
+    let dig = Vec.new<u8>()
+    let j = 0u64
+    while j < 32u64 { dig.push(j.to_u8()); j = j + 1u64 }
+    let ships = Vec.new<str>()
+    ships.push("apex".clone())
+    ships.push("avian".clone())
+    ships.push("floran".clone())
+    ships.push("glitch".clone())
+    ships.push("human".clone())
+    ships.push("hylotl".clone())
+    ships.push("novakid".clone())
+    let cel = CelBaseInfo { planet_levels: 1i64, satellite_levels: 1i64, chunk_size: 8i64, xy_lo: Vec2IPair { x: 0i64, y: 0i64 }, xy_hi: Vec2IPair { x: 3i64, y: 3i64 }, z_lo: Vec2IPair { x: 0i64, y: 0i64 }, z_hi: Vec2IPair { x: 1i64, y: 1i64 } }
+    P2aServer { next_id: 1u64, max_players: 8u64, server_uuid: uuid.clone(), assets_digest: dig.clone(), allow_assets_mismatch: false, allow_anonymous: true, anonymous_admin: false, require_latest_version: false, species_ships: ships.clone(), users: Vec.new<P2aUser>(), celestial: cel.clone(), universe_time: 1234.5, paused: false, timescale: 1.0f32, wait_ns: P2A_CLIENT_WAIT_NS, intro_instances: Vec.new<(str, str)>(), default_revive_warp: "".clone(), assets_mismatch_message: "Server assets do not match client assets.".clone(), client_assets_mismatch_message: "Client assets do not match server assets.".clone(), clients: Vec.new<P2aClientCtx>(), contexts: Vec.new<(str, std.json.Value)>(), salt_seed: 1u64 }
+}
+
+priv struct P2aSrvArg { end: P2aEnd, srv: P2aServer, remote: bool }
+
+priv struct P2aSrvOut {
+    srv: P2aServer,
+    accepted: bool,
+    client_id: u64,
+    reason: str,
+    rx_types: Vec<u8>,
+    tx_types: Vec<u8>,
+    warp: str,
+    loaded_ctx: bool,
+    disconnected: bool,
+    players_after: u64,
+    err: str,
+}
+
+priv fn p2a_srv_done(move e: P2aEnd, srv: P2aServer, accepted: bool, client_id: u64, reason: str, rx_types: Vec<u8>, tx_types: Vec<u8>, warp: str, loaded: bool, disconnected: bool, players_after: u64, err: str) -> P2aSrvOut {
+    let z = p2a_end_close(move e)
+    P2aSrvOut { srv: srv.clone(), accepted: accepted.clone(), client_id: client_id.clone(), reason: reason.clone(), rx_types: rx_types.clone(), tx_types: tx_types.clone(), warp: warp.clone(), loaded_ctx: loaded.clone(), disconnected: disconnected.clone(), players_after: players_after.clone(), err: err.clone() }
+}
+
+priv fn p2a_srv_fail(move e: P2aEnd, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, msg: str) -> P2aSrvOut {
+    let np = srv.clients.len()
+    let payload = pkt_connect_failure_write(Vec.new<u8>(), msg.clone())
+    let e2 = p2a_end_send(move e, P2A_PT_CONNECT_FAILURE, payload, P2A_MODE_AUTO)
+    let tx2 = tx_types.clone()
+    tx2.push(P2A_PT_CONNECT_FAILURE)
+    p2a_srv_done(move e2, srv, false, 0u64, msg.clone(), rx_types, tx2, "".clone(), false, false, np, "".clone())
+}
+
+priv fn p2a_find_client_id(cs: Vec<P2aClientCtx>, uuid: Vec<u8>) -> Option<u64> {
+    let i = 0u64
+    while i < cs.len() {
+        if cs[i].uuid.clone() == uuid.clone() { return .Some(cs[i].client_id.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn p2a_drop_client(cs: Vec<P2aClientCtx>, client_id: u64) -> Vec<P2aClientCtx> {
+    let out = Vec.new<P2aClientCtx>()
+    let i = 0u64
+    while i < cs.len() {
+        if cs[i].client_id.clone() != client_id.clone() { out.push(cs[i].clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+priv fn p2a_client_at(cs: Vec<P2aClientCtx>, client_id: u64) -> Option<P2aClientCtx> {
+    let i = 0u64
+    while i < cs.len() {
+        if cs[i].client_id.clone() == client_id.clone() { return .Some(cs[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Post-login world selection (StarUniverseServer.cpp:2313-2356) reduced to the warp tag the
+// Injected world seam records: intro instance, saved revive warp, configured default, own ship.
+priv fn p2a_warp_intent(srv: P2aServer, ctx: std.json.Value, species: str, intro_complete: bool) -> str {
+    let i = 0u64
+    while i < srv.intro_instances.len() {
+        if srv.intro_instances[i].0.clone() == species.clone() {
+            let inst = srv.intro_instances[i].1.clone()
+            if inst != "".clone() && intro_complete == false { return p2a_cat("intro:".clone(), inst.clone()) }
+        }
+        i = i + 1u64
+    }
+    let rv = star_json_opt_key(ctx.clone(), "reviveWarp".clone())
+    if rv is .Some(_) { return "revive".clone() }
+    if srv.default_revive_warp != "".clone() { return "default".clone() }
+    "ship".clone()
+}
+
+priv fn p2a_srv_serve(move e: P2aEnd, pending: Vec<PktFrame>, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, client_id: u64, warp: str, loaded: bool) -> P2aSrvOut {
+    let (e1, pend1, f1, st1) = p2a_next(move e, pending, srv.wait_ns)
+    if f1 is .None {
+        return p2a_srv_disconnect(move e1, srv, rx_types, tx_types, client_id, "Disconnected due to connection lost".clone(), warp, loaded, st1.clone())
+    }
+    let fr = f1 ?? p2a_frame_blank()
+    let rx2 = rx_types.clone()
+    rx2.push(fr.ptype.clone())
+    if fr.ptype != P2A_PT_CLIENT_DISCONNECT_REQUEST {
+        return p2a_srv_serve(move e1, pend1, srv, rx2, tx_types, client_id, warp, loaded)
+    }
+    p2a_srv_disconnect(move e1, srv, rx2, tx_types, client_id, "".clone(), warp, loaded, "".clone())
+}
+
+// StarUniverseServer.cpp:2480-2560: save the client context, send ServerDisconnect, remove the
+// client, then ServerInfo to the remaining ones. Deferred: the ClientContextUpdate before
+// ServerDisconnect; one connection per session, so the remaining-clients ServerInfo has no target
+// unless a client is pre-seeded.
+priv fn p2a_srv_disconnect(move e: P2aEnd, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, client_id: u64, reason: str, warp: str, loaded: bool, err: str) -> P2aSrvOut {
+    let cur = p2a_client_at(srv.clients.clone(), client_id.clone())
+    if cur is .None {
+        let np = srv.clients.len()
+        return p2a_srv_done(move e, srv, true, client_id, reason, rx_types, tx_types, warp, loaded, false, np, err)
+    }
+    let cc = cur ?? P2aClientCtx { client_id: 0u64, uuid: Vec.new<u8>(), uuid_hex: "".clone(), name: "".clone(), account: "".clone(), species: "".clone(), admin: false, net: netcompat_default(), ship_chunks: Vec.new<BytesMaybeWire>(), upgrades: p2a_upg_default(), ctx: p2a_ctx_default(), warp: "".clone() }
+    let ctx2 = jp_obj_set(cc.ctx.clone(), "reviveWarp".clone(), p2a_ship_revive_warp(cc.uuid_hex.clone()))
+    let srv2 = srv.clone()
+    srv2.contexts = p2a_ctx_put(srv.contexts.clone(), cc.uuid_hex.clone(), ctx2.clone())
+    let e2 = p2a_end_send(move e, P2A_PT_SERVER_DISCONNECT, pkt_disconnect_write(Vec.new<u8>(), reason.clone()), P2A_MODE_AUTO)
+    let tx2 = tx_types.clone()
+    tx2.push(P2A_PT_SERVER_DISCONNECT)
+    srv2.clients = p2a_drop_client(srv.clients.clone(), client_id.clone())
+    let np = srv2.clients.len()
+    if np > 0u64 {
+        let si = pkt_server_info_write(Vec.new<u8>(), np.to_u16(), srv2.max_players.to_u16())
+        let e3 = p2a_end_send(move e2, P2A_PT_SERVER_INFO, si, P2A_MODE_AUTO)
+        let tx3 = tx2.clone()
+        tx3.push(P2A_PT_SERVER_INFO)
+        return p2a_srv_done(move e3, srv2, true, client_id, reason, rx_types, tx3, warp, loaded, true, np, err)
+    }
+    p2a_srv_done(move e2, srv2, true, client_id, reason, rx_types, tx2, warp, loaded, true, np, err)
+}
+
+
+// StarUniverseServer.cpp:2246-2370: net rules, duplicate/max players, client context load,
+// ConnectSuccess + UniverseTimeUpdate + Pause, client registration, warp target, ServerInfo.
+priv fn p2a_srv_accept(move e: P2aEnd, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, cc: ClientConnectWire, administrator: bool, legacy_client: bool) -> P2aSrvOut {
+    let rules = NetCompat { version: (if legacy_client { 0u32 } else { 1u32 }), admin: administrator.clone() }
+    let opv = star_json_opt_key_uint(cc.info.clone(), "openProtocolVersion".clone())
+    if opv is .Some(v) { rules = netcompat_set(rules.clone(), v.to_u32()) }
+    if star_json_opt_key_bool(cc.info.clone(), "legacy".clone()) ?? false { rules = netcompat_set(rules.clone(), 0u32) }
+    let srv0 = srv.clone()
+    let existing = p2a_find_client_id(srv.clients.clone(), cc.uuid.clone())
+    if existing is .Some(old_id) {
+        if administrator == false { return p2a_srv_fail(move e, srv, rx_types, tx_types, "Duplicate player UUID".clone()) }
+        srv0.clients = p2a_drop_client(srv.clients.clone(), old_id.clone())
+    }
+    if srv0.clients.len() + 1u64 > srv0.max_players && administrator == false {
+        return p2a_srv_fail(move e, srv0, rx_types, tx_types, "Max player connections".clone())
+    }
+    let client_id = srv0.next_id.clone()
+    srv0.next_id = client_id.clone() + 1u64
+    let uhex = uuid_to_hex(cc.uuid.clone())
+    let loadedj = p2a_ctx_lookup(srv0.contexts.clone(), uhex.clone())
+    let ctxj = p2a_ctx_default()
+    let loaded_ok = false
+    if loadedj is .Some(lj) {
+        let parsed = p2a_ctx_from_json(lj.clone())
+        if parsed is .Some(pj) { ctxj = pj.clone(); loaded_ok = true }
+    }
+    if administrator == false { ctxj = jp_obj_set(ctxj.clone(), "isAdmin".clone(), std.json.Value.Bool { value: false }) }
+    let warp = p2a_warp_intent(srv0.clone(), ctxj.clone(), cc.species.clone(), cc.intro.clone())
+    let cctx = P2aClientCtx { client_id: client_id.clone(), uuid: cc.uuid.clone(), uuid_hex: uhex.clone(), name: cc.name.clone(), account: cc.account.clone(), species: cc.species.clone(), admin: administrator.clone(), net: rules.clone(), ship_chunks: cc.chunks.clone(), upgrades: cc.upgrades.clone(), ctx: ctxj.clone(), warp: warp.clone() }
+    let e1 = p2a_end_send(move e, P2A_PT_CONNECT_SUCCESS, pkt_connect_success_write(Vec.new<u8>(), client_id.clone(), srv0.server_uuid.clone(), srv0.celestial.clone()), P2A_MODE_AUTO)
+    let tx1 = tx_types.clone()
+    tx1.push(P2A_PT_CONNECT_SUCCESS)
+    let e2 = p2a_end_send(move e1, P2A_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), srv0.universe_time.clone()), P2A_MODE_AUTO)
+    tx1.push(P2A_PT_UNIVERSE_TIME)
+    let e3 = p2a_end_send(move e2, P2A_PT_PAUSE, pkt_pause_write(Vec.new<u8>(), srv0.paused.clone(), srv0.timescale.clone(), legacy_client), P2A_MODE_AUTO)
+    tx1.push(P2A_PT_PAUSE)
+    srv0.clients.push(cctx)
+    let players = srv0.clients.len()
+    let e4 = p2a_end_send(move e3, P2A_PT_SERVER_INFO, pkt_server_info_write(Vec.new<u8>(), players.to_u16(), srv0.max_players.to_u16()), P2A_MODE_AUTO)
+    tx1.push(P2A_PT_SERVER_INFO)
+    p2a_srv_serve(move e4, Vec.new<PktFrame>(), srv0, rx_types, tx1, client_id, warp, loaded_ok)
+}
+
+priv fn p2a_user_find(users: Vec<P2aUser>, account: str) -> Option<P2aUser> {
+    let i = 0u64
+    while i < users.len() {
+        if users[i].account.clone() == account.clone() { return .Some(users[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn p2a_bytes_cat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let o = Vec.new<u8>()
+    let i = 0u64
+    while i < a.len() { o.push(a[i].clone()); i = i + 1u64 }
+    let j = 0u64
+    while j < b.len() { o.push(b[j].clone()); j = j + 1u64 }
+    o.clone()
+}
+
+// StarUniverseServer.cpp:2195-2218 and StarUniverseClient.cpp:178-189: sha256(password + account +
+// passwordSalt).
+priv fn p2a_pass_hash(password: str, account: str, salt: Vec<u8>) -> Vec<u8> {
+    sha256_digest(p2a_bytes_cat(std.bytes.of_str(p2a_cat(password.clone(), account.clone())), salt.clone()))
+}
+
+priv fn p2a_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].clone() != b[i].clone() { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn p2a_srv_login(move e: P2aEnd, pending: Vec<PktFrame>, srv: P2aServer, rx_types: Vec<u8>, tx_types: Vec<u8>, legacy_client: bool, cc: ClientConnectWire, remote: bool) -> P2aSrvOut {
+    let opv = star_json_opt_key_uint(cc.info.clone(), "openProtocolVersion".clone()) ?? 0u64
+    if srv.require_latest_version && (legacy_client || opv < netcompat_protocol_version().to_u64()) {
+        return p2a_srv_fail(move e, srv, rx_types, tx_types, "OpenStarbound v0.0.28 or later is required.".clone())
+    }
+    if remote == false {
+        return p2a_srv_accept(move e, srv, rx_types, tx_types, cc.clone(), true, legacy_client)
+    }
+    if p2a_bytes_eq(cc.digest.clone(), srv.assets_digest.clone()) == false {
+        if srv.allow_assets_mismatch == false { return p2a_srv_fail(move e, srv, rx_types, tx_types, srv.assets_mismatch_message.clone()) }
+        if cc.allow_mismatch == false { return p2a_srv_fail(move e, srv, rx_types, tx_types, srv.client_assets_mismatch_message.clone()) }
+    }
+    if p2a_vec_has(srv.species_ships.clone(), cc.species.clone()) == false {
+        return p2a_srv_fail(move e, srv, rx_types, tx_types, "Unknown ship species".clone())
+    }
+    if cc.account.clone() == "".clone() {
+        if srv.allow_anonymous == false { return p2a_srv_fail(move e, srv, rx_types, tx_types, "Anonymous connections disallowed".clone()) }
+        let an = srv.anonymous_admin.clone()
+        return p2a_srv_accept(move e, srv, rx_types, tx_types, cc.clone(), an, legacy_client)
+    }
+    let salt = p2a_salt(srv.salt_seed.clone())
+    let srv_s = srv.clone()
+    srv_s.salt_seed = srv.salt_seed.clone() + 1u64
+    let ech = p2a_end_send(move e, P2A_PT_HANDSHAKE_CHALLENGE, pkt_handshake_challenge_write(Vec.new<u8>(), salt.clone()), P2A_MODE_AUTO)
+    let txh = tx_types.clone()
+    txh.push(P2A_PT_HANDSHAKE_CHALLENGE)
+    let (eh, pendh, fh, sth) = p2a_next(move ech, pending.clone(), srv_s.wait_ns)
+    if fh is .None { return p2a_srv_fail(move eh, srv_s, rx_types, txh, "Expected HandshakeResponsePacket.".clone()) }
+    let frh = fh ?? p2a_frame_blank()
+    let rxh = rx_types.clone()
+    rxh.push(frh.ptype.clone())
+    let bad_account = p2a_cat("No such account '".clone(), p2a_cat(cc.account.clone(), "' or incorrect password".clone()))
+    if frh.ptype != P2A_PT_HANDSHAKE_RESPONSE { return p2a_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    let hh = pkt_handshake_response_read(dsr_new(frh.payload.clone())).1
+    if hh is .None { return p2a_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    let user = p2a_user_find(srv_s.users.clone(), cc.account.clone())
+    if user is .None { return p2a_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    let u = user ?? P2aUser { account: "".clone(), password: "".clone(), admin: false }
+    let want = p2a_pass_hash(u.password.clone(), cc.account.clone(), salt.clone())
+    if p2a_bytes_eq(want.clone(), hh ?? Vec.new<u8>()) == false { return p2a_srv_fail(move eh, srv_s, rxh, txh, bad_account.clone()) }
+    p2a_srv_accept(move eh, srv_s, rxh, txh, cc.clone(), u.admin.clone(), legacy_client)
+}
+
+priv fn p2a_srv_run(move arg: P2aSrvArg) -> P2aSrvOut {
+    let srv = arg.srv
+    let remote = arg.remote
+    let rx_types = Vec.new<u8>()
+    let tx_types = Vec.new<u8>()
+    let (e1, pend1, f1, ts1) = p2a_next(move arg.end, Vec.new<PktFrame>(), srv.wait_ns)
+    if f1 is .None {
+        let np = srv.clients.len()
+        return p2a_srv_done(move e1, srv, false, 0u64, "aborted: no ProtocolRequest".clone(), rx_types, tx_types, "".clone(), false, false, np, ts1.clone())
+    }
+    let fr1 = f1 ?? p2a_frame_blank()
+    rx_types.push(fr1.ptype.clone())
+    if fr1.ptype != P2A_PT_PROTOCOL_REQUEST {
+        let np = srv.clients.len()
+        return p2a_srv_done(move e1, srv, false, 0u64, "client connection aborted, expected ProtocolRequestPacket".clone(), rx_types, tx_types, "".clone(), false, false, np, "".clone())
+    }
+    let pv = dsr_u32be(dsr_new(fr1.payload.clone())).1
+    if pv is .None {
+        let np = srv.clients.len()
+        return p2a_srv_done(move e1, srv, false, 0u64, "client connection aborted, bad ProtocolRequest payload".clone(), rx_types, tx_types, "".clone(), false, false, np, "".clone())
+    }
+    let request_version = pv ?? 0u32
+    let legacy_client = !fr1.compressed
+    let allowed = request_version == protocol_version()
+    let linfo = empty_json_obj()
+    linfo = jp_obj_set(linfo.clone(), "compression".clone(), std.json.Value.Str { value: "None".clone() })
+    linfo = jp_obj_set(linfo.clone(), "openProtocolVersion".clone(), std.json.Value.from_i64(netcompat_protocol_version().to_i64()))
+    let e2 = p2a_end_send(move e1, P2A_PT_PROTOCOL_RESPONSE, pkt_protocol_response_write(Vec.new<u8>(), allowed, linfo.clone(), legacy_client), P2A_MODE_ON)
+    tx_types.push(P2A_PT_PROTOCOL_RESPONSE)
+    if allowed == false {
+        let np = srv.clients.len()
+        return p2a_srv_done(move e2, srv, false, 0u64, "unsupported protocol version".clone(), rx_types, tx_types, "".clone(), false, false, np, "".clone())
+    }
+    let (e3, pend3, f3, ts3) = p2a_next(move e2, pend1.clone(), srv.wait_ns)
+    if f3 is .None { return p2a_srv_fail(move e3, srv, rx_types, tx_types, "connect timeout".clone()) }
+    let fr3 = f3 ?? p2a_frame_blank()
+    rx_types.push(fr3.ptype.clone())
+    let cc_opt = Option<ClientConnectWire>.None
+    if fr3.ptype == P2A_PT_CLIENT_CONNECT { cc_opt = pkt_client_connect_read(dsr_new(fr3.payload.clone()), legacy_client).1 }
+    if cc_opt is .None { return p2a_srv_fail(move e3, srv, rx_types, tx_types, "connect timeout".clone()) }
+    let cc = cc_opt ?? ClientConnectWire { digest: Vec.new<u8>(), allow_mismatch: false, uuid: Vec.new<u8>(), name: "".clone(), species: "".clone(), chunks: Vec.new<BytesMaybeWire>(), upgrades: p2a_upg_default(), intro: false, account: "".clone(), info: std.json.Value.Null }
+    p2a_srv_login(move e3, pend3.clone(), srv, rx_types, tx_types, legacy_client, cc.clone(), remote)
+}
+
+priv struct P2aCliArg {
+    end: P2aEnd,
+    player: P2aPlayer,
+    digest: Vec<u8>,
+    allow_mismatch: bool,
+    req_version: u32,
+    wait_ns: u64,
+}
+
+priv struct P2aCliOut {
+    ok: bool,
+    reason: str,
+    sent: Vec<u8>,
+    got: Vec<u8>,
+    client_id: u64,
+    server_uuid: Vec<u8>,
+    celestial: CelBaseInfo,
+    universe_time: f64,
+    paused: bool,
+    timescale: f32,
+    players: u16,
+    max_players: u16,
+    disconnect_reason: str,
+    connected: bool,
+}
+
+priv struct P2aCliSt { end: P2aEnd, pending: Vec<PktFrame>, got: Vec<u8>, out: P2aCliOut, legacy: bool, stop: bool, wait_ns: u64 }
+
+priv fn p2a_cli_blank() -> P2aCliOut {
+    P2aCliOut { ok: false, reason: "".clone(), sent: Vec.new<u8>(), got: Vec.new<u8>(), client_id: 0u64, server_uuid: Vec.new<u8>(), celestial: p2a_cel_default(), universe_time: 0.0, paused: false, timescale: 1.0f32, players: 0u16, max_players: 0u16, disconnect_reason: "".clone(), connected: false }
+}
+
+priv fn p2a_cli_done(move e: P2aEnd, got: Vec<u8>, out: P2aCliOut) -> P2aCliOut {
+    let z = p2a_end_close(move e)
+    let o = out.clone()
+    o.got = got.clone()
+    o
+}
+
+priv fn p2a_cli_handle(o0: P2aCliOut, fr: PktFrame, legacy: bool) -> (P2aCliOut, bool) {
+    let o = o0.clone()
+    let stop = false
+    if fr.ptype == P2A_PT_UNIVERSE_TIME {
+        let t = pkt_universe_time_read(dsr_new(fr.payload.clone())).1
+        o.universe_time = t ?? 0.0
+    } else if fr.ptype == P2A_PT_PAUSE {
+        let pz = pkt_pause_read(dsr_new(fr.payload.clone()), legacy)
+        if pz.1 is .Some(pv) { o.paused = pv.0.clone(); o.timescale = pv.1.clone() }
+    } else if fr.ptype == P2A_PT_SERVER_INFO {
+        let si = pkt_server_info_read(dsr_new(fr.payload.clone())).1
+        if si is .Some(sv) { o.players = sv.0.clone(); o.max_players = sv.1.clone() }
+    } else if fr.ptype == P2A_PT_SERVER_DISCONNECT {
+        let rs = pkt_disconnect_read(dsr_new(fr.payload.clone())).1 ?? "".clone()
+        o.disconnect_reason = rs.clone()
+        o.connected = false
+        stop = true
+    }
+    (o.clone(), stop.clone())
+}
+
+priv fn p2a_cli_drain(move st: P2aCliSt) -> P2aCliSt {
+    let (e1, pend1, f1, ts1) = p2a_next(move st.end, st.pending.clone(), P2A_DRAIN_NS)
+    if f1 is .None {
+        return P2aCliSt { end: e1, pending: pend1.clone(), got: st.got.clone(), out: st.out.clone(), legacy: st.legacy.clone(), stop: st.stop.clone(), wait_ns: st.wait_ns.clone() }
+    }
+    let fr = f1 ?? p2a_frame_blank()
+    let got2 = st.got.clone()
+    got2.push(fr.ptype.clone())
+    let h = p2a_cli_handle(st.out.clone(), fr.clone(), st.legacy.clone())
+    let st2 = P2aCliSt { end: e1, pending: pend1.clone(), got: got2.clone(), out: h.0.clone(), legacy: st.legacy.clone(), stop: h.1.clone(), wait_ns: st.wait_ns.clone() }
+    if h.1 { return st2 }
+    p2a_cli_drain(move st2)
+}
+
+// UniverseClient::disconnect (StarUniverseClient.cpp:225-245): send the request, handle packets
+// until the server's ServerDisconnect arrives.
+priv fn p2a_cli_wait_disconnect(move st: P2aCliSt) -> P2aCliOut {
+    let (e1, pend1, f1, ts1) = p2a_next(move st.end, st.pending.clone(), st.wait_ns.clone())
+    if f1 is .None {
+        let o = st.out.clone()
+        o.disconnect_reason = p2a_cat("no ServerDisconnect (".clone(), p2a_cat(ts1.clone(), ")".clone()))
+        return p2a_cli_done(move e1, st.got.clone(), o)
+    }
+    let fr = f1 ?? p2a_frame_blank()
+    let got2 = st.got.clone()
+    got2.push(fr.ptype.clone())
+    let h = p2a_cli_handle(st.out.clone(), fr.clone(), st.legacy.clone())
+    if h.1 { return p2a_cli_done(move e1, got2.clone(), h.0.clone()) }
+    let st2 = P2aCliSt { end: e1, pending: pend1.clone(), got: got2.clone(), out: h.0.clone(), legacy: st.legacy.clone(), stop: false, wait_ns: st.wait_ns.clone() }
+    p2a_cli_wait_disconnect(move st2)
+}
+
+priv fn p2a_cli_disconnect(move st: P2aCliSt) -> P2aCliOut {
+    if st.stop { return p2a_cli_done(move st.end, st.got.clone(), st.out.clone()) }
+    let o = st.out.clone()
+    o.sent.push(P2A_PT_CLIENT_DISCONNECT_REQUEST)
+    let e2 = p2a_end_send(move st.end, P2A_PT_CLIENT_DISCONNECT_REQUEST, pkt_client_disconnect_req_write(Vec.new<u8>()), P2A_MODE_AUTO)
+    let st2 = P2aCliSt { end: e2, pending: st.pending.clone(), got: st.got.clone(), out: o.clone(), legacy: st.legacy.clone(), stop: false, wait_ns: st.wait_ns.clone() }
+    p2a_cli_wait_disconnect(move st2)
+}
+
+priv fn p2a_cli_after_connect(move st: P2aCliSt, fr: PktFrame) -> P2aCliOut {
+    if fr.ptype == P2A_PT_CONNECT_SUCCESS {
+        let cs = pkt_connect_success_read(dsr_new(fr.payload.clone())).1
+        if cs is .None {
+            let o = st.out.clone()
+            o.reason = "Join failed! Bad ConnectSuccess payload".clone()
+            return p2a_cli_done(move st.end, st.got.clone(), o)
+        }
+        let cv = cs ?? (0u64, Vec.new<u8>(), p2a_cel_default())
+        let o = st.out.clone()
+        o.ok = true
+        o.connected = true
+        o.client_id = cv.0.clone()
+        o.server_uuid = cv.1.clone()
+        o.celestial = cv.2.clone()
+        let st2 = P2aCliSt { end: st.end, pending: st.pending.clone(), got: st.got.clone(), out: o.clone(), legacy: st.legacy.clone(), stop: false, wait_ns: st.wait_ns.clone() }
+        let st3 = p2a_cli_drain(move st2)
+        return p2a_cli_disconnect(move st3)
+    }
+    if fr.ptype == P2A_PT_CONNECT_FAILURE {
+        let rs = pkt_connect_failure_read(dsr_new(fr.payload.clone())).1 ?? "".clone()
+        let o = st.out.clone()
+        o.ok = false
+        o.reason = rs.clone()
+        return p2a_cli_done(move st.end, st.got.clone(), o)
+    }
+    let o = st.out.clone()
+    o.reason = "Join failed! Expected ConnectSuccess/Failure".clone()
+    p2a_cli_done(move st.end, st.got.clone(), o)
+}
+
+priv fn p2a_cli_run(move arg: P2aCliArg) -> P2aCliOut {
+    let out0 = p2a_cli_blank()
+    out0.sent.push(P2A_PT_PROTOCOL_REQUEST)
+    let e1 = p2a_end_send(move arg.end, P2A_PT_PROTOCOL_REQUEST, ds_w_u32be(Vec.new<u8>(), arg.req_version.clone()), P2A_MODE_ON)
+    let (e2, pend2, f2, ts2) = p2a_next(move e1, Vec.new<PktFrame>(), arg.wait_ns)
+    if f2 is .None {
+        let o = out0.clone()
+        o.reason = "Join failed! Expected ProtocolResponse, but none received".clone()
+        return p2a_cli_done(move e2, Vec.new<u8>(), o)
+    }
+    let fr2 = f2 ?? p2a_frame_blank()
+    let got2 = Vec.new<u8>()
+    got2.push(fr2.ptype.clone())
+    if fr2.ptype != P2A_PT_PROTOCOL_RESPONSE {
+        let o = out0.clone()
+        o.reason = "Join failed! Expected ProtocolResponse".clone()
+        return p2a_cli_done(move e2, got2.clone(), o)
+    }
+    let legacy_server = !fr2.compressed
+    let allowed = dsr_bool(dsr_new(fr2.payload.clone())).1 ?? false
+    let rinfo = std.json.Value.Null
+    if legacy_server == false {
+        let rr = pkt_protocol_response_read(dsr_new(fr2.payload.clone()))
+        if rr.1 is .Some(rv) { allowed = rv.0.clone(); rinfo = rv.1.clone() }
+    }
+    if allowed == false {
+        let o = out0.clone()
+        o.reason = "Join failed! Server does not support connections with protocol version 747".clone()
+        return p2a_cli_done(move e2, got2.clone(), o)
+    }
+    let rules_v = 0u32
+    if legacy_server == false {
+        if star_json_opt_key_uint(rinfo.clone(), "openProtocolVersion".clone()) is .Some(opv) {
+            rules_v = opv.to_u32()
+            let cname = star_json_opt_key_string(rinfo.clone(), "compression".clone()) ?? "None".clone()
+            if cname != "None".clone() && cname != "Zstd".clone() {
+                let o = out0.clone()
+                o.reason = p2a_cat("Join failed! Unknown net stream connection type '".clone(), p2a_cat(cname.clone(), "'".clone()))
+                return p2a_cli_done(move e2, got2.clone(), o)
+            }
+        } else {
+            rules_v = 1u32
+        }
+    }
+    let legacy_rules = legacy_server || rules_v == 0u32
+    let info = empty_json_obj()
+    info = jp_obj_set(info.clone(), "brand".clone(), std.json.Value.Str { value: "OpenStarbound".clone() })
+    info = jp_obj_set(info.clone(), "openProtocolVersion".clone(), std.json.Value.from_i64(netcompat_protocol_version().to_i64()))
+    let cc = ClientConnectWire { digest: arg.digest.clone(), allow_mismatch: arg.allow_mismatch.clone(), uuid: arg.player.uuid.clone(), name: arg.player.name.clone(), species: arg.player.species.clone(), chunks: arg.player.ship_chunks.clone(), upgrades: arg.player.upgrades.clone(), intro: arg.player.intro_complete.clone(), account: arg.player.account.clone(), info: info.clone() }
+    let e3 = p2a_end_send(move e2, P2A_PT_CLIENT_CONNECT, pkt_client_connect_write(Vec.new<u8>(), cc.clone(), legacy_rules), P2A_MODE_AUTO)
+    let out3 = out0.clone()
+    out3.sent.push(P2A_PT_CLIENT_CONNECT)
+    let (e4, pend4, f4, ts4) = p2a_next(move e3, pend2.clone(), arg.wait_ns)
+    if f4 is .None {
+        let o = out3.clone()
+        o.reason = "Join failed! Expected ConnectSuccess/Failure, but none received".clone()
+        return p2a_cli_done(move e4, got2.clone(), o)
+    }
+    let fr4 = f4 ?? p2a_frame_blank()
+    let got4 = got2.clone()
+    got4.push(fr4.ptype.clone())
+    if fr4.ptype != P2A_PT_HANDSHAKE_CHALLENGE {
+        let st4 = P2aCliSt { end: e4, pending: pend4.clone(), got: got4.clone(), out: out3.clone(), legacy: legacy_rules, stop: false, wait_ns: arg.wait_ns }
+        return p2a_cli_after_connect(move st4, fr4.clone())
+    }
+    let salt = pkt_handshake_challenge_read(dsr_new(fr4.payload.clone())).1 ?? Vec.new<u8>()
+    let e5 = p2a_end_send(move e4, P2A_PT_HANDSHAKE_RESPONSE, pkt_handshake_response_write(Vec.new<u8>(), p2a_pass_hash(arg.player.password.clone(), arg.player.account.clone(), salt.clone())), P2A_MODE_AUTO)
+    let out5 = out3.clone()
+    out5.sent.push(P2A_PT_HANDSHAKE_RESPONSE)
+    let (e6, pend6, f6, ts6) = p2a_next(move e5, pend4.clone(), arg.wait_ns)
+    if f6 is .None {
+        let o = out5.clone()
+        o.reason = "Join failed! Expected ConnectSuccess/Failure, but none received".clone()
+        return p2a_cli_done(move e6, got4.clone(), o)
+    }
+    let fr6 = f6 ?? p2a_frame_blank()
+    let got6 = got4.clone()
+    got6.push(fr6.ptype.clone())
+    let st6 = P2aCliSt { end: e6, pending: pend6.clone(), got: got6.clone(), out: out5.clone(), legacy: legacy_rules, stop: false, wait_ns: arg.wait_ns }
+    p2a_cli_after_connect(move st6, fr6.clone())
+}
+
+// Injected: a fresh in-process link per session (P2b swaps this for loopback TCP).
+priv fn p2a_link() -> (P2aEnd, P2aEnd) {
+    let c2s = std.sync.Channel.unbounded<Vec<u8>>()
+    let s2c = std.sync.Channel.unbounded<Vec<u8>>()
+    let c2s_sink = std.sync.Channel.sink(c2s)
+    let s2c_sink = std.sync.Channel.sink(s2c)
+    let cli = p2a_end_new(move c2s_sink, move s2c)
+    let srv = p2a_end_new(move s2c_sink, move c2s)
+    (srv, cli)
+}
+
+priv struct P2aSessOut { srv: P2aSrvOut, cli: P2aCliOut }
+
+priv fn p2a_session(srv: P2aServer, remote: bool, player: P2aPlayer, digest: Vec<u8>, allow_mismatch: bool, req_version: u32) -> Option<P2aSessOut> needs { std.sys.Threads } {
+    let (srv_end, cli_end) = p2a_link()
+    let sarg = P2aSrvArg { end: srv_end, srv: srv.clone(), remote: remote }
+    let ts = std.sys.Thread.spawn(move sarg, std.sys.Thread.Options {}, p2a_srv_run)
+    match ts {
+        .Ok(st) => {
+            let carg = P2aCliArg { end: cli_end, player: player.clone(), digest: digest.clone(), allow_mismatch: allow_mismatch, req_version: req_version, wait_ns: P2A_CLIENT_WAIT_NS }
+            let tc = std.sys.Thread.spawn(move carg, std.sys.Thread.Options {}, p2a_cli_run)
+            match tc {
+                .Ok(ct) => {
+                    let co = std.sys.Thread.join(move ct)
+                    let so = std.sys.Thread.join(move st)
+                    .Some(P2aSessOut { srv: so, cli: co })
+                },
+                .Err(ce) => {
+                    let z1 = p2a_end_close(move ce.arg.end)
+                    let so = std.sys.Thread.join(move st)
+                    .None
+                },
+            }
+        },
+        .Err(se) => {
+            let z1 = p2a_end_close(move se.arg.end)
+            let z2 = p2a_end_close(move cli_end)
+            .None
+        },
+    }
+}
+// P2a tests: exchange order follows StarUniverseServer.cpp:2097-2370 / :2480-2560 and
+// StarUniverseClient.cpp:113-245; vectors are the P2a packet logs (rx/tx type ordinals).
+
+priv fn p2a_test_profile(account: str, password: str) -> std.json.Value {
+    let t = "{\"uuid\":\"00112233445566778899aabbccddeeff\",\"name\":\"P2a Tester\",\"species\":\"human\",\"account\":\"".clone()
+    t.push(account.clone())
+    t.push("\",\"password\":\"".clone())
+    t.push(password.clone())
+    t.push("\",\"log\":{\"deathCount\":0,\"playTime\":12.5,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}},\"shipUpgrades\":{\"shipLevel\":2,\"maxFuel\":400,\"crewSize\":1,\"fuelEfficiency\":1.25,\"shipSpeed\":3,\"capabilities\":[\"ship.beamup\",\"ship.teleport\"]},\"shipChunks\":[{\"key\":\"0102\",\"val\":\"aabb\"},{\"key\":\"03\"}]}".clone())
+    star_json_parse_value(t.clone()) ?? std.json.Value.Null
+}
+
+priv fn p2a_test_json(text: str) -> std.json.Value {
+    star_json_parse_value(text.clone()) ?? std.json.Value.Null
+}
+
+priv fn p2a_test_player_blank() -> P2aPlayer {
+    P2aPlayer { uuid: Vec.new<u8>(), name: "".clone(), species: "".clone(), intro_complete: false, upgrades: p2a_upg_default(), ship_chunks: Vec.new<BytesMaybeWire>(), account: "".clone(), password: "".clone() }
+}
+
+priv fn p2a_test_sess_blank() -> P2aSessOut {
+    P2aSessOut { srv: P2aSrvOut { srv: p2a_srv_new(), accepted: false, client_id: 0u64, reason: "".clone(), rx_types: Vec.new<u8>(), tx_types: Vec.new<u8>(), warp: "".clone(), loaded_ctx: false, disconnected: false, players_after: 0u64, err: "".clone() }, cli: p2a_cli_blank() }
+}
+
+priv fn p2a_test_u8(xs: Vec<i64>) -> Vec<u8> {
+    let o = Vec.new<u8>()
+    let i = 0u64
+    while i < xs.len() { o.push(xs[i].clone().to_u8()); i = i + 1u64 }
+    o.clone()
+}
+
+priv fn p2a_test_cel_eq(a: CelBaseInfo, b: CelBaseInfo) -> bool {
+    a.planet_levels == b.planet_levels && a.satellite_levels == b.satellite_levels && a.chunk_size == b.chunk_size && a.xy_lo.x == b.xy_lo.x && a.xy_lo.y == b.xy_lo.y && a.xy_hi.x == b.xy_hi.x && a.xy_hi.y == b.xy_hi.y && a.z_lo.x == b.z_lo.x && a.z_hi.y == b.z_hi.y
+}
+
+priv fn p2a_test_account_player(player: P2aPlayer) -> P2aPlayer {
+    let prof = p2a_test_profile("tester".clone(), "hunter2".clone())
+    p2a_player_load(prof.clone()) ?? player
+}
+
+test "P2a session connect disconnect repeat" {
+    provide { std.sys.Threads.Live } {
+        let prof = p2a_test_profile("".clone(), "".clone())
+        let pl_opt = p2a_player_load(prof.clone())
+        assert pl_opt is .Some(_)
+        let pl = pl_opt ?? p2a_test_player_blank()
+        assert pl.uuid.len() == 16u64 && pl.uuid[0u64] == 0u8 && pl.uuid[15u64] == 255u8
+        assert pl.name == "P2a Tester".clone() && pl.species == "human".clone() && pl.intro_complete
+        assert pl.upgrades.level == 2u32 && pl.upgrades.max_fuel == 400u32 && pl.upgrades.crew == 1u32 && pl.upgrades.ship_speed == 3.0f32 && pl.upgrades.fuel_eff == 1.25f32
+        assert pl.upgrades.caps.len() == 2u64 && pl.upgrades.caps[0u64].clone() == "ship.beamup".clone() && pl.upgrades.caps[1u64].clone() == "ship.teleport".clone()
+        assert pl.ship_chunks.len() == 2u64 && pl.ship_chunks[0u64].has && pl.ship_chunks[0u64].val.len() == 2u64 && pl.ship_chunks[0u64].val[0u64] == 170u8
+        assert pl.ship_chunks[1u64].has == false && pl.ship_chunks[1u64].key[0u64] == 3u8
+        assert p2a_player_load(p2a_test_json("{\"uuid\":\"00\",\"name\":\"x\",\"species\":\"human\"}".clone())) is .None
+        assert p2a_player_load(p2a_test_json("{\"uuid\":\"00112233445566778899aabbccddeeff\",\"name\":\"x\",\"species\":\"human\"}".clone())) is .None
+
+        let srv0 = p2a_srv_new()
+        let s1_opt = p2a_session(srv0.clone(), false, pl.clone(), srv0.assets_digest.clone(), false, protocol_version())
+        assert s1_opt is .Some(_)
+        let s1 = s1_opt ?? p2a_test_sess_blank()
+        assert s1.srv.accepted && s1.srv.client_id == 1u64 && s1.srv.warp == "ship".clone()
+        assert s1.srv.loaded_ctx == false && s1.srv.disconnected && s1.srv.players_after == 0u64
+        assert p2a_bytes_eq(s1.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64, 14i64].to_vec()))
+        assert p2a_bytes_eq(s1.srv.tx_types.clone(), p2a_test_u8([1i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+        assert s1.cli.ok && s1.cli.client_id == 1u64 && s1.cli.connected == false
+        assert p2a_bytes_eq(s1.cli.sent.clone(), p2a_test_u8([0i64, 13i64, 14i64].to_vec()))
+        assert p2a_bytes_eq(s1.cli.got.clone(), p2a_test_u8([1i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+        assert p2a_bytes_eq(s1.cli.server_uuid.clone(), srv0.server_uuid.clone())
+        assert p2a_test_cel_eq(s1.cli.celestial.clone(), srv0.celestial.clone())
+        assert s1.cli.universe_time > 1234.0 && s1.cli.universe_time < 1235.0
+        assert s1.cli.paused == false && s1.cli.timescale == 1.0f32
+        assert s1.cli.players == 1u16 && s1.cli.max_players == 8u16
+        assert s1.cli.disconnect_reason == "".clone()
+        assert s1.srv.srv.clients.len() == 0u64 && s1.srv.srv.next_id == 2u64
+        assert s1.srv.srv.contexts.len() == 1u64
+        let ctx1 = p2a_ctx_lookup(s1.srv.srv.contexts.clone(), "00112233445566778899aabbccddeeff".clone())
+        assert ctx1 is .Some(_)
+        let rv1 = star_json_opt_key(ctx1 ?? std.json.Value.Null, "reviveWarp".clone())
+        assert rv1 is .Some(_)
+
+        let s2_opt = p2a_session(s1.srv.srv.clone(), false, pl.clone(), srv0.assets_digest.clone(), false, protocol_version())
+        assert s2_opt is .Some(_)
+        let s2 = s2_opt ?? p2a_test_sess_blank()
+        assert s2.srv.accepted && s2.srv.client_id == 2u64 && s2.srv.loaded_ctx
+        assert s2.cli.ok && s2.cli.server_uuid.len() == 16u64 && s2.cli.players == 1u16
+        assert s2.srv.warp == "revive".clone()
+        assert s1.cli.client_id == 1u64 && s2.cli.client_id == 2u64 && s2.cli.ok
+        assert p2a_bytes_eq(s2.cli.got.clone(), p2a_test_u8([1i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+        assert s2.srv.srv.clients.len() == 0u64 && s2.srv.srv.next_id == 3u64 && s2.srv.srv.contexts.len() == 1u64
+    }
+}
+
+test "P2a protocol version refusal" {
+    provide { std.sys.Threads.Live } {
+        let prof = p2a_test_profile("".clone(), "".clone())
+        let pl = p2a_player_load(prof.clone()) ?? p2a_test_player_blank()
+        let srv0 = p2a_srv_new()
+        let s_opt = p2a_session(srv0.clone(), false, pl.clone(), srv0.assets_digest.clone(), false, 746u32)
+        assert s_opt is .Some(_)
+        let s = s_opt ?? p2a_test_sess_blank()
+        assert s.srv.accepted == false && s.srv.reason == "unsupported protocol version".clone()
+        assert p2a_bytes_eq(s.srv.rx_types.clone(), p2a_test_u8([0i64].to_vec()))
+        assert p2a_bytes_eq(s.srv.tx_types.clone(), p2a_test_u8([1i64].to_vec()))
+        assert s.cli.ok == false && s.cli.connected == false
+        assert s.cli.reason == "Join failed! Server does not support connections with protocol version 747".clone()
+        assert p2a_bytes_eq(s.cli.got.clone(), p2a_test_u8([1i64].to_vec()))
+        assert s.srv.srv.next_id == 1u64 && s.srv.srv.clients.len() == 0u64 && s.srv.srv.contexts.len() == 0u64
+    }
+}
+
+test "P2a remote login checks and account handshake" {
+    provide { std.sys.Threads.Live } {
+        let prof = p2a_test_profile("".clone(), "".clone())
+        let pl = p2a_player_load(prof.clone()) ?? p2a_test_player_blank()
+        let srv0 = p2a_srv_new()
+        let bad_digest = Vec.new<u8>()
+        bad_digest.push(9u8)
+
+        let a_opt = p2a_session(srv0.clone(), true, pl.clone(), bad_digest.clone(), false, protocol_version())
+        let a = a_opt ?? p2a_test_sess_blank()
+        assert a.srv.accepted == false && a.cli.ok == false
+        assert a.cli.reason == srv0.assets_mismatch_message.clone()
+        assert p2a_bytes_eq(a.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64].to_vec()))
+        assert p2a_bytes_eq(a.srv.tx_types.clone(), p2a_test_u8([1i64, 4i64].to_vec()))
+
+        let srv_a = srv0.clone()
+        srv_a.allow_assets_mismatch = true
+        let b_opt = p2a_session(srv_a.clone(), true, pl.clone(), bad_digest.clone(), false, protocol_version())
+        let b = b_opt ?? p2a_test_sess_blank()
+        assert b.cli.ok == false && b.cli.reason == srv_a.client_assets_mismatch_message.clone()
+
+        let srv_anon = srv0.clone()
+        srv_anon.allow_anonymous = false
+        let c_opt = p2a_session(srv_anon.clone(), true, pl.clone(), srv0.assets_digest.clone(), false, protocol_version())
+        let c = c_opt ?? p2a_test_sess_blank()
+        assert c.cli.ok == false && c.cli.reason == "Anonymous connections disallowed".clone()
+
+        let d_opt = p2a_session(srv0.clone(), true, pl.clone(), srv0.assets_digest.clone(), false, protocol_version())
+        let d = d_opt ?? p2a_test_sess_blank()
+        assert d.srv.accepted && d.cli.ok && d.srv.srv.clients.len() == 0u64
+        assert p2a_bytes_eq(d.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64, 14i64].to_vec()))
+
+        let pl_acc = p2a_test_account_player(pl.clone())
+        assert pl_acc.account == "tester".clone() && pl_acc.password == "hunter2".clone()
+        let us = Vec.new<P2aUser>()
+        us.push(P2aUser { account: "tester".clone(), password: "hunter2".clone(), admin: true })
+        let srv_u = srv0.clone()
+        srv_u.users = us.clone()
+        let e_opt = p2a_session(srv_u.clone(), true, pl_acc.clone(), srv0.assets_digest.clone(), false, protocol_version())
+        let e = e_opt ?? p2a_test_sess_blank()
+        assert e.srv.accepted && e.cli.ok && e.cli.client_id == 1u64
+        assert p2a_bytes_eq(e.srv.rx_types.clone(), p2a_test_u8([0i64, 13i64, 15i64, 14i64].to_vec()))
+        assert p2a_bytes_eq(e.srv.tx_types.clone(), p2a_test_u8([1i64, 5i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+        assert p2a_bytes_eq(e.cli.sent.clone(), p2a_test_u8([0i64, 13i64, 15i64, 14i64].to_vec()))
+        assert p2a_bytes_eq(e.cli.got.clone(), p2a_test_u8([1i64, 5i64, 3i64, 7i64, 11i64, 12i64, 2i64].to_vec()))
+
+        let wrong_prof = p2a_test_profile("tester".clone(), "wrong".clone())
+        let pl_wrong = p2a_player_load(wrong_prof.clone()) ?? p2a_test_player_blank()
+        let f_opt = p2a_session(srv_u.clone(), true, pl_wrong.clone(), srv0.assets_digest.clone(), false, protocol_version())
+        let f = f_opt ?? p2a_test_sess_blank()
+        assert f.cli.ok == false && f.cli.reason == "No such account 'tester' or incorrect password".clone()
+        assert p2a_bytes_eq(f.srv.tx_types.clone(), p2a_test_u8([1i64, 5i64, 4i64].to_vec()))
+
+        let srv_max = srv0.clone()
+        srv_max.max_players = 0u64
+        let g_opt = p2a_session(srv_max.clone(), true, pl.clone(), srv0.assets_digest.clone(), false, protocol_version())
+        let g = g_opt ?? p2a_test_sess_blank()
+        assert g.cli.ok == false && g.cli.reason == "Max player connections".clone()
+    }
+}
+
+test "P2a context store and malformed context fallback" {
+    let d = p2a_ctx_default()
+    assert p2a_ctx_from_json(d.clone()) is .Some(_)
+    assert p2a_ctx_from_json(p2a_test_json("{\"isAdmin\":true}".clone())) is .None
+    assert p2a_ctx_from_json(std.json.Value.Null) is .None
+    let dmut = d.clone()
+    dmut = jp_obj_set(dmut.clone(), "isAdmin".clone(), std.json.Value.Str { value: "yes".clone() })
+    assert p2a_ctx_from_json(dmut.clone()) is .None
+    let key = "00112233445566778899aabbccddeeff".clone()
+    let cs0 = Vec.new<(str, std.json.Value)>()
+    let cs1 = p2a_ctx_put(cs0.clone(), key.clone(), d.clone())
+    assert cs1.len() == 1u64
+    let cs2 = p2a_ctx_put(cs1.clone(), key.clone(), dmut.clone())
+    assert cs2.len() == 1u64
+    assert p2a_ctx_lookup(cs2.clone(), key.clone()) is .Some(_)
+    assert p2a_ctx_lookup(cs2.clone(), "ffffffffffffffffffffffffffffffff".clone()) is .None
+    let rw = p2a_ship_revive_warp(key.clone())
+    let rww = star_json_opt_key_string(rw.clone(), "world".clone()) ?? "".clone()
+    assert rww == "ClientShipWorld:00112233445566778899aabbccddeeff".clone()
+    assert star_json_contains_key(rw.clone(), "target".clone())
+    assert star_json_opt_key(rw.clone(), "target".clone()) is .None
+}
+
+test "P2a greet warp selection (injected world seam)" {
+    let srv = p2a_srv_new()
+    let d = p2a_ctx_default()
+    assert p2a_warp_intent(srv.clone(), d.clone(), "human".clone(), false) == "ship".clone()
+    let srv_i = srv.clone()
+    let ii = Vec.new<(str, str)>()
+    ii.push(("human".clone(), "human_intro".clone()))
+    srv_i.intro_instances = ii.clone()
+    assert p2a_warp_intent(srv_i.clone(), d.clone(), "human".clone(), false) == "intro:human_intro".clone()
+    assert p2a_warp_intent(srv_i.clone(), d.clone(), "human".clone(), true) == "ship".clone()
+    let d2 = jp_obj_set(d.clone(), "reviveWarp".clone(), p2a_ship_revive_warp("00112233445566778899aabbccddeeff".clone()))
+    assert p2a_warp_intent(srv_i.clone(), d2.clone(), "human".clone(), true) == "revive".clone()
+    let srv_d = srv.clone()
+    srv_d.default_revive_warp = "Nowhere".clone()
+    assert p2a_warp_intent(srv_d.clone(), d.clone(), "apex".clone(), true) == "default".clone()
+}
+
