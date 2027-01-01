@@ -64294,6 +64294,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53 } fails { st
     let workshop = ""
     let local = false
     let check = false
+    let title_dir = ""
     let clean = false
     let query = ""
     let i = 0u64
@@ -64301,7 +64302,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53 } fails { st
         let arg = args[i].clone()
         i += 1u64
         if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("BloodBound | Blood runtime preview\n  --check                 validate sources and title config\n  --steam DIR             Starbound installation\n  --pak FILE              explicit base package\n  --opensb DIR_OR_PAK      OpenStarbound resources\n  --mods DIR              additional mod directory (repeatable)\n  --steam-mods            include Steam installation mods\n  --workshop DIR          Steam workshop/content/211820\n  --clean                 skip automatic mods directory\n  --json /path            print merged JSON asset\n")?
+            std.sys.Stdio.write_out("BloodBound | Blood runtime preview\n  --check                 validate sources and title config\n  --steam DIR             Starbound installation\n  --pak FILE              explicit base package\n  --opensb DIR_OR_PAK      OpenStarbound resources\n  --mods DIR              additional mod directory (repeatable)\n  --steam-mods            include Steam installation mods\n  --workshop DIR          Steam workshop/content/211820\n  --clean                 skip automatic mods directory\n  --json /path            print merged JSON asset\n  --title-run DIR        run the scripted title session and save frames + events.log\n")?
             return 0u8
         } else if arg == "--check" { check = true }
         else if arg == "--clean" { clean = true }
@@ -64316,6 +64317,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53 } fails { st
             else if arg == "--mods" { mods.push(value.clone()) }
             else if arg == "--workshop" { workshop = value.clone() }
             else if arg == "--json" { query = value.clone(); check = true }
+            else if arg == "--title-run" { title_dir = value.clone() }
             else { return live_fail("Unknown option $arg")? }
         }
     }
@@ -64346,6 +64348,13 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53 } fails { st
     }
     if !assets.names.contains("base") || !assets.names.contains("opensb_base") { return live_fail("Expected base and opensb_base sources")? }
     let seconds = std.sys.Clock.wall().ns / 1000000000i64
+    if title_dir != "" {
+        let r = p1bc_title_session(assets.clone(), 800i64, 600i64, seconds.clone(), title_dir.clone())
+        std.sys.Stdio.write_out(r.msg.clone())?
+        std.sys.Stdio.write_out("\n".clone())?
+        e218c_live_close(assets)
+        return r.exit_code
+    }
     let target = if query == "" { "/interface/windowconfig/title.config" } else { query.clone() }
     let doc = live_json(assets, target, seconds)
     if doc.1 != "" { return live_fail(doc.1)? }
@@ -158788,3 +158797,647 @@ test "bloodbound.P3a1 tile render tape" {
     assert rd_mat3f_eq(rd_renderer_tape(r3.clone())[0u64].clone().transform.clone(), rd_renderer_tape(r4.clone())[0u64].clone().transform.clone())
 }
 
+
+// P1b-2: title screen (main.blood:154859-156096) driven by the P1a-3 loop frame
+// (p13_run_frame main.blood:153342, p13_render_to_rd main.blood:153484) and saved through the
+// P14 framebuffer (p14_render_tape main.blood:154414). Seam only: no window, no audio device.
+// "Tests must stay silent" holds by construction (owner, 2026-12-31).
+
+priv const P1BC_EXIT_IO: u8 = 4u8
+priv const P1BC_SCRIPT_FRAMES: i64 = 9i64
+priv const P1BC_MAX_FRAMES: i64 = 16i64
+
+priv struct P1bcPixels { w: u64, h: u64, px: Vec<u8> }
+priv struct P1bcBox { x0: i64, y0: i64, x1: i64, y1: i64 }
+priv struct P1bcState { title: P1bTitle, win: P13Loop }
+priv struct P1bcStep { frame: P1bFrame, loop_frame: P13Frame, inputs: i64, finished: bool }
+priv struct P1bcOut { ok: bool, code: u8, msg: str, frames: i64, saved: i64, files: Vec<str>, log: Vec<str>, exit_code: u8 }
+
+priv fn p1bc_state_new(t: P1bTitle, w: i64, h: i64) -> P1bcState {
+    let win = p13_state_new(0.0)
+    win.win_w = w.clone()
+    win.win_h = h.clone()
+    win.renderer_w = w.clone()
+    win.renderer_h = h.clone()
+    P1bcState { title: t.clone(), win: win.clone() }
+}
+
+priv fn p1bc_out_fail(code: u8, msg: str) -> P1bcOut {
+    P1bcOut {
+        ok: false, code: code.clone(), msg: msg.clone(), frames: 0i64, saved: 0i64,
+        files: Vec.new<str>(), log: Vec.new<str>(), exit_code: code.clone()
+    }
+}
+
+priv fn p1bc_box_inside(outer: P1bcBox, inner: P1bcBox) -> bool {
+    outer.x0.clone() <= inner.x0.clone() && outer.y0.clone() <= inner.y0.clone() && outer.x1.clone() >= inner.x1.clone() && outer.y1.clone() >= inner.y1.clone()
+}
+
+priv fn p1bc_box_union(a: P1bcBox, b: P1bcBox) -> P1bcBox {
+    let x0 = if a.x0.clone() < b.x0.clone() { a.x0.clone() } else { b.x0.clone() }
+    let y0 = if a.y0.clone() < b.y0.clone() { a.y0.clone() } else { b.y0.clone() }
+    let x1 = if a.x1.clone() > b.x1.clone() { a.x1.clone() } else { b.x1.clone() }
+    let y1 = if a.y1.clone() > b.y1.clone() { a.y1.clone() } else { b.y1.clone() }
+    P1bcBox { x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+priv fn p1bc_box_of_rect(x: i64, y: i64, w: i64, h: i64) -> P1bcBox {
+    P1bcBox { x0: x.clone(), y0: y.clone(), x1: x.clone() + w.clone(), y1: y.clone() + h.clone() }
+}
+
+priv fn p1bc_box_str(b: P1bcBox) -> str {
+    let s = "(".clone()
+    s.push(num_i64_str(b.x0.clone())); s.push(",".clone()); s.push(num_i64_str(b.y0.clone()))
+    s.push(")-(".clone())
+    s.push(num_i64_str(b.x1.clone())); s.push(",".clone()); s.push(num_i64_str(b.y1.clone()))
+    s.push(")".clone())
+    s
+}
+
+priv fn p1bc_pixels_diff(a: P1bcPixels, b: P1bcPixels) -> Option<P1bcBox> {
+    if a.w.clone() != b.w.clone() || a.h.clone() != b.h.clone() { return .None }
+    if a.px.len() != b.px.len() { return .None }
+    let x0 = a.w.to_i64()
+    let y0 = a.h.to_i64()
+    let x1 = -1i64
+    let y1 = -1i64
+    let y = 0u64
+    while y < a.h {
+        let x = 0u64
+        while x < a.w {
+            let i = (y.clone() * a.w.clone() + x.clone()) * 4u64
+            let d = a.px[i].clone() != b.px[i].clone() || a.px[i + 1u64].clone() != b.px[i + 1u64].clone() || a.px[i + 2u64].clone() != b.px[i + 2u64].clone() || a.px[i + 3u64].clone() != b.px[i + 3u64].clone()
+            if d.clone() {
+                if x.clone().to_i64() < x0 { x0 = x.clone().to_i64() }
+                if y.clone().to_i64() < y0 { y0 = y.clone().to_i64() }
+                if x.clone().to_i64() > x1 { x1 = x.clone().to_i64() }
+                if y.clone().to_i64() > y1 { y1 = y.clone().to_i64() }
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    if x1.clone() < 0i64 { return .None }
+    .Some(P1bcBox { x0: x0, y0: y0, x1: x1.clone() + 1i64, y1: y1.clone() + 1i64 })
+}
+
+priv fn p1bc_diff_line(frame_no: i64, d: Option<P1bcBox>) -> str {
+    let s = "diff ".clone()
+    s.push(num_i64_str(frame_no.clone()))
+    if d is .Some(b) {
+        s.push(" ".clone())
+        s.push(p1bc_box_str(b.clone()))
+    } else {
+        s.push(" none".clone())
+    }
+    s
+}
+
+priv fn p1bc_button_box(t: P1bTitle, key: str) -> P1bcBox {
+    let i = 0u64
+    while i < t.buttons.len() {
+        let b = t.buttons[i].clone()
+        if b.key.clone() == key.clone() {
+            let r = p1b_button_rect(b.clone(), t.w.clone())
+            return P1bcBox { x0: r.0.clone(), y0: r.1.clone(), x1: r.2.clone(), y1: r.3.clone() }
+        }
+        i = i + 1u64
+    }
+    P1bcBox { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }
+}
+
+priv fn p1bc_button_center(t: P1bTitle, key: str) -> Option<(i64, i64)> {
+    let i = 0u64
+    while i < t.buttons.len() {
+        let b = t.buttons[i].clone()
+        if b.key.clone() == key.clone() {
+            let r = p1b_button_rect(b.clone(), t.w.clone())
+            return .Some(((r.0.clone() + r.2.clone()) / 2i64, (r.1.clone() + r.3.clone()) / 2i64))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// SDL window coordinates are top-down; the title model is bottom-up like processEvents 1074-1160.
+priv fn p1bc_motion(t: P1bTitle, x: i64, y: i64) -> P13Ev {
+    p13_ev_motion(x.to_f64(), (t.h.to_i64() - y.clone()).to_f64(), 0.0, 0.0)
+}
+
+priv fn p1bc_mouse_down(t: P1bTitle, x: i64, y: i64) -> P13Ev {
+    p13_ev_mouse_down(P13_BUTTON_LEFT, x.to_f64(), (t.h.to_i64() - y.clone()).to_f64())
+}
+
+priv fn p1bc_mouse_up(t: P1bTitle, x: i64, y: i64) -> P13Ev {
+    p13_ev_mouse_up(P13_BUTTON_LEFT, x.to_f64(), (t.h.to_i64() - y.clone()).to_f64())
+}
+
+priv fn p1bc_key_down(sym: i64, scan: i64) -> P13Ev { p13_ev_key_down(sym.clone(), scan.clone(), 0i64, false) }
+
+priv fn p1bc_key_up(sym: i64, scan: i64) -> P13Ev { p13_ev_key_up(sym.clone(), scan.clone()) }
+
+// Scripted title session: hover, press, release on singleplayer, Esc back, hover, press, release on quit.
+priv fn p1bc_script(t: P1bTitle, frame: i64) -> Vec<P13Ev> {
+    let out = Vec.new<P13Ev>()
+    let sp = p1bc_button_center(t.clone(), "singleplayer".clone())
+    let qt = p1bc_button_center(t.clone(), "quit".clone())
+    if sp is .None || qt is .None { return out.clone() }
+    let s = sp ?? (0i64, 0i64)
+    let q = qt ?? (0i64, 0i64)
+    if frame.clone() == 1i64 { out.push(p1bc_motion(t.clone(), s.0.clone(), s.1.clone())) }
+    if frame.clone() == 2i64 { out.push(p1bc_mouse_down(t.clone(), s.0.clone(), s.1.clone())) }
+    if frame.clone() == 3i64 { out.push(p1bc_mouse_up(t.clone(), s.0.clone(), s.1.clone())) }
+    if frame.clone() == 4i64 {
+        out.push(p1bc_key_down(P13_SDLK_ESCAPE, 41i64))
+        out.push(p1bc_key_up(P13_SDLK_ESCAPE, 41i64))
+    }
+    if frame.clone() == 5i64 { out.push(p1bc_motion(t.clone(), q.0.clone(), q.1.clone())) }
+    if frame.clone() == 6i64 { out.push(p1bc_mouse_down(t.clone(), q.0.clone(), q.1.clone())) }
+    if frame.clone() == 7i64 { out.push(p1bc_mouse_up(t.clone(), q.0.clone(), q.1.clone())) }
+    out.clone()
+}
+
+priv fn p1bc_script_adapter(t: P1bTitle) -> P13Adapter {
+    let ad = p13_adapter_new()
+    let i = 0i64
+    while i < P1BC_SCRIPT_FRAMES {
+        ad = p13_adapter_frame(ad.clone(), p1bc_script(t.clone(), i.clone()))
+        i = i + 1i64
+    }
+    p13_adapter_max(ad.clone(), P1BC_MAX_FRAMES)
+}
+
+// Stored-block PNG (E218 png_zlib_store): O(w*h) at 800x600 where png_write's deflate clones per row.
+priv fn p1bc_png_stored(f: P1bFrame) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(137u8); out.push(80u8); out.push(78u8); out.push(71u8); out.push(13u8); out.push(10u8); out.push(26u8); out.push(10u8)
+    let ihdr = Vec.new<u8>()
+    ihdr = png_be32(move ihdr, f.w.clone().to_u32())
+    ihdr = png_be32(move ihdr, f.h.clone().to_u32())
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    let ih = png_chunk("IHDR".clone(), ihdr.clone())
+    let i = 0u64
+    while i < ih.len() {
+        out.push(ih[i].clone())
+        i = i + 1u64
+    }
+    let raw = Vec.new<u8>()
+    let y = 0u64
+    while y < f.h {
+        raw.push(0u8)
+        let off = (f.h.clone() - 1u64 - y.clone()) * f.w.clone() * 4u64
+        let n = f.w.clone() * 4u64
+        let x = 0u64
+        while x < n {
+            raw.push(f.pixels[off.clone() + x.clone()])
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let id = png_chunk("IDAT".clone(), png_zlib_store(raw.clone()))
+    let j = 0u64
+    while j < id.len() {
+        out.push(id[j].clone())
+        j = j + 1u64
+    }
+    let ie = png_chunk("IEND".clone(), Vec.new<u8>())
+    let k = 0u64
+    while k < ie.len() {
+        out.push(ie[k].clone())
+        k = k + 1u64
+    }
+    out.clone()
+}
+
+priv fn p1bc_save_frame(path: str, f: P1bFrame) -> (bool, str) needs { std.sys.Host, std.sys.Fs } {
+    let bytes = p1bc_png_stored(f.clone())
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(path.clone(), bytes.clone())?) } catch { e => .Err(e) }
+    if r is .Err(_) {
+        let m = "Cannot write ".clone()
+        m.push(path.clone())
+        return (false, m.clone())
+    }
+    (true, "".clone())
+}
+
+priv fn p1bc_state_slug(st: i64) -> str {
+    if st.clone() == P1B_STATE_MAIN { return "main".clone() }
+    if st.clone() == P1B_STATE_OPTIONS { return "options".clone() }
+    if st.clone() == P1B_STATE_MODS { return "mods".clone() }
+    if st.clone() == P1B_STATE_SINGLE_SELECT { return "single-select".clone() }
+    if st.clone() == P1B_STATE_SINGLE_CREATE { return "single-create".clone() }
+    if st.clone() == P1B_STATE_MULTI_SELECT { return "multi-select".clone() }
+    if st.clone() == P1B_STATE_MULTI_CREATE { return "multi-create".clone() }
+    if st.clone() == P1B_STATE_MULTI_CONNECT { return "multi-connect".clone() }
+    if st.clone() == P1B_STATE_START_SINGLE { return "start-single".clone() }
+    if st.clone() == P1B_STATE_START_MULTI { return "start-multi".clone() }
+    "quit".clone()
+}
+
+priv fn p1bc_pad3(n: i64) -> str {
+    let s = "".clone()
+    if n.clone() < 10i64 { s.push("00".clone()) } else if n.clone() < 100i64 { s.push("0".clone()) }
+    s.push(num_i64_str(n.clone()))
+    s
+}
+
+priv fn p1bc_frame_file(dir: str, index: i64, st: i64) -> str {
+    let p = dir.clone()
+    p.push("/frames/".clone())
+    p.push(p1bc_pad3(index.clone()))
+    p.push("-".clone())
+    p.push(p1bc_state_slug(st.clone()))
+    p.push(".png".clone())
+    p
+}
+
+priv fn p1bc_journal(title_lines: Vec<str>, loop_lines: Vec<str>) -> Vec<str> {
+    let out = title_lines.clone()
+    let i = 0u64
+    while i < loop_lines.len() {
+        out.push(loop_lines[i].clone())
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+priv fn p1bc_step(s0: P1bcState, ad: P13Adapter, fi: u64, now: f64, t0: f64, fi_f: f64) -> (P1bcState, P1bcStep) {
+    let s = s0.clone()
+    let before = s.win.input_log.len()
+    let rf = p13_run_frame(s.win.clone(), ad.clone(), fi.clone(), now.clone(), t0.clone(), fi_f.clone())
+    s.win = rf.0.clone()
+    let inputs = s.win.input_log.len().to_i64() - before.to_i64()
+    let k = before
+    while k < s.win.input_log.len() {
+        s.title = p1b_title_event(s.title.clone(), s.win.input_log[k].clone())
+        k = k + 1u64
+    }
+    let fr = p1b_title_frame(s.title.clone())
+    s.title = fr.0.clone()
+    let finished = p1b_title_finished(s.title.clone())
+    if finished.clone() { s.win.quit_requested = true }
+    (s.clone(), P1bcStep { frame: fr.1.clone(), loop_frame: rf.1.clone(), inputs: inputs.clone(), finished: finished.clone() })
+}
+
+// p13_render_to_rd (main.blood:153484) + p14_render_tape: the loop's own P13 scene for the same frame.
+priv fn p1bc_loop_scene_pixels(pf: P13Frame, w: u64, h: u64) -> P1bcPixels {
+    let r0 = rd_renderer_new("p1bc_loop".clone(), w.clone(), h.clone())
+    let r1 = p13_render_to_rd(r0.clone(), pf.prims.clone())
+    let flushed = rd_renderer_flush_default(r1.clone())
+    let g = p14_gl_clear(p14_gl_clear_color(p14_gl_init(w.clone(), h.clone()), 0u8, 0u8, 0u8, 255u8))
+    let g2 = p14_render_tape(g.clone(), flushed.clone())
+    let read = p14_gl_read_pixels(g2.clone(), 0u64, 0u64, w.clone(), h.clone())
+    P1bcPixels { w: w.clone(), h: h.clone(), px: read.1.clone() }
+}
+
+priv fn p1bc_run_msg(frames: i64, saved: i64, exit_code: u8, st: i64, dir: str, err: str) -> str {
+    let s = "BloodBound: title session frames=".clone()
+    s.push(num_i64_str(frames.clone()))
+    s.push(" saved=".clone())
+    s.push(num_i64_str(saved.clone()))
+    s.push(" exit=".clone())
+    s.push(num_i64_str(exit_code.to_i64()))
+    s.push(" state=".clone())
+    s.push(p1b_state_name(st.clone()))
+    if dir.len() > 0u64 {
+        s.push(" dir=".clone())
+        s.push(dir.clone())
+    }
+    if err.len() > 0u64 {
+        s.push(" error=".clone())
+        s.push(err.clone())
+    }
+    s
+}
+
+// Drives the P13 loop (p13_run_frame) until the title finishes or the frame budget is spent.
+priv fn p1bc_run_loop(s0: P1bcState, ad: P13Adapter, dir: str, save: bool, max_frames: i64) -> P1bcOut needs { std.sys.Host, std.sys.Fs } {
+    let s = s0.clone()
+    let files = Vec.new<str>()
+    let frames = 0i64
+    let saved = 0i64
+    let save_err = "".clone()
+    let prev_px = Vec.new<u8>()
+    let prev_w = 0u64
+    let prev_h = 0u64
+    let has_prev = false
+    let t0: f64 = 0.0
+    let fi = 0u64
+    let running = true
+    while fi < max_frames.to_u64() && running.clone() {
+        let now = t0 + fi.to_f64() / 60.0
+        let step = p1bc_step(s.clone(), ad.clone(), fi.clone(), now.clone(), t0.clone(), fi.to_f64())
+        s = step.0.clone()
+        frames = frames + 1i64
+        if has_prev.clone() {
+            let a = P1bcPixels { w: prev_w.clone(), h: prev_h.clone(), px: prev_px.clone() }
+            let b = P1bcPixels { w: step.1.frame.w.clone(), h: step.1.frame.h.clone(), px: step.1.frame.pixels.clone() }
+            let dl = p1bc_diff_line(s.title.frame_no.clone(), p1bc_pixels_diff(a.clone(), b.clone()))
+            s.title.log.push(dl.clone())
+        }
+        prev_px = step.1.frame.pixels.clone()
+        prev_w = step.1.frame.w.clone()
+        prev_h = step.1.frame.h.clone()
+        has_prev = true
+        if save.clone() {
+            let path = p1bc_frame_file(dir.clone(), fi.clone().to_i64(), s.title.state.clone())
+            let sv = p1bc_save_frame(path.clone(), step.1.frame.clone())
+            if sv.0 {
+                saved = saved + 1i64
+                files.push(path.clone())
+            } else if save_err.len() == 0u64 {
+                save_err = sv.1.clone()
+            }
+        }
+        if s.win.quit.clone() { running = false }
+        fi = fi + 1u64
+    }
+    s.win = p13_teardown(s.win.clone())
+    let exit_code = p13_exit_code(s.win.clone())
+    let log = p1bc_journal(s.title.log.clone(), s.win.logs.clone())
+    if save.clone() {
+        let sl = p1b_save_log(apath_cat(dir.clone(), "/events.log".clone()), log.clone())
+        if !sl.0 && save_err.len() == 0u64 { save_err = sl.1.clone() }
+    }
+    let finished = p1b_title_finished(s.title.clone())
+    let ok = finished.clone() && exit_code.clone() == 0u8 && save_err.len() == 0u64
+    let code = if ok.clone() { P1B_EXIT_OK } else if save_err.len() > 0u64 { P1BC_EXIT_IO } else { 1u8 }
+    let msg = p1bc_run_msg(frames.clone(), saved.clone(), exit_code.clone(), s.title.state.clone(), dir.clone(), save_err.clone())
+    P1bcOut { ok: ok, code: code, msg: msg, frames: frames, saved: saved, files: files, log: log, exit_code: exit_code }
+}
+
+priv fn p1bc_title_session(assets: LiveAssets, w: i64, h: i64, seconds: i64, dir: str) -> P1bcOut needs { std.sys.Host, std.sys.Fs, Lua53 } {
+    let init = p1b_title_load(assets.clone(), w.clone().to_u64(), h.clone().to_u64(), seconds.clone())
+    if !init.ok { return p1bc_out_fail(init.code.clone(), init.msg.clone()) }
+    let t = init.title.clone()
+    if p1bc_button_center(t.clone(), "singleplayer".clone()) is .None {
+        return p1bc_out_fail(P1B_EXIT_CONFIG, "BloodBound: title session needs a singleplayer button in title.config".clone())
+    }
+    if p1bc_button_center(t.clone(), "quit".clone()) is .None {
+        return p1bc_out_fail(P1B_EXIT_CONFIG, "BloodBound: title session needs a quit button in title.config".clone())
+    }
+    let m: std.Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(apath_cat(dir.clone(), "/frames".clone()))?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if m is .Err(_) {
+        let msg = "BloodBound: cannot create title session directory ".clone()
+        msg.push(dir.clone())
+        return p1bc_out_fail(P1BC_EXIT_IO, msg.clone())
+    }
+    let s = p1bc_state_new(t.clone(), w.clone(), h.clone())
+    let ad = p1bc_script_adapter(t.clone())
+    p1bc_run_loop(s.clone(), ad.clone(), dir.clone(), true, P1BC_MAX_FRAMES)
+}
+
+// P1bc tests: title session over the P13 loop seam (p13_run_frame main.blood:153342, p13_render_to_rd
+// main.blood:153484, p14_render_tape main.blood:154414). Vectors: P1b synthetic asset dir,
+// p13_ev_* event constructors, p1b_title_* state and frames.
+
+priv fn p1bc_test_empty() -> Vec<P13Ev> { Vec.new<P13Ev>() }
+
+priv fn p1bc_test_px(p: P1bcPixels, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    p14_test_px(p.px.clone(), p.w.clone(), x.clone(), y.clone())
+}
+
+priv fn p1bc_test_read_png(path: str) -> StarImage needs { std.sys.Fs } {
+    let r: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path.clone())?) } catch { e => .Err(e) }
+    let empty = StarImage { w: 0u64, h: 0u64, pf: 0i64, data: Vec.new<u8>(), fdata: Vec.new<f32>() }
+    if r is .Err(_) { return empty.clone() }
+    let png = if r is .Ok(v) { v.clone() } else { Vec.new<u8>() }
+    let dec = apng_decode(png.view_of(), path.clone())
+    dec.image ?? StarImage { w: 0u64, h: 0u64, pf: 0i64, data: Vec.new<u8>(), fdata: Vec.new<f32>() }
+}
+
+@timeout(ms: 180000)
+test "bloodbound.P1bc title session saves frames and events log" {
+    provide { std.sys.Host } {
+        let dir = "_p1bc_a1"
+        let out = "_p1bc_out1"
+        let _ = e218c_rm(dir.clone())
+        let _ = e218c_rm(out.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let r = p1bc_title_session(assets.clone(), 160i64, 80i64, 5i64, out.clone())
+            assert r.ok && r.code == 0u8 && r.exit_code == 0u8
+            assert r.frames == 9i64 && r.saved == 9i64
+            assert r.files.len() == 9u64
+            assert r.files[0u64] == apath_cat(out.clone(), "/frames/000-main.png".clone())
+            assert r.files[1u64] == apath_cat(out.clone(), "/frames/001-main.png".clone())
+            assert r.files[2u64] == apath_cat(out.clone(), "/frames/002-main.png".clone())
+            assert r.files[3u64] == apath_cat(out.clone(), "/frames/003-single-select.png".clone())
+            assert r.files[4u64] == apath_cat(out.clone(), "/frames/004-main.png".clone())
+            assert r.files[7u64] == apath_cat(out.clone(), "/frames/007-quit.png".clone())
+            assert r.files[8u64] == apath_cat(out.clone(), "/frames/008-quit.png".clone())
+            let img0 = p1bc_test_read_png(r.files[0u64].clone())
+            assert img0.w == 160u64 && img0.h == 80u64
+            assert p14_test_px(img0.data.clone(), 160u64, 12u64, 52u64) == (40u8, 80u8, 120u8, 255u8)
+            assert p14_test_px(img0.data.clone(), 160u64, 30u64, 6u64) == (255u8, 255u8, 255u8, 255u8)
+            let img1 = p1bc_test_read_png(r.files[1u64].clone())
+            assert p14_test_px(img1.data.clone(), 160u64, 5u64, 51u64) == (200u8, 200u8, 200u8, 255u8)
+            let img2 = p1bc_test_read_png(r.files[2u64].clone())
+            assert p14_test_px(img2.data.clone(), 160u64, 4u64, 50u64) == (128u8, 0u8, 0u8, 191u8)
+            let img3 = p1bc_test_read_png(r.files[3u64].clone())
+            assert p14_test_px(img3.data.clone(), 160u64, 12u64, 16u64) == (70u8, 70u8, 70u8, 255u8)
+            let log_text = std.sys.Fs.read_text(apath_cat(out.clone(), "/events.log".clone()))?
+            assert contains_str(log_text.clone(), "frame 1 Main".clone())
+            assert contains_str(log_text.clone(), "hover singleplayer".clone())
+            assert contains_str(log_text.clone(), "press singleplayer".clone())
+            assert contains_str(log_text.clone(), "activate singleplayer".clone())
+            assert contains_str(log_text.clone(), "state SinglePlayerSelectCharacter".clone())
+            assert contains_str(log_text.clone(), "title_back".clone())
+            assert contains_str(log_text.clone(), "activate quit".clone())
+            assert contains_str(log_text.clone(), "state Quit".clone())
+            assert contains_str(log_text.clone(), "diff 2 (".clone())
+            assert contains_str(log_text.clone(), "diff 3 (".clone())
+            assert contains_str(log_text.clone(), "diff 9 none".clone())
+            assert contains_str(log_text.clone(), "Application: quit requested".clone())
+            assert contains_str(log_text.clone(), "Application: quitting...".clone())
+            assert contains_str(log_text.clone(), "Application: shutdown...".clone())
+            assert contains_str(log_text.clone(), "Application: stopped gracefully".clone())
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+        let _ = e218c_rm(out.clone())
+    }
+}
+
+@timeout(ms: 180000)
+test "bloodbound.P1bc frames before and after input differ in the expected region" {
+    provide { std.sys.Host } {
+        let dir = "_p1bc_a2"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok
+            let t0 = init.title.clone()
+            let sp = p1bc_button_center(t0.clone(), "singleplayer".clone()) ?? (0i64, 0i64)
+            assert sp.0 == 14i64 && sp.1 == 52i64
+            let ad = p13_adapter_new()
+            ad = p13_adapter_frame(ad.clone(), p1bc_test_empty())
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_motion(t0.clone(), sp.0.clone(), sp.1.clone())))
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_mouse_down(t0.clone(), sp.0.clone(), sp.1.clone())))
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_mouse_up(t0.clone(), sp.0.clone(), sp.1.clone())))
+            ad = p13_adapter_frame(ad.clone(), p1bc_test_empty())
+            let s = p1bc_state_new(t0.clone(), 160i64, 80i64)
+            let st0 = p1bc_step(s.clone(), ad.clone(), 0u64, 0.0, 0.0, 0.0)
+            let st1 = p1bc_step(st0.0.clone(), ad.clone(), 1u64, 1.0 / 60.0, 0.0, 1.0)
+            let st2 = p1bc_step(st1.0.clone(), ad.clone(), 2u64, 2.0 / 60.0, 0.0, 2.0)
+            let st3 = p1bc_step(st2.0.clone(), ad.clone(), 3u64, 3.0 / 60.0, 0.0, 3.0)
+            let st4 = p1bc_step(st3.0.clone(), ad.clone(), 4u64, 4.0 / 60.0, 0.0, 4.0)
+            let px0 = P1bcPixels { w: 160u64, h: 80u64, px: st0.1.frame.pixels.clone() }
+            let px1 = P1bcPixels { w: 160u64, h: 80u64, px: st1.1.frame.pixels.clone() }
+            let px2 = P1bcPixels { w: 160u64, h: 80u64, px: st2.1.frame.pixels.clone() }
+            let px3 = P1bcPixels { w: 160u64, h: 80u64, px: st3.1.frame.pixels.clone() }
+            let px4 = P1bcPixels { w: 160u64, h: 80u64, px: st4.1.frame.pixels.clone() }
+            // the loop's own scene at frame 0 through p13_render_to_rd fills the window with rect colour 1 (20)
+            let scene0 = p1bc_loop_scene_pixels(st0.1.loop_frame.clone(), 160u64, 80u64)
+            assert p1bc_test_px(scene0.clone(), 0u64, 0u64) == (20u8, 20u8, 20u8, 255u8)
+            assert p1bc_test_px(px0.clone(), 0u64, 0u64) == (128u8, 0u8, 0u8, 191u8)
+            assert p1bc_pixels_diff(px0.clone(), scene0.clone()) is .Some(_)
+            // hover: diff inside the button rect and the cursor rects only
+            let d01 = p1bc_pixels_diff(px0.clone(), px1.clone())
+            assert d01 is .Some(_)
+            let b01 = d01 ?? P1bcBox { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }
+            let c0 = p1b_cursor_rect(st0.0.title.clone())
+            let c1 = p1b_cursor_rect(st1.0.title.clone())
+            let r0 = p1bc_box_of_rect(c0.0.clone(), c0.1.clone(), c0.2.clone() - c0.0.clone(), c0.3.clone() - c0.1.clone())
+            let r1 = p1bc_box_of_rect(c1.0.clone(), c1.1.clone(), c1.2.clone() - c1.0.clone(), c1.3.clone() - c1.1.clone())
+            let bb = p1bc_button_box(st0.0.title.clone(), "singleplayer".clone())
+            let exp01 = p1bc_box_union(p1bc_box_union(bb.clone(), r0.clone()), r1.clone())
+            assert p1bc_box_inside(exp01.clone(), b01.clone())
+            assert b01.x0.clone() >= 0i64 && b01.y0.clone() >= 0i64 && b01.x1.clone() <= 160i64 && b01.y1.clone() <= 80i64
+            // press: the hover image is redrawn at buttonPressedOffset (1,-1)
+            let d12 = p1bc_pixels_diff(px1.clone(), px2.clone())
+            assert d12 is .Some(_)
+            let b12 = d12 ?? P1bcBox { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }
+            let sx = st1.0.title.press_dx.clone()
+            let sy = st1.0.title.press_dy.clone()
+            let shifted = P1bcBox { x0: bb.x0.clone() + sx.clone(), y0: bb.y0.clone() + sy.clone(), x1: bb.x1.clone() + sx.clone(), y1: bb.y1.clone() + sy.clone() }
+            assert p1bc_box_inside(p1bc_box_union(bb.clone(), shifted.clone()), b12.clone())
+            // release opens character select: the back button shows its base image
+            assert st3.0.title.state.clone() == P1B_STATE_SINGLE_SELECT
+            assert p1b_test_log_has(st3.0.title.log.clone(), "activate singleplayer".clone())
+            let d23 = p1bc_pixels_diff(px2.clone(), px3.clone())
+            assert d23 is .Some(_)
+            let b23 = d23 ?? P1bcBox { x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }
+            assert p1bc_box_inside(b23.clone(), p1bc_button_box(st3.0.title.clone(), "back".clone()))
+            // next frame without input: identical
+            assert p1bc_pixels_diff(px3.clone(), px4.clone()) is .None
+            assert st4.1.inputs == 0i64 && st1.1.inputs == 1i64
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+@timeout(ms: 180000)
+test "bloodbound.P1bc keyboard input through the p13 seam exits zero" {
+    provide { std.sys.Host } {
+        let dir = "_p1bc_a3"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok
+            let ad = p13_adapter_new()
+            ad = p13_adapter_frame(ad.clone(), p1bc_test_empty())
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_key_down(P13_SDLK_DOWN, 81i64)))
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_key_down(P13_SDLK_RETURN, 40i64)))
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_key_down(P13_SDLK_ESCAPE, 41i64)))
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_key_down(P13_SDLK_UP, 82i64)))
+            ad = p13_adapter_frame(ad.clone(), p13_test_one(p1bc_key_down(P13_SDLK_RETURN, 40i64)))
+            ad = p13_adapter_frame(ad.clone(), p1bc_test_empty())
+            let s = p1bc_state_new(init.title.clone(), 160i64, 80i64)
+            let r = p1bc_run_loop(s.clone(), ad.clone(), "".clone(), false, 16i64)
+            assert r.ok && r.code == 0u8 && r.exit_code == 0u8
+            assert r.frames == 7i64 && r.saved == 0i64 && r.files.len() == 0u64
+            assert p1b_test_log_has(r.log.clone(), "focus singleplayer".clone())
+            assert p1b_test_log_has(r.log.clone(), "activate singleplayer".clone())
+            assert p1b_test_log_has(r.log.clone(), "state SinglePlayerSelectCharacter".clone())
+            assert p1b_test_log_has(r.log.clone(), "title_back".clone())
+            assert p1b_test_log_has(r.log.clone(), "focus quit".clone())
+            assert p1b_test_log_has(r.log.clone(), "activate quit".clone())
+            assert p1b_test_log_has(r.log.clone(), "state Quit".clone())
+            assert p1b_test_log_has(r.log.clone(), "Application: quit requested".clone())
+            assert p1b_test_log_has(r.log.clone(), "Application: stopped gracefully".clone())
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+@timeout(ms: 180000)
+test "bloodbound.P1bc missing resource and config are refused before the loop" {
+    provide { std.sys.Host } {
+        let dir = "_p1bc_a4"
+        let out = "_p1bc_out4"
+        let _ = e218c_rm(dir.clone())
+        let _ = e218c_rm(out.clone())
+        assert p1b_test_mkassets(dir.clone(), false)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let r = p1bc_title_session(assets.clone(), 160i64, 80i64, 5i64, out.clone())
+            assert !r.ok && r.code == P1B_EXIT_RESOURCE
+            assert contains_str(r.msg.clone(), "/interface/title/logo.png".clone())
+            assert r.frames == 0i64 && r.saved == 0i64 && r.files.len() == 0u64
+            assert !live_exists(apath_cat(out.clone(), "/events.log".clone()))
+            assert !live_exists(apath_cat(out.clone(), "/frames".clone()))
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+        let dir2 = "_p1bc_a5"
+        let _ = e218c_rm(dir2.clone())
+        assert p1b_test_mkassets(dir2.clone(), true)
+        std.sys.Fs.remove(apath_cat(dir2.clone(), "/interface/windowconfig/title.config".clone()))?
+        let assets2 = e218c_blank_assets()
+        assert live_open(vec_str1(dir2.clone()), mut assets2) == ""
+        provide { Lua53 } {
+            let r = p1bc_title_session(assets2.clone(), 160i64, 80i64, 5i64, out.clone())
+            assert !r.ok && r.code == P1B_EXIT_CONFIG
+            assert contains_str(r.msg.clone(), "No such asset '/interface/windowconfig/title.config'".clone())
+            assert r.frames == 0i64 && r.saved == 0i64
+            assert !live_exists(apath_cat(out.clone(), "/events.log".clone()))
+        }
+        e218c_live_close(assets2)
+        let _ = e218c_rm(dir2.clone())
+        let _ = e218c_rm(out.clone())
+    }
+}
+
+@timeout(ms: 180000)
+test "bloodbound.P1bc run without quit ends with exit one" {
+    provide { std.sys.Host } {
+        let dir = "_p1bc_a6"
+        let _ = e218c_rm(dir.clone())
+        assert p1b_test_mkassets(dir.clone(), true)
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let init = p1b_title_load(assets.clone(), 160u64, 80u64, 5i64)
+            assert init.ok
+            let s = p1bc_state_new(init.title.clone(), 160i64, 80i64)
+            let r = p1bc_run_loop(s.clone(), p13_adapter_new(), "".clone(), false, 2i64)
+            assert r.frames == 2i64
+            assert !r.ok && r.code == 1u8 && r.exit_code == 1u8
+            assert p1b_test_log_has(r.log.clone(), "diff 2 none".clone())
+            assert !p1b_test_log_has(r.log.clone(), "Application: quit requested".clone())
+            assert p1b_test_log_has(r.log.clone(), "Application: shutdown...".clone())
+            assert p1b_test_log_has(r.log.clone(), "Application: stopped gracefully".clone())
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
