@@ -134583,6 +134583,8 @@ priv fn pord_apply_json(reg: PordReg, target: str, doc: std.json.Value, seconds:
     if pord_entry_at(reg.clone(), target.clone()) < 0i64 { return (doc.clone(), "No such asset $target".clone()) }
     let key = pord_ascii_lower(target.clone())
     let result = doc.clone()
+    let patch_bytes = 0u64
+    let patch_refs = 0u64
     let i = 0u64
     while i < reg.patches.len() {
         if reg.patches[i].target_key == key {
@@ -134605,15 +134607,18 @@ priv fn pord_apply_json(reg: PordReg, target: str, doc: std.json.Value, seconds:
                 let rv = match out { .Ok(v) => v, .Err(_) => std.json.Value.Null }
                 result = rv.clone()
             } else {
-                let pj_o = star_json_parse_json(bytes_to_str(bytes.clone()))
-                if pj_o is .None { return (doc.clone(), "Cannot parse json patch file: $base".clone()) }
-                let pj = pj_o ?? std.json.Value.Null
+                patch_bytes += bytes.len()
+                if patch_bytes > BTJ_MAX_CHAIN { return (doc.clone(), btj_patch_fault_text(BtjFault.ChainTooLarge, base.clone(), patch_bytes)) }
+                let pj_r: std.Result<std.json.Value, BtjFault> = btj_parse_asset(bytes_to_str(bytes.clone()))
+                let pj = match pj_r { .Ok(v) => v, .Err(f) => return (doc.clone(), btj_patch_fault_text(f, base.clone(), bytes.len())) }
                 if ap.sub is .Some(sub) {
                     let q = star_json_query(pj.clone(), sub.clone())
                     if q is .None { return (doc.clone(), "Cannot parse json patch file: $base".clone()) }
                     pj = q ?? std.json.Value.Null
                 }
                 if pj is .List { items } {
+                    patch_refs += btj_count_refs(pj.clone())
+                    if patch_refs > BTJ_MAX_REFS { return (doc.clone(), btj_patch_fault_text(BtjFault.RefLimit, base.clone(), patch_refs)) }
                     let checked = match refs { .Pred(f) => pord_check_patch_array(result.clone(), items.clone(), f), .Live(a) => e218c_check_patch_array_live(result.clone(), items.clone(), a.clone()) }
                     if checked.1 { result = checked.0.clone() }
                 } else if pj is .Object { .. } {
@@ -152064,7 +152069,8 @@ priv fn e218c_live_ref_ok(assets: LiveAssets, path: str) -> bool needs { std.sys
     if !live_safe(base.clone()) { return false }
     let raw = live_asset(assets.clone(), base.clone())
     if raw.1 != "" { return false }
-    let .Some(v) = star_json_parse_json(bytes_to_str(raw.0)) else { return false }
+    let rv: std.Result<std.json.Value, BtjFault> = btj_parse_asset(bytes_to_str(raw.0))
+    let v = match rv { .Ok(x) => x, .Err(_) => return false }
     if sub == "" { return true }
     let segs = jp_parse_query(sub.clone())
     if segs is .None { return false }
@@ -152102,7 +152108,8 @@ priv fn e218c_live_json(assets: LiveAssets, query: str, seconds: i64, depth: u64
         if raw.1 == "Asset not found $query" { return (.Null, "No such asset '$query'") }
         return (.Null, raw.1.clone())
     }
-    let .Some(base) = star_json_parse_json(bytes_to_str(raw.0)) else { return (.Null, "Invalid JSON $query") }
+    let base_r: std.Result<std.json.Value, BtjFault> = btj_parse_asset(bytes_to_str(raw.0))
+    let base = match base_r { .Ok(x) => x, .Err(f) => return (.Null, btj_asset_fault_text(f, query.clone(), raw.0.len())) }
     let built = e218c_live_pord_reg(assets.clone(), query.clone())
     if built.1 != "" { return (.Null, built.1.clone()) }
     let _ = e218c_live_loads(built.0.clone())
@@ -155959,13 +155966,7 @@ priv fn p1b_log_text(lines: Vec<str>) -> str {
 }
 
 priv fn p1b_save_log(path: str, lines: Vec<str>) -> (bool, str) needs { std.sys.Host, std.sys.Fs } {
-    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(path.clone(), bytes_of_str(p1b_log_text(lines.clone())))?) } catch { e => .Err(e) }
-    if r is .Err(_) {
-        let m = "Cannot write ".clone()
-        m.push(path.clone())
-        return (false, m.clone())
-    }
-    (true, "".clone())
+    btl_save_log(path, lines)
 }
 
 // Interface cursor drawable placement (StarTitleScreen.cpp:536-550): non-centered drawable at
@@ -163269,5 +163270,597 @@ test "bloodbound.P1bfix png write deflate vector and 800x600 scale" {
         assert enc.len() == 792476u64
         assert p14_bytes_digest(png_write(img.clone()) ?? Vec.new<u8>()) == p14_bytes_digest(enc.clone())
         assert (t1 - t0) / 1000000i64 < 30000i64
+    }
+}
+// Untrusted JSON boundary for live_json_v2 / pord_apply_json: limits, typed faults, exact wide
+// integers. Model: tools/yaml/main.blood:1-40.
+
+priv const BTJ_MAX_INPUT: u64 = 262_144u64
+priv const BTJ_MAX_CHAIN: u64 = 1_048_576u64
+priv const BTJ_MAX_DEPTH: u64 = 64u64
+priv const BTJ_MAX_NODES: u64 = 32_768u64
+priv const BTJ_MAX_REFS: u64 = 256u64
+
+@derive(Copy)
+priv enum BtjFault {
+    Missing,
+    Invalid,
+    TooLarge,
+    ChainTooLarge,
+    DepthLimit,
+    NodeLimit,
+    RefLimit,
+    NonFinite,
+}
+
+// Iterative pre-scan: counts value nodes and bracket depth before the recursive parser runs;
+// comments (// and /* */) and string bodies are skipped.
+priv fn btj_scan_text(text: str) -> u64 fails { BtjFault } {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let i = 0u64
+    let depth = 0u64
+    let nodes = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 34u8 {
+            i += 1u64
+            while i < n {
+                let d = b[i]
+                if d == 92u8 { i += 2u64; continue }
+                i += 1u64
+                if d == 34u8 { break }
+            }
+            nodes += 1u64
+            if nodes > BTJ_MAX_NODES { fail BtjFault.NodeLimit }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            while i < n && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i += 1u64 }
+            i += 2u64
+            continue
+        }
+        if c == 123u8 || c == 91u8 {
+            nodes += 1u64
+            if nodes > BTJ_MAX_NODES { fail BtjFault.NodeLimit }
+            depth += 1u64
+            if depth > BTJ_MAX_DEPTH { fail BtjFault.DepthLimit }
+            i += 1u64
+            continue
+        }
+        if c == 125u8 || c == 93u8 {
+            if depth > 0u64 { depth -= 1u64 }
+            i += 1u64
+            continue
+        }
+        if c <= 32u8 || c == 44u8 || c == 58u8 {
+            i += 1u64
+            continue
+        }
+        nodes += 1u64
+        if nodes > BTJ_MAX_NODES { fail BtjFault.NodeLimit }
+        while i < n {
+            let d = b[i]
+            if d <= 32u8 || d == 44u8 || d == 58u8 || d == 125u8 || d == 93u8 { break }
+            if d == 47u8 && i + 1u64 < n && (b[i + 1u64] == 47u8 || b[i + 1u64] == 42u8) { break }
+            i += 1u64
+        }
+    }
+    nodes
+}
+
+priv fn btj_plain_int_text(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    if b.len() == 0u64 { return false }
+    let i = 0u64
+    if b[0] == 45u8 { i = 1u64 }
+    if i >= b.len() { return false }
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+// An integer outside the i64/u64 ranges becomes a Str holding its exact digits so a later
+// float conversion cannot drop them (tools/yaml/main.blood:14-28).
+priv fn btj_normalize_numbers(v: std.json.Value) -> std.json.Value fails { BtjFault } {
+    if v is .Number { value } {
+        let txt = value.text.clone()
+        if btj_plain_int_text(txt.clone()) {
+            if v.as_i64() is .None && v.as_u64() is .None {
+                return std.json.Value.Str { value: txt.clone() }
+            }
+            return v.clone()
+        }
+        let f = v.as_f64()
+        if f is .Some(x) {
+            if !x.is_finite() { fail BtjFault.NonFinite }
+        }
+        return v.clone()
+    }
+    if v is .List { items } {
+        let out = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < items.len() {
+            out.push(btj_normalize_numbers(items[i].clone())?)
+            i += 1u64
+        }
+        return std.json.Value.List { items: out }
+    }
+    if v is .Object { keys, values } {
+        let out = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < values.len() {
+            out.push(btj_normalize_numbers(values[i].clone())?)
+            i += 1u64
+        }
+        return std.json.Value.Object { keys: keys.clone(), values: out }
+    }
+    v.clone()
+}
+
+priv fn btj_parse_top(text: str) -> std.json.Value fails { BtjFault } {
+    let b = std.bytes.of_str(text)
+    if b.len() > BTJ_MAX_INPUT { fail BtjFault.TooLarge }
+    let stripped = sj_strip_comments(text)
+    if stripped is .None { fail BtjFault.Invalid }
+    let clean = stripped ?? "".clone()
+    let _ = btj_scan_text(clean.clone())?
+    let .Some(doc) = star_json_parse_top(clean.clone()) else { fail BtjFault.Invalid }
+    btj_normalize_numbers(doc.clone())?
+}
+
+priv fn btj_parse_asset(text: str) -> std.Result<std.json.Value, BtjFault> {
+    let r: std.Result<std.json.Value, BtjFault> = try { .Ok(btj_parse_top(text.clone())?) } catch { e => .Err(e) }
+    r
+}
+
+priv fn btj_count_refs(v: std.json.Value) -> u64 {
+    if v is .List { items } {
+        let n = 0u64
+        let i = 0u64
+        while i < items.len() {
+            let p = items[i].clone()
+            if p is .Str { .. } { n += 1u64 }
+            if p is .List { .. } { n += btj_count_refs(p.clone()) }
+            i += 1u64
+        }
+        return n
+    }
+    0u64
+}
+
+priv fn btj_asset_fault_text(f: BtjFault, path: str, size: u64) -> str {
+    if f is .Missing { return "No such asset '$path'" }
+    if f is .Invalid { return "Invalid JSON $path" }
+    if f is .TooLarge { return "Asset JSON too large: $path ($size bytes > $BTJ_MAX_INPUT)" }
+    if f is .DepthLimit { return "Asset JSON nesting exceeds $BTJ_MAX_DEPTH levels: $path" }
+    if f is .NodeLimit { return "Asset JSON has more than $BTJ_MAX_NODES nodes: $path" }
+    if f is .NonFinite { return "Asset JSON non-finite number: $path" }
+    "Invalid JSON $path".clone()
+}
+
+priv fn btj_patch_fault_text(f: BtjFault, path: str, size: u64) -> str {
+    if f is .Invalid { return "Cannot parse json patch file: $path" }
+    if f is .TooLarge { return "JSON patch too large: $path ($size bytes > $BTJ_MAX_INPUT)" }
+    if f is .ChainTooLarge { return "JSON patch chain too large: $path ($size bytes > $BTJ_MAX_CHAIN)" }
+    if f is .DepthLimit { return "JSON patch nesting exceeds $BTJ_MAX_DEPTH levels: $path" }
+    if f is .NodeLimit { return "JSON patch has more than $BTJ_MAX_NODES nodes: $path" }
+    if f is .RefLimit { return "JSON patch chain has more than $BTJ_MAX_REFS references: $path" }
+    if f is .NonFinite { return "JSON patch non-finite number: $path" }
+    "Cannot parse json patch file: $path".clone()
+}
+
+// Bounded log writers for events.log: capped buffer, dropped-line counter, bounded async queue
+// with a 200 ms finish wait. Model: tools/mcp-stdio/stdio_loop.blood:1-13.
+
+priv const BTL_MAX_BYTES: u64 = 262_144u64
+priv const BTL_MAX_LINES: u64 = 4_096u64
+priv const BTL_QUEUE_CAP: u64 = 512u64
+priv const BTL_FINISH_WAIT_MS: u64 = 200u64
+
+priv struct BtlLog { lines: Vec<str>, bytes: u64, dropped: u64 }
+
+priv fn btl_log_new() -> BtlLog {
+    BtlLog { lines: Vec.new<str>(), bytes: 0u64, dropped: 0u64 }
+}
+
+priv fn btl_log_push(mut l: BtlLog, line: str) {
+    let sz = line.len() + 1u64
+    if l.lines.len() >= BTL_MAX_LINES || l.bytes + sz > BTL_MAX_BYTES {
+        l.dropped += 1u64
+        return
+    }
+    l.lines.push(line.clone())
+    l.bytes += sz
+}
+
+priv fn btl_log_text(l: BtlLog) -> str {
+    let s = "".clone()
+    let i = 0u64
+    while i < l.lines.len() {
+        s.push(l.lines[i].clone())
+        s.push("\n".clone())
+        i += 1u64
+    }
+    if l.dropped > 0u64 {
+        s.push("... ${l.dropped} lines dropped\n".clone())
+    }
+    s
+}
+
+priv fn btl_save_log(path: str, lines: Vec<str>) -> (bool, str) needs { std.sys.Host, std.sys.Fs } {
+    let l = btl_log_new()
+    let i = 0u64
+    while i < lines.len() {
+        btl_log_push(mut l, lines[i].clone())
+        i += 1u64
+    }
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(path.clone(), bytes_of_str(btl_log_text(l)))?) } catch { e => .Err(e) }
+    if r is .Err(_) {
+        let m = "Cannot write ".clone()
+        m.push(path.clone())
+        return (false, m.clone())
+    }
+    (true, "".clone())
+}
+
+priv struct BtlAsyncArg { ch: std.sync.Channel<str>, path: str }
+
+priv struct BtlAsyncOut { ok: bool, msg: str, written: u64, dropped: u64 }
+
+priv linear struct BtlAsync {
+    priv sink: std.sync.Sink<str>,
+    priv thread: std.sys.Thread<BtlAsyncOut>,
+}
+
+priv fn btl_async_run(move a: BtlAsyncArg) -> BtlAsyncOut needs { std.sys.Fs } {
+    let BtlAsyncArg { ch, path } = move a
+    let l = btl_log_new()
+    loop {
+        let msg_opt: Option<str> = try {
+            Option.Some(std.sync.Channel.recv(ch)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option.None,
+        }
+        let .Some(line) = move msg_opt else { break }
+        btl_log_push(mut l, line.clone())
+    }
+    std.sync.Channel.release(move ch)
+    let text = btl_log_text(l.clone())
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(path.clone(), bytes_of_str(text.clone()))?) } catch { e => .Err(e) }
+    if r is .Err(_) {
+        let m = "Cannot write ".clone()
+        m.push(path.clone())
+        return BtlAsyncOut { ok: false, msg: m.clone(), written: 0u64, dropped: l.dropped }
+    }
+    BtlAsyncOut { ok: true, msg: "".clone(), written: text.len(), dropped: l.dropped }
+}
+
+priv fn btl_async_start(path: str) -> Option<BtlAsync> needs { std.sys.Threads, std.sys.Fs } {
+    let ch = std.sync.Channel.new<str>(BTL_QUEUE_CAP)
+    let sink = std.sync.Channel.sink(ch)
+    let arg = BtlAsyncArg { ch: move ch, path: path.clone() }
+    let opts = std.sys.Thread.Options { name: .Some("bloodbound-log"), stack_bytes: .None }
+    match std.sys.Thread.spawn(move arg, opts, btl_async_run) {
+        .Ok(t) => .Some(BtlAsync { sink: move sink, thread: move t }),
+        .Err(err) => {
+            let BtlAsyncArg { ch: ch2, path: _ } = move err.arg
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ch2)
+            .None
+        },
+    }
+}
+
+priv fn btl_async_push(w: BtlAsync, line: str) -> bool {
+    let r = std.sync.Sink.try_send(w.sink, line.clone())
+    r is .Ok(_)
+}
+
+priv fn btl_async_finish(move w: BtlAsync) -> (BtlAsyncOut, bool) needs { std.sys.Clock } {
+    let BtlAsync { sink, thread } = move w
+    std.sync.Sink.close(sink)
+    let waited = 0u64
+    while waited < BTL_FINISH_WAIT_MS {
+        if std.sys.Thread.is_finished(thread) { break }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        waited += 1u64
+    }
+    let timed_out = !std.sys.Thread.is_finished(thread)
+    let out = std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move sink)
+    (out, timed_out)
+}
+// Btj/Btl tests over a synthetic asset directory (real comment strip, parse, patch chain and
+// events.log write). Vectors: tools/yaml/main.blood:1-40; tools/mcp-stdio/stdio_loop.blood:1-13.
+
+priv fn btj_t_write(dir: str, rel: str, text: str) -> bool needs { std.sys.Host } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(apath_cat(dir.clone(), rel.clone()), bytes_of_str(text.clone()))?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+
+priv fn btj_t_xs(n: u64) -> str {
+    let s = "".clone()
+    let i = 0u64
+    while i < n {
+        s.push("x".clone())
+        i += 1u64
+    }
+    s
+}
+
+priv fn btj_t_kv(v: str) -> str {
+    let s = "{\"k\":\"".clone()
+    s.push(v.clone())
+    s.push("\"}".clone())
+    s
+}
+
+priv fn btj_t_nest(depth: u64) -> str {
+    let s = "".clone()
+    let i = 0u64
+    while i < depth {
+        s.push("[".clone())
+        i += 1u64
+    }
+    s.push("0".clone())
+    i = 0u64
+    while i < depth {
+        s.push("]".clone())
+        i += 1u64
+    }
+    s
+}
+
+priv fn btj_t_array(n: u64) -> str {
+    let s = "[".clone()
+    let i = 0u64
+    while i < n {
+        if i > 0u64 { s.push(",".clone()) }
+        s.push("0".clone())
+        i += 1u64
+    }
+    s.push("]".clone())
+    s
+}
+
+priv fn btj_t_refs(n: u64) -> str {
+    let s = "[".clone()
+    let i = 0u64
+    while i < n {
+        if i > 0u64 { s.push(",".clone()) }
+        s.push("\"/ref.json\"".clone())
+        i += 1u64
+    }
+    s.push("]".clone())
+    s
+}
+
+test "bloodbound.Btj live json separates missing broken oversized and deep assets" {
+    provide { std.sys.Host } {
+        let dir = "_btj_a"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        assert btj_t_write(dir.clone(), "/ok.json".clone(), "{\"a\":1}".clone())
+        let big = btj_t_kv(btj_t_xs(262137u64))
+        assert big.len() == 262145u64
+        assert btj_t_write(dir.clone(), "/big.json".clone(), big.clone())
+        let atmax = btj_t_kv(btj_t_xs(262136u64))
+        assert atmax.len() == 262144u64
+        assert btj_t_write(dir.clone(), "/max.json".clone(), atmax.clone())
+        assert btj_t_write(dir.clone(), "/deep.json".clone(), btj_t_nest(65u64))
+        assert btj_t_write(dir.clone(), "/deep_ok.json".clone(), btj_t_nest(64u64))
+        assert btj_t_write(dir.clone(), "/nodes.json".clone(), btj_t_array(32768u64))
+        assert btj_t_write(dir.clone(), "/nodes_ok.json".clone(), btj_t_array(32767u64))
+        assert btj_t_write(dir.clone(), "/broken.json".clone(), "{\"a\":".clone())
+        assert btj_t_write(dir.clone(), "/comment.json".clone(), "{\"a\":1,\"b\":2/* [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[ */}".clone())
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let g0 = rs_new(1u64)
+            let ok = live_json_v2(assets.clone(), "/ok.json".clone(), 5i64, mut g0, 0u64)
+            assert ok.1 == "" && star_json_opt_query_int(ok.0.clone(), "a") == .Some(1i64)
+            let g1 = rs_new(1u64)
+            let miss = live_json_v2(assets.clone(), "/nope.json".clone(), 5i64, mut g1, 0u64)
+            assert miss.1 == "No such asset '/nope.json'"
+            let g2 = rs_new(1u64)
+            let bad = live_json_v2(assets.clone(), "/broken.json".clone(), 5i64, mut g2, 0u64)
+            assert bad.1 == "Invalid JSON /broken.json"
+            let g3 = rs_new(1u64)
+            let over = live_json_v2(assets.clone(), "/big.json".clone(), 5i64, mut g3, 0u64)
+            assert over.1 == "Asset JSON too large: /big.json (262145 bytes > 262144)"
+            let g4 = rs_new(1u64)
+            let fit = live_json_v2(assets.clone(), "/max.json".clone(), 5i64, mut g4, 0u64)
+            assert fit.1 == ""
+            let g5 = rs_new(1u64)
+            let deep = live_json_v2(assets.clone(), "/deep.json".clone(), 5i64, mut g5, 0u64)
+            assert deep.1 == "Asset JSON nesting exceeds 64 levels: /deep.json"
+            let g6 = rs_new(1u64)
+            let deep_ok = live_json_v2(assets.clone(), "/deep_ok.json".clone(), 5i64, mut g6, 0u64)
+            assert deep_ok.1 == ""
+            let g7 = rs_new(1u64)
+            let nodes = live_json_v2(assets.clone(), "/nodes.json".clone(), 5i64, mut g7, 0u64)
+            assert nodes.1 == "Asset JSON has more than 32768 nodes: /nodes.json"
+            let g8 = rs_new(1u64)
+            let nodes_ok = live_json_v2(assets.clone(), "/nodes_ok.json".clone(), 5i64, mut g8, 0u64)
+            assert nodes_ok.1 == ""
+            let g9 = rs_new(1u64)
+            let cm = live_json_v2(assets.clone(), "/comment.json".clone(), 5i64, mut g9, 0u64)
+            assert cm.1 == "" && star_json_opt_query_int(cm.0.clone(), "b") == .Some(2i64)
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+test "bloodbound.Btj live json keeps wide integers as exact text" {
+    provide { std.sys.Host } {
+        let dir = "_btj_b"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let doc = "{\"small\":1,\"u64\":18446744073709551615,\"min\":-9223372036854775808,\"wide\":123456789012345678901234567890,\"negwide\":-123456789012345678901234567890,\"f\":1.5,\"exp\":1e3}"
+        assert btj_t_write(dir.clone(), "/nums.json".clone(), doc.clone())
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let g0 = rs_new(1u64)
+            let r = live_json_v2(assets.clone(), "/nums.json".clone(), 5i64, mut g0, 0u64)
+            assert r.1 == ""
+            let d = r.0.clone()
+            assert star_json_opt_query_int(d.clone(), "small") == .Some(1i64)
+            assert star_json_opt_query_uint(d.clone(), "u64") == .Some(18446744073709551615u64)
+            assert star_json_opt_query_int(d.clone(), "min") == .Some(std.i64.MIN)
+            assert star_json_opt_query_string(d.clone(), "wide") == .Some("123456789012345678901234567890")
+            assert star_json_opt_query_string(d.clone(), "negwide") == .Some("-123456789012345678901234567890")
+            assert star_json_opt_query_int(d.clone(), "wide") is .None
+            assert star_json_opt_query_double(d.clone(), "f") == .Some(1.5)
+            assert star_json_opt_query_double(d.clone(), "exp") == .Some(1000.0)
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+test "bloodbound.Btj live json patch chain enforces size depth and reference limits" {
+    provide { std.sys.Host } {
+        let dir = "_btj_c"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        assert btj_t_write(dir.clone(), "/ref.json".clone(), "{\"z\":1}".clone())
+        assert btj_t_write(dir.clone(), "/big.json".clone(), "{\"a\":1}".clone())
+        let bigp = btj_t_kv(btj_t_xs(262137u64))
+        assert bigp.len() == 262145u64
+        assert btj_t_write(dir.clone(), "/big.json.patch".clone(), bigp.clone())
+        assert btj_t_write(dir.clone(), "/deep.json".clone(), "{\"a\":1}".clone())
+        assert btj_t_write(dir.clone(), "/deep.json.patch".clone(), btj_t_nest(65u64))
+        assert btj_t_write(dir.clone(), "/broken.json".clone(), "{\"a\":1}".clone())
+        assert btj_t_write(dir.clone(), "/broken.json.patch".clone(), "{".clone())
+        assert btj_t_write(dir.clone(), "/refs.json".clone(), "{\"a\":1}".clone())
+        assert btj_t_write(dir.clone(), "/refs.json.patch".clone(), btj_t_refs(257u64))
+        assert btj_t_write(dir.clone(), "/refs_ok.json".clone(), "{\"a\":1}".clone())
+        assert btj_t_write(dir.clone(), "/refs_ok.json.patch".clone(), btj_t_refs(256u64))
+        assert btj_t_write(dir.clone(), "/chain.json".clone(), "{\"a\":1}".clone())
+        assert btj_t_write(dir.clone(), "/chain.json.patchlist".clone(), "[{\"patches\":[\"/c1.patch\",\"/c2.patch\",\"/c3.patch\",\"/c4.patch\",\"/c5.patch\"],\"paths\":[\"/chain.json\"]}]".clone())
+        let k = 1u64
+        while k <= 5u64 {
+            let p = btj_t_kv(btj_t_xs(249992u64))
+            assert p.len() == 250000u64
+            assert btj_t_write(dir.clone(), "/c${k}.patch".clone(), p.clone())
+            k += 1u64
+        }
+        let assets = e218c_blank_assets()
+        assert live_open(vec_str1(dir.clone()), mut assets) == ""
+        provide { Lua53 } {
+            let g0 = rs_new(1u64)
+            let bigp_r = live_json_v2(assets.clone(), "/big.json".clone(), 5i64, mut g0, 0u64)
+            assert bigp_r.1 == "JSON patch too large: /big.json.patch (262145 bytes > 262144)"
+            let g1 = rs_new(1u64)
+            let deep = live_json_v2(assets.clone(), "/deep.json".clone(), 5i64, mut g1, 0u64)
+            assert deep.1 == "JSON patch nesting exceeds 64 levels: /deep.json.patch"
+            let g2 = rs_new(1u64)
+            let broken = live_json_v2(assets.clone(), "/broken.json".clone(), 5i64, mut g2, 0u64)
+            assert broken.1 == "Cannot parse json patch file: /broken.json.patch"
+            let g3 = rs_new(1u64)
+            let refs = live_json_v2(assets.clone(), "/refs.json".clone(), 5i64, mut g3, 0u64)
+            assert refs.1 == "JSON patch chain has more than 256 references: /refs.json.patch"
+            let g4 = rs_new(1u64)
+            let refs_ok = live_json_v2(assets.clone(), "/refs_ok.json".clone(), 5i64, mut g4, 0u64)
+            assert refs_ok.1 == "" && star_json_opt_query_int(refs_ok.0.clone(), "a") == .Some(1i64)
+            let g5 = rs_new(1u64)
+            let chain = live_json_v2(assets.clone(), "/chain.json".clone(), 5i64, mut g5, 0u64)
+            assert chain.1 == "JSON patch chain too large: /c5.patch (1250000 bytes > 1048576)"
+        }
+        e218c_live_close(assets)
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+test "bloodbound.Btl bounded log writer caps buffer and marks dropped lines" {
+    provide { std.sys.Host } {
+        let dir = "_btl_a"
+        let _ = e218c_rm(dir.clone())
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let l = btl_log_new()
+        let i = 0u64
+        while i < 5000u64 {
+            btl_log_push(mut l, "line ${i}".clone())
+            i += 1u64
+        }
+        let text = btl_log_text(l.clone())
+        assert l.lines.len() == 4096u64 && l.dropped == 904u64
+        assert contains_str(text.clone(), "line 0".clone())
+        assert contains_str(text.clone(), "line 4095".clone())
+        assert contains_str(text.clone(), "... 904 lines dropped".clone())
+        assert !contains_str(text.clone(), "line 4096".clone())
+        let l2 = btl_log_new()
+        btl_log_push(mut l2, btj_t_xs(262145u64))
+        assert l2.lines.len() == 0u64 && l2.dropped == 1u64
+        assert btl_log_text(l2.clone()) == "... 1 lines dropped\n".clone()
+        let many = Vec.new<str>()
+        let j = 0u64
+        while j < 6000u64 {
+            many.push("row ${j}".clone())
+            j += 1u64
+        }
+        let saved = btl_save_log(apath_cat(dir.clone(), "/events.log".clone()), many.clone())
+        assert saved.0 && saved.1 == ""
+        let back = std.sys.Fs.read_text(apath_cat(dir.clone(), "/events.log".clone()))?
+        assert back.len() <= 262_144u64 + 32u64
+        assert contains_str(back.clone(), "row 0".clone())
+        assert contains_str(back.clone(), "row 4095".clone())
+        assert contains_str(back.clone(), "... 1904 lines dropped".clone())
+        assert !contains_str(back.clone(), "row 4096".clone())
+        let bad = btl_save_log(dir.clone(), many.clone())
+        assert !bad.0 && bad.1 == "Cannot write $dir".clone()
+        let _ = e218c_rm(dir.clone())
+    }
+}
+
+priv fn btl_t_push_finish(move w: BtlAsync) -> (u64, u64, BtlAsyncOut, i64) needs { std.sys.Clock } {
+    let accepted = 0u64
+    let dropped = 0u64
+    let i = 0u64
+    while i < 600u64 {
+        if btl_async_push(w, "async ${i}".clone()) { accepted += 1u64 } else { dropped += 1u64 }
+        i += 1u64
+    }
+    let t0 = std.sys.Clock.wall().ns
+    let fin = btl_async_finish(move w)
+    let dt = std.sys.Clock.wall().ns - t0
+    (accepted, dropped, fin.0, dt)
+}
+
+test "bloodbound.Btl async log writer drops on a full queue and finishes inside the wait budget" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live } {
+            let dir = "_btl_b"
+            let _ = e218c_rm(dir.clone())
+            std.sys.Fs.make_dir_all(dir.clone())?
+            let path = apath_cat(dir.clone(), "/events.log".clone())
+            let w_o = btl_async_start(path.clone())
+            let blank = BtlAsyncOut { ok: false, msg: "spawn failed".clone(), written: 0u64, dropped: 0u64 }
+            let r = match w_o {
+                .Some(w) => btl_t_push_finish(w),
+                .None => (0u64, 0u64, blank.clone(), 0i64),
+            }
+            assert r.3 >= 0i64 && r.3 < 2000000000i64
+            assert r.2.ok
+            assert r.0 + r.1 == 600u64
+            assert r.0 > 0u64
+            assert r.2.written > 0u64
+            let back = std.sys.Fs.read_text(path.clone())?
+            assert contains_str(back.clone(), "async 0".clone())
+            assert r.2.written == back.len()
+            let _ = e218c_rm(dir.clone())
+        }
     }
 }

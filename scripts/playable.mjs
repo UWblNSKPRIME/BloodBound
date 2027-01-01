@@ -17,6 +17,20 @@ const WORKSHOP = process.env.BLOODBOUND_WORKSHOP || "D:/Steam/steamapps/workshop
 const RUNS_DIR = process.env.PLAYABLE_RUNS || "D:/Projects/BloodStarBound/.playable-runs";
 const EXE = path.join(ROOT, "bloodbound.exe");
 
+const MAX_LOG_BYTES = 1_048_576;
+
+function boundedText(text, cap = MAX_LOG_BYTES) {
+  const buf = Buffer.from(text);
+  if (buf.length <= cap) return text;
+  return `${buf.subarray(0, cap).toString("utf8")}
+[playable] ${buf.length - cap} bytes dropped (cap ${cap})
+`;
+}
+
+function writeBounded(file, text, cap = MAX_LOG_BYTES) {
+  writeFileSync(file, boundedText(text, cap));
+}
+
 const SCENARIOS = {
   baseline: {
     command: "baseline",
@@ -168,7 +182,7 @@ function runCheck(check, runDir, timeoutMs) {
     const logPath = path.join(dir, "events.log");
     const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
     const { problems, frames } = titleFramesProblems(dir, log);
-    writeFileSync(logFile, `${frames.map((f) => `${f.name} ${f.bytes} ${f.sha256}`).join("\n")}\n`);
+    writeBounded(logFile, `${frames.map((f) => `${f.name} ${f.bytes} ${f.sha256}`).join("\n")}\n`);
     return {
       id: check.id,
       ok: problems.length === 0,
@@ -184,7 +198,7 @@ function runCheck(check, runDir, timeoutMs) {
   const args = typeof check.args === "function" ? check.args(runDir) : check.args;
   const r = check.kind === "exe" || check.kind === "reference" ? exe(args, timeoutMs, check.env) : blood(args, logFile, timeoutMs);
   const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
-  writeFileSync(logFile, output);
+  writeBounded(logFile, output);
   const exitCode = r.status ?? (r.error ? 1 : 0);
   const errorLines = check.errorLines ? output.split(/\r?\n/).filter((l) => l.includes(check.errorLines)).length : 0;
   let ok;
@@ -204,7 +218,7 @@ function runCheck(check, runDir, timeoutMs) {
   if (check.kind === "reference") {
     const doc = referenceDocument(output);
     const line = output.split(/\r?\n/).find((l) => l.startsWith("{") && l.trim().endsWith("}")) ?? "";
-    writeFileSync(path.join(runDir, "references", `${check.asset.replace(/[^a-z0-9.]/gi, "_")}.json`), line);
+    writeBounded(path.join(runDir, "references", `${check.asset.replace(/[^a-z0-9.]/gi, "_")}.json`), line);
     result.reference = {
       asset: check.asset,
       parsed: Boolean(doc),
@@ -280,8 +294,8 @@ function runScenario(name, opts) {
     manifestAfter.sources = parseSources(readFileSync(path.join(runDir, previewCheck.log), "utf8"));
   }
 
-  writeFileSync(path.join(runDir, "manifest.json"), JSON.stringify(manifestAfter, null, 2));
-  writeFileSync(path.join(runDir, "results.json"), JSON.stringify({ runId, results }, null, 2));
+  writeBounded(path.join(runDir, "manifest.json"), JSON.stringify(manifestAfter, null, 2));
+  writeBounded(path.join(runDir, "results.json"), JSON.stringify({ runId, results }, null, 2));
 
   const failed = results.filter((r) => r && r.ok === false);
   const skipped = results.filter((r) => r && r.skipped);
@@ -300,7 +314,7 @@ function runScenario(name, opts) {
     failed.length ? `Verdict: FAIL (${failed.length} failing checks)` : skipped.length ? "Verdict: PARTIAL (checks skipped)" : "Verdict: PASS",
     "",
   ].join("\n");
-  writeFileSync(path.join(runDir, "report.md"), report);
+  writeBounded(path.join(runDir, "report.md"), report);
 
   console.log(`run dir: ${runDir}`);
   console.log(failed.length ? `${name} FAIL: ${failed.map((r) => r.id).join(", ")}` : `${name} PASS`);
