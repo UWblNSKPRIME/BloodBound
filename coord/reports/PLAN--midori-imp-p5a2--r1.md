@@ -34,17 +34,18 @@ behaviour are unchanged; the `--mods-plan` driver is switched to the P5a-2 super
 
 Parts (append order for ORC: `impl1.blood` then `tests1.blood` at the end of `main.blood`):
 
-- `/tmp/midori/p5a2/parts/impl1.blood` — 812 lines, prefix `p5a2_` / `P5a2*`, SHA256 `77e2398125b0…fbf894`.
-- `/tmp/midori/p5a2/parts/tests1.blood` — 148 lines, 2 tests `bloodbound.P5a2 …` + fixture helpers, SHA256
-  `bbbac8783207…c40d0f`.
-- Probe: `/tmp/midori/p5a2/probe/` — `main.blood` cut at the P5a-1 integration (169 239 lines) + 812 + 148 plus the wiring below (= 170 202 lines). The repo's current main is HEAD 43be5b3 with P5a-1 and P5a-3 also landed (171 308 lines); the two anchor edits below are by code text.
+- `/tmp/midori/p5a2/parts/impl1.blood` — 813 lines, prefix `p5a2_` / `P5a2*`, SHA256 `281b7d339c5d…cb624ac`.
+- `/tmp/midori/p5a2/parts/tests1.blood` — 150 lines, 2 tests `bloodbound.P5a2 …` + fixture helpers, SHA256
+  `74ba519d0730…651db22`.
+- Probe: `/tmp/midori/p5a2/probe/` — `main.blood` at HEAD 43be5b3 (169 238 lines, P5a-1 integrated, P5a-3 not)
+  + 813 + 150 plus the wiring below (= 170 205 lines).
   Symbols `p5a2_|P5a2|P5A2_` in `main.blood`: 0.
 
 ### Ops added (host op string → Lua method)
 
 | Lua method | host op | behaviour matching `StarAssets.cpp` |
 |---|---|---|
-| `assets.byExtension(ext)` | `assets.by_extension` | paths whose filename extension (lowercased, leading `.` stripped) equals `ext`; returns an array table |
+| `assets.byExtension(ext)` | `assets.by_extension` | paths whose filename extension (lowercased; a leading `.` in `ext` is stripped, as `Assets::scanExtension` does) equals `ext`; returns an array table |
 | `assets.scan(a)` / `assets.scan(a, b)` | `assets.scan` | one arg: extension form for `.ext` (single dot), all files for `""`, else case-insensitive suffix; two args: case-insensitive prefix + extension/suffix filter |
 | `assets.image(path)` | `assets.image_size` | validates the asset is a PNG (`png_read_metadata`); returns an image object whose `:size()` is `jarray{w, h}`; missing → `No such asset '<path>'` |
 | `assets.frames(path)` | `assets.frames` | `bestFramesSpecification` search (`<name>.frames` then `default.frames` up to root), `fspec_parse` + aliases → `{aliases, frames, file}` or `null` |
@@ -89,7 +90,7 @@ a nil value (field 'assetSources')`. No synthetic message is produced.
 
 | Test | Input | Expected | Blood actual |
 |---|---|---|---|
-| `bloodbound.P5a2 loading scripts use the remaining asset ops and memory sources` | base.pak (`/data.json`, `/gone.json`, `/extra.object`, `/thing.frames`, 1×1 `/img.png`) + alpha onLoad/postLoad | onLoad: `image:size()`=[1,1]; `byExtension("object")`=[/extra.object]; `scan("/data",".json")`=[/data.json]; `scan(".json")` count 2; `scan("/img.png")`; `add` hidden in same group; `patch` added file and base file (json), missing target false; `erase` true then false; `set/getConfiguration` and `set/getConfigurationPath` with guards; `frames` 16×16 grid. postLoad: added `/gen.json` visible, `/data.json` patched `{a:1,b:99}`, `/n.json` patched `{x:1,y:2}`, gone, `/imgcopy.png`, `origin` ends `::onLoad`, `sourceMetadata(o).name == '"alpha"::onLoad'`; 2 calls, 2 scripts, 0 errors, 5 added in onLoad | matches |
+| `bloodbound.P5a2 loading scripts use the remaining asset ops and memory sources` | base.pak (`/data.json`, `/gone.json`, `/extra.object`, `/thing.frames`, 1×1 `/img.png`) + alpha onLoad/postLoad | onLoad: `image:size()`=[1,1]; `byExtension("object")` and `byExtension(".object")` both =[/extra.object]; `scan("/data",".json")`=[/data.json]; `scan(".json")` count 2; `scan("/img.png")`; `add` hidden in same group; `patch` added file and base file (json), missing target false; `erase` true then false; `set/getConfiguration` and `set/getConfigurationPath` with guards; `frames` 16×16 grid. postLoad: added `/gen.json` visible, `/data.json` patched `{a:1,b:99}`, `/n.json` patched `{x:1,y:2}`, gone, `/imgcopy.png`, `origin` ends `::onLoad`, `sourceMetadata(o).name == '"alpha"::onLoad'`; 2 calls, 2 scripts, 0 errors, 5 added in onLoad | matches |
 | `bloodbound.P5a2 unknown asset field fails with the original lua message` | base + `unknown` mod postLoad `detect.lua`, `fatal.lua`, `after.lua` | pcall on `assets.assetSources()` fails with `attempt to call a nil value (field 'assetSources')`; direct call stops the group at line 1 with `[string "/scripts/fatal.lua"]:1: attempt to call a nil value (field 'assetSources')`; `after.lua` not run; 1 call, 2 scripts, 1 error, exit 0 | matches |
 
 Counts: `listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0`.
@@ -117,7 +118,7 @@ bun D:/Projects/BloodStarBound/BloodBound/scripts/playable.mjs parts \
 |---|---|
 | `blood check probe.blood` | `ok: check` |
 | targeted `bloodbound.P5a2` | `listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0` |
-| full probe suite (782 tests) | `ok listed=0 picked=782 executed=782 passed=782 failed=0 skipped=0 refused=0` (85.1 s) |
+| full probe suite (782 tests) | `ok listed=0 picked=782 executed=782 passed=782 failed=0 skipped=0 refused=0` (targeted + full run 120.4 s) |
 | `check-comments.mjs` on both parts | 0 findings (exit 0) |
 | `playable.mjs parts` | ok / ok |
 | symbols `p5a2_\|P5a2\|P5A2_` in `main.blood` | 0 |
@@ -166,15 +167,15 @@ and `setConfigurationPath("obj.value", 42)` succeed and `getConfigurationPath("o
 
 ## Changes for ORC
 
-Current main is HEAD 43be5b3 (main.blood 171 308 lines) with P5a-1 (`--mods-plan` → `p5a3_mods_session` now, since
-P5a-3 landed too). Apply the two anchor edits by text and route the live executor as follows.
+Baseline: HEAD 43be5b3 (main.blood 169 238 lines, P5a-1 only). Apply the two anchor edits by text and point
+`--mods-plan` at the P5a-2 superset.
 
-1. In `lua53x_prelude()` (main.blood:136976-136980), after the last `code.push("end\n")` and before the returned
-   `code`, add:
+1. In `lua53x_prelude()` (main.blood:136961-136965 at 43be5b3), after the last `code.push("end\n")` and before the
+   returned `code`, add:
    ```blood
        code.push(p5a2_assets_lua())
    ```
-2. In `lua53x_host` (main.blood:137324), replace the final `lua53x_err("unknown host operation $op")` with:
+2. In `lua53x_host` (main.blood:137309), replace the final `lua53x_err("unknown host operation $op")` with:
    ```blood
        let p5a2_fb = p5a2_mem_new()
        let p5a2_r = p5a2_host_ops(op.clone(), arg.clone(), assets.clone(), seconds, mut state, mut p5a2_fb, depth)
@@ -183,17 +184,13 @@ P5a-3 landed too). Apply the two anchor edits by text and route the live executo
    ```
    (patch contexts then resolve the new base ops, e.g. `assets.image`; with no mem overlay the existing ops never
    reach this fallback.)
-3. Live `--mods-plan` driver: on current main it is `p5a3_mods_session` → `p5a3_run` → `p5a3_pass` → `p5a1_group`
-   (main.blood:169694-169760). Thread one `P5a2Mem` through both passes so onLoad-added assets are visible to
-   postLoad:
-   - in `p5a3_run`, `let mem = p5a2_mem_new()` before the first `p5a3_pass`;
-   - `p5a3_pass(..., mut mem: P5a2Mem)` and call
-     `p5a2_group(reg.clone(), call.clone(), sources[i].files.clone(), assets.clone(), seconds.clone(), mut calls, mut mem)`
-     instead of `p5a1_group`.
-   (If P5a-2 lands before P5a-3 instead, the same change is: `p5a1_run`/`p5a1_group` gain a threaded `P5a2Mem`, or
-   `live_args --mods-plan` calls `p5a2_mods_session`.)
-4. Append `parts/impl1.blood` + `parts/tests1.blood` at the end of `main.blood`. P5a-1's 3 tests and their
-   `p5a1_run` path stay unchanged.
+3. `--mods-plan` in `live_args` (main.blood:64425): `p5a1_mods_session(assets.clone(), seconds.clone())` →
+   `p5a2_mods_session(assets.clone(), seconds.clone())`. Output format is identical to P5a-1; `p5a1_run` and its 3
+   tests stay untouched.
+4. If P5a-3 is integrated in the same main, its `p5a3_run`/`p5a3_pass` (which currently call `p5a1_group`) must
+   thread one `P5a2Mem` across onLoad/postLoad and call `p5a2_group(...)` so `assets.add` from onLoad is visible to
+   postLoad; the `--mods-plan` session then stays `p5a3_mods_session`.
+5. Append `parts/impl1.blood` + `parts/tests1.blood` at the end of `main.blood`.
 
 ## Deferred / Injected / Divergence
 
