@@ -165644,3 +165644,1638 @@ test "bloodbound.P4s save on exit restores the world on load" {
         let _ = p4s_remove_tree(root.clone())
     }
 }
+// P4a-2 pickup and inventory moves (StarWorldClient.cpp:1445-1470,2239-2242; StarPlayer.cpp:802-815,1291-1324,1378-1389;
+// frontend/StarInventory.cpp:42-110; frontend/StarActionBar.cpp:120-215,307-345). Injected: P4hWorld.drops is the world
+// drop list, Pinv the inventory; Deferred: drop motion/physics, pickup sounds, shift-click containers/merchants/panes,
+// augment items, active-item refresh.
+
+priv struct P4pPlayer {
+    world: P4hWorld,
+    inv: Pinv,
+    entity_id: i64,
+    dead: bool,
+}
+priv struct P4pRes { ok: bool, etype: str, err: str, player: P4pPlayer }
+priv struct P4pFitRes { ok: bool, etype: str, err: str, count: u64, player: P4pPlayer }
+priv struct P4pPickupRes { ok: bool, etype: str, err: str, player: P4pPlayer, spill: Option<EgItem> }
+priv struct P4pScanRes { ok: bool, etype: str, err: str, player: P4pPlayer, requested: Vec<i64> }
+priv struct P4pTakeRes { world: P4hWorld, taken: Option<EgItem> }
+
+priv fn p4p_res_ok(p: P4pPlayer) -> P4pRes { P4pRes { ok: true, etype: "".clone(), err: "".clone(), player: p.clone() } }
+priv fn p4p_res_err(etype: str, err: str, p: P4pPlayer) -> P4pRes { P4pRes { ok: false, etype: etype.clone(), err: err.clone(), player: p.clone() } }
+priv fn p4p_geom(w: P4hWorld) -> WorldGeom { WorldGeom { w: w.srv.grid.w.to_f64(), h: w.srv.grid.h.to_f64() } }
+priv fn p4p_i64_in(xs: Vec<i64>, v: i64) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == v { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// Player::itemsCanHold (StarPlayer.cpp:1291-1293)
+priv fn p4p_items_can_hold(p0: P4pPlayer, item0: Option<EgItem>) -> P4pFitRes {
+    let p = p0.clone()
+    let f = pinv_items_can_fit(p.inv.clone(), item0.clone(), p.world.item_db.clone())
+    p.inv = f.inv.clone()
+    if f.ok == false { return P4pFitRes { ok: false, etype: f.etype.clone(), err: f.err.clone(), count: 0u64, player: p.clone() } }
+    P4pFitRes { ok: true, etype: "".clone(), err: "".clone(), count: f.value.clone(), player: p.clone() }
+}
+
+// Player::triggerPickupEvents (StarPlayer.cpp:1318-1355): blueprint/collectable/radio/cinematic/quest hooks Deferred.
+priv fn p4p_trigger_pickup_events(p0: P4pPlayer, item0: EgItem) -> (P4pPlayer, EgItem) {
+    let p = p0.clone()
+    let item = item0.clone()
+    let v = eg_item_iv(item.clone(), "consumeOnPickup".clone(), std.json.Value.Null)
+    let consume = v is .Bool { value: true }
+    if consume { item = eg_item_consume(item.clone(), item.count.clone()).0.clone() }
+    p.world.events.push("pickup:${item.name}:${item.count}:${item.category}")
+    (p.clone(), item.clone())
+}
+
+// Player::pickupItems (StarPlayer.cpp:1295-1316); pickup sound Deferred.
+priv fn p4p_pickup_items(p0: P4pPlayer, items0: Option<EgItem>) -> P4pPickupRes {
+    let p = p0.clone()
+    if p.dead || items0 is .None {
+        return P4pPickupRes { ok: true, etype: "".clone(), err: "".clone(), player: p.clone(), spill: items0.clone() }
+    }
+    let it = items0 ?? eg_item_dummy()
+    let fit = pinv_items_can_fit(p.inv.clone(), .Some(it.clone()), p.world.item_db.clone())
+    if fit.ok == false { return P4pPickupRes { ok: false, etype: fit.etype.clone(), err: fit.err.clone(), player: p.clone(), spill: .None } }
+    p.inv = fit.inv.clone()
+    if fit.value == 0u64 {
+        return P4pPickupRes { ok: true, etype: "".clone(), err: "".clone(), player: p.clone(), spill: .Some(it.clone()) }
+    }
+    let te = p4p_trigger_pickup_events(p.clone(), it.clone())
+    p = te.0.clone()
+    it = te.1.clone()
+    let ad = pinv_add_items(p.inv.clone(), .Some(it.clone()), p.world.item_db.clone())
+    if ad.ok == false { return P4pPickupRes { ok: false, etype: ad.etype.clone(), err: ad.err.clone(), player: p.clone(), spill: .None } }
+    p.inv = ad.inv.clone()
+    P4pPickupRes { ok: true, etype: "".clone(), err: "".clone(), player: p.clone(), spill: ad.item.clone() }
+}
+
+// WorldClient::tryGiveMainPlayerItem (StarWorldClient.cpp:2239-2242) + Player::giveItem (StarPlayer.cpp:1314-1318)
+priv fn p4p_give_item(p0: P4pPlayer, item0: Option<EgItem>, pos: V2) -> P4pPickupRes {
+    let r = p4p_pickup_items(p0.clone(), item0.clone())
+    if r.ok == false { return r.clone() }
+    let p = r.player.clone()
+    if r.spill is .Some(sp) {
+        let d = p4h_spawn_drop(p.world.clone(), eg_item_descriptor(sp.clone()), pos.x.clone(), pos.y.clone())
+        p.world = d.world.clone()
+        if d.id is .Some(id) { p.world.events.push("spill:${id}:${sp.name}:${sp.count}") }
+    }
+    P4pPickupRes { ok: true, etype: "".clone(), err: "".clone(), player: p.clone(), spill: r.spill.clone() }
+}
+
+// WorldClient::update drop scan (StarWorldClient.cpp:1447-1470): requested set, takeBy, RequestDropPacket.
+priv fn p4p_pickup_scan(p0: P4pPlayer, req0: Vec<i64>, pos: V2, drop_dist: f64, latency: f64, step: u64, request_reset: i64) -> P4pScanRes {
+    let p = p0.clone()
+    let req = req0.clone()
+    if p.dead {
+        return P4pScanRes { ok: true, etype: "".clone(), err: "".clone(), player: p.clone(), requested: Vec.new<i64>() }
+    }
+    if request_reset > 0i64 && (step % request_reset.to_u64()) == 0u64 { req = Vec.new<i64>() }
+    let g = p4p_geom(p.world.clone())
+    let half = drop_dist / 2.0
+    let i = 0u64
+    while i < p.world.drops.len() {
+        let id = p.world.drops[i].0.clone()
+        let st = p.world.drops[i].1.clone()
+        let dp = V2 { x: st.pos_x.clone(), y: st.pos_y.clone() }
+        let d = wg_point_diff(g.clone(), dp.clone(), pos.clone())
+        let in_box = (dp.x - pos.x).abs() <= half && (dp.y - pos.y).abs() <= half
+        let dist2 = d.x * d.x + d.y * d.y
+        if idrop_can_take(st.clone()) && p4p_i64_in(req.clone(), id.clone()) == false && in_box && dist2 < drop_dist * drop_dist {
+            req.push(id.clone())
+            let fit = pinv_items_can_fit(p.inv.clone(), st.item.clone(), p.world.item_db.clone())
+            if fit.ok == false {
+                return P4pScanRes { ok: false, etype: fit.etype.clone(), err: fit.err.clone(), player: p.clone(), requested: req.clone() }
+            }
+            p.inv = fit.inv.clone()
+            if fit.value != 0u64 {
+                let tb = idrop_take_by(st.clone(), p.entity_id.clone(), latency / 1000.0)
+                p.world.drops[i].1 = tb.0.clone()
+                p.world.events.push("request:${id}")
+            }
+        }
+        i = i + 1u64
+    }
+    P4pScanRes { ok: true, etype: "".clone(), err: "".clone(), player: p.clone(), requested: req.clone() }
+}
+
+// WorldServer RequestDropPacket (StarWorldServer.cpp:565-571): master drop takeBy, GiveItemPacket descriptor.
+priv fn p4p_request_drop(w0: P4hWorld, drop_id: i64, player_entity: i64) -> P4pTakeRes {
+    let w = w0.clone()
+    let ent = em_entity(w.srv.wsv.map.clone(), drop_id.clone())
+    let is_drop = false
+    if ent is .Some(e) {
+        if e.ent_type == EF_TYPE_ITEM_DROP { is_drop = true }
+    }
+    if is_drop {
+        let i = 0u64
+        while i < w.drops.len() {
+            if w.drops[i].0 == drop_id {
+                let st = w.drops[i].1.clone()
+                if idrop_can_take(st.clone()) {
+                    let tb = idrop_take_by(st.clone(), player_entity.clone(), 0.0)
+                    w.drops[i].1 = tb.0.clone()
+                    if tb.1 is .Some(it) { w.events.push("give:${it.name}:${it.count}") }
+                    return P4pTakeRes { world: w.clone(), taken: tb.1.clone() }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    P4pTakeRes { world: w.clone(), taken: .None }
+}
+
+priv fn p4p_add_drop(w0: P4hWorld, st: IdropState) -> (P4hWorld, Option<i64>) {
+    let w = w0.clone()
+    let spec = p3s_spec_at(EF_TYPE_ITEM_DROP, st.pos_x.clone(), st.pos_y.clone(), WSV_CEM_SLAVE_ONLY)
+    let ar = p3s_srv_add_entity(w.srv.clone(), spec.clone(), 0u64, 0i64)
+    w.srv = ar.0.clone()
+    if ar.2 != "" {
+        w.events.push("dropErr:${ar.2}")
+        return (w.clone(), .None)
+    }
+    w.drops.push((ar.1.clone(), st.clone()))
+    (w.clone(), .Some(ar.1.clone()))
+}
+
+// Player::clearSwap (StarPlayer.cpp:1378-1389): unplaceable swap item is dropped at the player.
+priv fn p4p_clear_swap(p0: P4pPlayer, pos: V2) -> P4pRes {
+    let p = p0.clone()
+    let c = pinv_clear_swap(p.inv.clone(), p.world.item_db.clone())
+    if c.ok == false { return p4p_res_err(c.etype.clone(), c.err.clone(), p.clone()) }
+    p.inv = c.inv.clone()
+    if c.flag == false {
+        let tk = pinv_take_slot(p.inv.clone(), invt_slot_swap())
+        if tk.ok == false { return p4p_res_err(tk.etype.clone(), tk.err.clone(), p.clone()) }
+        p.inv = tk.inv.clone()
+        if tk.item is .Some(it) {
+            let d = p4h_spawn_drop(p.world.clone(), eg_item_descriptor(it.clone()), pos.x.clone(), pos.y.clone())
+            p.world = d.world.clone()
+        }
+    }
+    p4p_res_ok(p.clone())
+}
+
+// Player::dropItem (StarPlayer.cpp:802-815); canUseTool Deferred (E221g active item).
+priv fn p4p_drop_item(p0: P4pPlayer, pos: V2, vel: V2, aim: V2, can_use_tool: bool) -> P4pRes {
+    let p = p0.clone()
+    if can_use_tool == false { return p4p_res_ok(p.clone()) }
+    let g = p4p_geom(p.world.clone())
+    let dir = wg_point_diff(g.clone(), aim.clone(), pos.clone())
+    let hs = pinv_primary_held_slot(p.inv.clone())
+    if hs.ok == false { return p4p_res_err(hs.etype.clone(), hs.err.clone(), p.clone()) }
+    p.inv = hs.inv.clone()
+    let ss = pinv_secondary_held_slot(p.inv.clone())
+    if ss.ok == false { return p4p_res_err(ss.etype.clone(), ss.err.clone(), p.clone()) }
+    p.inv = ss.inv.clone()
+    let slots = Vec.new<Option<InvSlot>>()
+    slots.push(hs.slot.clone())
+    slots.push(ss.slot.clone())
+    let i = 0u64
+    let done = false
+    while i < slots.len() && done == false {
+        if slots[i] is .Some(sl) {
+            let tk = pinv_take_slot(p.inv.clone(), sl.clone())
+            if tk.ok == false { return p4p_res_err(tk.etype.clone(), tk.err.clone(), p.clone()) }
+            p.inv = tk.inv.clone()
+            if tk.item is .Some(it) {
+                let st = idrop_throw_drop(.Some(it.clone()), pos.x.clone(), pos.y.clone(), vel.x.clone(), vel.y.clone(),
+                    dir.x.clone(), dir.y.clone(), false, p.world.idconfig.clone(), p.world.global_config.clone())
+                if st is .Some(d) {
+                    let ad = p4p_add_drop(p.world.clone(), d.clone())
+                    p.world = ad.0.clone()
+                }
+                done = true
+            }
+        }
+        i = i + 1u64
+    }
+    p4p_res_ok(p.clone())
+}
+
+priv fn p4p_swap_to_slot(p0: P4pPlayer, slot0: InvSlot) -> P4pRes {
+    let p = p0.clone()
+    if p.inv.swap_slot is .Some(sw) {
+        let tk = eg_item_take(sw.clone(), 1u64)
+        p.inv.swap_slot = .Some(tk.0.clone())
+        let si = pinv_set_item(p.inv.clone(), slot0.clone(), tk.1.clone(), p.world.item_db.clone())
+        if si.ok == false { return p4p_res_err(si.etype.clone(), si.err.clone(), p.clone()) }
+        p.inv = si.inv.clone()
+    }
+    p4p_res_ok(p.clone())
+}
+
+// rightClickCallback (frontend/StarInventory.cpp:70-110); AugmentItem branch Deferred.
+priv fn p4p_click_right(p0: P4pPlayer, slot0: InvSlot, shift: bool) -> P4pRes {
+    let p = p0.clone()
+    let idb = p.world.item_db.clone()
+    let slot = pinv_slot_norm(slot0.clone())
+    let at = pinv_items_at(p.inv.clone(), slot.clone())
+    if at.ok == false { return p4p_res_err(at.etype.clone(), at.err.clone(), p.clone()) }
+    p.inv = at.inv.clone()
+    if at.item is .Some(slot_item) {
+        let sw = p.inv.swap_slot.clone()
+        let can_take = true
+        if sw is .Some(swi) {
+            if swi.count != 0u64 && eg_item_could_stack(swi.clone(), slot_item.clone()) == 0u64 { can_take = false }
+        }
+        if can_take {
+            let count = slot_item.max_stack.clone()
+            if sw is .Some(swi2) {
+                if swi2.count != 0u64 { count = eg_item_could_stack(swi2.clone(), slot_item.clone()) }
+            }
+            if shift {
+                let h = slot_item.count / 2u64
+                if count > h { count = h }
+                if count < 1u64 { count = 1u64 }
+            } else {
+                count = 1u64
+            }
+            let tk = eg_item_take(slot_item.clone(), count.clone())
+            let st = pinv_slot_store(p.inv.clone(), slot.clone(), .Some(tk.0.clone()))
+            if st.ok == false { return p4p_res_err(st.etype.clone(), st.err.clone(), p.clone()) }
+            p.inv = st.inv.clone()
+            if tk.1 is .Some(taken) {
+                if p.inv.swap_slot is .Some(swi3) {
+                    let ms = eg_item_stack_with(swi3.clone(), taken.clone())
+                    p.inv.swap_slot = .Some(ms.0.clone())
+                } else {
+                    let ss = pinv_set_swap_slot_item(p.inv.clone(), .Some(taken.clone()), idb.clone())
+                    if ss.ok == false { return p4p_res_err(ss.etype.clone(), ss.err.clone(), p.clone()) }
+                    p.inv = ss.inv.clone()
+                }
+            }
+        }
+    } else if p.inv.swap_slot is .Some(swap_item) {
+        if slot.kind == 0i64 {
+            if pinv_item_allowed_as_equipment(.Some(swap_item.clone()), slot.equipment.clone()) {
+                let m = p4p_swap_to_slot(p.clone(), slot.clone())
+                if m.ok == false { return m.clone() }
+                p = m.player.clone()
+            }
+        } else if slot.kind == 3i64 {
+            let m = p4p_swap_to_slot(p.clone(), slot.clone())
+            if m.ok == false { return m.clone() }
+            p = m.player.clone()
+        } else if slot.kind == 1i64 {
+            let al = pinv_item_allowed_in_bag(.Some(swap_item.clone()), slot.bag_type.clone(), p.inv.cfg.clone(), idb.clone())
+            if al.0 == false { return p4p_res_err(al.1.clone(), al.2.clone(), p.clone()) }
+            if al.3 {
+                let m = p4p_swap_to_slot(p.clone(), slot.clone())
+                if m.ok == false { return m.clone() }
+                p = m.player.clone()
+            }
+        }
+    }
+    p4p_res_ok(p.clone())
+}
+
+// InventoryPane leftClickCallback (frontend/StarInventory.cpp:42-66): shift-click merchant/container/panes Deferred.
+priv fn p4p_click_left(p0: P4pPlayer, slot0: InvSlot, shift: bool) -> P4pRes {
+    let p = p0.clone()
+    let slot = pinv_slot_norm(slot0.clone())
+    if shift {
+        let at = pinv_items_at(p.inv.clone(), slot.clone())
+        if at.ok == false { return p4p_res_err(at.etype.clone(), at.err.clone(), p.clone()) }
+        p.inv = at.inv.clone()
+        if at.item is .Some(it) {
+            if it.count != 0u64 { p.world.events.push("defer:shiftClick:${invt_slot_format(slot.clone())}") }
+        }
+        return p4p_res_ok(p.clone())
+    }
+    let r = pinv_shift_swap(p.inv.clone(), slot.clone(), p.world.item_db.clone())
+    if r.ok == false { return p4p_res_err(r.etype.clone(), r.err.clone(), p.clone()) }
+    p.inv = r.inv.clone()
+    p4p_res_ok(p.clone())
+}
+
+// ActionBar::customBarClick (frontend/StarActionBar.cpp:307-319)
+priv fn p4p_bar_click(p0: P4pPlayer, index: i64, primary: bool) -> P4pRes {
+    let p = p0.clone()
+    if p.inv.swap_slot is .Some(sw) {
+        let r = if primary || eg_item_safe_two_handed(.Some(sw.clone())) {
+            pinv_set_custom_bar_primary_slot(p.inv.clone(), index.clone(), .Some(invt_slot_swap()))
+        } else {
+            pinv_set_custom_bar_secondary_slot(p.inv.clone(), index.clone(), .Some(invt_slot_swap()))
+        }
+        if r.ok == false { return p4p_res_err(r.etype.clone(), r.err.clone(), p.clone()) }
+        p.inv = r.inv.clone()
+        let c = pinv_clear_swap(p.inv.clone(), p.world.item_db.clone())
+        if c.ok == false { return p4p_res_err(c.etype.clone(), c.err.clone(), p.clone()) }
+        p.inv = c.inv.clone()
+    } else {
+        p.inv = pinv_select_action_bar_location(p.inv.clone(), invt_bar_custom(index.clone()))
+    }
+    p4p_res_ok(p.clone())
+}
+
+// ActionBar::customBarClickRight (frontend/StarActionBar.cpp:321-334)
+priv fn p4p_bar_click_right(p0: P4pPlayer, index: i64, primary: bool, inventory_open: bool) -> P4pRes {
+    let p = p0.clone()
+    if inventory_open == false { return p4p_res_ok(p.clone()) }
+    let ps = pinv_custom_bar_primary_slot(p.inv.clone(), index.clone())
+    if ps.ok == false { return p4p_res_err(ps.etype.clone(), ps.err.clone(), p.clone()) }
+    p.inv = ps.inv.clone()
+    let ss = pinv_custom_bar_secondary_slot(p.inv.clone(), index.clone())
+    if ss.ok == false { return p4p_res_err(ss.etype.clone(), ss.err.clone(), p.clone()) }
+    p.inv = ss.inv.clone()
+    let clear_primary = primary
+    if clear_primary == false && ps.slot is .Some(s) {
+        let at = pinv_items_at(p.inv.clone(), s.clone())
+        if at.ok == false { return p4p_res_err(at.etype.clone(), at.err.clone(), p.clone()) }
+        p.inv = at.inv.clone()
+        clear_primary = eg_item_safe_two_handed(at.item.clone())
+    }
+    let r = if clear_primary {
+        pinv_set_custom_bar_primary_slot(p.inv.clone(), index.clone(), .None)
+    } else {
+        pinv_set_custom_bar_secondary_slot(p.inv.clone(), index.clone(), .None)
+    }
+    if r.ok == false { return p4p_res_err(r.etype.clone(), r.err.clone(), p.clone()) }
+    p.inv = r.inv.clone()
+    p4p_res_ok(p.clone())
+}
+
+// ActionBar::sendEvent mouse wheel (frontend/StarActionBar.cpp:120-156)
+priv fn p4p_bar_wheel(p0: P4pPlayer, down: bool) -> P4pRes {
+    let p = p0.clone()
+    let cbi = pinv_custom_bar_indexes(p.inv.clone()).to_i64()
+    let ess = 4i64
+    let total = cbi + ess
+    let loc = pinv_selected_action_bar_location(p.inv.clone())
+    let index = 0i64
+    if loc.kind == 2i64 {
+        if down { index = 0i64 } else { index = total - 1i64 }
+    } else {
+        if loc.kind == 0i64 {
+            if loc.custom < cbi / 2i64 { index = loc.custom.clone() } else { index = loc.custom.clone() + ess }
+        } else {
+            index = cbi / 2i64 + loc.essential.clone()
+        }
+        if down { index = pmod_i64(index + 1i64, total.clone()) } else { index = pmod_i64(index - 1i64, total.clone()) }
+    }
+    let nl = if index < cbi / 2i64 { invt_bar_custom(index.clone()) } else {
+        if index < cbi / 2i64 + ess { invt_bar_essential(index - cbi / 2i64) } else { invt_bar_custom(index - ess) }
+    }
+    p.inv = pinv_select_action_bar_location(p.inv.clone(), nl.clone())
+    p4p_res_ok(p.clone())
+}
+
+// ActionBar::sendEvent InterfaceBar/EssentialBar keys (frontend/StarActionBar.cpp:172-181)
+priv fn p4p_bar_select(p0: P4pPlayer, essential: bool, index: i64) -> P4pRes {
+    let p = p0.clone()
+    if essential {
+        p.inv = pinv_select_action_bar_location(p.inv.clone(), invt_bar_essential(index.clone()))
+    } else {
+        p.inv = pinv_select_action_bar_location(p.inv.clone(), invt_bar_custom(index.clone()))
+    }
+    p4p_res_ok(p.clone())
+}
+
+// ActionBar::sendEvent InterfaceDeselectHands (frontend/StarActionBar.cpp:183-188)
+priv fn p4p_bar_deselect(p0: P4pPlayer, prev0: Option<ActionBarLoc>) -> (P4pPlayer, Option<ActionBarLoc>) {
+    let p = p0.clone()
+    let prev = prev0.clone()
+    let cur = pinv_selected_action_bar_location(p.inv.clone())
+    if cur.kind != 2i64 {
+        prev = .Some(cur.clone())
+        p.inv = pinv_select_action_bar_location(p.inv.clone(), invt_bar_empty())
+    } else {
+        if prev is .Some(pl) { p.inv = pinv_select_action_bar_location(p.inv.clone(), pl.clone()) }
+        let nothing: Option<ActionBarLoc> = .None
+        prev = nothing
+    }
+    (p.clone(), prev.clone())
+}
+
+// ActionBar::swapCustomBar (frontend/StarActionBar.cpp:340-342)
+priv fn p4p_bar_next_group(p0: P4pPlayer) -> P4pRes {
+    let p = p0.clone()
+    let n = pinv_custom_bar_groups(p.inv.clone())
+    if n > 0u64 {
+        p.inv = pinv_set_custom_bar_group(p.inv.clone(), (pinv_custom_bar_group(p.inv.clone()) + 1u64) % n.clone())
+    }
+    p4p_res_ok(p.clone())
+}
+priv fn p4p_t_idb() -> EgItemDb {
+    let idb = t3_tool_idb()
+    let idb = eg_idb_add_def(idb, EG_IT_MATERIAL, "wood".clone(), "/items/".clone(), t3_j("{\"itemName\":\"wood\",\"rarity\":\"common\",\"maxStack\":100}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "potion".clone(), "/items/".clone(), t3_j("{\"itemName\":\"potion\",\"rarity\":\"common\",\"maxStack\":10,\"consumeOnPickup\":true,\"category\":\"meds\"}"), empty_json_obj())
+    eg_idb_add_def(idb, EG_IT_GENERIC, "ghostcap".clone(), "/items/".clone(), t3_j("{\"itemName\":\"ghostcap\",\"rarity\":\"common\",\"maxStack\":10,\"category\":\"trash\"}"), empty_json_obj())
+}
+priv fn p4p_t_player(cfg: PinvConfig) -> P4pPlayer {
+    let w = p4h_t_world(5u64)
+    w.item_db = p4p_t_idb()
+    P4pPlayer { world: w.clone(), inv: pinv_new(cfg).inv.clone(), entity_id: 1i64, dead: false }
+}
+priv fn p4p_t_desc(name: str, count: u64) -> SDesc {
+    let r = eg_desc_new(name.clone(), count.clone(), empty_json_obj())
+    assert r.ok
+    r.d
+}
+priv fn p4p_t_get(inv: Pinv, slot: InvSlot) -> Option<EgItem> {
+    let r = pinv_items_at(inv.clone(), slot.clone())
+    assert r.ok
+    r.item.clone()
+}
+priv fn p4p_t_has(o: Option<EgItem>) -> bool {
+    if o is .None { return false }
+    true
+}
+priv fn p4p_t_loc_has(o: Option<ActionBarLoc>) -> bool {
+    if o is .None { return false }
+    true
+}
+priv fn p4p_t_name(o: Option<EgItem>) -> str { if o is .Some(it) { it.name.clone() } else { "".clone() } }
+priv fn p4p_t_count(o: Option<EgItem>) -> u64 { if o is .Some(it) { it.count.clone() } else { 0u64 } }
+priv fn p4p_t_bag_slot(inv: Pinv, name: str, idx: i64, item: Option<EgItem>) -> Pinv {
+    let r = pinv_slot_store(inv.clone(), invt_slot_bag(name.clone(), idx.clone()), item.clone())
+    assert r.ok
+    r.inv.clone()
+}
+priv fn p4p_t_item(idb: EgItemDb, name: str, n: u64) -> EgItem {
+    let it = t221b_item(idb.clone(), name.clone())
+    it.count = n.clone()
+    it.clone()
+}
+priv fn p4p_t_bags_empty(inv: Pinv) -> bool {
+    let i = 0u64
+    while i < inv.bags.len() {
+        let s = 0u64
+        while s < inv.bags[i].1.slots.len() {
+            if inv.bags[i].1.slots[s] is .Some(_) { return false }
+            s = s + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+test "bloodbound.P4p drop scan requests in-reach drops and the server hands them over" {
+    let p0 = p4p_t_player(t221b_cfg())
+    let s1 = p4h_spawn_drop(p0.world.clone(), p4p_t_desc("stone".clone(), 3u64), 5.0, 25.0)
+    let s2 = p4h_spawn_drop(s1.world.clone(), p4p_t_desc("dirt".clone(), 1u64), 5.0, 30.0)
+    let i1 = s1.id ?? -1i64
+    let i2 = s2.id ?? -1i64
+    assert i1 == 1i64 && i2 == 2i64
+    p0.world = s2.world.clone()
+    let pos = V2 { x: 5.0, y: 25.0 }
+    let srv = p0.clone()
+    let cli = p0.clone()
+
+    let sc = p4p_pickup_scan(cli.clone(), Vec.new<i64>(), pos.clone(), 2.0, 50.0, 1u64, 100i64)
+    assert sc.ok && sc.requested.len() == 1u64 && sc.requested[0u64] == 1i64
+    let st1 = sc.player.world.drops[0u64].1.clone()
+    assert st1.mode == IDROP_MODE_TAKEN && st1.owning_entity == 1i64 && idrop_can_take(st1.clone()) == false
+    assert (st1.drop_age - 0.05).abs() < 0.000001
+    assert idrop_can_take(sc.player.world.drops[1u64].1.clone())
+    assert sc.player.world.events[sc.player.world.events.len() - 1u64] == "request:1".clone()
+
+    let sc2 = p4p_pickup_scan(sc.player.clone(), sc.requested.clone(), pos.clone(), 2.0, 50.0, 2u64, 100i64)
+    assert sc2.requested.len() == 1u64
+    assert sc2.player.world.events.len() == sc.player.world.events.len()
+    let sc3 = p4p_pickup_scan(sc.player.clone(), sc.requested.clone(), pos.clone(), 2.0, 50.0, 100u64, 100i64)
+    assert sc3.requested.len() == 0u64
+
+    let rq = p4p_request_drop(srv.world.clone(), 1i64, 1i64)
+    assert p4p_t_has(rq.taken)
+    let it = rq.taken ?? eg_item_dummy()
+    assert it.name == "stone".clone() && it.count == 3u64
+    assert rq.world.events[rq.world.events.len() - 1u64] == "give:stone:3".clone()
+    let again = p4p_request_drop(rq.world.clone(), 1i64, 1i64)
+    assert again.taken is .None && again.world.drops.len() == 2u64
+    let ghost = p4p_request_drop(srv.world.clone(), 9i64, 1i64)
+    assert ghost.taken is .None
+
+    let gi = p4p_give_item(sc.player.clone(), rq.taken.clone(), pos.clone())
+    assert gi.ok && gi.spill is .None
+    assert gi.player.world.drops.len() == 2u64
+    let extra0 = invt_slot_bag("extra".clone(), 0i64)
+    assert p4p_t_name(p4p_t_get(gi.player.inv.clone(), extra0.clone())) == "stone".clone()
+    assert p4p_t_count(p4p_t_get(gi.player.inv.clone(), extra0.clone())) == 3u64
+    assert gi.player.world.events[gi.player.world.events.len() - 1u64] == "pickup:stone:3:".clone()
+    let fit = p4p_items_can_hold(gi.player.clone(), .Some(p4p_t_item(p4p_t_idb(), "stone".clone(), 7u64)))
+    assert fit.ok && fit.count == 7u64
+}
+
+test "bloodbound.P4p partial pickup spills the rest at the player" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg_bags("{\"main\":{\"size\":1}}".clone(), "{\"default\":{}}".clone()))
+    p0.inv.bags[0u64].1.slots[0u64] = .Some(p4p_t_item(idb.clone(), "stone".clone(), 90u64))
+    let s = p4h_spawn_drop(p0.world.clone(), p4p_t_desc("stone".clone(), 50u64), 5.0, 25.0)
+    p0.world = s.world.clone()
+    let pos = V2 { x: 5.0, y: 25.0 }
+    let fit = p4p_items_can_hold(p0.clone(), .Some(p4p_t_item(idb.clone(), "stone".clone(), 50u64)))
+    assert fit.ok && fit.count == 10u64
+
+    let srv = p0.clone()
+    let sc = p4p_pickup_scan(p0.clone(), Vec.new<i64>(), pos.clone(), 2.0, 0.0, 1u64, 100i64)
+    assert sc.requested.len() == 1u64
+    let rq = p4p_request_drop(srv.world.clone(), 1i64, 1i64)
+    assert p4p_t_has(rq.taken)
+    let gi = p4p_give_item(sc.player.clone(), rq.taken.clone(), pos.clone())
+    assert gi.ok
+    assert p4p_t_has(gi.spill)
+    let sp = gi.spill ?? eg_item_dummy()
+    assert sp.name == "stone".clone() && sp.count == 40u64
+    assert p4p_t_count(p4p_t_get(gi.player.inv.clone(), invt_slot_bag("main".clone(), 0i64))) == 100u64
+    assert gi.player.world.drops.len() == 2u64
+    let nd = gi.player.world.drops[1u64].1.clone()
+    assert gi.player.world.drops[1u64].0 == 2i64
+    let ni = nd.item ?? eg_item_dummy()
+    assert ni.name == "stone".clone() && ni.count == 40u64
+    assert idrop_can_take(nd.clone())
+    assert gi.player.world.events[gi.player.world.events.len() - 1u64] == "spill:2:stone:40".clone()
+}
+
+test "bloodbound.P4p full inventory leaves the drop in the world" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg_bags("{\"main\":{\"size\":1}}".clone(), "{\"default\":{}}".clone()))
+    p0.inv.bags[0u64].1.slots[0u64] = .Some(p4p_t_item(idb.clone(), "stone".clone(), 100u64))
+    let s = p4h_spawn_drop(p0.world.clone(), p4p_t_desc("dirt".clone(), 5u64), 5.0, 25.0)
+    p0.world = s.world.clone()
+    let pos = V2 { x: 5.0, y: 25.0 }
+
+    let sc = p4p_pickup_scan(p0.clone(), Vec.new<i64>(), pos.clone(), 2.0, 0.0, 1u64, 100i64)
+    assert sc.ok && sc.requested.len() == 1u64 && sc.requested[0u64] == 1i64
+    let st = sc.player.world.drops[0u64].1.clone()
+    assert st.mode == IDROP_MODE_AVAILABLE && st.owning_entity == -1i64 && idrop_can_take(st.clone())
+    assert sc.player.world.events.len() == 0u64
+
+    let dead = p0.clone()
+    dead.dead = true
+    let scd = p4p_pickup_scan(dead, Vec.new<i64>(), pos.clone(), 2.0, 0.0, 1u64, 100i64)
+    assert scd.requested.len() == 0u64
+
+    let gi = p4p_give_item(p0.clone(), .Some(p4p_t_item(idb.clone(), "dirt".clone(), 5u64)), pos.clone())
+    assert gi.ok && p4p_t_has(gi.spill)
+    let sp = gi.spill ?? eg_item_dummy()
+    assert sp.name == "dirt".clone() && sp.count == 5u64
+    assert p4p_t_count(p4p_t_get(gi.player.inv.clone(), invt_slot_bag("main".clone(), 0i64))) == 100u64
+    assert gi.player.world.drops.len() == 2u64
+    assert gi.player.world.events[gi.player.world.events.len() - 1u64] == "spill:2:dirt:5".clone()
+
+    let dead2 = p0.clone()
+    dead2.dead = true
+    let gd = p4p_pickup_items(dead2, .Some(p4p_t_item(idb.clone(), "dirt".clone(), 5u64)))
+    assert gd.ok && p4p_t_has(gd.spill) && p4p_t_count(gd.spill.clone()) == 5u64
+    assert p4p_t_count(p4p_t_get(gd.player.inv.clone(), invt_slot_bag("main".clone(), 0i64))) == 100u64
+}
+
+test "bloodbound.P4p right click splits and merges stacks into the swap slot" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg())
+    p0.inv = p4p_t_bag_slot(p0.inv.clone(), "extra".clone(), 0i64, .Some(p4p_t_item(idb.clone(), "stone".clone(), 10u64)))
+    let extra0 = invt_slot_bag("extra".clone(), 0i64)
+
+    let r1 = p4p_click_right(p0.clone(), extra0.clone(), false)
+    assert r1.ok
+    assert p4p_t_count(r1.player.inv.swap_slot.clone()) == 1u64 && p4p_t_name(r1.player.inv.swap_slot.clone()) == "stone".clone()
+    assert p4p_t_count(p4p_t_get(r1.player.inv.clone(), extra0.clone())) == 9u64
+
+    let r2 = p4p_click_right(r1.player.clone(), extra0.clone(), false)
+    assert r2.ok && p4p_t_count(r2.player.inv.swap_slot.clone()) == 2u64
+    assert p4p_t_count(p4p_t_get(r2.player.inv.clone(), extra0.clone())) == 8u64
+
+    let r3 = p4p_click_right(r2.player.clone(), extra0.clone(), true)
+    assert r3.ok && p4p_t_count(r3.player.inv.swap_slot.clone()) == 6u64
+    assert p4p_t_count(p4p_t_get(r3.player.inv.clone(), extra0.clone())) == 4u64
+
+    let p4 = r3.player.clone()
+    p4.inv = p4p_t_bag_slot(p4.inv.clone(), "extra".clone(), 0i64, .Some(p4p_t_item(idb.clone(), "dirt".clone(), 5u64)))
+    let r4 = p4p_click_right(p4, extra0.clone(), false)
+    assert r4.ok && p4p_t_name(r4.player.inv.swap_slot.clone()) == "stone".clone()
+    assert p4p_t_count(r4.player.inv.swap_slot.clone()) == 6u64
+    assert p4p_t_name(p4p_t_get(r4.player.inv.clone(), extra0.clone())) == "dirt".clone()
+    assert p4p_t_count(p4p_t_get(r4.player.inv.clone(), extra0.clone())) == 5u64
+
+    let clr = pinv_set_swap_slot_item(r4.player.inv.clone(), .None, idb.clone())
+    assert clr.ok
+    let p5 = r4.player.clone()
+    p5.inv = clr.inv.clone()
+    let r5 = p4p_click_right(p5, extra0.clone(), false)
+    assert r5.ok && p4p_t_name(r5.player.inv.swap_slot.clone()) == "dirt".clone()
+    assert p4p_t_count(r5.player.inv.swap_slot.clone()) == 1u64
+    assert p4p_t_count(p4p_t_get(r5.player.inv.clone(), extra0.clone())) == 4u64
+
+    let r6 = p4p_click_right(r5.player.clone(), extra0.clone(), true)
+    assert r6.ok && p4p_t_count(r6.player.inv.swap_slot.clone()) == 3u64
+    assert p4p_t_count(p4p_t_get(r6.player.inv.clone(), extra0.clone())) == 2u64
+}
+
+test "bloodbound.P4p right click on an empty slot places one from the swap" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg())
+    let extra0 = invt_slot_bag("extra".clone(), 0i64)
+    let sw1 = pinv_set_swap_slot_item(p0.inv.clone(), .Some(p4p_t_item(idb.clone(), "stone".clone(), 5u64)), idb.clone())
+    assert sw1.ok
+    let p1 = p0.clone()
+    p1.inv = sw1.inv.clone()
+    let b1 = p4p_click_right(p1, extra0.clone(), false)
+    assert b1.ok && p4p_t_name(p4p_t_get(b1.player.inv.clone(), extra0.clone())) == "stone".clone()
+    assert p4p_t_count(p4p_t_get(b1.player.inv.clone(), extra0.clone())) == 1u64
+    assert p4p_t_count(b1.player.inv.swap_slot.clone()) == 4u64
+
+    let inv2 = p4p_t_bag_slot(b1.player.inv.clone(), "extra".clone(), 0i64, .None)
+    let sw2 = pinv_set_swap_slot_item(inv2, .Some(p4p_t_item(idb.clone(), "hat".clone(), 1u64)), idb.clone())
+    assert sw2.ok
+    let p2 = b1.player.clone()
+    p2.inv = inv2.clone()
+    p2.inv = sw2.inv.clone()
+    let b2 = p4p_click_right(p2, invt_slot_equipment(0i64), false)
+    assert b2.ok
+    assert p4p_t_name(pinv_eq_get(b2.player.inv.clone(), 0i64)) == "hat".clone()
+    assert p4p_t_count(pinv_eq_get(b2.player.inv.clone(), 0i64)) == 1u64
+    assert p4p_t_has(b2.player.inv.swap_slot.clone())
+    assert p4p_t_count(b2.player.inv.swap_slot.clone()) == 0u64
+
+    let sw3 = pinv_set_swap_slot_item(b2.player.inv.clone(), .Some(p4p_t_item(idb.clone(), "stone".clone(), 2u64)), idb.clone())
+    assert sw3.ok
+    let p3 = b2.player.clone()
+    p3.inv = sw3.inv.clone()
+    let b3 = p4p_click_right(p3, invt_slot_equipment(1i64), false)
+    assert b3.ok
+    assert pinv_eq_get(b3.player.inv.clone(), 1i64) is .None
+    assert p4p_t_count(b3.player.inv.swap_slot.clone()) == 2u64
+
+    let b4 = p4p_click_right(b3.player.clone(), invt_slot_trash(), false)
+    assert b4.ok
+    assert p4p_t_name(b4.player.inv.trash_slot.clone()) == "stone".clone()
+    assert p4p_t_count(b4.player.inv.trash_slot.clone()) == 1u64
+    assert p4p_t_count(b4.player.inv.swap_slot.clone()) == 1u64
+}
+
+test "bloodbound.P4p left click moves items through the swap slot between slots and bags" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg())
+    p0.inv = p4p_t_bag_slot(p0.inv.clone(), "extra".clone(), 0i64, .Some(p4p_t_item(idb.clone(), "stone".clone(), 5u64)))
+    p0.inv = p4p_t_bag_slot(p0.inv.clone(), "main".clone(), 0i64, .Some(p4p_t_item(idb.clone(), "dirt".clone(), 3u64)))
+    let extra0 = invt_slot_bag("extra".clone(), 0i64)
+    let main0 = invt_slot_bag("main".clone(), 0i64)
+    let main1 = invt_slot_bag("main".clone(), 1i64)
+
+    let c1 = p4p_click_left(p0.clone(), extra0.clone(), false)
+    assert c1.ok && p4p_t_name(c1.player.inv.swap_slot.clone()) == "stone".clone()
+    assert p4p_t_count(c1.player.inv.swap_slot.clone()) == 5u64
+    assert p4p_t_get(c1.player.inv.clone(), extra0.clone()) is .None
+
+    let c2 = p4p_click_left(c1.player.clone(), main0.clone(), false)
+    assert c2.ok && p4p_t_name(p4p_t_get(c2.player.inv.clone(), main0.clone())) == "stone".clone()
+    assert p4p_t_count(p4p_t_get(c2.player.inv.clone(), main0.clone())) == 5u64
+    assert p4p_t_name(c2.player.inv.swap_slot.clone()) == "dirt".clone()
+    assert p4p_t_count(c2.player.inv.swap_slot.clone()) == 3u64
+
+    let c3 = p4p_click_left(c2.player.clone(), main1.clone(), false)
+    assert c3.ok && p4p_t_name(p4p_t_get(c3.player.inv.clone(), main1.clone())) == "dirt".clone()
+    assert p4p_t_count(p4p_t_get(c3.player.inv.clone(), main1.clone())) == 3u64
+    assert c3.player.inv.swap_slot is .None
+
+    let c4 = p4p_click_left(c3.player.clone(), main0.clone(), true)
+    assert c4.ok && p4p_t_has(p4p_t_get(c4.player.inv.clone(), main0.clone()))
+    assert c4.player.world.events.len() == 1u64
+    assert c4.player.world.events[0u64] == "defer:shiftClick:InventorySlot{type: main, location: 0}".clone()
+
+    let c5 = p4p_click_left(c3.player.clone(), main0.clone(), false)
+    assert c5.ok && p4p_t_count(c5.player.inv.swap_slot.clone()) == 5u64
+    assert p4p_t_get(c5.player.inv.clone(), main0.clone()) is .None
+
+    let ex = pinv_exchange_items(c5.player.inv.clone(), extra0.clone(), main1.clone(), idb.clone())
+    assert ex.ok && ex.flag
+    assert p4p_t_name(p4p_t_get(ex.inv.clone(), extra0.clone())) == "dirt".clone()
+    assert p4p_t_name(p4p_t_get(ex.inv.clone(), main1.clone())) == "".clone()
+    assert p4p_t_get(ex.inv.clone(), main1.clone()) is .None
+}
+
+test "bloodbound.P4p pickup consumes on pickup and records the event" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg())
+    let g = p4p_pickup_items(p0.clone(), .Some(p4p_t_item(idb.clone(), "potion".clone(), 2u64)))
+    assert g.ok && g.spill is .None
+    assert p4p_t_bags_empty(g.player.inv.clone())
+    assert pinv_all_items(g.player.inv.clone()).len() == 0u64
+    assert g.player.world.events[0u64] == "pickup:potion:0:meds".clone()
+
+    let g2 = p4p_pickup_items(p0.clone(), .Some(p4p_t_item(idb.clone(), "ghostcap".clone(), 3u64)))
+    assert g2.ok && g2.spill is .None
+    assert p4p_t_name(p4p_t_get(g2.player.inv.clone(), invt_slot_bag("extra".clone(), 0i64))) == "ghostcap".clone()
+    assert p4p_t_count(p4p_t_get(g2.player.inv.clone(), invt_slot_bag("extra".clone(), 0i64))) == 3u64
+    assert g2.player.world.events[0u64] == "pickup:ghostcap:3:trash".clone()
+}
+
+test "bloodbound.P4p action bar click links the held swap item and selection moves" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg())
+    let extra0 = invt_slot_bag("extra".clone(), 0i64)
+    p0.inv = p4p_t_bag_slot(p0.inv.clone(), "extra".clone(), 0i64, .Some(p4p_t_item(idb.clone(), "stone".clone(), 5u64)))
+    let ss = pinv_set_swap_slot_item(p0.inv.clone(), .Some(p4p_t_item(idb.clone(), "stone".clone(), 5u64)), idb.clone())
+    assert ss.ok
+    let base = p0.clone()
+    base.inv = ss.inv.clone()
+
+    let b1 = p4p_bar_click(base.clone(), 1i64, true)
+    assert b1.ok
+    let lk = b1.player.inv.custom_bar[1u64].clone()
+    assert pinv_opt_slot_eq(lk.0.clone(), .Some(extra0.clone()))
+    assert lk.1 is .None
+    assert b1.player.inv.swap_slot is .None
+    assert p4p_t_count(p4p_t_get(b1.player.inv.clone(), extra0.clone())) == 10u64
+
+    let b2 = p4p_bar_click_right(b1.player.clone(), 1i64, true, true)
+    assert b2.ok
+    let lk2 = b2.player.inv.custom_bar[1u64].clone()
+    assert lk2.0 is .None && lk2.1 is .None
+    let b3 = p4p_bar_click_right(b1.player.clone(), 1i64, true, false)
+    assert b3.ok && pinv_opt_slot_eq(b3.player.inv.custom_bar[1u64].0.clone(), .Some(extra0.clone()))
+
+    let s1 = p4p_bar_click(b2.player.clone(), 0i64, true)
+    assert s1.ok
+    let l1 = pinv_selected_action_bar_location(s1.player.inv.clone())
+    assert l1.kind == 0i64 && l1.custom == 0i64
+
+    let w1 = p4p_bar_wheel(s1.player.clone(), true)
+    let lw1 = pinv_selected_action_bar_location(w1.player.inv.clone())
+    assert lw1.kind == 1i64 && lw1.essential == 0i64
+    let w2 = p4p_bar_wheel(w1.player.clone(), true)
+    let lw2 = pinv_selected_action_bar_location(w2.player.inv.clone())
+    assert lw2.kind == 1i64 && lw2.essential == 1i64
+    let w3 = p4p_bar_wheel(w2.player.clone(), false)
+    let lw3 = pinv_selected_action_bar_location(w3.player.inv.clone())
+    assert lw3.kind == 1i64 && lw3.essential == 0i64
+    let w4 = p4p_bar_wheel(w1.player.clone(), false)
+    let lw4 = pinv_selected_action_bar_location(w4.player.inv.clone())
+    assert lw4.kind == 0i64 && lw4.custom == 0i64
+
+    let e_up = p4p_bar_wheel(base.clone(), false)
+    let le = pinv_selected_action_bar_location(e_up.player.inv.clone())
+    assert le.kind == 0i64 && le.custom == 2i64
+    let e_dn = p4p_bar_wheel(base.clone(), true)
+    let ld = pinv_selected_action_bar_location(e_dn.player.inv.clone())
+    assert ld.kind == 0i64 && ld.custom == 0i64
+
+    let d1 = p4p_bar_deselect(s1.player.clone(), .None)
+    assert p4p_t_loc_has(d1.1)
+    let pv = d1.1 ?? invt_bar_empty()
+    assert pv.kind == 0i64 && pv.custom == 0i64
+    assert pinv_selected_action_bar_location(d1.0.inv.clone()).kind == 2i64
+    let d2 = p4p_bar_deselect(d1.0.clone(), d1.1.clone())
+    assert d2.1 is .None
+    assert pinv_selected_action_bar_location(d2.0.inv.clone()).custom == 0i64
+
+    let g1 = p4p_bar_next_group(s1.player.clone())
+    assert pinv_custom_bar_group(g1.player.inv.clone()) == 1u64
+    let g2 = p4p_bar_next_group(g1.player.clone())
+    assert pinv_custom_bar_group(g2.player.inv.clone()) == 0u64
+
+    let k1 = p4p_bar_select(s1.player.clone(), false, 2i64)
+    let lk1 = pinv_selected_action_bar_location(k1.player.inv.clone())
+    assert lk1.kind == 0i64 && lk1.custom == 2i64
+    let k2 = p4p_bar_select(s1.player.clone(), true, 3i64)
+    let lk2s = pinv_selected_action_bar_location(k2.player.inv.clone())
+    assert lk2s.kind == 1i64 && lk2s.essential == 3i64
+}
+
+test "bloodbound.P4p drop item and clear swap spill into the world" {
+    let idb = p4p_t_idb()
+    let p0 = p4p_t_player(t221b_cfg())
+    let extra0 = invt_slot_bag("extra".clone(), 0i64)
+    p0.inv = p4p_t_bag_slot(p0.inv.clone(), "extra".clone(), 0i64, .Some(p4p_t_item(idb.clone(), "stone".clone(), 5u64)))
+    let lk = pinv_set_custom_bar_primary_slot(p0.inv.clone(), 0i64, .Some(extra0.clone()))
+    assert lk.ok
+    p0.inv = pinv_select_action_bar_location(lk.inv.clone(), invt_bar_custom(0i64))
+    let pos = V2 { x: 5.0, y: 25.0 }
+    let aim = V2 { x: 7.0, y: 25.0 }
+
+    let d0 = p4p_drop_item(p0.clone(), pos.clone(), V2 { x: 0.0, y: 0.0 }, aim.clone(), false)
+    assert d0.ok && d0.player.world.drops.len() == 0u64
+    assert p4p_t_count(p4p_t_get(d0.player.inv.clone(), extra0.clone())) == 5u64
+
+    let d1 = p4p_drop_item(p0.clone(), pos.clone(), V2 { x: 0.0, y: 0.0 }, aim.clone(), true)
+    assert d1.ok && d1.player.world.drops.len() == 1u64
+    let drop = d1.player.world.drops[0u64].1.clone()
+    let di = drop.item ?? eg_item_dummy()
+    assert di.name == "stone".clone() && di.count == 5u64
+    assert drop.mode == IDROP_MODE_INTANGIBLE
+    assert (drop.intangible_time - 0.1).abs() < 0.0001
+    assert (drop.vel_x - 20.0).abs() < 0.0001 && drop.vel_y.abs() < 0.0001
+    assert p4p_t_get(d1.player.inv.clone(), extra0.clone()) is .None
+    assert em_size(d1.player.world.srv.wsv.map.clone()) == 1i64
+
+    let p1 = p4p_t_player(t221b_cfg_bags("{\"main\":{\"size\":1}}".clone(), "{\"default\":{}}".clone()))
+    p1.inv.bags[0u64].1.slots[0u64] = .Some(p4p_t_item(idb.clone(), "stone".clone(), 100u64))
+    let sw = pinv_set_swap_slot_item(p1.inv.clone(), .Some(p4p_t_item(idb.clone(), "dirt".clone(), 5u64)), idb.clone())
+    assert sw.ok
+    p1.inv = sw.inv.clone()
+    let c1 = p4p_clear_swap(p1.clone(), pos.clone())
+    assert c1.ok
+    assert c1.player.inv.swap_slot is .None
+    assert c1.player.world.drops.len() == 1u64
+    let cd = c1.player.world.drops[0u64].1.clone()
+    let ci = cd.item ?? eg_item_dummy()
+    assert ci.name == "dirt".clone() && ci.count == 5u64
+    assert p4p_t_count(p4p_t_get(c1.player.inv.clone(), invt_slot_bag("main".clone(), 0i64))) == 100u64
+}
+// P4b-2: player and universe storage over the p4s_ chunk layer. Originals: StarPlayerStorage.cpp:15-96,
+// 159-179, 213-273, 306-324; StarUniverseServer.cpp:77, 1588-1627, 1723-1771, 2275-2285;
+// StarRoot.cpp:386, 547; StarCharSelection.cpp:76-120.
+priv const P4U_PLAYER_EXT: str = ".player"
+priv const P4U_SHIP_EXT: str = ".shipworld"
+priv const P4U_CTX_EXT: str = ".clientcontext"
+priv const P4U_PLAYER_ID: str = "PlayerEntity"
+priv const P4U_SETTINGS_ID: str = "UniverseSettings"
+priv const P4U_TEMP_INDEX_ID: str = "TempWorldIndex"
+priv const P4U_CTX_ID: str = "ClientContext"
+priv const P4U_UNIVERSE_DAT: str = "universe.dat"
+priv const P4U_UNIVERSE_CHUNKS: str = "universe.chunks"
+priv const P4U_TEMP_INDEX: str = "tempworlds.index"
+priv const P4U_UNIVERSE_LOCK: str = "universe.lock"
+priv const P4U_METADATA: str = "metadata"
+priv const P4U_BACKUP: str = "backup"
+
+priv fn p4u_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    wsd_is_dir(path.clone())
+}
+
+priv fn p4u_remove_path(path: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(path.clone())?) } catch { e => .Err(e) }
+    if r is .Ok(_) { return true }
+    let r2: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove_tree(path.clone())?) } catch { e => .Err(e) }
+    r2 is .Ok(_)
+}
+
+priv fn p4u_list(dir: str) -> Vec<(str, bool)> needs { std.sys.Fs } {
+    let out = Vec.new<(str, bool)>()
+    let ls: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(dir.clone())?) } catch { e => .Err(e) }
+    if ls is .Ok(es) {
+        let entries = es.clone()
+        let i = 0u64
+        while i < entries.len() {
+            let e = entries[i].clone()
+            out.push((e.name.clone(), e.kind is .Dir))
+            i = i + 1u64
+        }
+    }
+    out.clone()
+}
+
+priv fn p4u_read_vj(path: str) -> Option<VJson> needs { std.sys.Fs } {
+    let r: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path.clone())?) } catch { e => .Err(e) }
+    if r is .Err(_) { return .None }
+    let data = match r { .Ok(d) => d.clone(), .Err(_) => Vec.new<u8>() }
+    vj_file_read(data.clone())
+}
+
+priv fn p4u_write_vj(path: str, vj: VJson) -> bool needs { std.sys.Fs } {
+    p4s_write_atomic(path.clone(), vj_file_write(vj.clone()))
+}
+
+// Uuid(json.content.getString("uuid")): 32 hex digits.
+priv fn p4u_hex_uuid(hex: str) -> Option<Vec<u8>> {
+    if hex.len() != 32u64 { return .None }
+    p4s_unhex(hex.clone())
+}
+
+priv fn p4u_uuid_hex(u: Vec<u8>) -> str { p4s_hex(u.clone()) }
+
+priv fn p4u_read_meta(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let r: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path.clone())?) } catch { e => .Err(e) }
+    if r is .Err(_) { return .None }
+    let data = match r { .Ok(d) => d.clone(), .Err(_) => Vec.new<u8>() }
+    star_json_parse_value(std.text.from_utf8_lossy(data.clone()))
+}
+
+// StarPlayerStorage.cpp:15-96: scan <dir>/<stem>.player, key by content uuid, first file of a duplicate wins.
+priv struct P4uStore {
+    dir: str,
+    names: Vec<(Vec<u8>, str)>,
+    cache: Vec<(Vec<u8>, std.json.Value)>,
+    metadata: std.json.Value,
+}
+
+priv struct P4uView {
+    uuid_hex: str,
+    name: str,
+    species: str,
+    has_inventory: bool,
+    inventory_keys: u64,
+    has_position: bool,
+    position: V2,
+}
+
+priv fn p4u_store_new(dir: str) -> P4uStore {
+    P4uStore { dir: dir.clone(), names: Vec.new<(Vec<u8>, str)>(), cache: Vec.new<(Vec<u8>, std.json.Value)>(), metadata: empty_json_obj() }
+}
+
+priv fn p4u_names_get(names: Vec<(Vec<u8>, str)>, uuid: Vec<u8>) -> Option<str> {
+    let i = 0u64
+    while i < names.len() {
+        if ws_bytes_eq(names[i].0.clone(), uuid.clone()) { return .Some(names[i].1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn p4u_names_put(names: Vec<(Vec<u8>, str)>, uuid: Vec<u8>, stem: str) -> Vec<(Vec<u8>, str)> {
+    if p4u_names_get(names.clone(), uuid.clone()) is .Some(_) { return names.clone() }
+    let out = names.clone()
+    out.push((uuid.clone(), stem.clone()))
+    out.clone()
+}
+
+priv fn p4u_cache_get(cache: Vec<(Vec<u8>, std.json.Value)>, uuid: Vec<u8>) -> Option<std.json.Value> {
+    let i = 0u64
+    while i < cache.len() {
+        if ws_bytes_eq(cache[i].0.clone(), uuid.clone()) { return .Some(cache[i].1.clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn p4u_cache_put(cache: Vec<(Vec<u8>, std.json.Value)>, uuid: Vec<u8>, content: std.json.Value) -> Vec<(Vec<u8>, std.json.Value)> {
+    let out = Vec.new<(Vec<u8>, std.json.Value)>()
+    let found = false
+    let i = 0u64
+    while i < cache.len() {
+        let e = cache[i].clone()
+        if ws_bytes_eq(e.0.clone(), uuid.clone()) {
+            out.push((uuid.clone(), content.clone()))
+            found = true
+        } else {
+            out.push(e.clone())
+        }
+        i = i + 1u64
+    }
+    if found == false { out.push((uuid.clone(), content.clone())) }
+    out.clone()
+}
+
+priv fn p4u_cache_without(cache: Vec<(Vec<u8>, std.json.Value)>, uuid: Vec<u8>) -> Vec<(Vec<u8>, std.json.Value)> {
+    let out = Vec.new<(Vec<u8>, std.json.Value)>()
+    let i = 0u64
+    while i < cache.len() {
+        if ws_bytes_eq(cache[i].0.clone(), uuid.clone()) == false { out.push(cache[i].clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+priv fn p4u_cache_to_back(cache: Vec<(Vec<u8>, std.json.Value)>, uuid: Vec<u8>) -> Vec<(Vec<u8>, std.json.Value)> {
+    let c = p4u_cache_get(cache.clone(), uuid.clone())
+    if c is .None { return cache.clone() }
+    let out = p4u_cache_without(cache.clone(), uuid.clone())
+    out.push((uuid.clone(), c ?? std.json.Value.Null))
+    out.clone()
+}
+
+priv fn p4u_cache_to_front(cache: Vec<(Vec<u8>, std.json.Value)>, uuid: Vec<u8>) -> Vec<(Vec<u8>, std.json.Value)> {
+    let c = p4u_cache_get(cache.clone(), uuid.clone())
+    if c is .None { return cache.clone() }
+    let out = Vec.new<(Vec<u8>, std.json.Value)>()
+    out.push((uuid.clone(), c ?? std.json.Value.Null))
+    let rest = p4u_cache_without(cache.clone(), uuid.clone())
+    let i = 0u64
+    while i < rest.len() { out.push(rest[i].clone()); i = i + 1u64 }
+    out.clone()
+}
+
+// StarPlayerStorage.cpp:86-92: metadata "order" array moves listed uuids to the back in array order.
+priv fn p4u_order_apply(cache0: Vec<(Vec<u8>, std.json.Value)>, meta: std.json.Value) -> Vec<(Vec<u8>, std.json.Value)> {
+    let cache = cache0.clone()
+    let ord = star_json_get_key(meta.clone(), "order".clone())
+    if ord is .Some(ov) {
+        let n = star_json_size(ov.clone()) ?? 0u64
+        let i = 0u64
+        while i < n {
+            let e = star_json_at(ov.clone(), i) ?? std.json.Value.Null
+            let hs = star_json_opt_string(e.clone())
+            if hs is .Some(hx) {
+                let u = p4u_hex_uuid(hx.clone())
+                if u is .Some(uv) { cache = p4u_cache_to_back(cache.clone(), uv.clone()) }
+            }
+            i = i + 1u64
+        }
+    }
+    cache.clone()
+}
+
+priv fn p4u_player_path(dir: str, stem: str) -> str {
+    p4s_join(dir.clone(), apath_cat(stem.clone(), P4U_PLAYER_EXT.clone()))
+}
+
+priv fn p4u_store_open(dir: str, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>, clear_files: bool) -> P4uStore needs { std.sys.Fs } {
+    let store = p4u_store_new(dir.clone())
+    if p4u_is_dir(dir.clone()) == false {
+        let _ = p4s_mkdirs(dir.clone())
+        return store.clone()
+    }
+    let entries = p4u_list(dir.clone())
+    if clear_files {
+        let ci = 0u64
+        while ci < entries.len() {
+            if entries[ci].1 == false { let _ = p4u_remove_path(p4s_join(dir.clone(), entries[ci].0.clone())) }
+            ci = ci + 1u64
+        }
+        return store.clone()
+    }
+    let names = store.names.clone()
+    let cache = store.cache.clone()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let name = e.0.clone()
+        if e.1 == false && ends_with_str(name.clone(), P4U_PLAYER_EXT.clone()) {
+            let stem = slice_str(name.clone(), 0u64, name.len() - P4U_PLAYER_EXT.len())
+            let vj = p4u_read_vj(p4s_join(dir.clone(), name.clone()))
+            if vj is .Some(v) {
+                let content = vdb_load(db.clone(), v.clone(), P4U_PLAYER_ID.clone(), outcomes.clone())
+                if content is .Some(c) {
+                    let us = star_json_opt_key_string(c.clone(), "uuid".clone())
+                    if us is .Some(hx) {
+                        let u = p4u_hex_uuid(hx.clone())
+                        if u is .Some(uv) {
+                            if p4u_cache_get(cache.clone(), uv.clone()) is .None {
+                                names = p4u_names_put(names.clone(), uv.clone(), stem.clone())
+                                cache = p4u_cache_put(cache.clone(), uv.clone(), c.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let meta = p4u_read_meta(p4s_join(dir.clone(), P4U_METADATA.clone()))
+    let meta_obj = if meta is .Some(m) { m.clone() } else { empty_json_obj() }
+    let ordered = p4u_order_apply(cache.clone(), meta_obj.clone())
+    P4uStore { dir: dir.clone(), names: names.clone(), cache: ordered.clone(), metadata: meta_obj.clone() }
+}
+
+// StarPlayerStorage.cpp:159-179: unchanged diskStore JSON is not rewritten; the write is atomic.
+priv fn p4u_store_save(store: P4uStore, db: VDb, uuid: Vec<u8>, content: std.json.Value) -> (P4uStore, bool) needs { std.sys.Fs } {
+    let names = p4u_names_put(store.names.clone(), uuid.clone(), p4u_uuid_hex(uuid.clone()))
+    let prev = p4u_cache_get(store.cache.clone(), uuid.clone())
+    let same = if prev is .Some(p) { star_json_equal(p.clone(), content.clone()) } else { false }
+    if same { return (P4uStore { dir: store.dir.clone(), names: names.clone(), cache: store.cache.clone(), metadata: store.metadata.clone() }, true) }
+    let cache = p4u_cache_put(store.cache.clone(), uuid.clone(), content.clone())
+    let vj = vdb_make_current(db.clone(), P4U_PLAYER_ID.clone(), content.clone())
+    let stem = p4u_names_get(names.clone(), uuid.clone()) ?? p4u_uuid_hex(uuid.clone())
+    let ok = p4u_write_vj(p4u_player_path(store.dir.clone(), stem.clone()), vj)
+    (P4uStore { dir: store.dir.clone(), names: names.clone(), cache: cache.clone(), metadata: store.metadata.clone() }, ok)
+}
+
+// StarPlayerStorage.cpp:315-324 writeMetadata: the cache order is written beside the player files.
+priv fn p4u_store_write_metadata(store: P4uStore) -> (P4uStore, bool) needs { std.sys.Fs } {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < store.cache.len() {
+        items.push(std.json.Value.Str { value: p4u_uuid_hex(store.cache[i].0.clone()) })
+        i = i + 1u64
+    }
+    let meta = jp_obj_set(store.metadata.clone(), "order".clone(), std.json.Value.List { items: move items })
+    let ok = if p4s_mkdirs(store.dir.clone()) { p4s_write_atomic(p4s_join(store.dir.clone(), P4U_METADATA.clone()), bytes_of_str(meta.clone().encode())) } else { false }
+    (P4uStore { dir: store.dir.clone(), names: store.names.clone(), cache: store.cache.clone(), metadata: meta.clone() }, ok)
+}
+
+// StarPlayerStorage.cpp:98-100 destructor.
+priv fn p4u_store_close(store: P4uStore) -> (P4uStore, bool) needs { std.sys.Fs } {
+    p4u_store_write_metadata(store.clone())
+}
+
+// StarPlayerStorage.cpp:270-273.
+priv fn p4u_store_move_to_front(store: P4uStore, uuid: Vec<u8>) -> (P4uStore, bool) needs { std.sys.Fs } {
+    let c = p4u_cache_to_front(store.cache.clone(), uuid.clone())
+    p4u_store_write_metadata(P4uStore { dir: store.dir.clone(), names: store.names.clone(), cache: c.clone(), metadata: store.metadata.clone() })
+}
+
+// StarPlayerStorage.cpp:213-240: the backup cycle is Deferred.
+priv fn p4u_store_delete(store: P4uStore, uuid: Vec<u8>) -> (P4uStore, bool) needs { std.sys.Fs } {
+    if p4u_cache_get(store.cache.clone(), uuid.clone()) is .None { return (store.clone(), false) }
+    let cache = p4u_cache_without(store.cache.clone(), uuid.clone())
+    let stem = p4u_names_get(store.names.clone(), uuid.clone()) ?? p4u_uuid_hex(uuid.clone())
+    let _ = p4u_remove_path(p4u_player_path(store.dir.clone(), stem.clone()))
+    let _ = p4u_remove_path(p4u_ship_world(store.dir.clone(), stem.clone()))
+    (P4uStore { dir: store.dir.clone(), names: store.names.clone(), cache: cache.clone(), metadata: store.metadata.clone() }, true)
+}
+
+priv fn p4u_player_view(content: std.json.Value) -> Option<P4uView> {
+    let us = star_json_opt_key_string(content.clone(), "uuid".clone())
+    if us is .None { return .None }
+    let hex = us ?? "".clone()
+    if p4u_hex_uuid(hex.clone()) is .None { return .None }
+    let ident = star_json_opt_key_object(content.clone(), "identity".clone()) ?? std.json.Value.Null
+    let name = star_json_opt_key_string(ident.clone(), "name".clone()) ?? "".clone()
+    let species = star_json_opt_key_string(ident.clone(), "species".clone()) ?? "".clone()
+    let has_inv = false
+    let inv_keys = 0u64
+    let inv = star_json_get_key(content.clone(), "inventory".clone())
+    if inv is .Some(iv) {
+        if iv is .Object { .. } {
+            has_inv = true
+            inv_keys = star_json_size(iv.clone()) ?? 0u64
+        }
+    }
+    let has_pos = false
+    let pos = V2 { x: 0.0, y: 0.0 }
+    let mc = star_json_opt_key_object(content.clone(), "movementController".clone())
+    if mc is .Some(m) {
+        let pv = star_json_get_key(m.clone(), "position".clone())
+        if pv is .Some(p) {
+            let r = part_json_to_vec2f(p.clone())
+            if r.1 == "".clone() { has_pos = true; pos = r.0.clone() }
+        }
+    }
+    .Some(P4uView { uuid_hex: hex.clone(), name: name.clone(), species: species.clone(), has_inventory: has_inv, inventory_keys: inv_keys, has_position: has_pos, position: pos.clone() })
+}
+
+// StarCharSelection.cpp:100-118: the select list is the cache order filtered by name prefix.
+priv fn p4u_store_views(store: P4uStore) -> Vec<P4uView> {
+    let out = Vec.new<P4uView>()
+    let i = 0u64
+    while i < store.cache.len() {
+        let v = p4u_player_view(store.cache[i].1.clone())
+        if v is .Some(vv) { out.push(vv.clone()) }
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+priv fn p4u_store_list_by_name(store: P4uStore, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let needle = vj_lower_ascii(name.clone())
+    let i = 0u64
+    while i < store.cache.len() {
+        let content = store.cache[i].1.clone()
+        let ident = star_json_opt_key_object(content.clone(), "identity".clone()) ?? std.json.Value.Null
+        let pname = star_json_opt_key_string(ident.clone(), "name".clone()) ?? "".clone()
+        let clean = vj_lower_ascii(pname.clone())
+        if needle.len() == 0u64 || starts_with_str(clean.clone(), needle.clone()) {
+            out.push(p4u_uuid_hex(store.cache[i].0.clone()))
+        }
+        i = i + 1u64
+    }
+    out.clone()
+}
+
+// StarPlayerStorage.cpp:242-268: the ship world is a p4s_ chunk directory beside the character file.
+priv fn p4u_ship_world(dir: str, stem: str) -> str {
+    p4s_join(dir.clone(), apath_cat(stem.clone(), P4U_SHIP_EXT.clone()))
+}
+
+priv fn p4u_ship_load(dir: str, stem: str) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } {
+    p4s_load_world_chunks(p4u_ship_world(dir.clone(), stem.clone()))
+}
+
+priv fn p4u_ship_save(dir: str, stem: str, old_chunks: Vec<(Vec<u8>, Vec<u8>)>, new_chunks: Vec<(Vec<u8>, Vec<u8>)>) -> bool needs { std.sys.Fs } {
+    if ws_chunks_diff(old_chunks.clone(), new_chunks.clone()).len() == 0u64 { return true }
+    p4s_save_update(p4u_ship_world(dir.clone(), stem.clone()), old_chunks.clone(), new_chunks.clone())
+}
+
+// StarUniverseServer.cpp:2759,2836-2840,2921-2925,1763-1771,1617,1723,2275.
+priv fn p4u_universe_path(universe: str, name: str) -> str {
+    p4s_join(universe.clone(), name.clone())
+}
+
+priv fn p4u_ctx_path(universe: str, uuid_hex: str) -> str {
+    p4s_join(universe.clone(), apath_cat(uuid_hex.clone(), P4U_CTX_EXT.clone()))
+}
+
+// StarUniverseServer.cpp:1621-1623,1731-1733,2282: a broken file is renamed <file>.<epoch_ms>.fail.
+priv fn p4u_quarantine(path: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+    let dst = apath_cat(apath_cat(path.clone(), ".".clone()), apath_cat(num_i64_str(now_ms.clone()), ".fail".clone()))
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.rename(path.clone(), dst.clone())?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+
+// StarUniverseServer.cpp:1601-1607 saveSettings: UniverseSettings json plus the universe clock time.
+priv fn p4u_universe_save_settings(universe: str, db: VDb, settings: USetM, time: f64) -> bool needs { std.sys.Fs } {
+    let content = jp_obj_set(uset_to_json(settings.clone()), "time".clone(), std.json.Value.from_f64(time.clone()))
+    let vj = vdb_make_current(db.clone(), P4U_SETTINGS_ID.clone(), content.clone())
+    if p4s_mkdirs(universe.clone()) == false { return false }
+    p4u_write_vj(p4u_universe_path(universe.clone(), P4U_UNIVERSE_DAT.clone()), vj)
+}
+
+// StarUniverseServer.cpp:1611-1634 loadSettings: a bad versioned file is quarantined and defaults load.
+priv fn p4u_universe_load_settings(universe: str, db: VDb, cfg: std.json.Value, outcomes: Vec<(str, Option<std.json.Value>)>, now_ms: i64) -> Option<(USetM, f64)> needs { std.sys.Fs } {
+    let path = p4u_universe_path(universe.clone(), P4U_UNIVERSE_DAT.clone())
+    if p4s_file_exists(path.clone()) == false { return .None }
+    let vj = p4u_read_vj(path.clone())
+    if vj is .None {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    let content = vdb_load(db.clone(), vj ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }, P4U_SETTINGS_ID.clone(), outcomes.clone())
+    if content is .None {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    let c = content ?? std.json.Value.Null
+    let parsed = uset_from_json(c.clone(), cfg.clone())
+    if parsed.1 != "".clone() {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    let t = star_json_opt_key_double(c.clone(), "time".clone()) ?? 0.0
+    .Some((parsed.0.clone(), t.clone()))
+}
+
+// StarUniverseServer.cpp:1750-1761 saveTempWorldIndex: printed world id -> [deleteTime a, b].
+priv fn p4u_temp_worlds_save(universe: str, db: VDb, entries: Vec<(str, i64, i64)>) -> bool needs { std.sys.Fs } {
+    let obj = empty_json_obj()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let pair: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        pair.push(std.json.Value.from_i64(e.1.clone()))
+        pair.push(std.json.Value.from_i64(e.2.clone()))
+        obj = jp_obj_set(obj.clone(), e.0.clone(), std.json.Value.List { items: move pair })
+        i = i + 1u64
+    }
+    let vj = vdb_make_current(db.clone(), P4U_TEMP_INDEX_ID.clone(), obj.clone())
+    if p4s_mkdirs(universe.clone()) == false { return false }
+    p4u_write_vj(p4u_universe_path(universe.clone(), P4U_TEMP_INDEX.clone()), vj)
+}
+
+priv fn p4u_temp_worlds_load(universe: str, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>, now_ms: i64) -> Option<Vec<(str, i64, i64)>> needs { std.sys.Fs } {
+    let path = p4u_universe_path(universe.clone(), P4U_TEMP_INDEX.clone())
+    if p4s_file_exists(path.clone()) == false { return .None }
+    let vj = p4u_read_vj(path.clone())
+    if vj is .None {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    let content = vdb_load(db.clone(), vj ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }, P4U_TEMP_INDEX_ID.clone(), outcomes.clone())
+    if content is .None {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    let c = content ?? std.json.Value.Null
+    if (c is .Object { .. }) == false {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    let out = Vec.new<(str, i64, i64)>()
+    let ents = vj_obj_entries(c.clone())
+    let i = 0u64
+    while i < ents.len() {
+        let e = ents[i].clone()
+        let a = star_json_opt_int(star_json_at(e.1.clone(), 0u64) ?? std.json.Value.Null)
+        let b = star_json_opt_int(star_json_at(e.1.clone(), 1u64) ?? std.json.Value.Null)
+        if a is .None || b is .None {
+            let _ = p4u_quarantine(path.clone(), now_ms.clone())
+            return .None
+        }
+        out.push((e.0.clone(), a ?? 0i64, b ?? 0i64))
+        i = i + 1u64
+    }
+    .Some(out.clone())
+}
+
+// StarUniverseServer.cpp:1587-1589,2275-2281: <.uuid>.clientcontext beside the world files.
+priv fn p4u_ctx_save(universe: str, uuid_hex: str, db: VDb, content: std.json.Value) -> bool needs { std.sys.Fs } {
+    let vj = vdb_make_current(db.clone(), P4U_CTX_ID.clone(), content.clone())
+    if p4s_mkdirs(universe.clone()) == false { return false }
+    p4u_write_vj(p4u_ctx_path(universe.clone(), uuid_hex.clone()), vj)
+}
+
+priv fn p4u_ctx_load(universe: str, uuid_hex: str, db: VDb, outcomes: Vec<(str, Option<std.json.Value>)>, now_ms: i64) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let path = p4u_ctx_path(universe.clone(), uuid_hex.clone())
+    if p4s_file_exists(path.clone()) == false { return .None }
+    let vj = p4u_read_vj(path.clone())
+    if vj is .None {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    let content = vdb_load(db.clone(), vj ?? VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() }, P4U_CTX_ID.clone(), outcomes.clone())
+    if content is .None {
+        let _ = p4u_quarantine(path.clone(), now_ms.clone())
+        return .None
+    }
+    content
+}
+
+// Save kinds in a storage directory: player, ship, world, context, settings, catalog, tempindex, lock,
+// metadata, backup, mod; ".new" is the overwrite temp sibling (StarFile.hpp:89).
+priv fn p4u_kind_of(name: str) -> str {
+    if ends_with_str(name.clone(), ".new".clone()) { return "temp" }
+    if name == P4U_UNIVERSE_DAT.clone() { return "settings" }
+    if name == P4U_UNIVERSE_CHUNKS.clone() { return "catalog" }
+    if name == P4U_TEMP_INDEX.clone() { return "tempindex" }
+    if name == P4U_UNIVERSE_LOCK.clone() { return "lock" }
+    if name == P4U_METADATA.clone() { return "metadata" }
+    if name == P4U_BACKUP.clone() { return "backup" }
+    if ends_with_str(name.clone(), P4U_PLAYER_EXT.clone()) { return "player" }
+    if ends_with_str(name.clone(), P4U_SHIP_EXT.clone()) { return "ship" }
+    if ends_with_str(name.clone(), P4U_CTX_EXT.clone()) { return "context" }
+    if ends_with_str(name.clone(), ".world".clone()) { return "world" }
+    if ends_with_str(name.clone(), ".tempworld".clone()) { return "world" }
+    if ends_with_str(name.clone(), ".system".clone()) { return "world" }
+    if ends_with_str(name.clone(), ".json".clone()) { return "mod" }
+    "other".clone()
+}
+
+priv fn p4u_dir_index(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let entries = p4u_list(dir.clone())
+    let names = Vec.new<str>()
+    let i = 0u64
+    while i < entries.len() { names.push(entries[i].0.clone()); i = i + 1u64 }
+    let sorted = apath_sort_strs(names.clone())
+    let out = Vec.new<(str, str)>()
+    let j = 0u64
+    while j < sorted.len() {
+        out.push((sorted[j].clone(), p4u_kind_of(sorted[j].clone())))
+        j = j + 1u64
+    }
+    out.clone()
+}
+priv fn p4u_test_root(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = p4s_join(std.sys.temp_dir(), name.clone())
+    let _ = p4u_remove_path(root.clone())
+    let _ = p4s_mkdirs(root.clone())
+    root.clone()
+}
+
+priv fn p4u_test_db() -> VDb {
+    let cur = star_json_parse_value("{\"PlayerEntity\": 1, \"UniverseSettings\": 1, \"TempWorldIndex\": 3, \"ClientContext\": 1}") ?? std.json.Value.Null
+    vdb_new(cur.clone(), empty_json_obj())
+}
+
+priv fn p4u_test_none() -> Vec<(str, Option<std.json.Value>)> {
+    Vec.new<(str, Option<std.json.Value>)>()
+}
+
+priv fn p4u_test_char(hex: str, name: str, species: str, px: f64, py: f64) -> std.json.Value {
+    let t = "{\"uuid\": \"".clone()
+    let a = apath_cat(t.clone(), hex.clone())
+    let b = apath_cat(a.clone(), "\", \"identity\": {\"name\": \"".clone())
+    let c = apath_cat(b.clone(), name.clone())
+    let d = apath_cat(c.clone(), "\", \"species\": \"".clone())
+    let e = apath_cat(d.clone(), species.clone())
+    let f = apath_cat(e.clone(), "\"}, \"inventory\": {\"main\": [], \"currencies\": {}}, \"movementController\": {\"position\": [".clone())
+    let g = apath_cat(f.clone(), apath_cat(apath_cat(num_f64_str(px.clone()), ", ".clone()), num_f64_str(py.clone())))
+    let h = apath_cat(g.clone(), "], \"velocity\": [0.0, 0.0], \"rotation\": 0.0}}".clone())
+    star_json_parse_value(h.clone()) ?? std.json.Value.Null
+}
+
+test "bloodbound.P4u character file round-trips through save, select and metadata order" {
+    provide { std.sys.Host } {
+        let root = p4u_test_root("bloodbound-p4u-player".clone())
+        let dir = p4s_join(root.clone(), "player".clone())
+        let db = p4u_test_db()
+        let oc = p4u_test_none()
+        let s0 = p4u_store_open(dir.clone(), db.clone(), oc.clone(), false)
+        assert p4u_is_dir(dir.clone())
+        assert s0.cache.len() == 0u64 && s0.names.len() == 0u64
+        let hex1 = "00112233445566778899aabbccddeeff".clone()
+        let u1 = p4u_hex_uuid(hex1.clone()) ?? Vec.new<u8>()
+        assert u1.len() == 16u64
+        assert p4u_hex_uuid("00112233445566778899aabbccddeef".clone()) is .None
+        assert p4u_hex_uuid("zz112233445566778899aabbccddeeff".clone()) is .None
+        let c1 = p4u_test_char(hex1.clone(), "Ann".clone(), "human".clone(), 12.5, 3.0)
+        let r1 = p4u_store_save(s0.clone(), db.clone(), u1.clone(), c1.clone())
+        assert r1.1
+        let s1 = r1.0.clone()
+        let path = p4s_join(dir.clone(), apath_cat(hex1.clone(), ".player".clone()))
+        assert p4s_file_exists(path.clone())
+        assert p4s_file_exists(apath_cat(path.clone(), ".new".clone())) == false
+        let vj_o = p4u_read_vj(path.clone())
+        assert vj_o is .Some(_)
+        let vj = match vj_o { .Some(v) => v.clone(), .None => VJson { id: "".clone(), version: 0u64, content: std.json.Value.Null, subs: Vec.new<(str, u64)>() } }
+        assert vj.id == "PlayerEntity".clone() && vj.version == 1u64
+        assert star_json_opt_key_string(vj.content.clone(), "uuid".clone()) == .Some(hex1.clone())
+        let blocked = apath_cat(path.clone(), ".new".clone())
+        assert p4s_mkdirs(blocked.clone())
+        let c2 = p4u_test_char(hex1.clone(), "Ann2".clone(), "human".clone(), 12.5, 3.0)
+        let r2 = p4u_store_save(s1.clone(), db.clone(), u1.clone(), c2.clone())
+        assert r2.1 == false
+        let kept = match p4u_read_vj(path.clone()) { .Some(v) => v.clone(), .None => vj.clone() }
+        let kept_ident = star_json_opt_key_object(kept.content.clone(), "identity".clone()) ?? std.json.Value.Null
+        assert star_json_opt_key_string(kept_ident.clone(), "name".clone()) == .Some("Ann".clone())
+        let _ = p4u_remove_path(blocked.clone())
+        let r2b = p4u_store_save(r2.0.clone(), db.clone(), u1.clone(), c2.clone())
+        assert r2b.1
+        let still = match p4u_read_vj(path.clone()) { .Some(v) => v.clone(), .None => vj.clone() }
+        let still_ident = star_json_opt_key_object(still.content.clone(), "identity".clone()) ?? std.json.Value.Null
+        assert star_json_opt_key_string(still_ident.clone(), "name".clone()) == .Some("Ann".clone())
+        let c3 = p4u_test_char(hex1.clone(), "Ann3".clone(), "human".clone(), 21.0, 4.5)
+        let r3 = p4u_store_save(r2b.0.clone(), db.clone(), u1.clone(), c3.clone())
+        assert r3.1
+        let now = match p4u_read_vj(path.clone()) { .Some(v) => v.clone(), .None => vj.clone() }
+        let now_ident = star_json_opt_key_object(now.content.clone(), "identity".clone()) ?? std.json.Value.Null
+        assert star_json_opt_key_string(now_ident.clone(), "name".clone()) == .Some("Ann3".clone())
+        let cl = p4u_store_close(r3.0.clone())
+        assert cl.1
+        let meta = p4u_read_meta(p4s_join(dir.clone(), "metadata".clone()))
+        assert meta is .Some(_)
+        let mo = meta ?? std.json.Value.Null
+        let order = star_json_get_key(mo.clone(), "order".clone()) ?? std.json.Value.Null
+        assert star_json_size(order.clone()) == .Some(1u64)
+        assert star_json_opt_string(star_json_at(order.clone(), 0u64) ?? std.json.Value.Null) == .Some(hex1.clone())
+        let re = p4u_store_open(dir.clone(), db.clone(), oc.clone(), false)
+        assert re.cache.len() == 1u64
+        assert p4u_names_get(re.names.clone(), u1.clone()) == .Some(hex1.clone())
+        let views = p4u_store_views(re.clone())
+        assert views.len() == 1u64
+        assert views[0u64].uuid_hex == hex1.clone()
+        assert views[0u64].name == "Ann3".clone()
+        assert views[0u64].species == "human".clone()
+        assert views[0u64].has_inventory && views[0u64].inventory_keys == 2u64
+        assert views[0u64].has_position && views[0u64].position.x == 21.0 && views[0u64].position.y == 4.5
+        let dupdir = p4s_join(root.clone(), "dups".clone())
+        let _ = p4s_mkdirs(dupdir.clone())
+        let bytes = std.sys.Fs.read(path.clone())?
+        std.sys.Fs.write(p4s_join(dupdir.clone(), "zed.player".clone()), bytes.clone())?
+        std.sys.Fs.write(p4s_join(dupdir.clone(), "aaa.player".clone()), bytes.clone())?
+        std.sys.Fs.write(p4s_join(dupdir.clone(), "bad.player".clone()), bytes_of_str("not a versioned json".clone()))?
+        std.sys.Fs.write(p4s_join(dupdir.clone(), "short.player".clone()), vj_file_write(VJson { id: "PlayerEntity".clone(), version: 1u64, content: star_json_parse_value("{\"uuid\": \"1234\"}") ?? std.json.Value.Null, subs: Vec.new<(str, u64)>() }))?
+        let dz = p4u_store_open(dupdir.clone(), db.clone(), oc.clone(), false)
+        assert dz.cache.len() == 1u64 && dz.names.len() == 1u64
+        let cleared = p4u_store_open(dupdir.clone(), db.clone(), oc.clone(), true)
+        assert cleared.cache.len() == 0u64
+        let after = p4u_store_open(dupdir.clone(), db.clone(), oc.clone(), false)
+        assert after.cache.len() == 0u64
+        let _ = p4u_remove_path(root.clone())
+    }
+}
+
+test "bloodbound.P4u select lists by name, moves to front and deletes characters" {
+    provide { std.sys.Host } {
+        let root = p4u_test_root("bloodbound-p4u-select".clone())
+        let dir = p4s_join(root.clone(), "player".clone())
+        let db = p4u_test_db()
+        let oc = p4u_test_none()
+        let h1 = "11111111111111111111111111111111".clone()
+        let h2 = "22222222222222222222222222222222".clone()
+        let h3 = "33333333333333333333333333333333".clone()
+        let s0 = p4u_store_open(dir.clone(), db.clone(), oc.clone(), false)
+        let s1 = p4u_store_save(s0.clone(), db.clone(), p4u_hex_uuid(h1.clone()) ?? Vec.new<u8>(), p4u_test_char(h1.clone(), "Ann".clone(), "human".clone(), 1.0, 2.0)).0.clone()
+        let s2 = p4u_store_save(s1.clone(), db.clone(), p4u_hex_uuid(h2.clone()) ?? Vec.new<u8>(), p4u_test_char(h2.clone(), "Anna".clone(), "human".clone(), 3.0, 4.0)).0.clone()
+        let s3 = p4u_store_save(s2.clone(), db.clone(), p4u_hex_uuid(h3.clone()) ?? Vec.new<u8>(), p4u_test_char(h3.clone(), "Bob".clone(), "apex".clone(), 5.0, 6.0)).0.clone()
+        assert p4u_store_list_by_name(s3.clone(), "ann".clone()).len() == 2u64
+        assert p4u_store_list_by_name(s3.clone(), "ANN".clone()).len() == 2u64
+        assert p4u_store_list_by_name(s3.clone(), "".clone()).len() == 3u64
+        assert p4u_store_list_by_name(s3.clone(), "zz".clone()).len() == 0u64
+        let l0 = p4u_store_list_by_name(s3.clone(), "ann".clone())
+        assert l0[0u64] == h1.clone() && l0[1u64] == h2.clone()
+        let mv = p4u_store_move_to_front(s3.clone(), p4u_hex_uuid(h3.clone()) ?? Vec.new<u8>())
+        assert mv.1
+        let v1 = p4u_store_views(mv.0.clone())
+        assert v1.len() == 3u64 && v1[0u64].uuid_hex == h3.clone()
+        let meta = p4u_read_meta(p4s_join(dir.clone(), "metadata".clone())) ?? std.json.Value.Null
+        let order = star_json_get_key(meta.clone(), "order".clone()) ?? std.json.Value.Null
+        assert star_json_opt_string(star_json_at(order.clone(), 0u64) ?? std.json.Value.Null) == .Some(h3.clone())
+        let re = p4u_store_open(dir.clone(), db.clone(), oc.clone(), false)
+        let v2 = p4u_store_views(re.clone())
+        assert v2.len() == 3u64 && v2[0u64].uuid_hex == h3.clone() && v2[1u64].uuid_hex == h1.clone()
+        let tkey = ws_tile_key(WsSector { x: 0i64, y: 0i64 })
+        let tval = ws_tile_write(4i64, 1u64, bytes_of_str("rock".clone()))
+        let chunks = Vec.new<(Vec<u8>, Vec<u8>)>()
+        chunks.push((tkey.clone(), tval.clone()))
+        assert p4u_ship_save(dir.clone(), h2.clone(), Vec.new<(Vec<u8>, Vec<u8>)>(), chunks.clone())
+        assert p4u_ship_load(dir.clone(), h2.clone()).len() == 1u64
+        let d1 = p4u_store_delete(re.clone(), p4u_hex_uuid(h2.clone()) ?? Vec.new<u8>())
+        assert d1.1
+        assert d1.0.cache.len() == 2u64
+        assert p4s_file_exists(p4s_join(dir.clone(), apath_cat(h2.clone(), ".player".clone()))) == false
+        assert p4u_is_dir(p4s_join(dir.clone(), apath_cat(h2.clone(), ".shipworld".clone()))) == false
+        let d2 = p4u_store_delete(d1.0.clone(), p4u_hex_uuid(h2.clone()) ?? Vec.new<u8>())
+        assert d2.1 == false
+        let re2 = p4u_store_open(dir.clone(), db.clone(), oc.clone(), false)
+        assert re2.cache.len() == 2u64
+        let _ = p4u_remove_path(root.clone())
+    }
+}
+
+test "bloodbound.P4u ship world chunks use the world chunk layout" {
+    provide { std.sys.Host } {
+        let root = p4u_test_root("bloodbound-p4u-ship".clone())
+        let dir = p4s_join(root.clone(), "player".clone())
+        let stem = "44444444444444444444444444444444".clone()
+        let sec = WsSector { x: 0i64, y: 0i64 }
+        let mkey = ws_metadata_key()
+        let mval = ws_metadata_write(64i64, 64i64, ws_empty_vj())
+        let tkey = ws_tile_key(sec.clone())
+        let tval = ws_tile_write(4i64, 1u64, bytes_of_str("rock".clone()))
+        let chunks = Vec.new<(Vec<u8>, Vec<u8>)>()
+        chunks.push((mkey.clone(), mval.clone()))
+        chunks.push((tkey.clone(), tval.clone()))
+        assert p4u_ship_save(dir.clone(), stem.clone(), Vec.new<(Vec<u8>, Vec<u8>)>(), chunks.clone())
+        assert p4s_file_exists(p4s_chunk_file(p4u_ship_world(dir.clone(), stem.clone()), mkey.clone()))
+        let loaded = p4u_ship_load(dir.clone(), stem.clone())
+        assert loaded.len() == 2u64
+        assert ws_bytes_eq(ws_db_get(loaded.clone(), mkey.clone()) ?? Vec.new<u8>(), mval.clone())
+        let dirt = ws_tile_write(4i64, 1u64, bytes_of_str("dirt".clone()))
+        let newer = Vec.new<(Vec<u8>, Vec<u8>)>()
+        newer.push((tkey.clone(), dirt.clone()))
+        assert p4u_ship_save(dir.clone(), stem.clone(), loaded.clone(), newer.clone())
+        let l2 = p4u_ship_load(dir.clone(), stem.clone())
+        assert l2.len() == 1u64
+        assert ws_bytes_eq(ws_db_get(l2.clone(), tkey.clone()) ?? Vec.new<u8>(), dirt.clone())
+        assert p4u_ship_save(dir.clone(), stem.clone(), l2.clone(), l2.clone())
+        assert p4u_ship_load(dir.clone(), "nosuch".clone()).len() == 0u64
+        let _ = p4u_remove_path(root.clone())
+    }
+}
+
+test "bloodbound.P4u universe settings, temp index and client context quarantine bad files" {
+    provide { std.sys.Host } {
+        let root = p4u_test_root("bloodbound-p4u-universe".clone())
+        let uni = p4s_join(root.clone(), "universe".clone())
+        let db = p4u_test_db()
+        let oc = p4u_test_none()
+        let cfg = empty_json_obj()
+        let us_o = uset_from_json(star_json_parse_value("{\"uuid\": \"aabbccddeeff00112233445566778899\", \"flags\": [\"beamdown\"]}") ?? std.json.Value.Null, cfg.clone())
+        assert us_o.1 == "".clone()
+        assert p4u_universe_save_settings(uni.clone(), db.clone(), us_o.0.clone(), 1234.5)
+        let dat = p4s_join(uni.clone(), "universe.dat".clone())
+        assert p4s_file_exists(dat.clone())
+        let ls = p4u_universe_load_settings(uni.clone(), db.clone(), cfg.clone(), oc.clone(), 1700000000000i64)
+        assert ls is .Some(_)
+        let lsp: (USetM, f64) = match ls { .Some(v) => v.clone(), .None => (us_o.0.clone(), 0.0) }
+        assert lsp.1 == 1234.5
+        let lj = uset_to_json(lsp.0.clone())
+        assert star_json_opt_key_string(lj.clone(), "uuid".clone()) == .Some("aabbccddeeff00112233445566778899".clone())
+        std.sys.Fs.write(dat.clone(), bytes_of_str("not a versioned file".clone()))?
+        let bad = p4u_universe_load_settings(uni.clone(), db.clone(), cfg.clone(), oc.clone(), 1700000000000i64)
+        assert bad is .None
+        assert p4s_file_exists(dat.clone()) == false
+        assert p4s_file_exists(apath_cat(dat.clone(), ".1700000000000.fail".clone()))
+        let oldv = VJson { id: "UniverseSettings".clone(), version: 0u64, content: star_json_parse_value("{\"uuid\": \"aabbccddeeff00112233445566778899\", \"flags\": [], \"time\": 5.0}") ?? std.json.Value.Null, subs: Vec.new<(str, u64)>() }
+        assert p4u_write_vj(dat.clone(), oldv.clone())
+        let stale = p4u_universe_load_settings(uni.clone(), db.clone(), cfg.clone(), oc.clone(), 1700000000001i64)
+        assert stale is .None
+        assert p4s_file_exists(apath_cat(dat.clone(), ".1700000000001.fail".clone()))
+        assert p4u_universe_load_settings(uni.clone(), db.clone(), cfg.clone(), oc.clone(), 1700000000002i64) is .None
+        let ents = Vec.new<(str, i64, i64)>()
+        ents.push(("InstanceWorldId:abc".clone(), 10i64, 20i64))
+        ents.push(("InstanceWorldId:inst-1".clone(), 300i64, 400i64))
+        assert p4u_temp_worlds_save(uni.clone(), db.clone(), ents.clone())
+        let tl = p4u_temp_worlds_load(uni.clone(), db.clone(), oc.clone(), 1700000000003i64)
+        assert tl is .Some(_)
+        let tv = match tl { .Some(v) => v.clone(), .None => Vec.new<(str, i64, i64)>() }
+        assert tv.len() == 2u64
+        assert tv[0u64].0 == "InstanceWorldId:abc".clone() && tv[0u64].1 == 10i64 && tv[0u64].2 == 20i64
+        assert tv[1u64].0 == "InstanceWorldId:inst-1".clone() && tv[1u64].1 == 300i64 && tv[1u64].2 == 400i64
+        let tidx = p4s_join(uni.clone(), "tempworlds.index".clone())
+        std.sys.Fs.write(tidx.clone(), bytes_of_str("junk".clone()))?
+        assert p4u_temp_worlds_load(uni.clone(), db.clone(), oc.clone(), 1700000000004i64) is .None
+        assert p4s_file_exists(apath_cat(tidx.clone(), ".1700000000004.fail".clone()))
+        let hx = "55555555555555555555555555555555".clone()
+        let ctx = p2a_ctx_default()
+        assert p4u_ctx_save(uni.clone(), hx.clone(), db.clone(), ctx.clone())
+        let cl = p4u_ctx_load(uni.clone(), hx.clone(), db.clone(), oc.clone(), 1700000000005i64)
+        assert cl is .Some(_)
+        assert star_json_equal(cl ?? std.json.Value.Null, ctx.clone())
+        let other = "66666666666666666666666666666666".clone()
+        assert p4u_ctx_load(uni.clone(), other.clone(), db.clone(), oc.clone(), 1700000000006i64) is .None
+        assert p4s_file_exists(p4u_ctx_path(uni.clone(), other.clone())) == false
+        let cp = p4u_ctx_path(uni.clone(), hx.clone())
+        std.sys.Fs.write(cp.clone(), bytes_of_str("junk".clone()))?
+        assert p4u_ctx_load(uni.clone(), hx.clone(), db.clone(), oc.clone(), 1700000000007i64) is .None
+        assert p4s_file_exists(apath_cat(cp.clone(), ".1700000000007.fail".clone()))
+        let _ = p4u_remove_path(root.clone())
+    }
+}
+
+test "bloodbound.P4u storage index classifies player, ship, world and mod saves" {
+    provide { std.sys.Host } {
+        assert p4u_kind_of("00112233445566778899aabbccddeeff.player".clone()) == "player".clone()
+        assert p4u_kind_of("abc.shipworld".clone()) == "ship".clone()
+        assert p4u_kind_of("unique-abc.world".clone()) == "world".clone()
+        assert p4u_kind_of("custom_my_world.world".clone()) == "world".clone()
+        assert p4u_kind_of("12_34_56_3_1.world".clone()) == "world".clone()
+        assert p4u_kind_of("1_2_3.system".clone()) == "world".clone()
+        assert p4u_kind_of("inst.tempworld".clone()) == "world".clone()
+        assert p4u_kind_of("my%20mod.json".clone()) == "mod".clone()
+        assert p4u_kind_of("universe.dat".clone()) == "settings".clone()
+        assert p4u_kind_of("universe.chunks".clone()) == "catalog".clone()
+        assert p4u_kind_of("tempworlds.index".clone()) == "tempindex".clone()
+        assert p4u_kind_of("universe.lock".clone()) == "lock".clone()
+        assert p4u_kind_of("deadbeef.clientcontext".clone()) == "context".clone()
+        assert p4u_kind_of("metadata".clone()) == "metadata".clone()
+        assert p4u_kind_of("backup".clone()) == "backup".clone()
+        assert p4u_kind_of("universe.dat.new".clone()) == "temp".clone()
+        assert p4u_kind_of("notes.txt".clone()) == "other".clone()
+        let root = p4u_test_root("bloodbound-p4u-index".clone())
+        let uni = p4s_join(root.clone(), "universe".clone())
+        let _ = p4s_mkdirs(uni.clone())
+        std.sys.Fs.write(p4s_join(uni.clone(), "universe.dat".clone()), bytes_of_str("x".clone()))?
+        std.sys.Fs.write(p4s_join(uni.clone(), "unique-abc.world".clone()), bytes_of_str("x".clone()))?
+        std.sys.Fs.write(p4s_join(uni.clone(), "1_2_3.system".clone()), bytes_of_str("x".clone()))?
+        std.sys.Fs.write(p4s_join(uni.clone(), "modid.json".clone()), bytes_of_str("x".clone()))?
+        std.sys.Fs.write(p4s_join(uni.clone(), "deadbeef.clientcontext".clone()), bytes_of_str("x".clone()))?
+        std.sys.Fs.write(p4s_join(uni.clone(), "notes.txt".clone()), bytes_of_str("x".clone()))?
+        let idx = p4u_dir_index(uni.clone())
+        assert idx.len() == 6u64
+        assert idx[0u64].0 == "1_2_3.system".clone() && idx[0u64].1 == "world".clone()
+        assert idx[1u64].0 == "deadbeef.clientcontext".clone() && idx[1u64].1 == "context".clone()
+        assert idx[2u64].0 == "modid.json".clone() && idx[2u64].1 == "mod".clone()
+        assert idx[3u64].0 == "notes.txt".clone() && idx[3u64].1 == "other".clone()
+        assert idx[4u64].0 == "unique-abc.world".clone() && idx[4u64].1 == "world".clone()
+        assert idx[5u64].0 == "universe.dat".clone() && idx[5u64].1 == "settings".clone()
+        let _ = p4u_remove_path(root.clone())
+    }
+}
