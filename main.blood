@@ -170627,3 +170627,1289 @@ test "bloodbound.P3x world stop and re-entry clears old entities" {
     assert p3t_grid_loaded_sectors(fd2.0.grid.clone()).len() == 1u64
     assert fd2.0.chunks == 1u64
 }
+// P4a-4: block placement over P4hWorld/P3tGrid, object placement into the entity map, container
+// interaction. Originals: StarMaterialItem.cpp:180-246, StarWorldImpl.hpp:256-311,
+// StarWorldServer.cpp:1261-1270,1901-1971, StarObjectItem.cpp:47-107, StarObjectDatabase.cpp:34-105,438-452,
+// StarContainerObject.cpp:67-109,156-244,501-553, frontend/StarContainerInteractor.cpp:4-88.
+
+priv const P4B_LAYER_FG: u8 = 0u8
+priv const P4B_LAYER_BG: u8 = 1u8
+priv const P4B_COLL_DYNAMIC: u8 = 3u8
+priv const P4B_COLL_PLATFORM: u8 = 2u8
+priv const P4B_COLL_SLIPPERY: u8 = 4u8
+priv const P4B_COLL_BLOCK: u8 = 5u8
+priv const P4B_COLL_NONE: u8 = 1u8
+priv const P4B_CONSTRUCTION_DUNGEON: u16 = 65532u16
+priv const P4B_OBJ_PLATFORM_MAT: u16 = 65501u16
+
+// materialDatabase placement view: canPlaceInLayer, materialCollisionKind, blocksLiquidFlow
+// (StarMaterialDatabase.cpp; same injected-table shape as p4h_matdb).
+priv struct P4bMatProp { material: u16, collision: u8, fg: bool, bg: bool, blocks_liquid: bool }
+priv struct P4bMatDb { props: Vec<P4bMatProp> }
+
+priv fn p4b_matdb_new() -> P4bMatDb { P4bMatDb { props: Vec.new<P4bMatProp>() } }
+priv fn p4b_matdb_put(db0: P4bMatDb, material: u16, collision: u8, fg: bool, bg: bool, blocks_liquid: bool) -> P4bMatDb {
+    let db = db0.clone()
+    db.props.push(P4bMatProp { material: material.clone(), collision: collision.clone(), fg: fg.clone(), bg: bg.clone(), blocks_liquid: blocks_liquid.clone() })
+    db.clone()
+}
+priv fn p4b_mat_prop(db: P4bMatDb, material: u16) -> P4bMatProp {
+    let i = 0u64
+    while i < db.props.len() {
+        if db.props[i].material == material { return db.props[i].clone() }
+        i = i + 1u64
+    }
+    P4bMatProp { material: material.clone(), collision: P4B_COLL_BLOCK, fg: true, bg: false, blocks_liquid: false }
+}
+priv fn p4b_mat_collision(db: P4bMatDb, material: u16) -> u8 {
+    if material == 65535u16 { return P4B_COLL_NONE }
+    p4b_mat_prop(db.clone(), material.clone()).collision.clone()
+}
+priv fn p4b_mat_can_layer(db: P4bMatDb, material: u16, layer: u8) -> bool {
+    let p = p4b_mat_prop(db.clone(), material.clone())
+    if layer == P4B_LAYER_BG { return p.bg }
+    p.fg
+}
+
+// ObjectDatabase: orientation spaces and anchors (StarObjectDatabase.hpp:30-105), container
+// config values slotCount/openFrameIndex/autoCloseCooldown (StarContainerObject.cpp:31,233-235).
+priv struct P4bAnchor { layer: u8, x: i64, y: i64, material: Option<u16> }
+priv struct P4bOrient { dir_aff: Option<i64>, spaces: Vec<(i64, i64)>, anchors: Vec<P4bAnchor>, anchor_any: bool }
+priv struct P4bObjCfg {
+    name: str,
+    container: bool,
+    slots: u64,
+    open_frame: i64,
+    auto_close: i64,
+    orients: Vec<P4bOrient>,
+}
+priv struct P4bObjDb { objs: Vec<P4bObjCfg> }
+
+priv fn p4b_odb_new() -> P4bObjDb { P4bObjDb { objs: Vec.new<P4bObjCfg>() } }
+priv fn p4b_odb_put(db0: P4bObjDb, cfg: P4bObjCfg) -> P4bObjDb {
+    let db = db0.clone()
+    db.objs.push(cfg.clone())
+    db.clone()
+}
+priv fn p4b_odb_find(db: P4bObjDb, name: str) -> Option<P4bObjCfg> {
+    let i = 0u64
+    while i < db.objs.len() {
+        if db.objs[i].name == name { return .Some(db.objs[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn p4b_geom(w: P4hWorld) -> WorldGeom { WorldGeom { w: w.srv.grid.w.to_f64(), h: w.srv.grid.h.to_f64() } }
+
+// EntityMap::tileIsOccupied / spaceIsOccupied (StarEntityMap.cpp:338-368). Injected: any entity
+// bound box counts as occupying its tiles (TileEntity spaces and collisionArea are Deferred).
+priv fn p4b_tile_is_occupied(w: P4hWorld, x: i64, y: i64) -> bool {
+    let t = p3t_grid_tile(w.srv.grid.clone(), x.clone(), y.clone())
+    if t.collision >= P4B_COLL_DYNAMIC { return true }
+    let r = RectD { mn: V2 { x: x.to_f64(), y: y.to_f64() }, mx: V2 { x: x.to_f64() + 1.0, y: y.to_f64() + 1.0 } }
+    em_query_rect(w.srv.wsv.map.clone(), r).len() > 0u64
+}
+priv fn p4b_space_is_occupied(w: P4hWorld, x: i64, y: i64) -> bool {
+    let r = RectD { mn: V2 { x: x.to_f64(), y: y.to_f64() }, mx: V2 { x: x.to_f64() + 0.999, y: y.to_f64() + 0.999 } }
+    em_query_rect(w.srv.wsv.map.clone(), r).len() > 0u64
+}
+
+// WorldTile::isConnectable (StarWorldTiles.cpp:6-20) at the two-argument call.
+priv fn p4b_tile_connectable(w: P4hWorld, x: i64, y: i64, fg: bool) -> bool {
+    let t = p3t_grid_tile(w.srv.grid.clone(), x.clone(), y.clone())
+    if fg {
+        return mat_is_connectable(t.fg.to_i64()) || t.collision == P4B_COLL_BLOCK || t.collision == P4B_COLL_PLATFORM
+    }
+    mat_is_connectable(t.bg.to_i64())
+}
+
+// WorldImpl::canPlaceMaterial adjacency (StarWorldImpl.hpp:264-282): isConnectableMaterial only,
+// not the collision-based WorldTile::isConnectable of anchorsValid.
+priv fn p4b_adjacent_connectable(w: P4hWorld, x: i64, y: i64, dist: i64, fg: bool) -> bool {
+    if y - dist < 0i64 { return true }
+    let ty = y - dist
+    while ty != y + dist + 1i64 {
+        let tx = x - dist
+        while tx != x + dist + 1i64 {
+            if tx != x || ty != y {
+                let wx = p3t_grid_wrap_x(w.srv.grid.clone(), tx.clone())
+                let t = p3t_grid_tile(w.srv.grid.clone(), wx.clone(), ty.clone())
+                let m = if fg { t.fg } else { t.bg }
+                if mat_is_connectable(m.to_i64()) { return true }
+            }
+            tx = tx + 1i64
+        }
+        ty = ty + 1i64
+    }
+    false
+}
+
+// WorldImpl::canPlaceMaterial (StarWorldImpl.hpp:256-311); allowTileOverlap follows the
+// collisionOverride rule of validateTileModification (:370).
+priv fn p4b_can_place_material(w: P4hWorld, matdb: P4bMatDb, x: i64, y: i64, layer: u8, material: u16, allow_entity_overlap: bool, allow_tile_overlap: bool) -> bool {
+    if mat_is_real(material.to_i64()) == false { return false }
+    if p4b_mat_can_layer(matdb.clone(), material.clone(), layer.clone()) == false { return false }
+    let t = p3t_grid_tile(w.srv.grid.clone(), x.clone(), y.clone())
+    if layer == P4B_LAYER_BG {
+        if t.bg != 65535u16 && t.bg != P4B_OBJ_PLATFORM_MAT { return false }
+        if p4b_adjacent_connectable(w.clone(), x.clone(), y.clone(), 1i64, false) == false && mat_is_connectable(t.fg.to_i64()) == false { return false }
+        return true
+    }
+    if t.fg != 65535u16 && t.fg != P4B_OBJ_PLATFORM_MAT { return false }
+    if allow_tile_overlap == false && p4b_tile_is_occupied(w.clone(), x.clone(), y.clone()) { return false }
+    if allow_entity_overlap == false && p4b_space_is_occupied(w.clone(), x.clone(), y.clone()) { return false }
+    if p4b_adjacent_connectable(w.clone(), x.clone(), y.clone(), 1i64, true) == false && mat_is_connectable(t.bg.to_i64()) == false { return false }
+    true
+}
+
+// World::canModifyTile (StarWorld.cpp:75-77, StarWorldImpl.hpp:364-385): the validation half of
+// PlaceMaterial inside WorldImpl::splitTileModifications (:403-428).
+priv fn p4b_can_place_block(w: P4hWorld, matdb: P4bMatDb, x: i64, y: i64, layer: u8, material: u16, allow_entity_overlap: bool, ovr: u8) -> bool {
+    if p4h_tile_protected(w.clone(), x.clone(), y.clone()) { return false }
+    let allow_tile = ovr != 0u8 && ovr < P4B_COLL_DYNAMIC
+    p4b_can_place_material(w.clone(), matdb.clone(), x.clone(), y.clone(), layer.clone(), material.clone(), allow_entity_overlap.clone(), allow_tile.clone())
+}
+
+// PlaceMaterial of WorldServer::doApplyTileModifications (StarWorldServer.cpp:1901-1971):
+// ovr is 0 when the item has no collisionOverride, else the override CollisionKind.
+priv struct P4bMod { x: i64, y: i64, layer: u8, material: u16, hue: Option<u8>, ovr: u8, done: bool }
+priv struct P4bApplyRes { world: P4hWorld, unapplied: Vec<(i64, i64)> }
+
+priv fn p4b_apply_mods(w0: P4hWorld, matdb: P4bMatDb, mods0: Vec<P4bMod>, allow_entity_overlap: bool) -> P4bApplyRes {
+    let w = w0.clone()
+    let mods = mods0.clone()
+    let progress = true
+    while progress {
+        progress = false
+        let i = 0u64
+        while i < mods.len() {
+            if mods[i].done == false {
+                let m = mods[i].clone()
+                let allow_tile = m.ovr != 0u8 && m.ovr < P4B_COLL_DYNAMIC
+                let applied = false
+                if p4h_tile_protected(w.clone(), m.x.clone(), m.y.clone()) == false && p4h_loaded(w.clone(), m.x.clone(), m.y.clone()) && p4b_can_place_material(w.clone(), matdb.clone(), m.x.clone(), m.y.clone(), m.layer.clone(), m.material.clone(), allow_entity_overlap.clone(), allow_tile.clone()) {
+                    let tile = p3t_grid_tile(w.srv.grid.clone(), m.x.clone(), m.y.clone())
+                    if m.layer == P4B_LAYER_BG {
+                        tile.bg = m.material.clone()
+                        tile.bg_hue = if m.hue is .Some(h) { h.clone() } else { 0u8 }
+                        tile.bg_var = 0u8
+                        if tile.bg == 65535u16 {
+                            tile.bg_mod = 65535u16
+                        } else if tile.liq_source {
+                            tile.liq_pressure = 1.0f32
+                            tile.liq_source = false
+                        }
+                    } else {
+                        tile.fg = m.material.clone()
+                        tile.fg_hue = if m.hue is .Some(h) { h.clone() } else { 0u8 }
+                        tile.fg_var = 0u8
+                        tile.collision = if m.ovr != 0u8 { m.ovr.clone() } else { p4b_mat_collision(matdb.clone(), m.material.clone()) }
+                        if tile.fg == 65535u16 { tile.fg_mod = 65535u16 }
+                        if p4b_mat_prop(matdb.clone(), m.material.clone()).blocks_liquid {
+                            tile.liq = 0u8
+                            tile.liq_level = 0.0f32
+                            tile.liq_pressure = 0.0f32
+                            tile.liq_source = false
+                        }
+                    }
+                    tile.dungeon = P4B_CONSTRUCTION_DUNGEON
+                    w.srv.grid = p3t_grid_set_tile(w.srv.grid.clone(), m.x.clone(), m.y.clone(), tile.clone())
+                    applied = true
+                }
+                if applied {
+                    mods[i].done = true
+                    progress = true
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    let un = Vec.new<(i64, i64)>()
+    let j = 0u64
+    while j < mods.len() {
+        if mods[j].done == false { un.push((mods[j].x.clone(), mods[j].y.clone())) }
+        j = j + 1u64
+    }
+    P4bApplyRes { world: w.clone(), unapplied: un.clone() }
+}
+
+priv struct P4bBlockRes { ok: bool, err: str, world: P4hWorld, item: Option<EgItem>, placed: u64, failed: u64 }
+
+priv fn p4b_block_noop(w: P4hWorld, item0: Option<EgItem>) -> P4bBlockRes {
+    P4bBlockRes { ok: true, err: "".clone(), world: w.clone(), item: item0.clone(), placed: 0u64, failed: 0u64 }
+}
+priv fn p4b_block_err(msg: str, w: P4hWorld, item0: Option<EgItem>) -> P4bBlockRes {
+    P4bBlockRes { ok: false, err: msg.clone(), world: w.clone(), item: item0.clone(), placed: 0u64, failed: 0u64 }
+}
+
+// MaterialItem::fire (StarMaterialItem.cpp:180-246) on a held material item; brush, multiplace
+// radius, collisionOverride and consume(placed). Swing cooldown, place sounds and the multi-step
+// drag are Deferred.
+priv fn p4b_place_block(w0: P4hWorld, matdb: P4bMatDb, item0: Option<EgItem>, mode: u8, shifting: bool, aim: V2, in_range: bool, perm_build: bool, ready: bool, biome_hue: Option<u8>) -> P4bBlockRes {
+    let w = w0.clone()
+    if ready == false { return p4b_block_noop(w.clone(), item0.clone()) }
+    if item0 is .None { return p4b_block_err("no held material item".clone(), w.clone(), item0.clone()) }
+    let it = item0 ?? eg_item_dummy()
+    if it.item_type != EG_IT_MATERIAL { return p4b_block_err("held item is not a material item".clone(), w.clone(), item0.clone()) }
+    let mid = eg_j_to_uint(eg_item_iv(it.clone(), "materialId".clone(), std.json.Value.Null))
+    if mid.0 == false { return p4b_block_err("materialId is missing".clone(), w.clone(), item0.clone()) }
+    let material = mid.2.to_u16()
+
+    let thb = eg_j_to_bool(eg_item_iv(it.clone(), "twoHanded".clone(), oj_jv_bool(true)))
+    let two_handed = if thb.0 { thb.2 } else { true }
+    let cos = eg_j_to_str(eg_item_iv(it.clone(), "collisionOverride".clone(), oj_jv_str("None".clone())))
+    let cstr = if cos.0 { cos.2 } else { "None".clone() }
+    let ovr = if cstr == "Empty".clone() { P4B_COLL_NONE } else if cstr == "Platform".clone() { P4B_COLL_PLATFORM } else if cstr == "Block".clone() { P4B_COLL_BLOCK } else { 0u8 }
+    let collision_kind = if ovr != 0u8 { ovr.clone() } else { p4b_mat_collision(matdb.clone(), material.clone()) }
+    let allow_entity_overlap = collision_kind <= P4B_COLL_PLATFORM
+
+    let base_kind = p4b_mat_collision(matdb.clone(), material.clone())
+    let mpl_def = base_kind == P4B_COLL_SLIPPERY || base_kind == P4B_COLL_BLOCK
+    let mplb = eg_j_to_bool(eg_item_iv(it.clone(), "allowMultiplace".clone(), oj_jv_bool(mpl_def)))
+    let multiplace = if mplb.0 { mplb.2 } else { mpl_def }
+    let br = p4h_iv_float(it.clone(), "blockRadius".clone(), 1.0)
+    let abr = p4h_iv_float(it.clone(), "altBlockRadius".clone(), 1.0)
+    let radius = if multiplace && it.count > 1u64 { if shifting { abr.2 } else { br.2 } } else { 1.0 }
+
+    let layer = if mode == 0u8 || two_handed == false { P4B_LAYER_FG } else { P4B_LAYER_BG }
+    let hue0 = eg_item_iv(it.clone(), "materialHueShift".clone(), std.json.Value.Null)
+    let hue: Option<u8> = if hue0 is .Null {
+        biome_hue.clone()
+    } else {
+        let hs = eg_j_to_double(hue0.clone())
+        if hs.0 { .Some(mat_hue_from_degrees(hs.2.to_f32()).to_u8()) } else { biome_hue.clone() }
+    }
+
+    let mods = Vec.new<P4bMod>()
+    if in_range && perm_build {
+        let brush = tds_brush(radius.clone(), aim.clone(), true)
+        let limit = if it.count < brush.len() { it.count } else { brush.len() }
+        let bi = 0u64
+        while bi < limit {
+            mods.push(P4bMod { x: brush[bi].x.to_i64(), y: brush[bi].y.to_i64(), layer: layer.clone(), material: material.clone(), hue: hue.clone(), ovr: ovr.clone(), done: false })
+            bi = bi + 1u64
+        }
+    }
+    if mods.len() == 0u64 { return p4b_block_noop(w.clone(), item0.clone()) }
+    let ar = p4b_apply_mods(w.clone(), matdb.clone(), mods.clone(), allow_entity_overlap.clone())
+    w = ar.world.clone()
+    let failed = ar.unapplied.len()
+    let placed = if mods.len() > failed { mods.len() - failed } else { 0u64 }
+    let out_item = it.clone()
+    if placed > 0u64 {
+        let cr = eg_item_consume(it.clone(), placed)
+        out_item = cr.0.clone()
+    }
+    P4bBlockRes { ok: true, err: "".clone(), world: w.clone(), item: .Some(out_item.clone()), placed: placed.clone(), failed: failed.clone() }
+}
+
+priv fn p4b_placement_valid(w: P4hWorld, px: i64, py: i64, spaces: Vec<(i64, i64)>) -> bool {
+    let i = 0u64
+    while i < spaces.len() {
+        let sx = p3t_grid_wrap_x(w.srv.grid.clone(), px + spaces[i].0)
+        let sy = py + spaces[i].1
+        if p4b_tile_is_occupied(w.clone(), sx.clone(), sy.clone()) { return false }
+        if p4h_tile_protected(w.clone(), sx.clone(), sy.clone()) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// ObjectOrientation::anchorsValid (StarObjectDatabase.cpp:46-83); tilled and soil anchors are Deferred.
+priv fn p4b_anchor_ok(w: P4hWorld, px: i64, py: i64, a: P4bAnchor) -> bool {
+    let ax = p3t_grid_wrap_x(w.srv.grid.clone(), px + a.x)
+    let ay = py + a.y
+    let fg = a.layer == P4B_LAYER_FG
+    if p4b_tile_connectable(w.clone(), ax.clone(), ay.clone(), fg.clone()) == false { return false }
+    if a.material is .Some(m) {
+        let t = p3t_grid_tile(w.srv.grid.clone(), ax.clone(), ay.clone())
+        let have = if fg { t.fg } else { t.bg }
+        if have != m { return false }
+    }
+    true
+}
+priv fn p4b_anchors_ok(w: P4hWorld, px: i64, py: i64, o: P4bOrient) -> bool {
+    if o.anchors.len() == 0u64 { return true }
+    let any_valid = false
+    let i = 0u64
+    while i < o.anchors.len() {
+        if p4b_anchor_ok(w.clone(), px.clone(), py.clone(), o.anchors[i].clone()) {
+            any_valid = true
+        } else if o.anchor_any == false {
+            return false
+        }
+        i = i + 1u64
+    }
+    any_valid
+}
+
+// ObjectConfig::findValidOrientation (StarObjectDatabase.cpp:85-105).
+priv fn p4b_find_orientation(w: P4hWorld, cfg: P4bObjCfg, px: i64, py: i64, dir: Option<i64>) -> i64 {
+    let i = 0u64
+    while i < cfg.orients.len() {
+        let o = cfg.orients[i].clone()
+        let same = false
+        if o.dir_aff is .Some(d) {
+            if dir is .Some(dd) {
+                if d == dd { same = true }
+            }
+        }
+        if same && p4b_placement_valid(w.clone(), px.clone(), py.clone(), o.spaces.clone()) && p4b_anchors_ok(w.clone(), px.clone(), py.clone(), o.clone()) { return i.to_i64() }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < cfg.orients.len() {
+        let o = cfg.orients[j].clone()
+        if p4b_placement_valid(w.clone(), px.clone(), py.clone(), o.spaces.clone()) && p4b_anchors_ok(w.clone(), px.clone(), py.clone(), o.clone()) { return j.to_i64() }
+        j = j + 1u64
+    }
+    -1i64
+}
+
+priv fn p4b_can_place_object(w: P4hWorld, odb: P4bObjDb, name: str, px: i64, py: i64, dir: Option<i64>) -> bool {
+    if p4b_odb_find(odb.clone(), name.clone()) is .Some(cfg) {
+        return p4b_find_orientation(w.clone(), cfg.clone(), px.clone(), py.clone(), dir.clone()) >= 0i64
+    }
+    false
+}
+
+priv struct P4bObj { entity: i64, name: str, x: i64, y: i64, dir: i64, container: i64, bx0: i64, by0: i64, bx1: i64, by1: i64 }
+priv struct P4bContainer {
+    entity: i64,
+    name: str,
+    bag: Vec<Option<EgItem>>,
+    opened: i64,
+    count: i64,
+    open_frame: i64,
+    auto_close: i64,
+    cooldown: i64,
+}
+priv struct P4bWorld {
+    w: P4hWorld,
+    matdb: P4bMatDb,
+    odb: P4bObjDb,
+    objs: Vec<P4bObj>,
+    containers: Vec<P4bContainer>,
+    events: Vec<str>,
+}
+
+priv fn p4b_world(w: P4hWorld, matdb: P4bMatDb, odb: P4bObjDb) -> P4bWorld {
+    P4bWorld { w: w.clone(), matdb: matdb.clone(), odb: odb.clone(), objs: Vec.new<P4bObj>(), containers: Vec.new<P4bContainer>(), events: Vec.new<str>() }
+}
+
+priv fn p4b_obj_box(o: P4bOrient) -> (i64, i64, i64, i64) {
+    if o.spaces.len() == 0u64 { return (0i64, 0i64, 0i64, 0i64) }
+    let ax = 0i64
+    let ay = 0i64
+    let bx = 0i64
+    let by = 0i64
+    let i = 0u64
+    while i < o.spaces.len() {
+        let s = o.spaces[i].clone()
+        if i == 0u64 { ax = s.0; ay = s.1; bx = s.0; by = s.1 }
+        if s.0 < ax { ax = s.0 }
+        if s.1 < ay { ay = s.1 }
+        if s.0 > bx { bx = s.0 }
+        if s.1 > by { by = s.1 }
+        i = i + 1u64
+    }
+    (ax, ay, bx, by)
+}
+
+priv fn p4b_obj_spec(w: P4hWorld, x: i64, y: i64, o: P4bOrient) -> WsvEntSpec {
+    let b = p4b_obj_box(o.clone())
+    WsvEntSpec {
+        ent_type: EF_TYPE_OBJECT,
+        pos_x: p3t_grid_wrap_x(w.srv.grid.clone(), x).to_f64(), pos_y: y.to_f64(),
+        box_mn_x: b.0.to_f64(), box_mn_y: b.1.to_f64(),
+        box_mx_x: (b.2 + 1i64).to_f64(), box_mx_y: (b.3 + 1i64).to_f64(),
+        unique_id: Option<str>.None,
+        client_entity_mode: WSV_CEM_SLAVE_ONLY,
+        master_only: false,
+        should_destroy: false,
+    }
+}
+
+priv struct P4bObjRes { ok: bool, err: str, world: P4bWorld, item: Option<EgItem>, entity: Option<i64>, placed: bool }
+priv fn p4b_obj_res(ok: bool, err: str, bw: P4bWorld, item: Option<EgItem>, entity: Option<i64>, placed: bool) -> P4bObjRes {
+    P4bObjRes { ok: ok, err: err.clone(), world: bw.clone(), item: item.clone(), entity: entity.clone(), placed: placed.clone() }
+}
+
+// ObjectItem::canPlace / placeInWorld (StarObjectItem.cpp:66-107) over the injected object
+// config table. Unknown object names fail placement instead of throwing from getConfig.
+priv fn p4b_place_object(bw0: P4bWorld, item0: Option<EgItem>, aim: V2, dir: i64, admin: bool, in_range: bool, perm_build: bool, ready: bool, origin_conn: u64) -> P4bObjRes {
+    let bw = bw0.clone()
+    if ready == false { return p4b_obj_res(true, "".clone(), bw.clone(), item0.clone(), .None, false) }
+    if item0 is .None { return p4b_obj_res(false, "no held object item".clone(), bw.clone(), item0.clone(), .None, false) }
+    let it = item0 ?? eg_item_dummy()
+    if it.item_type != EG_IT_OBJECT { return p4b_obj_res(false, "held item is not an object item".clone(), bw.clone(), item0.clone(), .None, false) }
+    let nmv = eg_j_to_str(eg_item_iv(it.clone(), "objectName".clone(), oj_jv_str("<objectName missing>".clone())))
+    let name = if nmv.0 { nmv.2 } else { "<objectName missing>".clone() }
+    let px = p3t_grid_wrap_x(bw.w.srv.grid.clone(), std.f64.floor(aim.x).to_i64())
+    let py = std.f64.floor(aim.y).to_i64()
+
+    let odb = bw.odb.clone()
+    let cfg = P4bObjCfg { name: "".clone(), container: false, slots: 0u64, open_frame: 0i64, auto_close: 0i64, orients: Vec.new<P4bOrient>() }
+    let found = false
+    let fi = 0u64
+    while fi < odb.objs.len() {
+        if odb.objs[fi].name == name { cfg = odb.objs[fi].clone(); found = true }
+        fi = fi + 1u64
+    }
+    if found == false {
+        bw.events.push("objectErr:${name}")
+        return p4b_obj_res(true, "".clone(), bw.clone(), item0.clone(), .None, false)
+    }
+    if (admin || in_range) == false || perm_build == false {
+        return p4b_obj_res(true, "".clone(), bw.clone(), item0.clone(), .None, false)
+    }
+    let oi = p4b_find_orientation(bw.w.clone(), cfg.clone(), px.clone(), py.clone(), .Some(dir.clone()))
+    if oi < 0i64 { return p4b_obj_res(true, "".clone(), bw.clone(), item0.clone(), .None, false) }
+    let orient = cfg.orients[oi.to_u64()].clone()
+
+    let cr = eg_item_consume(it.clone(), 1u64)
+    if cr.1 == false { return p4b_obj_res(true, "".clone(), bw.clone(), item0.clone(), .None, false) }
+    let spec = p4b_obj_spec(bw.w.clone(), px.clone(), py.clone(), orient.clone())
+    let ar = p3s_srv_add_entity(bw.w.srv.clone(), spec.clone(), origin_conn.clone(), 0i64)
+    bw.w.srv = ar.0.clone()
+    if ar.2 != "" {
+        bw.events.push("objectErr:${ar.2}")
+        return p4b_obj_res(false, ar.2.clone(), bw.clone(), item0.clone(), .None, false)
+    }
+    let box = p4b_obj_box(orient.clone())
+    bw.objs.push(P4bObj {
+        entity: ar.1.clone(), name: name.clone(), x: px.clone(), y: py.clone(), dir: dir.clone(), container: -1i64,
+        bx0: px + box.0, by0: py + box.1, bx1: px + box.2 + 1i64, by1: py + box.3 + 1i64,
+    })
+    if cfg.container {
+        bw.containers.push(P4bContainer {
+            entity: ar.1.clone(), name: name.clone(), bag: p4b_bag_new(cfg.slots.clone()),
+            opened: 0i64, count: 0i64, open_frame: cfg.open_frame.clone(), auto_close: cfg.auto_close.clone(), cooldown: 0i64,
+        })
+        bw.objs[bw.objs.len() - 1u64].container = (bw.containers.len() - 1u64).to_i64()
+    }
+    bw.events.push("placeObject:${ar.1}:${name}")
+    p4b_obj_res(true, "".clone(), bw.clone(), .Some(cr.0.clone()), .Some(ar.1.clone()), true)
+}
+
+// ItemBag (StarItemBag.cpp:108-165,264-380) over EgItem slots.
+priv fn p4b_bag_new(n: u64) -> Vec<Option<EgItem>> {
+    let b = Vec.new<Option<EgItem>>()
+    let i = 0u64
+    while i < n { b.push(.None); i = i + 1u64 }
+    b.clone()
+}
+priv fn p4b_bag_norm(s: Option<EgItem>) -> Option<EgItem> {
+    if s is .Some(it) {
+        if it.count == 0u64 { return .None }
+        return .Some(it.clone())
+    }
+    .None
+}
+priv fn p4b_bag_at(b: Vec<Option<EgItem>>, i: u64) -> Option<EgItem> {
+    if i < b.len() { return p4b_bag_norm(b[i].clone()) }
+    .None
+}
+priv fn p4b_bag_set(b: Vec<Option<EgItem>>, i: u64, v: Option<EgItem>) -> Vec<Option<EgItem>> {
+    let out = b.clone()
+    if i < out.len() { out[i] = p4b_bag_norm(v.clone()) }
+    out.clone()
+}
+priv fn p4b_bag_best_slot(b: Vec<Option<EgItem>>, item: EgItem, stacks_only: bool) -> i64 {
+    let i = 0u64
+    while i < b.len() {
+        if b[i] is .Some(st) {
+            if eg_item_could_stack(st.clone(), item.clone()) != 0u64 { return i.to_i64() }
+        }
+        i = i + 1u64
+    }
+    if stacks_only == false {
+        let j = 0u64
+        while j < b.len() {
+            if p4b_bag_at(b.clone(), j) is .None { return j.to_i64() }
+            j = j + 1u64
+        }
+    }
+    -1i64
+}
+priv fn p4b_bag_add0(b0: Vec<Option<EgItem>>, item0: Option<EgItem>) -> (Vec<Option<EgItem>>, Option<EgItem>) {
+    let b = b0.clone()
+    if item0 is .None { return (b.clone(), .None) }
+    let left = item0 ?? eg_item_dummy()
+    if left.count == 0u64 { return (b.clone(), .None) }
+    let steps = 0u64
+    while steps < 4096u64 {
+        if left.count == 0u64 { return (b.clone(), .None) }
+        let slot = p4b_bag_best_slot(b.clone(), left.clone(), false)
+        if slot == -1i64 { return (b.clone(), .Some(left.clone())) }
+        let u = slot.to_u64()
+        if p4b_bag_at(b.clone(), u) is .Some(st) {
+            let r = eg_item_stack_with(st.clone(), left.clone())
+            b = p4b_bag_set(b.clone(), u.clone(), .Some(r.0.clone()))
+            left = r.1.clone()
+            steps = steps + 1u64
+        } else {
+            b = p4b_bag_set(b.clone(), u.clone(), .Some(left.clone()))
+            return (b.clone(), .None)
+        }
+    }
+    (b.clone(), .Some(left.clone()))
+}
+priv fn p4b_bag_put0(b0: Vec<Option<EgItem>>, pos: u64, item0: Option<EgItem>) -> (Vec<Option<EgItem>>, Option<EgItem>) {
+    if pos >= b0.len() { return (b0.clone(), item0.clone()) }
+    if item0 is .None { return (b0.clone(), .None) }
+    let inc = item0 ?? eg_item_dummy()
+    if inc.count == 0u64 { return (b0.clone(), .None) }
+    if p4b_bag_at(b0.clone(), pos.clone()) is .Some(st) {
+        let r = eg_item_stack_with(st.clone(), inc.clone())
+        let b = p4b_bag_set(b0.clone(), pos.clone(), .Some(r.0.clone()))
+        if r.1.count == 0u64 { return (b.clone(), .None) }
+        return (b.clone(), .Some(r.1.clone()))
+    }
+    (p4b_bag_set(b0.clone(), pos.clone(), .Some(inc.clone())), .None)
+}
+priv fn p4b_bag_take0(b0: Vec<Option<EgItem>>, pos: u64, count: u64) -> (Vec<Option<EgItem>>, Option<EgItem>) {
+    if pos >= b0.len() { return (b0.clone(), .None) }
+    if p4b_bag_at(b0.clone(), pos.clone()) is .Some(st) {
+        let r = eg_item_take(st.clone(), count.clone())
+        let b = p4b_bag_set(b0.clone(), pos.clone(), .Some(r.0.clone()))
+        return (b.clone(), r.1.clone())
+    }
+    (b0.clone(), .None)
+}
+priv fn p4b_bag_swap0(b0: Vec<Option<EgItem>>, pos: u64, item0: Option<EgItem>, try_combine: bool) -> (Vec<Option<EgItem>>, Option<EgItem>) {
+    if pos >= b0.len() { return (b0.clone(), item0.clone()) }
+    let stored = p4b_bag_at(b0.clone(), pos.clone())
+    if item0 is .None {
+        return (p4b_bag_set(b0.clone(), pos.clone(), .None), stored.clone())
+    }
+    let inc = item0 ?? eg_item_dummy()
+    if inc.count == 0u64 {
+        return (p4b_bag_set(b0.clone(), pos.clone(), .None), stored.clone())
+    }
+    if stored is .Some(st) {
+        if try_combine {
+            let r = eg_item_stack_with(st.clone(), inc.clone())
+            if r.2 {
+                let b = p4b_bag_set(b0.clone(), pos.clone(), .Some(r.0.clone()))
+                if r.1.count == 0u64 { return (b.clone(), .None) }
+                return (b.clone(), .Some(r.1.clone()))
+            }
+        }
+        return (p4b_bag_set(b0.clone(), pos.clone(), .Some(inc.clone())), .Some(st.clone()))
+    }
+    (p4b_bag_set(b0.clone(), pos.clone(), .Some(inc.clone())), .None)
+}
+priv fn p4b_bag_consume0(b0: Vec<Option<EgItem>>, pos: u64, count: u64) -> (Vec<Option<EgItem>>, bool) {
+    if pos >= b0.len() { return (b0.clone(), false) }
+    if p4b_bag_at(b0.clone(), pos.clone()) is .Some(st) {
+        let cr = eg_item_consume(st.clone(), count.clone())
+        if cr.1 {
+            return (p4b_bag_set(b0.clone(), pos.clone(), .Some(cr.0.clone())), true)
+        }
+    }
+    (b0.clone(), false)
+}
+priv fn p4b_bag_consume_desc0(b0: Vec<Option<EgItem>>, d: SDesc, exact: bool) -> (Vec<Option<EgItem>>, bool) {
+    if d.count == 0u64 { return (b0.clone(), true) }
+    let have = 0u64
+    let c = 0u64
+    while c < b0.len() {
+        if b0[c] is .Some(it) {
+            if eg_item_matches_desc(it.clone(), d.clone(), exact.clone()) { have = have + it.count }
+        }
+        c = c + 1u64
+    }
+    if have < d.count { return (b0.clone(), false) }
+    let b = b0.clone()
+    let left = d.count
+    let i = 0u64
+    while i < b.len() && left > 0u64 {
+        if b[i] is .Some(it) {
+            if eg_item_matches_desc(it.clone(), d.clone(), exact.clone()) {
+                let take = if it.count < left { it.count } else { left }
+                let cr = eg_item_consume(it.clone(), take.clone())
+                b[i] = p4b_bag_norm(.Some(cr.0.clone()))
+                left = left - take
+            }
+        }
+        i = i + 1u64
+    }
+    (b.clone(), true)
+}
+priv fn p4b_bag_clear0(b0: Vec<Option<EgItem>>) -> (Vec<Option<EgItem>>, Vec<EgItem>) {
+    let b = b0.clone()
+    let taken = Vec.new<EgItem>()
+    let i = 0u64
+    while i < b.len() {
+        if p4b_bag_at(b.clone(), i) is .Some(it) {
+            taken.push(it.clone())
+            b[i] = .None
+        }
+        i = i + 1u64
+    }
+    (b.clone(), taken.clone())
+}
+
+priv fn p4b_container_index(bw: P4bWorld, entity: i64) -> i64 {
+    let i = 0u64
+    while i < bw.containers.len() {
+        if bw.containers[i].entity == entity { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+// ContainerObject::containerOpen / containerClose (StarContainerObject.cpp:232-244).
+priv fn p4b_container_open(bw0: P4bWorld, entity: i64) -> P4bWorld {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity.clone())
+    if i < 0i64 { return bw.clone() }
+    let c = bw.containers[i.to_u64()].clone()
+    c.opened = c.open_frame.clone()
+    c.count = c.count + 1i64
+    c.cooldown = c.auto_close.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    bw.clone()
+}
+priv fn p4b_container_close(bw0: P4bWorld, entity: i64) -> P4bWorld {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity.clone())
+    if i < 0i64 { return bw.clone() }
+    let c = bw.containers[i.to_u64()].clone()
+    c.count = c.count - 1i64
+    if c.count <= 0i64 {
+        c.count = 0i64
+        c.opened = 0i64
+    }
+    bw.containers[i.to_u64()] = c.clone()
+    bw.clone()
+}
+// ContainerObject::update auto-close branch (StarContainerObject.cpp:77-88); item aging and the
+// container crafting tick are Deferred.
+priv fn p4b_container_update(bw0: P4bWorld) -> P4bWorld {
+    let bw = bw0.clone()
+    let i = 0u64
+    while i < bw.containers.len() {
+        let c = bw.containers[i].clone()
+        if c.cooldown > 0i64 {
+            c.cooldown = c.cooldown - 1i64
+            if c.cooldown <= 0i64 {
+                c.count = c.count - 1i64
+                if c.count <= 0i64 {
+                    c.count = 0i64
+                    c.opened = 0i64
+                } else {
+                    c.cooldown = c.auto_close.clone()
+                }
+            }
+            bw.containers[i] = c.clone()
+        }
+        i = i + 1u64
+    }
+    bw.clone()
+}
+
+priv struct P4bAction { btype: str, entity: i64 }
+
+// WorldServer EntityInteract permission rule (StarWorldServer.cpp:625-635).
+priv fn p4b_interact_allowed(can_interact: bool, entity_origin_interact: bool, persistent: bool) -> bool {
+    if can_interact { return true }
+    if entity_origin_interact == false || persistent == false { return true }
+    false
+}
+
+// ContainerObject::interact (StarContainerObject.cpp:202-207): Containers permission gates the
+// OpenContainer action.
+priv fn p4b_container_interact(bw: P4bWorld, target: i64, allowed: bool, perm_containers: bool) -> P4bAction {
+    if allowed == false { return P4bAction { btype: "None".clone(), entity: target.clone() } }
+    if p4b_container_index(bw.clone(), target.clone()) < 0i64 { return P4bAction { btype: "None".clone(), entity: target.clone() } }
+    if perm_containers { return P4bAction { btype: "OpenContainer".clone(), entity: target.clone() } }
+    P4bAction { btype: "None".clone(), entity: target.clone() }
+}
+
+priv fn p4b_box_dist(g: WorldGeom, box: RectD, p: V2) -> f64 {
+    let best = 1.0e18
+    let shift_i = -1i64
+    while shift_i <= 1i64 {
+        let sh = shift_i.to_f64() * g.w
+        let lx = box.mn.x + sh
+        let hx = box.mx.x + sh
+        let dx = if p.x < lx { lx - p.x } else if p.x > hx { p.x - hx } else { 0.0 }
+        let dy = if p.y < box.mn.y { box.mn.y - p.y } else if p.y > box.mx.y { p.y - box.mx.y } else { 0.0 }
+        let d = (dx * dx + dy * dy).sqrt()
+        if d < best { best = d }
+        shift_i = shift_i + 1i64
+    }
+    best
+}
+
+// Player::bestInteractionEntity target pick (StarPlayer.cpp:1504-1524) over placed containers:
+// nearest interactive box to the aim position, then in range of the source position.
+priv fn p4b_best_interaction(bw: P4bWorld, aim: V2, source_pos: V2, max_range: f64, admin: bool) -> Option<i64> {
+    let g = p4b_geom(bw.w.clone())
+    let src = if admin { aim.clone() } else { source_pos.clone() }
+    let best = -1i64
+    let best_d = max_range + 100.0
+    let best_c = max_range + 100.0
+    let i = 0u64
+    while i < bw.objs.len() {
+        let o = bw.objs[i].clone()
+        if o.container >= 0i64 {
+            let box = RectD { mn: V2 { x: o.bx0.to_f64(), y: o.by0.to_f64() }, mx: V2 { x: o.bx1.to_f64(), y: o.by1.to_f64() } }
+            let center = V2 { x: (o.bx0 + o.bx1).to_f64() / 2.0, y: (o.by0 + o.by1).to_f64() / 2.0 }
+            let d = p4b_box_dist(g.clone(), box.clone(), aim.clone())
+            let dc = p4b_box_dist(g.clone(), RectD { mn: center.clone(), mx: center.clone() }, aim.clone())
+            if d < best_d || (d == best_d && dc < best_c) {
+                best = o.entity.clone()
+                best_d = d.clone()
+                best_c = dc.clone()
+            }
+        }
+        i = i + 1u64
+    }
+    if best < 0i64 { return .None }
+    if best_d > max_range { return .None }
+    let ob = bw.objs[p4b_obj_index(bw.clone(), best).to_u64()].clone()
+    let box = RectD { mn: V2 { x: ob.bx0.to_f64(), y: ob.by0.to_f64() }, mx: V2 { x: ob.bx1.to_f64(), y: ob.by1.to_f64() } }
+    if p4b_box_dist(g.clone(), box.clone(), src.clone()) <= max_range { return .Some(best.clone()) }
+    .None
+}
+priv fn p4b_obj_index(bw: P4bWorld, entity: i64) -> i64 {
+    let i = 0u64
+    while i < bw.objs.len() {
+        if bw.objs[i].entity == entity { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+priv struct P4bMsg { handled: bool, bw: P4bWorld, item: Option<EgItem>, flag: bool, items: Vec<EgItem> }
+
+priv fn p4b_msg_noop(bw: P4bWorld) -> P4bMsg {
+    P4bMsg { handled: false, bw: bw.clone(), item: .None, flag: false, items: Vec.new<EgItem>() }
+}
+
+// ContainerObject::receiveMessage (StarContainerObject.cpp:156-200); the Containers permission
+// gates every handler, a denied message falls through to Object::receiveMessage unhandled.
+priv fn p4b_msg_add_items(bw0: P4bWorld, entity: i64, perm: bool, item0: Option<EgItem>) -> P4bMsg {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity)
+    if perm == false || i < 0i64 { return p4b_msg_noop(bw.clone()) }
+    let c = bw.containers[i.to_u64()].clone()
+    let r = p4b_bag_add0(c.bag.clone(), item0.clone())
+    c.bag = r.0.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    P4bMsg { handled: true, bw: bw.clone(), item: r.1.clone(), flag: false, items: Vec.new<EgItem>() }
+}
+priv fn p4b_msg_put_items(bw0: P4bWorld, entity: i64, perm: bool, slot: u64, item0: Option<EgItem>) -> P4bMsg {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity)
+    if perm == false || i < 0i64 { return p4b_msg_noop(bw.clone()) }
+    let c = bw.containers[i.to_u64()].clone()
+    let r = p4b_bag_put0(c.bag.clone(), slot.clone(), item0.clone())
+    c.bag = r.0.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    P4bMsg { handled: true, bw: bw.clone(), item: r.1.clone(), flag: false, items: Vec.new<EgItem>() }
+}
+priv fn p4b_msg_take_items(bw0: P4bWorld, entity: i64, perm: bool, slot: u64, count: u64) -> P4bMsg {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity)
+    if perm == false || i < 0i64 { return p4b_msg_noop(bw.clone()) }
+    let c = bw.containers[i.to_u64()].clone()
+    let r = p4b_bag_take0(c.bag.clone(), slot.clone(), count.clone())
+    c.bag = r.0.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    P4bMsg { handled: true, bw: bw.clone(), item: r.1.clone(), flag: false, items: Vec.new<EgItem>() }
+}
+priv fn p4b_msg_swap_items(bw0: P4bWorld, entity: i64, perm: bool, slot: u64, item0: Option<EgItem>, try_combine: bool) -> P4bMsg {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity)
+    if perm == false || i < 0i64 { return p4b_msg_noop(bw.clone()) }
+    let c = bw.containers[i.to_u64()].clone()
+    let r = p4b_bag_swap0(c.bag.clone(), slot.clone(), item0.clone(), try_combine.clone())
+    c.bag = r.0.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    P4bMsg { handled: true, bw: bw.clone(), item: r.1.clone(), flag: false, items: Vec.new<EgItem>() }
+}
+priv fn p4b_msg_clear_container(bw0: P4bWorld, entity: i64, perm: bool) -> P4bMsg {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity)
+    if perm == false || i < 0i64 { return p4b_msg_noop(bw.clone()) }
+    let c = bw.containers[i.to_u64()].clone()
+    let r = p4b_bag_clear0(c.bag.clone())
+    c.bag = r.0.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    P4bMsg { handled: true, bw: bw.clone(), item: .None, flag: false, items: r.1.clone() }
+}
+priv fn p4b_msg_consume_items(bw0: P4bWorld, entity: i64, perm: bool, desc: SDesc, exact: bool) -> P4bMsg {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity)
+    if perm == false || i < 0i64 { return p4b_msg_noop(bw.clone()) }
+    let c = bw.containers[i.to_u64()].clone()
+    let r = p4b_bag_consume_desc0(c.bag.clone(), desc.clone(), exact.clone())
+    c.bag = r.0.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    P4bMsg { handled: true, bw: bw.clone(), item: .None, flag: r.1.clone(), items: Vec.new<EgItem>() }
+}
+priv fn p4b_msg_consume_at(bw0: P4bWorld, entity: i64, perm: bool, slot: u64, count: u64) -> P4bMsg {
+    let bw = bw0.clone()
+    let i = p4b_container_index(bw.clone(), entity)
+    if perm == false || i < 0i64 { return p4b_msg_noop(bw.clone()) }
+    let c = bw.containers[i.to_u64()].clone()
+    let r = p4b_bag_consume0(c.bag.clone(), slot.clone(), count.clone())
+    c.bag = r.0.clone()
+    bw.containers[i.to_u64()] = c.clone()
+    P4bMsg { handled: true, bw: bw.clone(), item: .None, flag: r.1.clone(), items: Vec.new<EgItem>() }
+}
+
+priv struct P4bInvMsg { handled: bool, bw: P4bWorld, inv: Pinv, item: Option<EgItem> }
+
+// ContainerPane take path: takeItems from the slot, add to the inventory, put the remainder back
+// (frontend/StarContainerInterface.cpp:194-216).
+priv fn p4b_take_slot_to_inv(bw0: P4bWorld, inv0: Pinv, idb: EgItemDb, entity: i64, slot: u64, count: u64, perm: bool) -> P4bInvMsg {
+    let bw = bw0.clone()
+    let inv = inv0.clone()
+    let m = p4b_msg_take_items(bw.clone(), entity.clone(), perm.clone(), slot.clone(), count.clone())
+    if m.handled == false || m.item is .None { return P4bInvMsg { handled: m.handled, bw: m.bw.clone(), inv: inv.clone(), item: .None } }
+    let taken = m.item ?? eg_item_dummy()
+    let ad = pinv_add_items(inv.clone(), .Some(taken.clone()), idb.clone())
+    if ad.ok == false {
+        let back = p4b_msg_add_items(m.bw.clone(), entity.clone(), perm.clone(), .Some(taken.clone()))
+        return P4bInvMsg { handled: true, bw: back.bw.clone(), inv: inv.clone(), item: .None }
+    }
+    let inv2 = ad.inv.clone()
+    if ad.item is .Some(sp) {
+        let back = p4b_msg_add_items(m.bw.clone(), entity.clone(), perm.clone(), ad.item.clone())
+        return P4bInvMsg { handled: true, bw: back.bw.clone(), inv: inv2.clone(), item: .None }
+    }
+    P4bInvMsg { handled: true, bw: m.bw.clone(), inv: inv2.clone(), item: .Some(taken.clone()) }
+}
+
+priv fn p4b_put_slot_to_container(bw0: P4bWorld, inv0: Pinv, idb: EgItemDb, entity: i64, slot: InvSlot, count: u64, perm: bool) -> P4bInvMsg {
+    let bw = bw0.clone()
+    let inv = inv0.clone()
+    if perm == false || p4b_container_index(bw.clone(), entity.clone()) < 0i64 { return P4bInvMsg { handled: false, bw: bw.clone(), inv: inv.clone(), item: .None } }
+    let at = pinv_items_at(inv.clone(), slot.clone())
+    if at.ok == false || at.item is .None { return P4bInvMsg { handled: true, bw: bw.clone(), inv: inv.clone(), item: .None } }
+    let it = at.item ?? eg_item_dummy()
+    let tk = eg_item_take(it.clone(), count.clone())
+    if tk.1 is .None { return P4bInvMsg { handled: true, bw: bw.clone(), inv: inv.clone(), item: .None } }
+    let st = pinv_slot_store(inv.clone(), slot.clone(), .Some(tk.0.clone()))
+    if st.ok == false { return P4bInvMsg { handled: true, bw: bw.clone(), inv: inv.clone(), item: .None } }
+    let inv2 = st.inv.clone()
+    let taken = tk.1 ?? eg_item_dummy()
+    let m = p4b_msg_add_items(bw.clone(), entity.clone(), perm.clone(), .Some(taken.clone()))
+    if m.item is .Some(left) {
+        let ad = pinv_add_items(inv2.clone(), m.item.clone(), idb.clone())
+        if ad.ok {
+            return P4bInvMsg { handled: true, bw: m.bw.clone(), inv: ad.inv.clone(), item: .Some(taken.clone()) }
+        }
+        return P4bInvMsg { handled: true, bw: m.bw.clone(), inv: inv2.clone(), item: .None }
+    }
+    P4bInvMsg { handled: true, bw: m.bw.clone(), inv: inv2.clone(), item: .Some(taken.clone()) }
+}
+priv fn p4b_t_idb() -> EgItemDb {
+    let idb = t3_tool_idb()
+    let idb = eg_idb_add_def(idb, EG_IT_MATERIAL, "stoneblock".clone(), "/items/".clone(), t3_j("{\"itemName\":\"stoneblock\",\"rarity\":\"common\",\"maxStack\":100,\"materialId\":100}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_MATERIAL, "dirtblock".clone(), "/items/".clone(), t3_j("{\"itemName\":\"dirtblock\",\"rarity\":\"common\",\"maxStack\":100,\"materialId\":200,\"allowMultiplace\":true,\"blockRadius\":2,\"altBlockRadius\":1}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_MATERIAL, "emptyblock".clone(), "/items/".clone(), t3_j("{\"itemName\":\"emptyblock\",\"rarity\":\"common\",\"maxStack\":100,\"materialId\":100,\"collisionOverride\":\"Empty\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_MATERIAL, "onehand".clone(), "/items/".clone(), t3_j("{\"itemName\":\"onehand\",\"rarity\":\"common\",\"maxStack\":100,\"materialId\":100,\"twoHanded\":false}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_OBJECT, "chest".clone(), "/items/".clone(), t3_j("{\"itemName\":\"chest\",\"rarity\":\"common\",\"maxStack\":10,\"objectName\":\"chest\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_OBJECT, "door".clone(), "/items/".clone(), t3_j("{\"itemName\":\"door\",\"rarity\":\"common\",\"maxStack\":10,\"objectName\":\"door\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_OBJECT, "shelf".clone(), "/items/".clone(), t3_j("{\"itemName\":\"shelf\",\"rarity\":\"common\",\"maxStack\":10,\"objectName\":\"shelf\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_OBJECT, "ghostbox".clone(), "/items/".clone(), t3_j("{\"itemName\":\"ghostbox\",\"rarity\":\"common\",\"maxStack\":10,\"objectName\":\"ghostbox\"}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "pebble".clone(), "/items/".clone(), t3_j("{\"itemName\":\"pebble\",\"rarity\":\"common\",\"maxStack\":10}"), empty_json_obj())
+    eg_idb_add_def(idb, EG_IT_GENERIC, "sand".clone(), "/items/".clone(), t3_j("{\"itemName\":\"sand\",\"rarity\":\"common\",\"maxStack\":5}"), empty_json_obj())
+}
+priv fn p4b_t_item(idb: EgItemDb, name: str, n: u64) -> EgItem {
+    let it = t3_item_from(idb.clone(), "{\"name\":\"${name}\",\"count\":1,\"parameters\":{}}".clone())
+    it.count = n.clone()
+    it.clone()
+}
+priv fn p4b_t_desc(name: str, count: u64) -> SDesc {
+    let r = eg_desc_new(name.clone(), count.clone(), empty_json_obj())
+    assert r.ok
+    r.d
+}
+priv fn p4b_t_has(o: Option<EgItem>) -> bool {
+    if o is .None { return false }
+    true
+}
+priv fn p4b_has_slot(bag: Vec<Option<EgItem>>, i: u64) -> bool {
+    if p4b_bag_at(bag.clone(), i.clone()) is .None { return false }
+    true
+}
+priv fn p4b_t_it(o: Option<EgItem>) -> EgItem {
+    if o is .Some(x) { return x.clone() }
+    eg_item_dummy()
+}
+priv fn p4b_t_i64(o: Option<i64>) -> i64 {
+    if o is .Some(x) { return x }
+    -1i64
+}
+priv fn p4b_t_empty() -> ServerTile { p4h_t_tile(65535u16, 65535u16, 65535u16, 1u8, 65535u16) }
+priv fn p4b_t_block(fg: u16) -> ServerTile { p4h_t_tile(fg.clone(), 65535u16, 65535u16, 5u8, 65535u16) }
+priv fn p4b_t_matdb() -> P4bMatDb {
+    let db = p4b_matdb_new()
+    let db = p4b_matdb_put(db.clone(), 100u16, 5u8, true, true, false)
+    let db = p4b_matdb_put(db.clone(), 200u16, 5u8, true, true, true)
+    p4b_matdb_put(db.clone(), 300u16, 1u8, true, false, false)
+}
+priv fn p4b_t_ori(spaces: Vec<(i64, i64)>, anchors: Vec<P4bAnchor>) -> P4bOrient {
+    P4bOrient { dir_aff: Option<i64>.None, spaces: spaces.clone(), anchors: anchors.clone(), anchor_any: false }
+}
+priv fn p4b_t_odb() -> P4bObjDb {
+    let sp1 = Vec.new<(i64, i64)>()
+    sp1.push((0i64, 0i64))
+    let sp2 = Vec.new<(i64, i64)>()
+    sp2.push((0i64, 0i64))
+    sp2.push((1i64, 0i64))
+    let noa = Vec.new<P4bAnchor>()
+
+    let ch = Vec.new<P4bOrient>()
+    ch.push(p4b_t_ori(sp1.clone(), noa.clone()))
+    let chest = P4bObjCfg { name: "chest".clone(), container: true, slots: 4u64, open_frame: 2i64, auto_close: 3i64, orients: ch.clone() }
+
+    let dl = P4bOrient { dir_aff: .Some(-1i64), spaces: sp1.clone(), anchors: noa.clone(), anchor_any: false }
+    let dr = P4bOrient { dir_aff: .Some(1i64), spaces: sp2.clone(), anchors: noa.clone(), anchor_any: false }
+    let do1 = Vec.new<P4bOrient>()
+    do1.push(dl.clone())
+    do1.push(dr.clone())
+    let door = P4bObjCfg { name: "door".clone(), container: false, slots: 0u64, open_frame: 0i64, auto_close: 0i64, orients: do1.clone() }
+
+    let an = Vec.new<P4bAnchor>()
+    an.push(P4bAnchor { layer: 0u8, x: 0i64, y: 1i64, material: .Some(100u16) })
+    let sf = Vec.new<P4bOrient>()
+    sf.push(p4b_t_ori(sp1.clone(), an.clone()))
+    let shelf = P4bObjCfg { name: "shelf".clone(), container: true, slots: 2u64, open_frame: 2i64, auto_close: 0i64, orients: sf.clone() }
+
+    let db = p4b_odb_new()
+    let db = p4b_odb_put(db.clone(), chest.clone())
+    let db = p4b_odb_put(db.clone(), door.clone())
+    p4b_odb_put(db.clone(), shelf.clone())
+}
+priv fn p4b_t_bworld() -> P4bWorld {
+    let w = p4h_t_world(5u64)
+    w.item_db = p4b_t_idb()
+    p4b_world(w.clone(), p4b_t_matdb(), p4b_t_odb())
+}
+priv fn p4b_t_empty_area(w0: P4hWorld, x0: i64, x1: i64, y0: i64, y1: i64) -> P4hWorld {
+    let w = w0.clone()
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            w = p4h_t_put(w.clone(), x.clone(), y.clone(), p4b_t_empty())
+            x = x + 1i64
+        }
+        y = y + 1i64
+    }
+    w.clone()
+}
+priv fn p4b_t_chest_world() -> P4bWorld {
+    let bw0 = p4b_t_bworld()
+    let w1 = p4b_t_empty_area(bw0.w.clone(), 8i64, 16i64, 23i64, 33i64)
+    let bw1 = bw0.clone()
+    bw1.w = w1.clone()
+    let chest = p4b_t_item(p4b_t_idb(), "chest".clone(), 1u64)
+    let pr = p4b_place_object(bw1.clone(), .Some(chest.clone()), V2 { x: 10.0, y: 25.0 }, -1i64, false, true, true, true, 1u64)
+    assert pr.placed
+    pr.world.clone()
+}
+
+test "bloodbound.P4b block placement consumes the held block and rewrites the tile" {
+    let idb = p4b_t_idb()
+    let matdb = p4b_t_matdb()
+    let w0 = p4b_t_bworld().w.clone()
+    let w1 = p4b_t_empty_area(w0.clone(), 0i64, 12i64, 23i64, 27i64)
+    let w = p4h_t_put(w1.clone(), 4i64, 25i64, p4b_t_block(100u16))
+    let item = p4b_t_item(idb.clone(), "stoneblock".clone(), 5u64)
+    let aim = V2 { x: 3.0, y: 25.0 }
+
+    let r = p4b_place_block(w.clone(), matdb.clone(), .Some(item.clone()), 0u8, false, aim.clone(), true, true, true, .None)
+    assert r.ok && r.placed == 1u64 && r.failed == 0u64
+    let t = p3t_grid_tile(r.world.srv.grid.clone(), 3i64, 25i64)
+    assert t.fg == 100u16 && t.fg_hue == 0u8 && t.fg_var == 0u8 && t.collision == 5u8 && t.dungeon == 65532u16
+    assert t.bg == 65535u16
+    let left = p4b_t_it(r.item)
+    assert left.name == "stoneblock".clone() && left.count == 4u64
+
+    let nb = p4b_place_block(w.clone(), matdb.clone(), .Some(item.clone()), 0u8, false, V2 { x: 2.0, y: 25.0 }, true, false, true, .None)
+    assert nb.ok && nb.placed == 0u64 && nb.failed == 0u64
+    assert p3t_grid_tile(nb.world.srv.grid.clone(), 2i64, 25i64).fg == 65535u16
+    let nor = p4b_place_block(w.clone(), matdb.clone(), .Some(item.clone()), 0u8, false, V2 { x: 2.0, y: 25.0 }, false, true, true, .None)
+    assert nor.placed == 0u64 && nor.failed == 0u64
+    let nready = p4b_place_block(w.clone(), matdb.clone(), .Some(item.clone()), 0u8, false, V2 { x: 2.0, y: 25.0 }, true, true, false, .None)
+    assert nready.placed == 0u64 && nready.failed == 0u64
+
+    let busy = p4b_place_block(r.world.clone(), matdb.clone(), .Some(left.clone()), 0u8, false, aim.clone(), true, true, true, .None)
+    assert busy.ok && busy.placed == 0u64 && busy.failed == 1u64
+    assert p4b_t_it(busy.item).count == 4u64
+
+    let wp = r.world.clone()
+    wp.srv.protected_ids.push(7u16)
+    let tp = p4b_t_empty()
+    tp.dungeon = 7u16
+    let wprot = p4h_t_put(wp.clone(), 2i64, 25i64, tp.clone())
+    let prot = p4b_place_block(wprot.clone(), matdb.clone(), .Some(left.clone()), 0u8, false, V2 { x: 2.0, y: 25.0 }, true, true, true, .None)
+    assert prot.placed == 0u64 && prot.failed == 1u64
+    assert p3t_grid_tile(prot.world.srv.grid.clone(), 2i64, 25i64).fg == 65535u16
+
+    assert p4b_can_place_block(w.clone(), matdb.clone(), 3i64, 25i64, 0u8, 100u16, false, 0u8)
+    assert p4b_can_place_block(wprot.clone(), matdb.clone(), 2i64, 25i64, 0u8, 100u16, false, 0u8) == false
+
+    let wcol = p4h_t_put(w.clone(), 7i64, 26i64, p4h_t_tile(65535u16, 65535u16, 65535u16, 5u8, 65535u16))
+    assert p4b_can_place_material(wcol.clone(), matdb.clone(), 6i64, 26i64, 0u8, 100u16, false, false) == false
+    let col = p4b_place_block(wcol.clone(), matdb.clone(), .Some(item.clone()), 0u8, false, V2 { x: 6.0, y: 26.0 }, true, true, true, .None)
+    assert col.placed == 0u64 && col.failed == 1u64
+    assert p3t_grid_tile(col.world.srv.grid.clone(), 6i64, 26i64).fg == 65535u16
+    assert p4b_place_block(w.clone(), matdb.clone(), .None, 0u8, false, aim.clone(), true, true, true, .None).ok == false
+    assert p4b_place_block(w.clone(), matdb.clone(), .Some(p4b_t_item(idb.clone(), "pebble".clone(), 1u64)), 0u8, false, aim.clone(), true, true, true, .None).ok == false
+}
+
+test "bloodbound.P4b multiplace radius, background layer and collision override" {
+    let idb = p4b_t_idb()
+    let matdb = p4b_t_matdb()
+    let w0 = p4b_t_bworld().w.clone()
+    let w1 = p4b_t_empty_area(w0.clone(), 0i64, 12i64, 23i64, 28i64)
+    let w = p4h_t_put(w1.clone(), 5i64, 24i64, p4b_t_block(100u16))
+
+    let dirt4 = p4b_t_item(idb.clone(), "dirtblock".clone(), 4u64)
+    let r = p4b_place_block(w.clone(), matdb.clone(), .Some(dirt4.clone()), 0u8, false, V2 { x: 7.0, y: 25.0 }, true, true, true, .None)
+    assert r.placed == 4u64 && r.failed == 0u64
+    assert p3t_grid_tile(r.world.srv.grid.clone(), 6i64, 24i64).fg == 200u16
+    assert p3t_grid_tile(r.world.srv.grid.clone(), 7i64, 24i64).fg == 200u16
+    assert p3t_grid_tile(r.world.srv.grid.clone(), 6i64, 25i64).fg == 200u16
+    assert p3t_grid_tile(r.world.srv.grid.clone(), 7i64, 25i64).fg == 200u16
+    assert p4b_t_it(r.item).count == 0u64
+
+    let dirt2 = p4b_t_item(idb.clone(), "dirtblock".clone(), 2u64)
+    let r2 = p4b_place_block(w.clone(), matdb.clone(), .Some(dirt2.clone()), 0u8, false, V2 { x: 7.0, y: 25.0 }, true, true, true, .None)
+    assert r2.placed == 2u64 && r2.failed == 0u64
+    assert p3t_grid_tile(r2.world.srv.grid.clone(), 6i64, 24i64).fg == 200u16
+    assert p3t_grid_tile(r2.world.srv.grid.clone(), 7i64, 24i64).fg == 200u16
+    assert p3t_grid_tile(r2.world.srv.grid.clone(), 6i64, 25i64).fg == 65535u16
+    assert p3t_grid_tile(r2.world.srv.grid.clone(), 7i64, 25i64).fg == 65535u16
+
+    let wsh = p4h_t_put(w.clone(), 8i64, 25i64, p4b_t_block(100u16))
+    let rs = p4b_place_block(wsh.clone(), matdb.clone(), .Some(dirt4.clone()), 0u8, true, V2 { x: 7.0, y: 25.0 }, true, true, true, .None)
+    assert rs.placed == 1u64 && rs.failed == 0u64
+    assert p3t_grid_tile(rs.world.srv.grid.clone(), 7i64, 25i64).fg == 200u16
+    assert p3t_grid_tile(rs.world.srv.grid.clone(), 6i64, 24i64).fg == 65535u16
+    assert p4b_t_it(rs.item).count == 3u64
+
+    let wbg = p4h_t_put(w.clone(), 3i64, 27i64, p4h_t_tile(100u16, 65535u16, 65535u16, 5u8, 65535u16))
+    let stone1 = p4b_t_item(idb.clone(), "stoneblock".clone(), 1u64)
+    let rb = p4b_place_block(wbg.clone(), matdb.clone(), .Some(stone1.clone()), 1u8, false, V2 { x: 3.0, y: 27.0 }, true, true, true, .None)
+    assert rb.placed == 1u64 && rb.failed == 0u64
+    let tb = p3t_grid_tile(rb.world.srv.grid.clone(), 3i64, 27i64)
+    assert tb.bg == 100u16 && tb.bg_hue == 0u8 && tb.fg == 100u16 && tb.collision == 5u8
+
+    let oh = p4b_t_item(idb.clone(), "onehand".clone(), 1u64)
+    let wbg2 = p4h_t_put(w.clone(), 1i64, 26i64, p4b_t_block(100u16))
+    let ro = p4b_place_block(wbg2.clone(), matdb.clone(), .Some(oh.clone()), 1u8, false, V2 { x: 2.0, y: 26.0 }, true, true, true, .None)
+    assert ro.placed == 1u64 && ro.failed == 0u64
+    let to = p3t_grid_tile(ro.world.srv.grid.clone(), 2i64, 26i64)
+    assert to.fg == 100u16 && to.bg == 65535u16
+
+    let we0 = p4h_t_put(w.clone(), 9i64, 25i64, p4b_t_empty())
+    let we1 = p4h_t_put(we0.clone(), 10i64, 25i64, p4b_t_block(100u16))
+    let ad = p3s_srv_add_entity(we1.srv.clone(), p3s_spec_at(EF_TYPE_NPC, 9.0, 25.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let we = we1.clone()
+    we.srv = ad.0.clone()
+    let blocked = p4b_place_block(we.clone(), matdb.clone(), .Some(stone1.clone()), 0u8, false, V2 { x: 9.0, y: 25.0 }, true, true, true, .None)
+    assert blocked.placed == 0u64 && blocked.failed == 1u64
+    let empty1 = p4b_t_item(idb.clone(), "emptyblock".clone(), 1u64)
+    let rclr = p4b_place_block(we.clone(), matdb.clone(), .Some(empty1.clone()), 0u8, false, V2 { x: 9.0, y: 25.0 }, true, true, true, .None)
+    assert rclr.placed == 1u64 && rclr.failed == 0u64
+    let tclr = p3t_grid_tile(rclr.world.srv.grid.clone(), 9i64, 25i64)
+    assert tclr.fg == 100u16 && tclr.collision == 1u8
+
+    let wl0 = p4h_t_put(w.clone(), 2i64, 28i64, p4b_t_empty())
+    let wl1 = p4h_t_put(wl0.clone(), 3i64, 28i64, p4b_t_block(100u16))
+    let lt = p3t_grid_tile(wl1.srv.grid.clone(), 2i64, 28i64)
+    lt.liq = 3u8
+    lt.liq_level = 0.5f32
+    lt.liq_source = true
+    lt.liq_pressure = 0.9f32
+    let wl = p4h_t_put(wl1.clone(), 2i64, 28i64, lt.clone())
+    let dirt1 = p4b_t_item(idb.clone(), "dirtblock".clone(), 1u64)
+    let rl = p4b_place_block(wl.clone(), matdb.clone(), .Some(dirt1.clone()), 0u8, false, V2 { x: 2.0, y: 28.0 }, true, true, true, .None)
+    assert rl.placed == 1u64
+    let tl = p3t_grid_tile(rl.world.srv.grid.clone(), 2i64, 28i64)
+    assert tl.fg == 200u16 && tl.liq == 0u8 && tl.liq_level == 0.0f32 && tl.liq_source == false
+
+    let wg = p4h_t_put(w1.clone(), 4i64, 26i64, p4b_t_block(100u16))
+    let rh = p4b_place_block(wg.clone(), matdb.clone(), .Some(stone1.clone()), 0u8, false, V2 { x: 3.0, y: 26.0 }, true, true, true, .Some(128u8))
+    assert rh.placed == 1u64 && rh.failed == 0u64
+    assert p3t_grid_tile(rh.world.srv.grid.clone(), 3i64, 26i64).fg_hue == 128u8
+}
+
+test "bloodbound.P4b places a container object and opens it" {
+    let idb = p4b_t_idb()
+    let bw0 = p4b_t_bworld()
+    let w1 = p4b_t_empty_area(bw0.w.clone(), 8i64, 16i64, 23i64, 33i64)
+    let bw = bw0.clone()
+    bw.w = w1.clone()
+
+    let chest = p4b_t_item(idb.clone(), "chest".clone(), 2u64)
+    let r = p4b_place_object(bw.clone(), .Some(chest.clone()), V2 { x: 10.4, y: 25.2 }, -1i64, false, true, true, true, 1u64)
+    assert r.ok && r.placed && p4b_t_i64(r.entity) == 1i64
+    assert p4b_t_it(r.item).count == 1u64
+    assert r.world.objs.len() == 1u64 && r.world.objs[0u64].entity == 1i64 && r.world.objs[0u64].container == 0i64
+    assert r.world.containers.len() == 1u64 && r.world.containers[0u64].bag.len() == 4u64
+    assert r.world.containers[0u64].opened == 0i64 && r.world.containers[0u64].count == 0i64
+    let e = em_entity(r.world.w.srv.wsv.map.clone(), 1i64) ?? em_entity_new(0i64, -1i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, .None)
+    assert e.ent_type == EF_TYPE_OBJECT && (e.pos.x.to_f64() - 10.0).abs() < 0.0001 && (e.pos.y.to_f64() - 25.0).abs() < 0.0001
+
+    let again = p4b_place_object(r.world.clone(), .Some(chest.clone()), V2 { x: 10.4, y: 25.2 }, -1i64, false, true, true, true, 1u64)
+    assert again.placed == false && again.world.objs.len() == 1u64
+    let nobuild = p4b_place_object(bw.clone(), .Some(chest.clone()), V2 { x: 14.0, y: 25.0 }, -1i64, false, true, false, true, 1u64)
+    assert nobuild.placed == false && nobuild.world.objs.len() == 0u64
+    let far = p4b_place_object(bw.clone(), .Some(chest.clone()), V2 { x: 14.0, y: 25.0 }, -1i64, false, false, true, true, 1u64)
+    assert far.placed == false && far.world.objs.len() == 0u64
+    let adm = p4b_place_object(bw.clone(), .Some(chest.clone()), V2 { x: 14.0, y: 25.0 }, -1i64, true, false, true, true, 1u64)
+    assert adm.placed && adm.world.objs.len() == 1u64
+
+    let door = p4b_t_item(idb.clone(), "door".clone(), 2u64)
+    let d1 = p4b_place_object(bw.clone(), .Some(door.clone()), V2 { x: 12.0, y: 30.0 }, -1i64, false, true, true, true, 1u64)
+    assert d1.placed && d1.world.objs[0u64].bx1 - d1.world.objs[0u64].bx0 == 1i64
+    let d2 = p4b_place_object(bw.clone(), .Some(door.clone()), V2 { x: 12.0, y: 31.0 }, 1i64, false, true, true, true, 1u64)
+    assert d2.placed && d2.world.objs[0u64].bx1 - d2.world.objs[0u64].bx0 == 2i64
+    let de = em_entity(d2.world.w.srv.wsv.map.clone(), 1i64) ?? em_entity_new(0i64, -1i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, .None)
+    assert (de.box_mx.x.to_f64() - 2.0).abs() < 0.0001
+
+    let shelf = p4b_t_item(idb.clone(), "shelf".clone(), 2u64)
+    let s0 = p4b_place_object(bw.clone(), .Some(shelf.clone()), V2 { x: 12.0, y: 29.0 }, -1i64, false, true, true, true, 1u64)
+    assert s0.placed == false
+    let w3 = p4h_t_put(bw.w.clone(), 12i64, 30i64, p4b_t_block(100u16))
+    let bw3 = bw.clone()
+    bw3.w = w3.clone()
+    let s1 = p4b_place_object(bw3.clone(), .Some(shelf.clone()), V2 { x: 12.0, y: 29.0 }, -1i64, false, true, true, true, 1u64)
+    assert s1.placed && s1.world.containers.len() == 1u64 && s1.world.containers[0u64].bag.len() == 2u64
+    assert p4b_can_place_object(w3.clone(), p4b_t_odb(), "shelf".clone(), 12i64, 29i64, .Some(-1i64))
+    assert p4b_can_place_object(w1.clone(), p4b_t_odb(), "shelf".clone(), 7i64, 29i64, .Some(-1i64)) == false
+
+    let ghost = p4b_t_item(idb.clone(), "ghostbox".clone(), 1u64)
+    let g = p4b_place_object(bw.clone(), .Some(ghost.clone()), V2 { x: 15.0, y: 29.0 }, -1i64, false, true, true, true, 1u64)
+    assert g.placed == false
+    assert contains_str(g.world.events[g.world.events.len() - 1u64].clone(), "objectErr:ghostbox".clone())
+
+    let bw_i = r.world.clone()
+    let act_ok = p4b_best_interaction(bw_i.clone(), V2 { x: 10.5, y: 25.5 }, V2 { x: 10.5, y: 26.5 }, 3.0, false)
+    assert p4b_t_i64(act_ok) == 1i64
+    assert p4b_best_interaction(bw_i.clone(), V2 { x: 10.5, y: 45.5 }, V2 { x: 10.5, y: 26.5 }, 3.0, false) is .None
+    assert p4b_interact_allowed(true, true, true) && p4b_interact_allowed(false, false, true) && p4b_interact_allowed(false, true, false)
+    assert p4b_interact_allowed(false, true, true) == false
+
+    let a1 = p4b_container_interact(bw_i.clone(), 1i64, true, true)
+    assert a1.btype == "OpenContainer".clone() && a1.entity == 1i64
+    assert p4b_container_interact(bw_i.clone(), 1i64, true, false).btype == "None".clone()
+    assert p4b_container_interact(bw_i.clone(), 99i64, true, true).btype == "None".clone()
+    assert p4b_container_interact(bw_i.clone(), 1i64, false, true).btype == "None".clone()
+
+    let o1 = p4b_container_open(bw_i.clone(), 1i64)
+    assert o1.containers[0u64].opened == 2i64 && o1.containers[0u64].count == 1i64 && o1.containers[0u64].cooldown == 3i64
+    let o2 = p4b_container_open(o1.clone(), 1i64)
+    assert o2.containers[0u64].count == 2i64
+    let c1 = p4b_container_close(o2.clone(), 1i64)
+    assert c1.containers[0u64].count == 1i64 && c1.containers[0u64].opened == 2i64
+    let c2 = p4b_container_close(c1.clone(), 1i64)
+    assert c2.containers[0u64].count == 0i64 && c2.containers[0u64].opened == 0i64
+    let u1 = p4b_container_update(o1.clone())
+    assert u1.containers[0u64].count == 1i64 && u1.containers[0u64].cooldown == 2i64
+    let u2 = p4b_container_update(u1.clone())
+    let u3 = p4b_container_update(u2.clone())
+    assert u3.containers[0u64].count == 0i64 && u3.containers[0u64].opened == 0i64
+}
+
+test "bloodbound.P4b container messages respect the Containers permission" {
+    let idb = p4b_t_idb()
+    let bw = p4b_t_chest_world()
+
+    let m1 = p4b_msg_add_items(bw.clone(), 1i64, true, .Some(p4b_t_item(idb.clone(), "pebble".clone(), 5u64)))
+    assert m1.handled && p4b_t_has(m1.item) == false
+    let s0 = p4b_bag_at(m1.bw.containers[0u64].bag.clone(), 0u64)
+    assert p4b_t_it(s0).name == "pebble".clone() && p4b_t_it(s0).count == 5u64
+    let m2 = p4b_msg_add_items(m1.bw.clone(), 1i64, true, .Some(p4b_t_item(idb.clone(), "pebble".clone(), 7u64)))
+    assert m2.handled && p4b_t_has(m2.item) == false
+    assert p4b_t_it(p4b_bag_at(m2.bw.containers[0u64].bag.clone(), 0u64)).count == 10u64
+    assert p4b_t_it(p4b_bag_at(m2.bw.containers[0u64].bag.clone(), 1u64)).count == 2u64
+
+    let m3 = p4b_msg_put_items(m2.bw.clone(), 1i64, true, 2u64, .Some(p4b_t_item(idb.clone(), "sand".clone(), 3u64)))
+    assert m3.handled && p4b_t_has(m3.item) == false
+    let s2 = p4b_bag_at(m3.bw.containers[0u64].bag.clone(), 2u64)
+    assert p4b_t_it(s2).name == "sand".clone() && p4b_t_it(s2).count == 3u64
+
+    let m4 = p4b_msg_take_items(m3.bw.clone(), 1i64, true, 0u64, 3u64)
+    assert m4.handled && p4b_t_it(m4.item).count == 3u64
+    assert p4b_t_it(p4b_bag_at(m4.bw.containers[0u64].bag.clone(), 0u64)).count == 7u64
+
+    let m5 = p4b_msg_swap_items(m4.bw.clone(), 1i64, true, 0u64, .Some(p4b_t_item(idb.clone(), "pebble".clone(), 4u64)), true)
+    assert m5.handled && p4b_t_it(m5.item).count == 1u64
+    assert p4b_t_it(p4b_bag_at(m5.bw.containers[0u64].bag.clone(), 0u64)).count == 10u64
+    let m6 = p4b_msg_swap_items(m5.bw.clone(), 1i64, true, 1u64, .None, true)
+    assert p4b_t_it(m6.item).count == 2u64
+    assert p4b_has_slot(m6.bw.containers[0u64].bag.clone(), 1u64) == false
+    let m6b = p4b_msg_swap_items(m6.bw.clone(), 1i64, true, 1u64, .Some(p4b_t_item(idb.clone(), "sand".clone(), 2u64)), true)
+    assert p4b_t_has(m6b.item) == false
+    assert p4b_t_it(p4b_bag_at(m6b.bw.containers[0u64].bag.clone(), 1u64)).count == 2u64
+
+    let denied = p4b_msg_add_items(bw.clone(), 1i64, false, .Some(p4b_t_item(idb.clone(), "pebble".clone(), 5u64)))
+    assert denied.handled == false && p4b_has_slot(denied.bw.containers[0u64].bag.clone(), 0u64) == false
+    assert p4b_msg_take_items(bw.clone(), 1i64, false, 0u64, 1u64).handled == false
+    assert p4b_msg_clear_container(bw.clone(), 1i64, false).handled == false
+    assert p4b_msg_clear_container(bw.clone(), 99i64, true).handled == false
+
+    let mc = p4b_msg_consume_items(m6b.bw.clone(), 1i64, true, p4b_t_desc("pebble".clone(), 4u64), false)
+    assert mc.handled && mc.flag
+    assert p4b_t_it(p4b_bag_at(mc.bw.containers[0u64].bag.clone(), 0u64)).count == 6u64
+    let mc2 = p4b_msg_consume_items(mc.bw.clone(), 1i64, true, p4b_t_desc("pebble".clone(), 99u64), false)
+    assert mc2.flag == false
+    let ma = p4b_msg_consume_at(mc.bw.clone(), 1i64, true, 0u64, 1u64)
+    assert ma.flag && p4b_t_it(p4b_bag_at(ma.bw.containers[0u64].bag.clone(), 0u64)).count == 5u64
+    assert p4b_msg_consume_at(ma.bw.clone(), 1i64, true, 0u64, 9u64).flag == false
+
+    let clr = p4b_msg_clear_container(ma.bw.clone(), 1i64, true)
+    assert clr.handled && clr.items.len() == 3u64
+    assert p4b_has_slot(clr.bw.containers[0u64].bag.clone(), 0u64) == false
+    assert p4b_has_slot(clr.bw.containers[0u64].bag.clone(), 1u64) == false
+    assert p4b_has_slot(clr.bw.containers[0u64].bag.clone(), 2u64) == false
+}
+
+test "bloodbound.P4b container moves items to and from the inventory" {
+    let idb = p4b_t_idb()
+    let bw = p4b_t_chest_world()
+    let m = p4b_msg_add_items(bw.clone(), 1i64, true, .Some(p4b_t_item(idb.clone(), "pebble".clone(), 3u64)))
+    let inv = pinv_new(t221b_cfg()).inv.clone()
+
+    let r = p4b_take_slot_to_inv(m.bw.clone(), inv.clone(), idb.clone(), 1i64, 0u64, 3u64, true)
+    assert r.handled && p4b_t_it(r.item).name == "pebble".clone() && p4b_t_it(r.item).count == 3u64
+    assert p4b_has_slot(r.bw.containers[0u64].bag.clone(), 0u64) == false
+    let s1 = pinv_items_at(r.inv.clone(), invt_slot_bag("extra".clone(), 0i64))
+    assert s1.ok && p4b_t_it(s1.item).count == 3u64
+
+    let r2 = p4b_put_slot_to_container(r.bw.clone(), r.inv.clone(), idb.clone(), 1i64, invt_slot_bag("extra".clone(), 0i64), 2u64, true)
+    assert r2.handled && p4b_t_it(r2.item).count == 2u64
+    let c2 = p4b_bag_at(r2.bw.containers[0u64].bag.clone(), 0u64)
+    assert p4b_t_it(c2).name == "pebble".clone() && p4b_t_it(c2).count == 2u64
+    let s2 = pinv_items_at(r2.inv.clone(), invt_slot_bag("extra".clone(), 0i64))
+    assert s2.ok && p4b_t_it(s2.item).count == 1u64
+
+    let r3 = p4b_put_slot_to_container(r2.bw.clone(), r2.inv.clone(), idb.clone(), 1i64, invt_slot_bag("extra".clone(), 0i64), 1u64, false)
+    assert r3.handled == false
+    let s3 = pinv_items_at(r3.inv.clone(), invt_slot_bag("extra".clone(), 0i64))
+    assert s3.ok && p4b_t_it(s3.item).count == 1u64
+
+    let full_inv = pinv_new(t221b_cfg_bags("{\"main\":{\"size\":1,\"priority\":10}}".clone(), "{\"default\":{}}".clone())).inv.clone()
+    let fa = pinv_add_items(full_inv.clone(), .Some(p4b_t_item(idb.clone(), "pebble".clone(), 10u64)), idb.clone())
+    assert fa.ok && p4b_t_has(fa.item) == false
+    let blocked = p4b_take_slot_to_inv(r3.bw.clone(), fa.inv.clone(), idb.clone(), 1i64, 0u64, 2u64, true)
+    assert blocked.handled && p4b_t_has(blocked.item) == false
+    assert p4b_t_it(p4b_bag_at(blocked.bw.containers[0u64].bag.clone(), 0u64)).count == 2u64
+    let fs = pinv_items_at(blocked.inv.clone(), invt_slot_bag("main".clone(), 0i64))
+    assert fs.ok && p4b_t_it(fs.item).count == 10u64
+    assert p4b_take_slot_to_inv(r3.bw.clone(), fa.inv.clone(), idb.clone(), 1i64, 0u64, 2u64, false).handled == false
+}
