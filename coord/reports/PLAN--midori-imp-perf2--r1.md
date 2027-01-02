@@ -1,10 +1,10 @@
 # PLAN — perf-2 — r1: P14Gl call tape / per-call clones, sector fill clones
 
 Owner thread: BLOO-63 (particle-1), wave `perf2`. Parts only; ORC applies the replacements and
-appends the new functions. **Status: draft, NOT verified** — no `blood check`/`blood test` of the
-parts completed (see §5): the compiler cache I/O on this machine went from ~15 s to >20 min per
-check while 4–5 `blood.exe` processes ran, and the device dropped twice. Nothing in `main.blood`,
-`coord/` (except this file), `wiki/` or git was modified by me.
+appends the new functions. **Status: gates green on the parts (check ok, Perf2 4/4, check-comments 0, playable ok); the
+after-bench is pending** — the release build of the bench source (165 333 lines, fresh content)
+runs >90 min on this machine under the shared load. Nothing in `main.blood`, `coord/` (except this
+file), `wiki/` or git was modified by me.
 
 ## 1. Files
 
@@ -104,13 +104,23 @@ ramp (tape bounded, no per-call copy), sector fill cost down in proportion to th
 
 ## 5. Verification status
 
-- `blood check`: ran on `tF.blood` (= base + parts + perf-ring parts + scenes + micro, 165 333 lines)
-  twice, 900 s and 900 s, no output; the same check on the *unmodified* tree and on
-  `micro1.blood` also exceeded 15 min at the same time (4–5 `blood.exe` resident, slot1 object cache
-  843 MB, file scans taking >60 s). So the failure is the machine, not a reported compiler error.
-- `blood test -k bloodbound.Perf2`, `check-comments.mjs`, `playable.mjs parts`, the after-bench and
-  the digest comparison (`--micro digest`: before `blockinfo=1362217690259002158
-  filled=1356692034193774751 chunks=4`) are all pending.
+Probe `/tmp/midori/perf2/probe/` = `main.blood` @fab708a + `impl1.blood` + `tests1.blood`,
+164 279 lines (base 163 866), blood 0.0.30 through `blood-run.sh`:
+
+| Gate | Result |
+|---|---|
+| `blood check probe.blood` | `ok: check` (20 s) |
+| `blood test --engine native probe.blood -k 'bloodbound.Perf2'` | `ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0` |
+| `bun scripts/check-comments.mjs` on both parts | exit 0, no findings |
+| `bun scripts/playable.mjs parts` on both parts | ok / ok |
+
+The four tests: call tape bounded after 600 `p14_gl_clear` (448..512 entries, `glClear` still
+found); `pf2_title_frame_mut` produces the same digest, size and sampled pixels as
+`p1b_title_frame` on the bare title; 120 `pf2_title_frame_mut` frames leave the tape ≤ 512 and the
+digest unchanged; `p3s_fill_sector` equals `p3t_fill_sector` tile-for-tile over a 32×32 sector.
+
+Pending: the after-bench (`pf2bench.exe` build in progress) and the `--micro digest` comparison
+(before: `blockinfo=1362217690259002158 filled=1356692034193774751 chunks=4`).
 - Existing tests are not edited; `p1bc_step`, `p1b_title_frame` and the value-style `p14_gl_*` stay,
   so the P1b/P1bc/P14 tests keep compiling against the old API.
 
