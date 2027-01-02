@@ -164494,3 +164494,1153 @@ test "bloodbound.Perf instrumented loop matches p13 loop and push is allocation 
     let st = pfrg_stats(warm_ring.clone(), PFRG_BUDGET_60_NS, 0u64)
     assert st.frames == 64u64 && st.p50_ns > 0u64 && st.max_ns >= st.p99_ns && st.p99_ns >= st.p50_ns
 }
+// P4a-1: tool use on a tile, tile damage state and its tick, block destruction and item drop spawn.
+// Originals: StarTools.cpp:52-147, StarWorldServer.cpp:1365-1473,2251-2326,2487-2547,
+// StarWorldImpl.hpp:226-254, StarTileDamage.cpp:179-207, StarItemDrop.cpp:19-44, StarMaterialDatabase.cpp:385-404.
+
+priv const P4H_TD_NONE: u8 = 0u8
+priv const P4H_TD_PROTECTED: u8 = 1u8
+priv const P4H_TD_NORMAL: u8 = 2u8
+priv const P4H_LAYER_FG: u8 = 0u8
+priv const P4H_LAYER_BG: u8 = 1u8
+priv const P4H_DESTROYED_DUNGEON: u16 = 65531u16
+priv const P4H_COLLISION_NONE: u8 = 1u8
+priv const P4H_MAT_EMPTY: u16 = 65535u16
+priv const P4H_NO_MOD: u16 = 65535u16
+
+priv struct P4hMatInfo { material: u16, damage: TileDmgParams, item_drop: SDesc, fg_only: bool }
+priv struct P4hModInfo { mod_id: u16, damage: TileDmgParams, item_drop: SDesc, breaks_with_tile: bool }
+priv struct P4hMatDb { mats: Vec<P4hMatInfo>, mods: Vec<P4hModInfo> }
+
+priv fn p4h_matdb_new() -> P4hMatDb { P4hMatDb { mats: Vec.new<P4hMatInfo>(), mods: Vec.new<P4hModInfo>() } }
+priv fn p4h_drop_desc(name: str) -> SDesc {
+    if name == "" { return eg_desc_null() }
+    SDesc { name: name.clone(), params: "{}".clone(), count: 1u64 }
+}
+// MaterialDatabase::materialItemDrop / materialDamageParameters / modBreaksWithTile
+// (StarMaterialDatabase.cpp:351-365,385-404) as an injected per-id table.
+priv fn p4h_matdb_mat(db0: P4hMatDb, material: u16, damage: TileDmgParams, item_drop: str, fg_only: bool) -> P4hMatDb {
+    let db = db0.clone()
+    db.mats.push(P4hMatInfo { material: material.clone(), damage: damage.clone(), item_drop: p4h_drop_desc(item_drop.clone()), fg_only: fg_only })
+    db.clone()
+}
+priv fn p4h_matdb_mod(db0: P4hMatDb, mod_id: u16, damage: TileDmgParams, item_drop: str, breaks_with_tile: bool) -> P4hMatDb {
+    let db = db0.clone()
+    db.mods.push(P4hModInfo { mod_id: mod_id.clone(), damage: damage.clone(), item_drop: p4h_drop_desc(item_drop.clone()), breaks_with_tile: breaks_with_tile })
+    db.clone()
+}
+priv fn p4h_mat_info(db: P4hMatDb, material: u16) -> Option<P4hMatInfo> {
+    let i = 0u64
+    while i < db.mats.len() {
+        if db.mats[i].material == material { return .Some(db.mats[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn p4h_mod_info(db: P4hMatDb, mod_id: u16) -> Option<P4hModInfo> {
+    let i = 0u64
+    while i < db.mods.len() {
+        if db.mods[i].mod_id == mod_id { return .Some(db.mods[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn p4h_mat_params(db: P4hMatDb, material: u16) -> TileDmgParams {
+    if mat_is_real(material.to_i64()) == false { return tdp_default() }
+    let mi = p4h_mat_info(db.clone(), material.clone())
+    if mi is .Some(x) { return x.damage.clone() }
+    tdp_default()
+}
+priv fn p4h_mat_drop(db: P4hMatDb, material: u16) -> SDesc {
+    if mat_is_real(material.to_i64()) == false { return eg_desc_null() }
+    let mi = p4h_mat_info(db.clone(), material.clone())
+    if mi is .Some(x) { return x.item_drop.clone() }
+    eg_desc_null()
+}
+priv fn p4h_mod_params(db: P4hMatDb, mod_id: u16) -> TileDmgParams {
+    let mi = p4h_mod_info(db.clone(), mod_id.clone())
+    if mi is .Some(x) { return x.damage.clone() }
+    tdp_default()
+}
+priv fn p4h_mod_drop(db: P4hMatDb, mod_id: u16) -> SDesc {
+    let mi = p4h_mod_info(db.clone(), mod_id.clone())
+    if mi is .Some(x) { return x.item_drop.clone() }
+    eg_desc_null()
+}
+priv fn p4h_mod_breaks(db: P4hMatDb, mod_id: u16) -> bool {
+    let mi = p4h_mod_info(db.clone(), mod_id.clone())
+    if mi is .Some(x) { return x.breaks_with_tile }
+    false
+}
+
+// MiningTool::fire tile damage fields (StarTools.cpp:81-89,130-133) from the item instance values.
+priv struct P4hToolP { ok: bool, err: str, dmg: TileDmg, block_radius: f64, alt_block_radius: f64, per_use: f64 }
+priv fn p4h_tool_err(msg: str) -> P4hToolP {
+    P4hToolP { ok: false, err: msg.clone(), dmg: TileDmg { dtype: 0u8, amount_f: 0.0f32, harvest: 0u64 }, block_radius: 0.0, alt_block_radius: 0.0, per_use: 0.0 }
+}
+priv fn p4h_iv_float(it: EgItem, key: str, def: f64) -> (bool, str, f64) {
+    let v = eg_item_iv(it.clone(), key.clone(), std.json.Value.from_f64(def.clone()))
+    let r = eg_j_to_double(v.clone())
+    if r.0 == false { return (false, r.1.clone(), 0.0) }
+    (true, "".clone(), r.2)
+}
+priv fn p4h_iv_uint(it: EgItem, key: str, def: u64) -> (bool, str, u64) {
+    let v = eg_item_iv(it.clone(), key.clone(), std.json.Value.from_u64(def.clone()))
+    let r = eg_j_to_uint(v.clone())
+    if r.0 == false { return (false, r.1.clone(), 0u64) }
+    (true, "".clone(), r.2)
+}
+priv fn p4h_iv_str(it: EgItem, key: str, def: str) -> (bool, str, str) {
+    let v = eg_item_iv(it.clone(), key.clone(), std.json.Value.Str { value: def.clone() })
+    let r = eg_j_to_str(v.clone())
+    if r.0 == false { return (false, r.1.clone(), "".clone()) }
+    (true, "".clone(), r.2)
+}
+priv fn p4h_tool_params(it: EgItem) -> P4hToolP {
+    let ds = tool_durability_status(it.clone())
+    if ds.0 == false { return p4h_tool_err(ds.1.clone()) }
+    let ts = p4h_iv_str(it.clone(), "tileDamageType".clone(), "blockish".clone())
+    if ts.0 == false { return p4h_tool_err(ts.1.clone()) }
+    // TileDamageTypeNames.getLeft on an unknown name throws upstream; here it falls back to blockish.
+    let dtype = tdt_from_name(ts.2.clone()) ?? 2u8
+    let am = if ds.2 == 0.0 {
+        p4h_iv_float(it.clone(), "tileDamageBlunted".clone(), 0.1)
+    } else {
+        p4h_iv_float(it.clone(), "tileDamage".clone(), 1.0)
+    }
+    if am.0 == false { return p4h_tool_err(am.1.clone()) }
+    let hl = p4h_iv_uint(it.clone(), "harvestLevel".clone(), 1u64)
+    if hl.0 == false { return p4h_tool_err(hl.1.clone()) }
+    let pu = p4h_iv_float(it.clone(), "durabilityPerUse".clone(), 1.0)
+    if pu.0 == false { return p4h_tool_err(pu.1.clone()) }
+    let t = if it.tool is .Some(x) { x.clone() } else { eg_tool_none() }
+    P4hToolP {
+        ok: true, err: "".clone(),
+        dmg: TileDmg { dtype: dtype.clone(), amount_f: am.2.to_f32(), harvest: hl.2.clone() },
+        block_radius: t.block_radius.clone(), alt_block_radius: t.alt_block_radius.clone(), per_use: pu.2.clone(),
+    }
+}
+
+priv struct P4hDmgEntry { x: i64, y: i64, fg: TileDmgStatus, bg: TileDmgStatus }
+priv struct P4hWorld {
+    srv: P3sSrv,
+    matdb: P4hMatDb,
+    protect_enabled: bool,
+    dmg: Vec<P4hDmgEntry>,
+    drops: Vec<(i64, IdropState)>,
+    rng: RandSrc,
+    item_db: EgItemDb,
+    idconfig: std.json.Value,
+    global_config: std.json.Value,
+    outcomes: Vec<BuilderOutcome>,
+    events: Vec<str>,
+}
+priv fn p4h_world_new(srv: P3sSrv, matdb: P4hMatDb, item_db: EgItemDb, idconfig: std.json.Value, global_config: std.json.Value, seed: u64) -> P4hWorld {
+    P4hWorld {
+        srv: srv.clone(), matdb: matdb.clone(), protect_enabled: true,
+        dmg: Vec.new<P4hDmgEntry>(), drops: Vec.new<(i64, IdropState)>(),
+        rng: rs_new(seed.clone()), item_db: item_db.clone(),
+        idconfig: idconfig.clone(), global_config: global_config.clone(),
+        outcomes: Vec.new<BuilderOutcome>(), events: Vec.new<str>(),
+    }
+}
+priv fn p4h_dmg_index(w: P4hWorld, x: i64, y: i64) -> i64 {
+    let i = 0u64
+    while i < w.dmg.len() {
+        if w.dmg[i].x == x && w.dmg[i].y == y { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+priv fn p4h_dmg_get(w: P4hWorld, x: i64, y: i64) -> (TileDmgStatus, TileDmgStatus) {
+    let i = p4h_dmg_index(w.clone(), x.clone(), y.clone())
+    if i < 0i64 { return (tds_reset(), tds_reset()) }
+    let e = w.dmg[i.to_u64()].clone()
+    (e.fg.clone(), e.bg.clone())
+}
+priv fn p4h_dmg_put(w0: P4hWorld, x: i64, y: i64, fg: TileDmgStatus, bg: TileDmgStatus) -> P4hWorld {
+    let w = w0.clone()
+    let i = p4h_dmg_index(w.clone(), x.clone(), y.clone())
+    let e = P4hDmgEntry { x: x.clone(), y: y.clone(), fg: fg.clone(), bg: bg.clone() }
+    if i < 0i64 { w.dmg.push(e.clone()) } else { w.dmg[i.to_u64()] = e.clone() }
+    w.clone()
+}
+priv fn p4h_loaded(w: P4hWorld, x: i64, y: i64) -> bool { p3t_grid_tile_loaded(w.srv.grid.clone(), x.clone(), y.clone()) }
+priv fn p4h_wrap_x(w: P4hWorld, x: i64) -> i64 { p3t_grid_wrap_x(w.srv.grid.clone(), x.clone()) }
+
+// WorldServer::isTileProtected (StarWorldServer.cpp:1686-1693); m_tileProtectionEnabled defaults true.
+priv fn p4h_tile_protected(w: P4hWorld, x: i64, y: i64) -> bool {
+    if w.protect_enabled == false { return false }
+    let tile = p3t_grid_tile(w.srv.grid.clone(), x.clone(), y.clone())
+    let ids = w.srv.protected_ids.clone()
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == tile.dungeon { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// WorldImpl::tileDamageParameters (StarWorldImpl.hpp:226-242).
+priv fn p4h_tile_params(w: P4hWorld, tile: ServerTile, layer: u8, dtype: u8) -> TileDmgParams {
+    let target = if layer == P4H_LAYER_FG { tile.fg.clone() } else { tile.bg.clone() }
+    let mid = if layer == P4H_LAYER_FG { tile.fg_mod.clone() } else { tile.bg_mod.clone() }
+    let mp = p4h_mat_params(w.matdb.clone(), target.clone())
+    if mat_is_real_mod(mid.to_i64()) == false { return mp.clone() }
+    if tdt_is_penetrating(dtype.clone()) { return mp.clone() }
+    let modp = p4h_mod_params(w.matdb.clone(), mid.clone())
+    if p4h_mod_breaks(w.matdb.clone(), mid.clone()) { return tdp_sum(modp.clone(), mp.clone()) }
+    modp
+}
+
+priv struct P4hDamageRes { world: P4hWorld, result: u8, events: Vec<str> }
+
+// WorldServer::damageTiles (StarWorldServer.cpp:1365-1473): tile layer only; entity damage and
+// rootSource redirection are Deferred.
+priv fn p4h_damage_tiles(w0: P4hWorld, positions: Vec<(i64, i64)>, layer: u8, src: V2, dmg: TileDmg, source_entity: Option<i64>) -> P4hDamageRes {
+    let w = w0.clone()
+    let evs = Vec.new<str>()
+    let res = P4H_TD_NONE
+    let seen = Vec.new<(i64, i64)>()
+    let i = 0u64
+    while i < positions.len() {
+        let wx = p4h_wrap_x(w.clone(), positions[i].0.clone())
+        let wy = positions[i].1.clone()
+        let dup = false
+        let j = 0u64
+        while j < seen.len() {
+            if seen[j].0 == wx && seen[j].1 == wy { dup = true }
+            j = j + 1u64
+        }
+        seen.push((wx.clone(), wy.clone()))
+        if dup == false && p4h_loaded(w.clone(), wx.clone(), wy.clone()) {
+            let tile = p3t_grid_tile(w.srv.grid.clone(), wx.clone(), wy.clone())
+            let td = TileDmg { dtype: dmg.dtype.clone(), amount_f: dmg.amount_f.clone(), harvest: dmg.harvest.clone() }
+            if p4h_tile_protected(w.clone(), wx.clone(), wy.clone()) { td.dtype = 0u8 }
+            let tile_res = P4H_TD_NONE
+            let params = p4h_tile_params(w.clone(), tile.clone(), layer.clone(), td.dtype.clone())
+            if layer == P4H_LAYER_FG && mat_is_real(tile.fg.to_i64()) {
+                let cur = p4h_dmg_get(w.clone(), wx.clone(), wy.clone())
+                let nd = tds_damage(cur.0.clone(), params.clone(), src.clone(), td.clone())
+                w = p4h_dmg_put(w.clone(), wx.clone(), wy.clone(), nd.clone(), cur.1.clone())
+                if source_entity is .Some(se) && tds_dead(nd.clone()) {
+                    evs.push("tileBroken:${wx},${wy}:foreground:${tile.fg}:${tile.dungeon}:${nd.harvested_flag}")
+                }
+                tile_res = if td.dtype == 0u8 { P4H_TD_PROTECTED } else { P4H_TD_NORMAL }
+            } else if layer == P4H_LAYER_BG && mat_is_real(tile.bg.to_i64()) {
+                let cur = p4h_dmg_get(w.clone(), wx.clone(), wy.clone())
+                let nd = tds_damage(cur.1.clone(), params.clone(), src.clone(), td.clone())
+                w = p4h_dmg_put(w.clone(), wx.clone(), wy.clone(), cur.0.clone(), nd.clone())
+                if source_entity is .Some(se) && tds_dead(nd.clone()) {
+                    evs.push("tileBroken:${wx},${wy}:background:${tile.bg}:${tile.dungeon}:${nd.harvested_flag}")
+                }
+                tile_res = if td.dtype == 0u8 { P4H_TD_PROTECTED } else { P4H_TD_NORMAL }
+            }
+            if tile_res > res { res = tile_res.clone() }
+        }
+        i = i + 1u64
+    }
+    P4hDamageRes { world: w.clone(), result: res.clone(), events: evs.clone() }
+}
+
+priv struct P4hDestroyRes { world: P4hWorld, drops: Vec<SDesc> }
+
+// WorldServer::destroyBlock (StarWorldServer.cpp:2251-2326); neighbor checks and net tile damage
+// updates are Deferred.
+priv fn p4h_destroy_block(w0: P4hWorld, layer: u8, x: i64, y: i64, gen_items: bool, destroy_mod_first: bool) -> P4hDestroyRes {
+    let w = w0.clone()
+    let drops = Vec.new<SDesc>()
+    if p4h_loaded(w.clone(), x.clone(), y.clone()) == false { return P4hDestroyRes { world: w.clone(), drops: drops.clone() } }
+    let tile = p3t_grid_tile(w.srv.grid.clone(), x.clone(), y.clone())
+    if layer == P4H_LAYER_BG {
+        if mat_is_real_mod(tile.bg_mod.to_i64()) && destroy_mod_first && p4h_mod_breaks(w.matdb.clone(), tile.bg_mod.clone()) == false {
+            if gen_items {
+                let d = p4h_mod_drop(w.matdb.clone(), tile.bg_mod.clone())
+                if eg_desc_bool(d.clone()) { drops.push(d.clone()) }
+            }
+            tile.bg_mod = P4H_NO_MOD
+        } else {
+            if gen_items {
+                let d1 = p4h_mat_drop(w.matdb.clone(), tile.bg.clone())
+                if eg_desc_bool(d1.clone()) { drops.push(d1.clone()) }
+                let d2 = p4h_mod_drop(w.matdb.clone(), tile.bg_mod.clone())
+                if eg_desc_bool(d2.clone()) { drops.push(d2.clone()) }
+            }
+            tile.bg = P4H_MAT_EMPTY
+            tile.bg_var = 0u8
+            tile.bg_hue = 0u8
+            tile.bg_mod = P4H_NO_MOD
+        }
+    } else {
+        if mat_is_real_mod(tile.fg_mod.to_i64()) && destroy_mod_first && p4h_mod_breaks(w.matdb.clone(), tile.fg_mod.clone()) == false {
+            if gen_items {
+                let d = p4h_mod_drop(w.matdb.clone(), tile.fg_mod.clone())
+                if eg_desc_bool(d.clone()) { drops.push(d.clone()) }
+            }
+            tile.fg_mod = P4H_NO_MOD
+        } else {
+            if gen_items {
+                let d1 = p4h_mat_drop(w.matdb.clone(), tile.fg.clone())
+                if eg_desc_bool(d1.clone()) { drops.push(d1.clone()) }
+                let d2 = p4h_mod_drop(w.matdb.clone(), tile.fg_mod.clone())
+                if eg_desc_bool(d2.clone()) { drops.push(d2.clone()) }
+            }
+            tile.fg = P4H_MAT_EMPTY
+            tile.fg_var = 0u8
+            tile.fg_hue = 0u8
+            tile.fg_mod = P4H_NO_MOD
+            tile.collision = P4H_COLLISION_NONE
+        }
+    }
+    if tile.bg == P4H_MAT_EMPTY && tile.fg == P4H_MAT_EMPTY {
+        let bi = wlt_block_info(w.srv.template.clone(), x.clone(), y.clone())
+        if bi.ocean_liquid != 0u8 && bi.enclose_liquids == false && y < bi.ocean_liquid_level {
+            let ls = liq_store_endless(bi.ocean_liquid.to_i64(), (bi.ocean_liquid_level - y).to_f32())
+            tile.liq = ls.liquid.to_u8()
+            tile.liq_level = ls.level.clone()
+            tile.liq_pressure = ls.pressure.clone()
+            tile.liq_source = ls.source.clone()
+        }
+    }
+    tile.dungeon = P4H_DESTROYED_DUNGEON
+    w.srv.grid = p3t_grid_set_tile(w.srv.grid.clone(), x.clone(), y.clone(), tile.clone())
+    P4hDestroyRes { world: w.clone(), drops: drops.clone() }
+}
+
+priv struct P4hDropRes { world: P4hWorld, id: Option<i64>, err: str }
+
+// ItemDrop::createRandomizedDrop(ItemDescriptor, pos) (StarItemDrop.cpp:35-44) added to the world
+// through P3sSrv's wsv entity map.
+priv fn p4h_spawn_drop(w0: P4hWorld, desc: SDesc, px: f64, py: f64) -> P4hDropRes {
+    let w = w0.clone()
+    let rf = rs_randf01(w.rng.clone())
+    w.rng = rf.1.clone()
+    let dr = idrop_create_randomized_drop_desc(w.item_db.clone(), desc.clone(), px.clone(), py.clone(), false, rf.0.clone(), w.idconfig.clone(), w.global_config.clone(), w.outcomes.clone())
+    w.item_db = dr.db.clone()
+    if dr.ok == false {
+        w.events.push("dropErr:${dr.err}")
+        return P4hDropRes { world: w.clone(), id: .None, err: dr.err.clone() }
+    }
+    if dr.drop is .Some(st) {
+        let d = st.clone()
+        let spec = p3s_spec_at(EF_TYPE_ITEM_DROP, d.pos_x.clone(), d.pos_y.clone(), WSV_CEM_SLAVE_ONLY)
+        let ar = p3s_srv_add_entity(w.srv.clone(), spec.clone(), 0u64, 0i64)
+        w.srv = ar.0.clone()
+        if ar.2 != "" {
+            w.events.push("dropErr:${ar.2}")
+            return P4hDropRes { world: w.clone(), id: .None, err: ar.2.clone() }
+        }
+        w.drops.push((ar.1.clone(), d.clone()))
+        return P4hDropRes { world: w.clone(), id: .Some(ar.1.clone()), err: "".clone() }
+    }
+    P4hDropRes { world: w.clone(), id: .None, err: "".clone() }
+}
+
+priv fn p4h_spawn_drops(w0: P4hWorld, descs: Vec<SDesc>, px: f64, py: f64) -> P4hWorld {
+    let w = w0.clone()
+    let i = 0u64
+    while i < descs.len() {
+        let r = p4h_spawn_drop(w.clone(), descs[i].clone(), px.clone(), py.clone())
+        w = r.world.clone()
+        i = i + 1u64
+    }
+    w.clone()
+}
+
+// WorldServer::updateDamagedBlocks (StarWorldServer.cpp:2487-2547): recover or break each tracked
+// tile, spawn the drops of a dead layer and forget healthy tiles.
+priv fn p4h_update(w0: P4hWorld, dt: f32) -> P4hWorld {
+    let w = w0.clone()
+    let out = Vec.new<P4hDmgEntry>()
+    let i = 0u64
+    while i < w.dmg.len() {
+        let e = w.dmg[i].clone()
+        if p4h_loaded(w.clone(), e.x.clone(), e.y.clone()) {
+            let tile = p3t_grid_tile(w.srv.grid.clone(), e.x.clone(), e.y.clone())
+            let fg = e.fg.clone()
+            let efg = fg.clone()
+            if tds_dead(fg.clone()) {
+                let dr = p4h_destroy_block(w.clone(), P4H_LAYER_FG, e.x.clone(), e.y.clone(), fg.harvested_flag, tdt_is_penetrating(fg.dtype) == false)
+                w = dr.world.clone()
+                w = p4h_spawn_drops(w.clone(), dr.drops.clone(), e.x.to_f64() + 0.5, e.y.to_f64() + 0.5)
+                efg = tds_reset()
+            } else if tds_damaged(fg.clone()) {
+                if mat_is_real(tile.fg.to_i64()) {
+                    let params = p4h_tile_params(w.clone(), tile.clone(), P4H_LAYER_FG, fg.dtype.clone())
+                    efg = tds_recover(fg.clone(), params.clone(), dt.clone())
+                } else {
+                    efg = tds_reset()
+                }
+            }
+            let tile2 = p3t_grid_tile(w.srv.grid.clone(), e.x.clone(), e.y.clone())
+            let bg = e.bg.clone()
+            let ebg = bg.clone()
+            if tds_dead(bg.clone()) {
+                let dr = p4h_destroy_block(w.clone(), P4H_LAYER_BG, e.x.clone(), e.y.clone(), bg.harvested_flag, tdt_is_penetrating(bg.dtype) == false)
+                w = dr.world.clone()
+                w = p4h_spawn_drops(w.clone(), dr.drops.clone(), e.x.to_f64() + 0.5, e.y.to_f64() + 0.5)
+                ebg = tds_reset()
+            } else if tds_damaged(bg.clone()) {
+                if mat_is_real(tile2.bg.to_i64()) {
+                    let params = p4h_tile_params(w.clone(), tile2.clone(), P4H_LAYER_BG, bg.dtype.clone())
+                    ebg = tds_recover(bg.clone(), params.clone(), dt.clone())
+                } else {
+                    ebg = tds_reset()
+                }
+            }
+            if tds_healthy(efg.clone()) == false || tds_healthy(ebg.clone()) == false {
+                out.push(P4hDmgEntry { x: e.x.clone(), y: e.y.clone(), fg: efg.clone(), bg: ebg.clone() })
+            }
+        }
+        i = i + 1u64
+    }
+    w.dmg = out.clone()
+    w.clone()
+}
+
+priv struct P4hMineRes { ok: bool, err: str, world: P4hWorld, used: bool, result: u8, tool: Option<EgItem>, events: Vec<str> }
+
+// MiningTool::fire (StarTools.cpp:52-119): brush, damage type/amount, Build permission check,
+// durability per use. Sounds, particles and the swing cooldown stay Deferred.
+priv fn p4h_mine(w0: P4hWorld, tool0: Option<EgItem>, mode: u8, shifting: bool, aim: V2, owner_pos: V2, admin: bool, in_tool_range: bool, perm_build: bool, ready: bool, source_entity: Option<i64>) -> P4hMineRes {
+    let w = w0.clone()
+    let evs = Vec.new<str>()
+    if ready == false {
+        return P4hMineRes { ok: true, err: "".clone(), world: w.clone(), used: false, result: P4H_TD_NONE, tool: tool0.clone(), events: evs.clone() }
+    }
+    let tool = if tool0 is .Some(t) { t.clone() } else { eg_item_dummy() }
+    let tp = p4h_tool_params(tool.clone())
+    if tp.ok == false {
+        return P4hMineRes { ok: false, err: tp.err.clone(), world: w.clone(), used: false, result: P4H_TD_NONE, tool: .None, events: evs.clone() }
+    }
+    let res = P4H_TD_NONE
+    let used = false
+    let out_tool = tool.clone()
+    if admin || in_tool_range {
+        let layer = if mode == 0u8 { P4H_LAYER_FG } else { P4H_LAYER_BG }
+        let radius = if shifting { tp.alt_block_radius.clone() } else { tp.block_radius.clone() }
+        let brush = tds_brush(radius.clone(), aim.clone(), true)
+        let positions = Vec.new<(i64, i64)>()
+        let bi = 0u64
+        while bi < brush.len() {
+            positions.push((brush[bi].x.to_i64(), brush[bi].y.to_i64()))
+            bi = bi + 1u64
+        }
+        if perm_build {
+            let dr = p4h_damage_tiles(w.clone(), positions.clone(), layer.clone(), owner_pos.clone(), tp.dmg.clone(), source_entity.clone())
+            w = dr.world.clone()
+            res = dr.result.clone()
+            let ei = 0u64
+            while ei < dr.events.len() {
+                evs.push(dr.events[ei].clone())
+                ei = ei + 1u64
+            }
+        } else {
+            res = P4H_TD_PROTECTED
+        }
+        if res != P4H_TD_NONE {
+            used = true
+            if admin == false {
+                let cd = tool_change_durability(tool.clone(), tp.per_use.clone(), eg_assets_default())
+                if cd.0 == false {
+                    return P4hMineRes { ok: false, err: cd.1.clone(), world: w.clone(), used: used.clone(), result: res.clone(), tool: .None, events: evs.clone() }
+                }
+                out_tool = cd.2.clone()
+                let li = 0u64
+                while li < cd.3.len() {
+                    evs.push(cd.3[li].clone())
+                    li = li + 1u64
+                }
+            }
+        }
+    }
+    P4hMineRes { ok: true, err: "".clone(), world: w.clone(), used: used.clone(), result: res.clone(), tool: .Some(out_tool.clone()), events: evs.clone() }
+}
+priv fn p4h_t_fparams(ft: Vec<u8>, fv: Vec<f32>, recovery: f32, req_harvest: u64, total_health: f32) -> TileDmgParams {
+    TileDmgParams { factors_t: ft.clone(), factors_v: fv.clone(), recovery: recovery.clone(), req_harvest: req_harvest.clone(), max_effect: 1.5f32, total_health: total_health.clone() }
+}
+priv fn p4h_t_matdb() -> P4hMatDb {
+    let ft = Vec.new<u8>()
+    ft.push(2u8)
+    ft.push(3u8)
+    ft.push(1u8)
+    let fv = Vec.new<f32>()
+    fv.push(1.0f32)
+    fv.push(1.0f32)
+    fv.push(1.0f32)
+    let mat = p4h_t_fparams(ft.clone(), fv.clone(), 0.25f32, 1u64, 4.0f32)
+    let m1 = Vec.new<u8>()
+    m1.push(2u8)
+    let v1 = Vec.new<f32>()
+    v1.push(2.0f32)
+    let modp = p4h_t_fparams(m1.clone(), v1.clone(), 1.0f32, 1u64, 2.0f32)
+    let db = p4h_matdb_new()
+    let db = p4h_matdb_mat(db.clone(), 100u16, mat.clone(), "stone".clone(), false)
+    let db = p4h_matdb_mat(db.clone(), 200u16, mat.clone(), "dirt".clone(), false)
+    let db = p4h_matdb_mod(db.clone(), 300u16, modp.clone(), "dirt".clone(), false)
+    p4h_matdb_mod(db.clone(), 301u16, modp.clone(), "dirt".clone(), true)
+}
+priv fn p4h_t_srv(t: WltTemplate) -> P3sSrv {
+    let db = p3t_mat_db_new()
+    let s = p3s_srv_new(20i64, 50i64, t.clone(), db.clone(), 2.0f32, 2.0f32, 0.0)
+    let c = p3s_srv_connect(s, 1u64, false, true, true, "v21".clone(), true, 0.05, 0.1)
+    let g = p3t_grid_load_default(c.0.grid.clone(), WsSector { x: 0i64, y: 0i64 })
+    let s2 = c.0.clone()
+    s2.grid = g.clone()
+    s2
+}
+priv fn p4h_t_world(seed: u64) -> P4hWorld {
+    let srv = p4h_t_srv(p3t_t_template())
+    p4h_world_new(srv, p4h_t_matdb(), t3_tool_idb(), t3_j("{\"randomizedDistance\":2,\"randomizedSpeed\":10}"), t3_j("{}"), seed)
+}
+priv fn p4h_t_tile(fg: u16, bg: u16, fg_mod: u16, collision: u8, dungeon: u16) -> ServerTile {
+    let t = stv_default()
+    t.fg = fg.clone()
+    t.bg = bg.clone()
+    t.fg_mod = fg_mod.clone()
+    t.collision = collision.clone()
+    t.dungeon = dungeon.clone()
+    t.clone()
+}
+priv fn p4h_t_put(w0: P4hWorld, x: i64, y: i64, t: ServerTile) -> P4hWorld {
+    let w = w0.clone()
+    w.srv.grid = p3t_grid_set_tile(w.srv.grid.clone(), x.clone(), y.clone(), t.clone())
+    w.clone()
+}
+priv fn p4h_t_fire1(w: P4hWorld, tool: EgItem, shifting: bool, aim: V2) -> P4hMineRes {
+    p4h_mine(w, .Some(tool.clone()), 0u8, shifting, aim, V2 { x: 2.0, y: 25.0 }, false, true, true, true, .None)
+}
+
+test "bloodbound.P4h mining breaks a tile into a drop" {
+    let w0 = p4h_t_world(5u64)
+    let w = p4h_t_put(w0.clone(), 3i64, 25i64, p4h_t_tile(100u16, 100u16, 65535u16, 5u8, 65535u16))
+    let tool = t3_item_from(t3_tool_idb(), "{\"name\":\"miner\",\"count\":1,\"parameters\":{\"durabilityHit\":0}}")
+    let tp = p4h_tool_params(tool.clone())
+    assert tp.ok && tp.dmg.dtype == 2u8 && tp.dmg.amount_f == 1.0f32 && tp.dmg.harvest == 1u64
+    assert tp.block_radius == 1.0 && tp.alt_block_radius == 2.0 && tp.per_use == 1.0
+
+    let aim = V2 { x: 3.0, y: 25.0 }
+    let f1 = p4h_t_fire1(w.clone(), tool.clone(), false, aim.clone())
+    assert f1.ok && f1.used && f1.result == P4H_TD_NORMAL && f1.events.len() == 0u64
+    let d1 = p4h_dmg_get(f1.world.clone(), 3i64, 25i64)
+    assert tds_damaged(d1.0.clone()) && tds_dead(d1.0.clone()) == false
+    assert (d1.0.pct - 0.25f32).abs() < 0.00001f32 && d1.0.factor == 1.5f32 && d1.0.dtype == 2u8 && d1.0.harvested_flag
+    assert p3t_grid_tile(f1.world.srv.grid.clone(), 3i64, 25i64).fg == 100u16
+    let t1 = f1.tool ?? tool.clone()
+    assert (tool_durability_status(t1.clone()).2 - 0.9).abs() < 0.000001
+
+    let f2 = p4h_t_fire1(f1.world.clone(), t1.clone(), false, aim.clone())
+    assert f2.used && (p4h_dmg_get(f2.world.clone(), 3i64, 25i64).0.pct - 0.5f32).abs() < 0.00001f32
+    let t2 = f2.tool ?? t1.clone()
+    let f3 = p4h_t_fire1(f2.world.clone(), t2.clone(), false, aim.clone())
+    assert (p4h_dmg_get(f3.world.clone(), 3i64, 25i64).0.pct - 0.75f32).abs() < 0.00001f32
+    let t3 = f3.tool ?? t2.clone()
+    let f4 = p4h_mine(f3.world.clone(), .Some(t3.clone()), 0u8, false, aim.clone(), V2 { x: 2.0, y: 25.0 }, false, true, true, true, .Some(5i64))
+    assert f4.used && f4.result == P4H_TD_NORMAL
+    assert f4.events.len() == 1u64 && f4.events[0u64] == "tileBroken:3,25:foreground:100:65535:true".clone()
+    assert tds_dead(p4h_dmg_get(f4.world.clone(), 3i64, 25i64).0.clone())
+    assert p3t_grid_tile(f4.world.srv.grid.clone(), 3i64, 25i64).fg == 100u16
+
+    let u = p4h_update(f4.world.clone(), 0.0f32)
+    let tile = p3t_grid_tile(u.srv.grid.clone(), 3i64, 25i64)
+    assert tile.fg == 65535u16 && tile.fg_mod == 65535u16 && tile.bg == 100u16 && tile.collision == P4H_COLLISION_NONE
+    assert tile.dungeon == P4H_DESTROYED_DUNGEON && tile.fg_hue == 0u8 && tile.fg_var == 0u8
+    assert u.dmg.len() == 0u64
+    assert u.drops.len() == 1u64 && u.drops[0u64].0 == 1i64
+    let drop = u.drops[0u64].1.clone()
+    assert drop.descriptor.name == "stone".clone() && drop.descriptor.count == 1u64 && idrop_can_take(drop.clone())
+    assert em_size(u.srv.wsv.map.clone()) == 1i64
+    let e = if em_entity(u.srv.wsv.map.clone(), 1i64) is .Some(x) { x.clone() } else { em_entity_new(0i64, -1i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, .None) }
+    assert e.ent_type == EF_TYPE_ITEM_DROP
+    assert (e.pos.x.to_f64() - drop.pos_x).abs() < 0.0001 && (e.pos.y.to_f64() - drop.pos_y).abs() < 0.0001
+    assert (drop.pos_x - 3.5).abs() <= 0.25001 && drop.pos_y >= 3.0
+    assert contains_str(u.srv.events[u.srv.events.len() - 1u64].clone(), "add:1".clone())
+}
+
+test "bloodbound.P4h protection permission range and durability" {
+    let w0 = p4h_t_world(9u64)
+    let w1 = p4h_t_put(w0.clone(), 2i64, 24i64, p4h_t_tile(100u16, 100u16, 65535u16, 5u8, 7u16))
+    let w2 = p4h_t_put(w1.clone(), 3i64, 24i64, p4h_t_tile(100u16, 100u16, 65535u16, 5u8, 65535u16))
+    let w3 = p4h_t_put(w2.clone(), 2i64, 25i64, p4h_t_tile(100u16, 100u16, 65535u16, 5u8, 65535u16))
+    let w = p4h_t_put(w3.clone(), 3i64, 25i64, p4h_t_tile(100u16, 100u16, 65535u16, 5u8, 65535u16))
+    let tool = t3_item_from(t3_tool_idb(), "{\"name\":\"miner\",\"count\":1,\"parameters\":{\"durabilityHit\":0}}")
+    let aim = V2 { x: 3.0, y: 25.0 }
+
+    let sh = p4h_t_fire1(w.clone(), tool.clone(), true, aim.clone())
+    assert sh.ok && sh.used && sh.result == P4H_TD_NORMAL
+    assert p4h_dmg_index(sh.world.clone(), 2i64, 24i64) >= 0i64 && p4h_dmg_index(sh.world.clone(), 3i64, 24i64) >= 0i64
+    assert p4h_dmg_index(sh.world.clone(), 2i64, 25i64) >= 0i64 && p4h_dmg_index(sh.world.clone(), 3i64, 25i64) >= 0i64
+    assert p4h_dmg_index(sh.world.clone(), 1i64, 25i64) < 0i64
+    assert (p4h_dmg_get(sh.world.clone(), 2i64, 24i64).0.pct - 0.25f32).abs() < 0.00001f32
+    assert (tool_durability_status(sh.tool ?? tool.clone()).2 - 0.9).abs() < 0.000001
+
+    let wp0 = sh.world.clone()
+    let wp = wp0.clone()
+    wp.srv.protected_ids.push(7u16)
+    let pr = p4h_t_fire1(wp.clone(), tool.clone(), false, V2 { x: 2.0, y: 24.0 })
+    assert pr.used && pr.result == P4H_TD_PROTECTED
+    let dp = p4h_dmg_get(pr.world.clone(), 2i64, 24i64)
+    assert (dp.0.pct - 0.25f32).abs() < 0.00001f32 && tds_protected(dp.0.clone())
+    let pr2 = p4h_t_fire1(pr.world.clone(), tool.clone(), false, aim.clone())
+    assert pr2.used && pr2.result == P4H_TD_NORMAL
+    let pr3 = p4h_mine(pr2.world.clone(), .Some(tool.clone()), 0u8, false, aim.clone(), V2 { x: 2.0, y: 25.0 }, false, true, false, true, .None)
+    assert pr3.used && pr3.result == P4H_TD_PROTECTED
+    assert p4h_dmg_get(pr3.world.clone(), 3i64, 25i64).0.pct == p4h_dmg_get(pr2.world.clone(), 3i64, 25i64).0.pct
+    assert (tool_durability_status(pr2.tool ?? tool.clone()).2 - 0.9).abs() < 0.000001
+    assert (tool_durability_status(pr3.tool ?? tool.clone()).2 - 0.9).abs() < 0.000001
+
+    let far = p4h_mine(pr3.world.clone(), .Some(tool.clone()), 0u8, false, aim.clone(), V2 { x: 2.0, y: 25.0 }, false, false, true, true, .None)
+    assert far.ok && far.used == false && far.result == P4H_TD_NONE
+    assert p4h_dmg_get(far.world.clone(), 3i64, 25i64).0.pct == p4h_dmg_get(pr3.world.clone(), 3i64, 25i64).0.pct
+    assert tool_durability_status(far.tool ?? tool.clone()).2 == 1.0
+    let notready = p4h_mine(pr3.world.clone(), .Some(tool.clone()), 0u8, false, aim.clone(), V2 { x: 2.0, y: 25.0 }, true, true, true, false, .None)
+    assert notready.used == false && notready.result == P4H_TD_NONE && notready.events.len() == 0u64
+    let adm = p4h_mine(pr3.world.clone(), .Some(tool.clone()), 0u8, false, aim.clone(), V2 { x: 2.0, y: 25.0 }, true, false, true, true, .None)
+    assert adm.used && adm.result == P4H_TD_NORMAL && tool_durability_status(adm.tool ?? tool.clone()).2 == 1.0
+
+    let blunted = t3_item_from(t3_tool_idb(), "{\"name\":\"miner\",\"count\":1,\"parameters\":{\"durabilityHit\":10}}")
+    let bp = p4h_tool_params(blunted.clone())
+    assert bp.ok && bp.dmg.amount_f == 0.1f32 && bp.dmg.dtype == 2u8
+    let custom = t3_item_from(t3_tool_idb(), "{\"name\":\"miner\",\"count\":1,\"parameters\":{\"tileDamage\":2,\"tileDamageType\":\"plantish\",\"harvestLevel\":3}}")
+    let cp = p4h_tool_params(custom.clone())
+    assert cp.ok && cp.dmg.dtype == 1u8 && cp.dmg.amount_f == 2.0f32 && cp.dmg.harvest == 3u64
+    let nodur = t3_item_from(t3_tool_idb(), "{\"name\":\"miner\",\"count\":1}")
+    assert nodur.count == 1u64 && tool_durability_status(nodur.clone()).0
+}
+
+test "bloodbound.P4h destroy block mods ocean refill and recovery" {
+    let w0 = p4h_t_world(13u64)
+    let wm = p4h_t_put(w0.clone(), 4i64, 25i64, p4h_t_tile(100u16, 65535u16, 300u16, 5u8, 65535u16))
+    let d1 = p4h_destroy_block(wm.clone(), P4H_LAYER_FG, 4i64, 25i64, true, true)
+    assert d1.drops.len() == 1u64 && d1.drops[0u64].name == "dirt".clone()
+    let t1 = p3t_grid_tile(d1.world.srv.grid.clone(), 4i64, 25i64)
+    assert t1.fg == 100u16 && t1.fg_mod == 65535u16 && t1.fg_hue == 0u8 && t1.dungeon == P4H_DESTROYED_DUNGEON
+    let d2 = p4h_destroy_block(d1.world.clone(), P4H_LAYER_FG, 4i64, 25i64, true, true)
+    assert d2.drops.len() == 1u64 && d2.drops[0u64].name == "stone".clone()
+    let t2 = p3t_grid_tile(d2.world.srv.grid.clone(), 4i64, 25i64)
+    assert t2.fg == 65535u16 && t2.fg_mod == 65535u16 && t2.fg_hue == 0u8 && t2.fg_var == 0u8 && t2.collision == P4H_COLLISION_NONE
+    assert t2.dungeon == P4H_DESTROYED_DUNGEON
+
+    let wb = p4h_t_put(w0.clone(), 5i64, 25i64, p4h_t_tile(100u16, 65535u16, 301u16, 5u8, 65535u16))
+    let db = p4h_destroy_block(wb.clone(), P4H_LAYER_FG, 5i64, 25i64, true, true)
+    assert db.drops.len() == 2u64 && db.drops[0u64].name == "stone".clone() && db.drops[1u64].name == "dirt".clone()
+    assert p3t_grid_tile(db.world.srv.grid.clone(), 5i64, 25i64).fg == 65535u16
+    let wn = p4h_t_put(w0.clone(), 6i64, 25i64, p4h_t_tile(100u16, 65535u16, 65535u16, 5u8, 65535u16))
+    let dn = p4h_destroy_block(wn.clone(), P4H_LAYER_FG, 6i64, 25i64, false, true)
+    assert dn.drops.len() == 0u64 && p3t_grid_tile(dn.world.srv.grid.clone(), 6i64, 25i64).fg == 65535u16
+    let dbg = p4h_destroy_block(wn.clone(), P4H_LAYER_BG, 6i64, 25i64, true, true)
+    assert dbg.drops.len() == 0u64 && p3t_grid_tile(dbg.world.srv.grid.clone(), 6i64, 25i64).bg == 65535u16
+
+    let to = p3t_t_open_ocean_template()
+    let bi = wlt_block_info(to.clone(), 3i64, 2i64)
+    assert bi.ocean_liquid == 2u8 && bi.ocean_liquid_level == 15i64 && bi.enclose_liquids == false
+    let srv = p4h_t_srv(to.clone())
+    let wo = p4h_world_new(srv, p4h_t_matdb(), t3_tool_idb(), t3_j("{}"), t3_j("{}"), 17u64)
+    let wo2 = p4h_t_put(wo.clone(), 3i64, 2i64, p4h_t_tile(100u16, 100u16, 65535u16, 5u8, 65535u16))
+    let wo3 = p4h_t_put(wo2.clone(), 3i64, 20i64, p4h_t_tile(100u16, 100u16, 65535u16, 5u8, 65535u16))
+    let o1 = p4h_destroy_block(wo3.clone(), P4H_LAYER_FG, 3i64, 2i64, true, true)
+    assert p3t_grid_tile(o1.world.srv.grid.clone(), 3i64, 2i64).liq == 0u8
+    let o2 = p4h_destroy_block(o1.world.clone(), P4H_LAYER_BG, 3i64, 2i64, true, true)
+    let to2 = p3t_grid_tile(o2.world.srv.grid.clone(), 3i64, 2i64)
+    assert to2.liq == 2u8 && to2.liq_level == 1.0f32 && to2.liq_pressure == 13.0f32 && to2.liq_source == true
+    let o3 = p4h_destroy_block(o2.world.clone(), P4H_LAYER_FG, 3i64, 20i64, true, true)
+    let o4 = p4h_destroy_block(o3.world.clone(), P4H_LAYER_BG, 3i64, 20i64, true, true)
+    let t20 = p3t_grid_tile(o4.world.srv.grid.clone(), 3i64, 20i64)
+    assert t20.fg == 65535u16 && t20.bg == 65535u16 && t20.liq == 0u8 && t20.liq_level == 0.0f32
+
+    let wr = p4h_t_put(w0.clone(), 7i64, 25i64, p4h_t_tile(100u16, 65535u16, 65535u16, 5u8, 65535u16))
+    let tool = t3_item_from(t3_tool_idb(), "{\"name\":\"miner\",\"count\":1,\"parameters\":{\"durabilityHit\":0}}")
+    let f1 = p4h_t_fire1(wr.clone(), tool.clone(), false, V2 { x: 7.0, y: 25.0 })
+    assert (p4h_dmg_get(f1.world.clone(), 7i64, 25i64).0.pct - 0.25f32).abs() < 0.00001f32
+    let r1 = p4h_update(f1.world.clone(), 1.0f32)
+    let ds1 = p4h_dmg_get(r1.clone(), 7i64, 25i64).0
+    assert (ds1.pct - 0.1875f32).abs() < 0.00001f32 && (ds1.factor - 0.5f32).abs() < 0.00001f32
+    let r2 = p4h_update(r1.clone(), 10.0f32)
+    assert r2.dmg.len() == 0u64 && tds_healthy(p4h_dmg_get(r2.clone(), 7i64, 25i64).0.clone())
+    assert r2.drops.len() == 0u64 && p3t_grid_tile(r2.srv.grid.clone(), 7i64, 25i64).fg == 100u16
+
+    let low = t3_item_from(t3_tool_idb(), "{\"name\":\"miner\",\"count\":1,\"parameters\":{\"durabilityHit\":0,\"harvestLevel\":0}}")
+    let c1 = p4h_t_fire1(wr.clone(), low.clone(), true, V2 { x: 7.0, y: 25.0 })
+    let c2 = p4h_t_fire1(c1.world.clone(), c1.tool ?? low.clone(), true, V2 { x: 7.0, y: 25.0 })
+    let c3 = p4h_t_fire1(c2.world.clone(), c2.tool ?? low.clone(), true, V2 { x: 7.0, y: 25.0 })
+    let c4 = p4h_t_fire1(c3.world.clone(), c3.tool ?? low.clone(), true, V2 { x: 7.0, y: 25.0 })
+    assert tds_dead(p4h_dmg_get(c4.world.clone(), 7i64, 25i64).0.clone())
+    assert p4h_dmg_get(c4.world.clone(), 7i64, 25i64).0.harvested_flag == false
+    let cu = p4h_update(c4.world.clone(), 0.0f32)
+    assert cu.drops.len() == 0u64 && cu.dmg.len() == 0u64 && em_size(cu.srv.wsv.map.clone()) == 0i64
+    assert p3t_grid_tile(cu.srv.grid.clone(), 7i64, 25i64).fg == 65535u16
+}
+
+test "bloodbound.P4h drops spawn with randomized position and item db" {
+    let w0 = p4h_t_world(11u64)
+    let r1 = p4h_spawn_drop(w0.clone(), p4h_drop_desc("stone".clone()), 10.5, 20.5)
+    assert r1.err == "" && r1.id == .Some(1i64) && r1.world.drops.len() == 1u64
+    let st = r1.world.drops[0u64].1.clone()
+    assert st.descriptor.name == "stone".clone() && st.descriptor.count == 1u64 && st.eternal == false
+    assert idrop_can_take(st.clone()) && st.mode == IDROP_MODE_AVAILABLE
+    let dx = st.pos_x - 10.5
+    let dy = st.pos_y - 20.5
+    assert (dx * dx + dy * dy).sqrt() > 0.2499 && (dx * dx + dy * dy).sqrt() < 0.2501 && dy >= 0.0
+    let e1 = if em_entity(r1.world.srv.wsv.map.clone(), 1i64) is .Some(x) { x.clone() } else { em_entity_new(0i64, -1i64, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 0.0, y: 0.0 }, .None) }
+    assert e1.ent_type == EF_TYPE_ITEM_DROP && (e1.pos.x.to_f64() - st.pos_x).abs() < 0.0001
+    let r2 = p4h_spawn_drop(r1.world.clone(), p4h_drop_desc("dirt".clone()), 10.5, 20.5)
+    assert r2.id == .Some(2i64) && r2.world.drops.len() == 2u64 && r2.world.drops[1u64].1.descriptor.name == "dirt".clone()
+    assert em_size(r2.world.srv.wsv.map.clone()) == 2i64
+    assert r1.world.rng.index != r2.world.rng.index
+
+    let r3 = p4h_spawn_drop(r2.world.clone(), SDesc { name: "ghost".clone(), params: "{}".clone(), count: 1u64 }, 1.0, 1.0)
+    assert r3.id == .Some(3i64) && r3.err == "" && r3.world.drops.len() == 3u64
+    assert r3.world.drops[2u64].1.descriptor.name == "perfectlygenericitem".clone()
+    let r4 = p4h_spawn_drop(r3.world.clone(), eg_desc_null(), 1.0, 1.0)
+    assert r4.id is .None && r4.err == "" && r4.world.drops.len() == 3u64 && em_size(r4.world.srv.wsv.map.clone()) == 3i64
+    let rd = p4h_spawn_drop(r3.world.clone(), p4h_drop_desc("stone".clone()), 1.0, 1.0)
+    assert rd.id == .Some(4i64) && rd.world.drops[3u64].1.descriptor.name == "stone".clone()
+}
+// P4b-1: world disk layer over WsStorage. Originals: StarWorldStorage.cpp:31-93,538-548,
+// StarUniverseServer.cpp:1763-1771,2759,2836-2840,2921-2925, StarCelestialCoordinate.cpp:129-131,
+// StarBTreeDatabase.cpp:119-124, StarFile.hpp:89, StarFile_windows.cpp:227-247.
+priv const P4S_VER: u32 = 1u32
+priv const P4S_CHK_EXT: str = ".chk"
+priv const P4S_TMP_SUFFIX: str = ".new"
+
+priv fn p4s_join(a: str, b: str) -> str {
+    if ends_with_str(a.clone(), "/".clone()) { return apath_cat(a.clone(), b.clone()) }
+    apath_cat(a.clone(), apath_cat("/".clone(), b.clone()))
+}
+
+// StarUniverseServer.cpp:2921-2922 rejects upwards paths in custom world ids;
+// the same rule is applied to every world id before a file name is built.
+priv fn p4s_id_ok(id: str) -> bool {
+    if id.len() == 0u64 { return false }
+    if id == ".".clone() || id == "..".clone() { return false }
+    if contains_str(id.clone(), "..".clone()) { return false }
+    let b = bytes_of_str(id.clone())
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8 || c == 32u8
+        if ok == false { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// StarCelestialCoordinate.cpp:129-131 filename() replaces ':' with '_';
+// StarUniverseServer.cpp:2759,2836-2840,2925,1763-1771 world file stems.
+priv fn p4s_world_stem(kind: str, id: str) -> Option<str> {
+    if kind == "celestial".clone() {
+        let safe = str_replace_all(id.clone(), ":".clone(), "_".clone())
+        if p4s_id_ok(safe.clone()) == false { return .None }
+        return .Some(safe.clone())
+    }
+    if p4s_id_ok(id.clone()) == false { return .None }
+    if kind == "unique".clone() { return .Some(apath_cat("unique-".clone(), id.clone())) }
+    if kind == "custom".clone() { return .Some(apath_cat("custom_".clone(), id.clone())) }
+    if kind == "temp".clone() { return .Some(apath_cat(id.clone(), ".tempworld".clone())) }
+    .None
+}
+
+priv fn p4s_world_dir(universe: str, kind: str, id: str) -> Option<str> {
+    let st = p4s_world_stem(kind.clone(), id.clone())
+    if st is .None { return .None }
+    .Some(p4s_join(universe.clone(), apath_cat((st ?? "".clone()), ".world".clone())))
+}
+
+priv fn p4s_chunks_dir(world: str) -> str { p4s_join(world.clone(), "chunks".clone()) }
+
+priv fn p4s_hex_digit(n: u8) -> u8 {
+    if n < 10u8 { return 48u8 + n }
+    87u8 + n
+}
+
+priv fn p4s_hex(key: Vec<u8>) -> str {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < key.len() {
+        let v = key[i]
+        out.push(p4s_hex_digit(v >> 4u8))
+        out.push(p4s_hex_digit(v & 15u8))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.clone())
+}
+
+priv fn p4s_unhex_digit(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i64() }
+    -1i64
+}
+
+priv fn p4s_unhex(name: str) -> Option<Vec<u8>> {
+    let b = bytes_of_str(name.clone())
+    if b.len() == 0u64 || b.len() % 2u64 != 0u64 { return .None }
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < b.len() {
+        let hi = p4s_unhex_digit(b[i])
+        let lo = p4s_unhex_digit(b[i + 1u64])
+        if hi < 0i64 || lo < 0i64 { return .None }
+        out.push((hi * 16i64 + lo).to_u8())
+        i = i + 2u64
+    }
+    .Some(out.clone())
+}
+
+priv fn p4s_chunk_file(world: str, key: Vec<u8>) -> str {
+    p4s_join(p4s_chunks_dir(world.clone()), apath_cat(p4s_hex(key.clone()), P4S_CHK_EXT.clone()))
+}
+
+priv enum P4sChunkKind {
+    Value,
+    Missing,
+    Unsupported,
+    Corrupt,
+}
+
+priv struct P4sChunk { kind: P4sChunkKind, version: u32, value: Vec<u8> }
+
+priv fn p4s_chunk_new(kind: P4sChunkKind, version: u32, value: Vec<u8>) -> P4sChunk {
+    P4sChunk { kind: kind.clone(), version: version, value: value.clone() }
+}
+
+// Chunk file envelope: 'P' '4' 'S' + u8 layout version, then the ws_* chunk value verbatim.
+priv fn p4s_enc(value: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(80u8)
+    out.push(52u8)
+    out.push(83u8)
+    out.push(P4S_VER.to_u8())
+    let i = 0u64
+    while i < value.len() { out.push(value[i]); i = i + 1u64 }
+    out.clone()
+}
+
+priv fn p4s_dec(data: Vec<u8>) -> P4sChunk {
+    if data.len() < 4u64 { return p4s_chunk_new(.Corrupt, 0u32, Vec.new<u8>()) }
+    if data[0u64] != 80u8 || data[1u64] != 52u8 || data[2u64] != 83u8 { return p4s_chunk_new(.Corrupt, 0u32, Vec.new<u8>()) }
+    let ver = data[3u64].to_u32()
+    if ver != P4S_VER { return p4s_chunk_new(.Unsupported, ver, Vec.new<u8>()) }
+    let v = Vec.new<u8>()
+    let i = 4u64
+    while i < data.len() { v.push(data[i]); i = i + 1u64 }
+    p4s_chunk_new(.Value, ver, v.clone())
+}
+
+priv fn p4s_mkdirs(dir: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.make_dir_all(dir.clone())?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+
+priv fn p4s_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove(path.clone())?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+
+priv fn p4s_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<bool, std.sys.IoError> = try { .Ok(std.sys.Fs.exists(path.clone())?) } catch { e => .Err(e) }
+    match r {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+// StarFile.cpp:97-103 + StarFile_windows.cpp:227-247: temp sibling, then rename over the target;
+// the target keeps the previous bytes when either step fails.
+priv fn p4s_write_atomic(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let tmp = apath_cat(path.clone(), P4S_TMP_SUFFIX.clone())
+    let w: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(tmp.clone(), bytes.clone())?) } catch { e => .Err(e) }
+    if w is .Err(_) {
+        let _ = p4s_remove_file(tmp.clone())
+        return false
+    }
+    let m: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.rename(tmp.clone(), path.clone())?) } catch { e => .Err(e) }
+    if m is .Err(_) {
+        let _ = p4s_remove_file(tmp.clone())
+        return false
+    }
+    true
+}
+
+priv fn p4s_write_chunk(world: str, key: Vec<u8>, value: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if p4s_mkdirs(p4s_chunks_dir(world.clone())) == false { return false }
+    p4s_write_atomic(p4s_chunk_file(world.clone(), key.clone()), p4s_enc(value.clone()))
+}
+
+priv fn p4s_read_chunk(world: str, key: Vec<u8>) -> P4sChunk needs { std.sys.Fs } {
+    let r: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(p4s_chunk_file(world.clone(), key.clone()))?) } catch { e => .Err(e) }
+    match r {
+        .Err(_) => p4s_chunk_new(.Missing, 0u32, Vec.new<u8>()),
+        .Ok(bytes) => p4s_dec(bytes),
+    }
+}
+
+priv fn p4s_load_chunks(world: str) -> (Vec<(Vec<u8>, Vec<u8>)>, i64) needs { std.sys.Fs } {
+    let out = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let skipped = 0i64
+    let dir = p4s_chunks_dir(world.clone())
+    let ls: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(dir.clone())?) } catch { e => .Err(e) }
+    if ls is .Err(_) { return (out.clone(), 0i64) }
+    let entries = match ls { .Ok(es) => es.clone(), .Err(_) => Vec.new<std.sys.DirEntry>() }
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].clone().name.clone()
+        if ends_with_str(name.clone(), P4S_CHK_EXT.clone()) == false { i = i + 1u64; continue }
+        let key = p4s_unhex(slice_str(name.clone(), 0u64, name.len() - P4S_CHK_EXT.len()))
+        if key is .None { skipped = skipped + 1i64; i = i + 1u64; continue }
+        let rf: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(p4s_join(dir.clone(), name.clone()))?) } catch { e => .Err(e) }
+        if rf is .Err(_) { skipped = skipped + 1i64; i = i + 1u64; continue }
+        if rf is .Ok(bytes) {
+            let ch = p4s_dec(bytes.clone())
+            if ch.kind is .Value { out.push((key ?? Vec.new<u8>(), ch.value.clone())) } else { skipped = skipped + 1i64 }
+        } else { skipped = skipped + 1i64 }
+        i = i + 1u64
+    }
+    (out.clone(), skipped)
+}
+
+priv fn p4s_save_chunks(world: str, chunks: Vec<(Vec<u8>, Vec<u8>)>) -> bool needs { std.sys.Fs } {
+    let dir = p4s_chunks_dir(world.clone())
+    if p4s_mkdirs(dir.clone()) == false { return false }
+    let ok = true
+    let i = 0u64
+    while i < chunks.len() {
+        let c = chunks[i].clone()
+        if p4s_write_chunk(world.clone(), c.0.clone(), c.1.clone()) == false { ok = false }
+        i = i + 1u64
+    }
+    let ls: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(dir.clone())?) } catch { e => .Err(e) }
+    if ls is .Ok(es0) {
+        let entries = es0.clone()
+        let j = 0u64
+        while j < entries.len() {
+            let name = entries[j].clone().name.clone()
+            if ends_with_str(name.clone(), P4S_CHK_EXT.clone()) {
+                let key = p4s_unhex(slice_str(name.clone(), 0u64, name.len() - P4S_CHK_EXT.len()))
+                if key is .Some(k) {
+                    if ws_db_get(chunks.clone(), k) is .None {
+                        if p4s_remove_file(p4s_join(dir.clone(), name.clone())) == false { ok = false }
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+    }
+    ok
+}
+
+// StarWorldStorage.cpp:31-42 applyWorldChunksUpdateToFile: changed chunks written, removed ones erased.
+priv fn p4s_save_update(world: str, old_chunks: Vec<(Vec<u8>, Vec<u8>)>, new_chunks: Vec<(Vec<u8>, Vec<u8>)>) -> bool needs { std.sys.Fs } {
+    let upd = ws_chunks_diff(old_chunks.clone(), new_chunks.clone())
+    let ok = true
+    let i = 0u64
+    while i < upd.len() {
+        let u = upd[i].clone()
+        if u.val is .Some(v) {
+            if p4s_write_chunk(world.clone(), u.key.clone(), v.clone()) == false { ok = false }
+        } else {
+            let path = p4s_chunk_file(world.clone(), u.key.clone())
+            if p4s_remove_file(path.clone()) == false {
+                if p4s_file_exists(path.clone()) { ok = false }
+            }
+        }
+        i = i + 1u64
+    }
+    ok
+}
+
+// StarWorldStorage.cpp:44-51 getWorldChunksFromFile over the chunk directory.
+priv fn p4s_load_world_chunks(world: str) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } {
+    p4s_load_chunks(world.clone()).0.clone()
+}
+
+// StarWorldStorage.cpp:68-77 open-existing ctor: world metadata chunk required.
+priv fn p4s_open_world(world: str, ttl_lo: f64, ttl_hi: f64, genq_ttl: f64) -> Option<WsStorage> needs { std.sys.Fs } {
+    let chunks = p4s_load_world_chunks(world.clone())
+    if chunks.len() == 0u64 { return .None }
+    ws_open(chunks.clone(), ttl_lo.clone(), ttl_hi.clone(), genq_ttl.clone())
+}
+
+// StarWorldStorage.cpp:52-66 create-world ctor: metadata chunk inserted and committed.
+priv fn p4s_create_world(world: str, w: i64, h: i64, ttl_lo: f64, ttl_hi: f64, genq_ttl: f64) -> Option<WsStorage> needs { std.sys.Fs } {
+    let s = ws_new(w.clone(), h.clone(), ttl_lo.clone(), ttl_hi.clone(), genq_ttl.clone())
+    if p4s_save_chunks(world.clone(), s.chunks.clone()) == false { return .None }
+    .Some(s.clone())
+}
+
+// StarWorldStorage.cpp:95-101 destructor: unloadAll(true) flushes every sector, then the file is closed.
+priv fn p4s_exit_save(world: str, s: WsStorage) -> (WsStorage, bool) needs { std.sys.Fs } {
+    let unloaded = ws_unload_all(s.clone(), true, 3i64)
+    let ok = p4s_save_chunks(world.clone(), unloaded.chunks.clone())
+    (unloaded.clone(), ok)
+}
+priv fn p4s_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.remove_tree(path.clone())?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+
+priv fn p4s_test_root(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = p4s_join(std.sys.temp_dir(), name.clone())
+    let _ = p4s_remove_tree(root.clone())
+    let _ = p4s_mkdirs(root.clone())
+    root.clone()
+}
+
+test "bloodbound.P4s world layout maps universe ids to chunk directories" {
+    assert p4s_world_stem("celestial".clone(), "12:34:56:3:1".clone()) == .Some("12_34_56_3_1".clone())
+    assert p4s_world_stem("unique".clone(), "abc".clone()) == .Some("unique-abc".clone())
+    assert p4s_world_stem("custom".clone(), "my_world".clone()) == .Some("custom_my_world".clone())
+    assert p4s_world_stem("temp".clone(), "abc".clone()) == .Some("abc.tempworld".clone())
+    assert p4s_world_stem("custom".clone(), "../evil".clone()) is .None
+    assert p4s_world_stem("custom".clone(), "".clone()) is .None
+    assert p4s_world_stem("unique".clone(), "a/b".clone()) is .None
+    assert p4s_world_stem("unique".clone(), "a\\b".clone()) is .None
+    assert p4s_world_stem("other".clone(), "abc".clone()) is .None
+    let wd = p4s_world_dir("U:/profile/universe".clone(), "celestial".clone(), "12:34:56:3:1".clone())
+    assert wd == .Some("U:/profile/universe/12_34_56_3_1.world".clone())
+    let world = wd ?? "".clone()
+    assert p4s_chunk_file(world.clone(), ws_metadata_key()) == "U:/profile/universe/12_34_56_3_1.world/chunks/00.chk".clone()
+    let tk = ws_tile_key(WsSector { x: 1i64, y: 2i64 })
+    assert p4s_hex(tk.clone()) == "0100010002".clone()
+    assert p4s_chunk_file(world.clone(), tk.clone()) == "U:/profile/universe/12_34_56_3_1.world/chunks/0100010002.chk".clone()
+    assert p4s_unhex("0100010002".clone()) == .Some(tk.clone())
+    assert p4s_unhex("0100010002".clone()) == .Some(ws_tile_key(WsSector { x: 1i64, y: 2i64 }))
+    assert p4s_unhex("0".clone()) is .None
+    assert p4s_unhex("zz".clone()) is .None
+    assert p4s_unhex("".clone()) is .None
+    let uk = ws_unique_key("furniture".clone())
+    assert p4s_unhex(p4s_hex(uk.clone())) == .Some(uk.clone())
+    assert p4s_hex(ws_entity_key(WsSector { x: 300i64, y: 2i64 })) == "02012c0002".clone()
+    assert p4s_world_dir("U:/profile/universe".clone(), "temp".clone(), "abc".clone()) == .Some("U:/profile/universe/abc.tempworld.world".clone())
+}
+
+test "bloodbound.P4s atomic chunk write keeps the last confirmed state on failure" {
+    provide { std.sys.Host } {
+        let root = p4s_test_root("bloodbound-p4s-atomic".clone())
+        let world = p4s_join(root.clone(), "world".clone())
+        assert p4s_create_world(world.clone(), 64i64, 32i64, 1.0, 2.0, 5.0) is .Some(_)
+        let key = ws_tile_key(WsSector { x: 1i64, y: 2i64 })
+        let v1 = ws_tile_write(4i64, 1u64, bytes_of_str("rock".clone()))
+        let v2 = ws_tile_write(4i64, 1u64, bytes_of_str("dirt".clone()))
+        let v3 = ws_tile_write(2i64, 1u64, bytes_of_str("sand".clone()))
+        assert p4s_write_chunk(world.clone(), key.clone(), v1.clone())
+        let r1 = p4s_read_chunk(world.clone(), key.clone())
+        assert r1.kind is .Value && r1.version == P4S_VER && ws_bytes_eq(r1.value.clone(), v1.clone())
+        let path = p4s_chunk_file(world.clone(), key.clone())
+        assert p4s_file_exists(path.clone())
+        assert p4s_file_exists(apath_cat(path.clone(), P4S_TMP_SUFFIX.clone())) == false
+        assert p4s_write_chunk(world.clone(), key.clone(), v2.clone())
+        assert ws_bytes_eq(p4s_read_chunk(world.clone(), key.clone()).value.clone(), v2.clone())
+        let blocked = apath_cat(path.clone(), P4S_TMP_SUFFIX.clone())
+        assert p4s_mkdirs(blocked.clone())
+        assert p4s_write_chunk(world.clone(), key.clone(), v3.clone()) == false
+        let r2 = p4s_read_chunk(world.clone(), key.clone())
+        assert r2.kind is .Value && ws_bytes_eq(r2.value.clone(), v2.clone())
+        let _ = p4s_remove_tree(blocked.clone())
+        assert p4s_write_chunk(world.clone(), key.clone(), v3.clone())
+        assert ws_bytes_eq(p4s_read_chunk(world.clone(), key.clone()).value.clone(), v3.clone())
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+
+test "bloodbound.P4s chunk reader rejects unknown versions and damaged files" {
+    provide { std.sys.Host } {
+        let good = ws_tile_write(4i64, 1u64, bytes_of_str("rock".clone()))
+        let enc = p4s_enc(good.clone())
+        assert enc.len() == good.len() + 4u64
+        assert enc[0u64] == 80u8 && enc[1u64] == 52u8 && enc[2u64] == 83u8 && enc[3u64] == 1u8
+        let d0 = p4s_dec(enc.clone())
+        assert d0.kind is .Value && d0.version == 1u32 && ws_bytes_eq(d0.value.clone(), good.clone())
+        let future = enc.clone()
+        future[3u64] = 2u8
+        let d1 = p4s_dec(future.clone())
+        assert d1.kind is .Unsupported && d1.version == 2u32 && d1.value.len() == 0u64
+        let bad = enc.clone()
+        bad[0u64] = 88u8
+        assert p4s_dec(bad.clone()).kind is .Corrupt
+        let short = Vec.new<u8>()
+        short.push(80u8)
+        short.push(52u8)
+        short.push(83u8)
+        assert p4s_dec(short.clone()).kind is .Corrupt
+        assert p4s_dec(Vec.new<u8>()).kind is .Corrupt
+        let root = p4s_test_root("bloodbound-p4s-version".clone())
+        let world = p4s_join(root.clone(), "world".clone())
+        let sec = WsSector { x: 0i64, y: 0i64 }
+        let key = ws_tile_key(sec.clone())
+        assert p4s_write_chunk(world.clone(), key.clone(), good.clone())
+        let cf = p4s_chunk_file(world.clone(), key.clone())
+        std.sys.Fs.write(cf.clone(), future.clone())?
+        let d2 = p4s_read_chunk(world.clone(), key.clone())
+        assert d2.kind is .Unsupported && d2.version == 2u32
+        std.sys.Fs.write(cf.clone(), bad.clone())?
+        assert p4s_read_chunk(world.clone(), key.clone()).kind is .Corrupt
+        assert p4s_read_chunk(world.clone(), ws_entity_key(WsSector { x: 5i64, y: 5i64 })).kind is .Missing
+        assert p4s_write_chunk(world.clone(), ws_metadata_key(), ws_metadata_write(64i64, 64i64, ws_empty_vj()))
+        assert p4s_write_chunk(world.clone(), ws_entity_key(sec.clone()), ws_entity_write(Vec.new<WsEnt>()))
+        let cdir = p4s_chunks_dir(world.clone())
+        std.sys.Fs.write(p4s_join(cdir.clone(), "zz.chk".clone()), good.clone())?
+        std.sys.Fs.write(p4s_join(cdir.clone(), "abc.chk".clone()), good.clone())?
+        let ld = p4s_load_chunks(world.clone())
+        assert ld.0.len() == 2u64
+        assert ld.1 == 3i64
+        assert ws_db_get(ld.0.clone(), ws_metadata_key()) is .Some(_)
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+
+test "bloodbound.P4s save on exit restores the world on load" {
+    provide { std.sys.Host } {
+        let root = p4s_test_root("bloodbound-p4s-persist".clone())
+        let world = p4s_join(root.clone(), "world".clone())
+        let made = p4s_create_world(world.clone(), 64i64, 64i64, 1.0, 2.0, 5.0)
+        assert made is .Some(_)
+        let s0 = match made { .Some(v) => v.clone(), .None => ws_new(0i64, 0i64, 0.0, 0.0, 0.0) }
+        let sec0 = WsSector { x: 0i64, y: 0i64 }
+        let sec1 = WsSector { x: 0i64, y: 1i64 }
+        let t0 = ws_tile_write(4i64, 1u64, bytes_of_str("rock".clone()))
+        let ents = Vec.new<WsEnt>()
+        ents.push(WsEnt { uid: "chest1".clone(), pos: V2 { x: 40.0, y: 35.0 }, keep: false, persist: true, payload: ws_empty_vj() })
+        let e1 = ws_entity_write(ents.clone())
+        let s1 = ws_with_chunks(s0.clone(), ws_db_put(s0.chunks.clone(), ws_tile_key(sec0.clone()), t0.clone()))
+        let s2 = ws_with_chunks(s1.clone(), ws_db_put(s1.chunks.clone(), ws_entity_key(sec1.clone()), e1.clone()))
+        assert p4s_save_chunks(world.clone(), s2.chunks.clone())
+        let loaded = p4s_open_world(world.clone(), 1.0, 2.0, 5.0)
+        assert loaded is .Some(_)
+        let l = match loaded { .Some(v) => v.clone(), .None => ws_new(0i64, 0i64, 0.0, 0.0, 0.0) }
+        assert l.w == 64i64 && l.h == 64i64
+        assert l.chunks.len() == 3u64
+        let got_t = ws_db_get(l.chunks.clone(), ws_tile_key(sec0.clone())) ?? Vec.new<u8>()
+        assert ws_bytes_eq(got_t.clone(), t0.clone())
+        let got_e = ws_db_get(l.chunks.clone(), ws_entity_key(sec1.clone())) ?? Vec.new<u8>()
+        assert ws_bytes_eq(got_e.clone(), e1.clone())
+        let rd = ws_entity_read(got_e.clone())
+        assert rd.len() == 1u64 && rd[0u64].uid == "chest1".clone() && rd[0u64].pos.x == 40.0 && rd[0u64].persist
+        let dirt = ws_tile_write(4i64, 1u64, bytes_of_str("dirt".clone()))
+        let s3 = ws_with_chunks(l.clone(), ws_db_put(l.chunks.clone(), ws_tile_key(sec0.clone()), dirt.clone()))
+        let s4 = ws_with_chunks(s3.clone(), ws_db_remove(s3.chunks.clone(), ws_entity_key(sec1.clone())))
+        assert p4s_save_update(world.clone(), l.chunks.clone(), s4.chunks.clone())
+        assert p4s_file_exists(p4s_chunk_file(world.clone(), ws_entity_key(sec1.clone()))) == false
+        let l2 = p4s_open_world(world.clone(), 1.0, 2.0, 5.0)
+        assert l2 is .Some(_)
+        let l2s = match l2 { .Some(v) => v.clone(), .None => ws_new(0i64, 0i64, 0.0, 0.0, 0.0) }
+        assert l2s.chunks.len() == 2u64
+        let got_t2 = ws_db_get(l2s.chunks.clone(), ws_tile_key(sec0.clone())) ?? Vec.new<u8>()
+        assert ws_bytes_eq(got_t2.clone(), dirt.clone())
+        let open_s = ws_load_sector(l2s.clone(), sec0.clone(), 0.5)
+        assert ws_tiles_get(open_s.clone(), sec0.clone()) is .Some(_)
+        let ex = p4s_exit_save(world.clone(), open_s.clone())
+        assert ex.1
+        assert ws_tiles_get(ex.0.clone(), sec0.clone()) is .None
+        assert ws_meta_get(ex.0.clone(), sec0.clone()) is .None
+        let l3 = p4s_open_world(world.clone(), 1.0, 2.0, 5.0)
+        assert l3 is .Some(_)
+        let l3s = match l3 { .Some(v) => v.clone(), .None => ws_new(0i64, 0i64, 0.0, 0.0, 0.0) }
+        let got_t3 = ws_db_get(l3s.chunks.clone(), ws_tile_key(sec0.clone())) ?? Vec.new<u8>()
+        let tr3 = ws_tile_read(got_t3.clone())
+        assert tr3 is .Some(_)
+        let tv3 = match tr3 { .Some(v) => v.clone(), .None => (0i64, 0u64, Vec.new<u8>()) }
+        assert tv3.0 == 4i64 && ws_bytes_eq(tv3.2.clone(), bytes_of_str("dirt".clone()))
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
