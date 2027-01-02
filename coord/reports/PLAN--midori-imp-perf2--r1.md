@@ -119,31 +119,27 @@ found); `pf2_title_frame_mut` produces the same digest, size and sampled pixels 
 `p1b_title_frame` on the bare title; 120 `pf2_title_frame_mut` frames leave the tape ≤ 512 and the
 digest unchanged; `p3s_fill_sector` equals `p3t_fill_sector` tile-for-tile over a 32×32 sector.
 
-Pending: the after-bench. `blood build --release --opt 2 -o pf2bench.exe tF.blood` (base + parts +
-perf-ring impl + `scenes_after` + `micro`, 165 333 lines) ran on pid 20712 for 3 h 10 min of CPU with
-no output and no `pf2bench.exe`; the same slot's object cache scans took >60 s again (shared load,
-another `blood.exe` building). The check phase of the same file is 20 s, so this is the optimizer on
-fresh content, not a compile error. When it lands: run the three commands below, then
-`--micro 1 digest` must print `blockinfo=1362217690259002158 filled=1356692034193774751 chunks=4`
-(the before values from `micro1.exe`) and `analyze.mjs` prints the after p50 / count(>2× warm p50).
-- Existing tests are not edited; `p1bc_step`, `p1b_title_frame` and the value-style `p14_gl_*` stay,
-  so the P1b/P1bc/P14 tests keep compiling against the old API.
-
-Reproduce (when the machine is quiet):
+Pending: the after-bench was **not obtained**. On this device, with 5–6 `blood.exe` processes
+resident, `blood build --release --opt 2 -o pf2bench.exe tF.blood` ran 3 h 10 min of CPU with no
+output and was stopped; the fallback `--release --opt 0` build of the same source was still running
+after 26 min at the 17:25Z cut-off (the check phase of that file is 20 s, so this is build-phase
+starvation, not a compile error). `--micro 1 digest` on the after binary was not run either; the
+before values are `blockinfo=1362217690259002158 filled=1356692034193774751 chunks=4`.
+To close §4 on a quiet machine:
 ```
 cd /tmp/midori/perf2
 APPLYBASE=base_fab.blood node apply.mjs benchprobe/baseF.blood parts/impl1.blood
-BASE=benchprobe/baseF.blood node assemble.mjs benchprobe/tF.blood /tmp/midori/perf-ring/parts/impl1.blood \
-  bench/scenes_after.blood bench/micro.blood
+BASE=benchprobe/baseF.blood node assemble.mjs benchprobe/tF.blood /tmp/midori/perf-ring/parts/impl1.blood   bench/scenes_after.blood bench/micro.blood
 cd benchprobe
-bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh \
-  "D:/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe" check tF.blood
-… build --release --opt 2 -o pf2bench.exe tF.blood
-SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./pf2bench.exe --perf title 5 120 320 180
-SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./pf2bench.exe --perf sector 5 60 320 180
-node ../bench/analyze.mjs <logs>
-SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./pf2bench.exe --micro 1 digest   # compare with §5
+bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh   "D:/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe" build --release --opt 2 -o pf2bench.exe tF.blood
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./pf2bench.exe --perf title 5 120 320 180 > ../bench/runs/after-title.log
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./pf2bench.exe --perf sector 5 60 320 180 > ../bench/runs/after-sector.log
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./pf2bench.exe --micro 1 digest
+node ../bench/analyze.mjs ../bench/runs/before-title.log ../bench/runs/after-title.log   ../bench/runs/before-sector.log ../bench/runs/after-sector.log
 ```
+`side before` for the same flags: `BASE=base_fab.blood node assemble.mjs benchprobe/tB.blood`
+with `/tmp/midori/perf-ring/parts/impl1.blood`, `/tmp/midori/perf-ring/bench/scenes.blood`,
+`bench/micro.blood` (164 921 lines).
 
 ## 6. Deferred / Injected / Divergence
 
@@ -156,6 +152,6 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./pf2bench.exe --micro 1 digest   # 
 
 ## 7. Next step
 
-1. ORC: run the reproduce block; fix any compile finding in `impl1.blood` (most likely spot: `mut`
-   passing on `t.gl` / `g.calls.try_remove`), then fill the after table in §4 and run the Perf2 tests.
+1. ORC: apply the map in §1 to `main.blood` (append `tests1.blood`), then build the bench and fill
+   the after table in §4.
 2. Decide on the tick budget (blocking P3s test change) — then the 2-sector frames go under 2× p50.
