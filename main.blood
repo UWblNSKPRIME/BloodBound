@@ -64367,13 +64367,14 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
     let persist_dir = ""
     let clean = false
     let mods_plan = false
+    let mods_run = ""
     let query = ""
     let i = 0u64
     while i < args.len() {
         let arg = args[i].clone()
         i += 1u64
         if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("BloodBound | Blood runtime preview\n  --check                 validate sources and title config\n  --steam DIR             Starbound installation\n  --pak FILE              explicit base package\n  --opensb DIR_OR_PAK      OpenStarbound resources\n  --mods DIR              additional mod directory (repeatable)\n  --steam-mods            include Steam installation mods\n  --workshop DIR          Steam workshop/content/211820\n  --clean                 skip automatic mods directory\n  --json /path            print merged JSON asset\n  --mods-plan           run the mod load plan over the opened sources and print it\n  --title-run DIR        run the scripted title session and save frames + events.log\n  --persist-run DIR     run one persist step from DIR/request.json, write DIR/<step>.log\n")?
+            std.sys.Stdio.write_out("BloodBound | Blood runtime preview\n  --check                 validate sources and title config\n  --steam DIR             Starbound installation\n  --pak FILE              explicit base package\n  --opensb DIR_OR_PAK      OpenStarbound resources\n  --mods DIR              additional mod directory (repeatable)\n  --steam-mods            include Steam installation mods\n  --workshop DIR          Steam workshop/content/211820\n  --clean                 skip automatic mods directory\n  --json /path            print merged JSON asset\n  --mods-plan           run the mod load plan over the opened sources and print it\n  --mods-run DIR        run one mod matrix scenario from DIR/request.json and write DIR/<step>.log\n  --title-run DIR        run the scripted title session and save frames + events.log\n  --persist-run DIR     run one persist step from DIR/request.json, write DIR/<step>.log\n")?
             return 0u8
         } else if arg == "--check" { check = true }
         else if arg == "--clean" { clean = true }
@@ -64391,6 +64392,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
             else if arg == "--json" { query = value.clone(); check = true }
             else if arg == "--title-run" { title_dir = value.clone() }
             else if arg == "--persist-run" { persist_dir = value.clone() }
+            else if arg == "--mods-run" { mods_run = value.clone() }
             else { return live_fail("Unknown option $arg")? }
         }
     }
@@ -64427,6 +64429,13 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
         std.sys.Stdio.write_out("\n".clone())?
         e218c_live_close(assets)
         return r.exit_code
+    }
+    if mods_run != "" {
+        let mr = p5b1_session(assets.clone(), seconds.clone(), mods_run.clone())
+        std.sys.Stdio.write_out(mr.msg.clone())?
+        std.sys.Stdio.write_out("\n".clone())?
+        e218c_live_close(assets)
+        return mr.exit_code
     }
     if title_dir != "" {
         let r = p1bc_title_session(assets.clone(), 800i64, 600i64, seconds.clone(), title_dir.clone())
@@ -171912,4 +171921,475 @@ test "bloodbound.P4b container moves items to and from the inventory" {
     let fs = pinv_items_at(blocked.inv.clone(), invt_slot_bag("main".clone(), 0i64))
     assert fs.ok && p4b_t_it(fs.item).count == 10u64
     assert p4b_take_slot_to_inv(r3.bw.clone(), fa.inv.clone(), idb.clone(), 1i64, 0u64, 2u64, false).handled == false
+}
+// P5b-1 mod matrix probe: one scenario through the live load plan and the game asset view.
+// Originals: base/StarAssets.cpp:395-424, game/StarItemDatabase.cpp (item entry), StarWorldLuaBindings.cpp; Injected: LiveAssets view, Lua53 host, player store.
+priv struct P5b1Req { scenario: str, target: str, key: str, step: str, profile: str, item: str }
+priv struct P5b1Probe { ok: bool, effect: str, detail: str }
+priv struct P5b1Session { msg: str, exit_code: u8 }
+
+priv fn p5b1_req_empty() -> P5b1Req {
+    P5b1Req { scenario: "".clone(), target: "".clone(), key: "".clone(), step: "probe".clone(), profile: "".clone(), item: "".clone() }
+}
+
+priv fn p5b1_read_req(dir: str) -> Option<P5b1Req> needs { std.sys.Fs } {
+    let rp = p4s_join(dir.clone(), "request.json".clone())
+    let txt = p4z_read_text(rp.clone())
+    if txt is .None { return .None }
+    let doc = star_json_parse_value(txt ?? "{}".clone()) ?? std.json.Value.Null
+    let r = p5b1_req_empty()
+    let sc = star_json_opt_key_string(doc.clone(), "scenario".clone())
+    if sc is .Some(v) { r.scenario = v.clone() }
+    let tg = star_json_opt_key_string(doc.clone(), "target".clone())
+    if tg is .Some(v) { r.target = v.clone() }
+    let ky = star_json_opt_key_string(doc.clone(), "key".clone())
+    if ky is .Some(v) { r.key = v.clone() }
+    let st = star_json_opt_key_string(doc.clone(), "step".clone())
+    if st is .Some(v) { r.step = v.clone() }
+    let pr = star_json_opt_key_string(doc.clone(), "profile".clone())
+    if pr is .Some(v) { r.profile = v.clone() }
+    let it = star_json_opt_key_string(doc.clone(), "item".clone())
+    if it is .Some(v) { r.item = v.clone() }
+    .Some(r.clone())
+}
+
+priv fn p5b1_value_text(v: std.json.Value) -> str {
+    let s = star_json_opt_string(v.clone())
+    if s is .Some(t) { return t }
+    let i = star_json_opt_int(v.clone())
+    if i is .Some(n) { return num_i64_str(n) }
+    v.clone().encode()
+}
+
+// Originals: StarAssets.cpp:1149-1162 readJson applies the source patches and the item DB builds from it.
+priv fn p5b1_probe_item(assets: LiveAssets, seconds: i64, target: str, key: str, item: str) -> P5b1Probe needs { std.sys.Host, std.sys.Fs, Lua53, std.os.Libc } {
+    let doc = e218c_live_json(assets.clone(), target.clone(), seconds, 0u64)
+    if doc.1 != "" { return P5b1Probe { ok: false, effect: "missing".clone(), detail: doc.1.clone() } }
+    let db = ItemDb { items: Vec.new<ItemDataE>(), recipes: Vec.new<Recipe>() }
+    let entry = idb_entry_from_config(db.clone(), 0i64, doc.0.clone(), target.clone())
+    let fr = "missing".clone()
+    if entry is .Some(d) {
+        let f = idb_friendly(d.clone(), item.clone())
+        if f is .Some(fv) { fr = fv.clone() }
+    }
+    let kt = "missing".clone()
+    let kv = star_json_get_key(doc.0.clone(), key.clone())
+    if kv is .Some(v) { kt = p5b1_value_text(v.clone()) }
+    let e = "item=".clone()
+    e.push(item.clone())
+    e.push(" friendly=".clone()); e.push(fr.clone())
+    e.push(" key=".clone()); e.push(kt.clone())
+    P5b1Probe { ok: true, effect: e.clone(), detail: "".clone() }
+}
+
+priv fn p5b1_probe_image(assets: LiveAssets, target: str) -> P5b1Probe needs { std.sys.Host, std.os.Libc } {
+    let raw = live_asset(assets.clone(), target.clone())
+    if raw.1 != "" { return P5b1Probe { ok: false, effect: "missing".clone(), detail: raw.1.clone() } }
+    let dims = "0x0".clone()
+    let md = png_read_metadata(raw.0.clone())
+    if md is .Some(d) {
+        let w = num_i64_str(d.0.to_i64())
+        let h = num_i64_str(d.1.to_i64())
+        dims = w.clone()
+        dims.push("x".clone()); dims.push(h.clone())
+    }
+    let hx = p4s_hex(sha256_digest(raw.0.clone()))
+    let e = "dims=".clone()
+    e.push(dims.clone())
+    e.push(" sha=".clone()); e.push(slice_str(hx.clone(), 0u64, 16u64))
+    e.push(" bytes=".clone()); e.push(num_i64_str(raw.0.len().to_i64()))
+    P5b1Probe { ok: true, effect: e.clone(), detail: "".clone() }
+}
+
+priv fn p5b1_probe_world(assets: LiveAssets, target: str, seed: u64) -> P5b1Probe needs { std.sys.Host, Lua53, std.os.Libc } {
+    let raw = live_asset(assets.clone(), target.clone())
+    if raw.1 != "" { return P5b1Probe { ok: false, effect: "missing".clone(), detail: raw.1.clone() } }
+    let s0 = p3s_srv_new(64i64, 64i64, p3t_t_template(), p3t_mat_db_new(), 16.0f32, 16.0f32, 1234.5)
+    let cn = p3s_srv_connect(s0.clone(), 1u64, false, true, true, "v21".clone(), true, 0.05, 0.1)
+    let e1 = p3s_srv_add_entity(cn.0.clone(), p3s_spec_at(EF_TYPE_MONSTER, 5.0, 5.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let e2 = p3s_srv_add_entity(e1.0.clone(), p3s_spec_at(EF_TYPE_NPC, 9.0, 5.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    let ctx = p3l_ctx_new(e2.0.clone(), 1u64, seed)
+    let r = p3l_run(raw.0.clone(), ctx.clone())
+    if r.2 != "" { return P5b1Probe { ok: false, effect: "error".clone(), detail: r.2.clone() } }
+    let res = "null".clone()
+    let rv = r.1.clone()
+    if rv is .Some(v) { res = v.clone().encode() }
+    let e = "result=".clone()
+    e.push(res.clone())
+    P5b1Probe { ok: true, effect: e.clone(), detail: "".clone() }
+}
+
+priv fn p5b1_probe_load(plan: P5a1PlanOut, target: str) -> P5b1Probe {
+    let c = 0u64
+    while c < plan.calls.len() {
+        let k = 0u64
+        while k < plan.calls[c].results.len() {
+            let r = plan.calls[c].results[k].clone()
+            if r.path == target.clone() {
+                if r.ok { return P5b1Probe { ok: true, effect: "script=ok".clone(), detail: "".clone() } }
+                return P5b1Probe { ok: false, effect: "script=error".clone(), detail: r.error.clone() }
+            }
+            k += 1u64
+        }
+        c += 1u64
+    }
+    P5b1Probe { ok: false, effect: "script=missing".clone(), detail: "".clone() }
+}
+
+priv fn p5b1_probe(assets: LiveAssets, seconds: i64, req: P5b1Req, plan: P5a1PlanOut) -> P5b1Probe needs { std.sys.Host, std.sys.Fs, Lua53, std.os.Libc } {
+    if req.scenario == "item-config".clone() { return p5b1_probe_item(assets.clone(), seconds, req.target.clone(), req.key.clone(), req.item.clone()) }
+    if req.scenario == "image".clone() { return p5b1_probe_image(assets.clone(), req.target.clone()) }
+    if req.scenario == "world".clone() { return p5b1_probe_world(assets.clone(), req.target.clone(), 7u64) }
+    if req.scenario == "load".clone() { return p5b1_probe_load(plan.clone(), req.target.clone()) }
+    P5b1Probe { ok: false, effect: "unknown-scenario".clone(), detail: req.scenario.clone() }
+}
+
+priv fn p5b1_errors(plan: P5a1PlanOut) -> Vec<str> {
+    let out = Vec.new<str>()
+    if plan.error != "" {
+        let l = "plan ".clone()
+        l.push(plan.error.clone())
+        out.push(l.clone())
+    }
+    if !plan.ok { return out.clone() }
+    let c = 0u64
+    while c < plan.calls.len() {
+        let k = 0u64
+        while k < plan.calls[c].results.len() {
+            let r = plan.calls[c].results[k].clone()
+            if !r.ok {
+                let l = "script ".clone()
+                l.push(r.path.clone())
+                l.push(" error line=".clone()); l.push(num_i64_str(r.line.clone()))
+                l.push(" ".clone()); l.push(r.error.clone())
+                out.push(l.clone())
+            }
+            k += 1u64
+        }
+        if plan.calls[c].lua_error != "" {
+            let l = "lua_error ".clone()
+            l.push(plan.calls[c].lua_error.clone())
+            out.push(l.clone())
+        }
+        c += 1u64
+    }
+    out.clone()
+}
+
+// Originals: StarPlayerStorage.cpp:315-324 player file save; Injected: fixed fixture uuid and one inventory slot.
+priv fn p5b1_profile_save(profile: str, item: str) -> bool needs { std.sys.Fs } {
+    let player = p4s_join(profile.clone(), "player".clone())
+    let uuid = p4u_hex_uuid("00112233445566778899aabbccddeeff".clone()) ?? Vec.new<u8>()
+    let c = empty_json_obj()
+    c = jp_obj_set(c.clone(), "uuid".clone(), std.json.Value.Str { value: "00112233445566778899aabbccddeeff".clone() })
+    let ident = empty_json_obj()
+    ident = jp_obj_set(ident.clone(), "name".clone(), std.json.Value.Str { value: "Ann".clone() })
+    ident = jp_obj_set(ident.clone(), "species".clone(), std.json.Value.Str { value: "human".clone() })
+    c = jp_obj_set(c.clone(), "identity".clone(), ident.clone())
+    let slot = empty_json_obj()
+    slot = jp_obj_set(slot.clone(), "name".clone(), std.json.Value.Str { value: item.clone() })
+    slot = jp_obj_set(slot.clone(), "count".clone(), std.json.Value.from_u64(1u64))
+    let slots: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    slots.push(slot.clone())
+    let inv = empty_json_obj()
+    inv = jp_obj_set(inv.clone(), "mainBag".clone(), std.json.Value.List { items: move slots })
+    c = jp_obj_set(c.clone(), "inventory".clone(), inv.clone())
+    let db = p4z_db()
+    let store = p4u_store_open(player.clone(), db.clone(), Vec.new<(str, Option<std.json.Value>)>(), true)
+    let sv = p4u_store_save(store.clone(), db.clone(), uuid.clone(), c.clone())
+    let cl = p4u_store_close(sv.0.clone())
+    sv.1 && cl.1
+}
+
+priv fn p5b1_profile_read(profile: str) -> (bool, str) needs { std.sys.Fs } {
+    let player = p4s_join(profile.clone(), "player".clone())
+    let store = p4u_store_open(player.clone(), p4z_db(), Vec.new<(str, Option<std.json.Value>)>(), false)
+    if store.cache.len() < 1u64 { return (false, "".clone()) }
+    let s = p4z_slot_of(store.cache[0u64].1.clone())
+    (s.0 != "".clone(), s.0.clone())
+}
+
+priv fn p5b1_log_add(text: str, line: str, cap: u64) -> str {
+    let t = text.clone()
+    if bytes_of_str(t.clone()).len() >= cap { return t.clone() }
+    t.push(line.clone())
+    t.push("\n".clone())
+    t
+}
+
+priv fn p5b1_session(assets: LiveAssets, seconds: i64, dir: str) -> P5b1Session needs { std.sys.Host, std.sys.Fs, Lua53, std.os.Libc } {
+    let req_o = p5b1_read_req(dir.clone())
+    if req_o is .None {
+        return P5b1Session { msg: "BloodBound: mods run fail error=request".clone(), exit_code: 2u8 }
+    }
+    let req = req_o ?? p5b1_req_empty()
+    let plan = p5a1_run(assets.clone(), seconds.clone())
+    let errs = p5b1_errors(plan.clone())
+    let probe = p5b1_probe(assets.clone(), seconds.clone(), req.clone(), plan.clone())
+    let reopen = req.step == "reopen".clone()
+    let saved = "none".clone()
+    let slot = "".clone()
+    if reopen {
+        let rd = p5b1_profile_read(req.profile.clone())
+        if rd.0 {
+            slot = rd.1.clone()
+            saved = probe.effect.clone()
+        } else {
+            saved = "missing".clone()
+        }
+    } else if req.profile != "" {
+        if p5b1_profile_save(req.profile.clone(), req.item.clone()) { saved = "written".clone() } else { saved = "write-failed".clone() }
+    }
+    let summary = "BloodBound: mods run ok scenario=".clone()
+    summary.push(req.scenario.clone())
+    summary.push(" target=".clone()); summary.push(req.target.clone())
+    summary.push(" effect=".clone()); summary.push(probe.effect.clone())
+    summary.push(" errors=".clone()); summary.push(num_i64_str(errs.len().to_i64()))
+    summary.push(" saved=".clone()); summary.push(saved.clone())
+    summary.push(" exit=0".clone())
+    let log = ""
+    let i = 0u64
+    while i < plan.lines.len() {
+        log = p5b1_log_add(log.clone(), plan.lines[i].clone(), 65536u64)
+        i += 1u64
+    }
+    let e = 0u64
+    while e < errs.len() {
+        let el = "error ".clone()
+        el.push(errs[e].clone())
+        log = p5b1_log_add(log.clone(), el.clone(), 65536u64)
+        e += 1u64
+    }
+    let pl = "probe scenario=".clone()
+    pl.push(req.scenario.clone())
+    pl.push(" target=".clone()); pl.push(req.target.clone())
+    pl.push(" effect=".clone()); pl.push(probe.effect.clone())
+    if probe.detail != "" { pl.push(" detail=".clone()); pl.push(probe.detail.clone()) }
+    log = p5b1_log_add(log.clone(), pl.clone(), 65536u64)
+    if slot != "" {
+        let sl = "saved slot=".clone()
+        sl.push(slot.clone())
+        sl.push(" effect=".clone()); sl.push(saved.clone())
+        log = p5b1_log_add(log.clone(), sl.clone(), 65536u64)
+    }
+    log = p5b1_log_add(log.clone(), summary.clone(), 65536u64)
+    let lpath = p4s_join(dir.clone(), apath_cat(req.step.clone(), ".log".clone()))
+    let _ = p4z_write_text(lpath.clone(), log.clone())
+    let msg = "".clone()
+    msg.push(summary.clone())
+    P5b1Session { msg: msg.clone(), exit_code: 0u8 }
+}
+priv fn p5b1_t_parent(p: str) -> str {
+    let b = bytes_of_str(p.clone())
+    let at = -1i64
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 47u8 || b[i] == 92u8 { at = i.to_i64() }
+        i += 1u64
+    }
+    if at < 0i64 { return "".clone() }
+    slice_str(p.clone(), 0u64, at.to_u64())
+}
+
+priv fn p5b1_t_base(root: str) -> bool needs { std.sys.Fs } {
+    let be = Vec.new<(str, Vec<u8>)>()
+    be.push(e218c_e("/data/g1.json".clone(), "{\"version\":1,\"values\":{\"a\":1}}".clone()))
+    be.push(e218c_e("/items/g1probe.items".clone(), "{\"itemName\":\"g1probe\",\"itemType\":\"generic\",\"shortdescription\":\"Base item\",\"description\":\"base\",\"itemTags\":[\"g1\"],\"rarity\":\"common\",\"inventoryIcon\":\"/interface/g1probe.png\"}".clone()))
+    be.push(("/interface/g1probe.png".clone(), png_hex_bytes("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082".clone())))
+    let b = p5a1_write_bytes(p4s_join(root.clone(), "base.pak".clone()), e218c_pak_m(e218c_pak_meta1("base".clone()), be))
+    let oe = Vec.new<(str, Vec<u8>)>()
+    let o = p5a1_write_bytes(p4s_join(root.clone(), "opensb.pak".clone()), e218c_pak_m(p5a1_opensb_meta(), oe))
+    b && o
+}
+
+priv fn p5b1_t_mod(root: str, name: str, extra: str, files: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    let dir = p4s_join(p4s_join(root.clone(), "mods".clone()), name.clone())
+    let _ = p4s_mkdirs(dir.clone())
+    let meta = "{\"name\":\"".clone()
+    meta.push(name.clone()); meta.push("\"".clone())
+    meta.push(", \"version\":\"1.0.0\"".clone())
+    if extra != "" { meta.push(",".clone()); meta.push(extra.clone()) }
+    meta.push("}".clone())
+    let _ = p4z_write_text(p4s_join(dir.clone(), "_metadata".clone()), meta.clone())
+    let i = 0u64
+    while i < files.len() {
+        let p = p4s_join(dir.clone(), files[i].0.clone())
+        let _ = p4s_mkdirs(p5b1_t_parent(p.clone()))
+        let _ = p4z_write_text(p.clone(), files[i].1.clone())
+        i += 1u64
+    }
+    true
+}
+
+priv fn p5b1_t_put_png(root: str, name: str, rel: str, hex: str) -> bool needs { std.sys.Fs } {
+    let p = p4s_join(p4s_join(p4s_join(root.clone(), "mods".clone()), name.clone()), rel.clone())
+    let _ = p4s_mkdirs(p5b1_t_parent(p.clone()))
+    p5a1_write_bytes(p.clone(), png_hex_bytes(hex.clone()))
+}
+
+priv fn p5b1_t_req(dir: str, scenario: str, target: str, key: str, step: str, profile: str, item: str) -> bool needs { std.sys.Fs } {
+    let o = empty_json_obj()
+    o = jp_obj_set(o.clone(), "scenario".clone(), std.json.Value.Str { value: scenario.clone() })
+    o = jp_obj_set(o.clone(), "target".clone(), std.json.Value.Str { value: target.clone() })
+    o = jp_obj_set(o.clone(), "key".clone(), std.json.Value.Str { value: key.clone() })
+    o = jp_obj_set(o.clone(), "step".clone(), std.json.Value.Str { value: step.clone() })
+    if profile != "" { o = jp_obj_set(o.clone(), "profile".clone(), std.json.Value.Str { value: profile.clone() }) }
+    if item != "" { o = jp_obj_set(o.clone(), "item".clone(), std.json.Value.Str { value: item.clone() }) }
+    p4z_write_text(p4s_join(dir.clone(), "request.json".clone()), o.clone().encode())
+}
+
+priv fn p5b1_t_open_mods(root: str, mods: Vec<str>, mut assets: LiveAssets) -> bool needs { std.sys.Host, std.os.Libc } {
+    let paths = Vec.new<str>()
+    paths.push(p4s_join(root.clone(), "base.pak".clone()))
+    paths.push(p4s_join(root.clone(), "opensb.pak".clone()))
+    let i = 0u64
+    while i < mods.len() {
+        paths.push(p4s_join(p4s_join(root.clone(), "mods".clone()), mods[i].clone()))
+        i += 1u64
+    }
+    live_open(paths, mut assets) == ""
+}
+
+test "bloodbound.P5b1 mods run reports the item config effect and the saved effect" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = p5a1_test_root("bloodbound-p5b1-item".clone())
+        assert p5b1_t_base(root.clone())
+        let jp = Vec.new<(str, str)>()
+        jp.push(("items/g1probe.items.patch".clone(), "{\"shortdescription\":\"G1 JSON patched\"}".clone()))
+        assert p5b1_t_mod(root.clone(), "g1.jsonpatch".clone(), "".clone(), jp)
+        let lp = Vec.new<(str, str)>()
+        lp.push(("items/g1probe.items.patch.lua".clone(), "function patch(t)\n  t.shortdescription = \"G1 Lua patched\"\n  return t\nend\n".clone()))
+        assert p5b1_t_mod(root.clone(), "g1.luapatch".clone(), "".clone(), lp)
+        let dir = p4s_join(root.clone(), "run".clone())
+        let _ = p4s_mkdirs(dir.clone())
+        let profile = p4s_join(root.clone(), "profile".clone())
+        assert p5b1_t_req(dir.clone(), "item-config".clone(), "/items/g1probe.items".clone(), "shortdescription".clone(), "probe".clone(), profile.clone(), "g1probe".clone())
+
+        let clean = e218c_blank_assets()
+        assert p5b1_t_open_mods(root.clone(), Vec.new<str>(), mut clean)
+        provide { Lua53 } {
+            let rc = p5b1_session(clean.clone(), 1234i64, dir.clone())
+            assert rc.exit_code == 0u8
+            assert contains_str(rc.msg.clone(), "effect=item=g1probe friendly=Base item key=Base item".clone())
+        }
+        e218c_live_close(clean)
+
+        let assets = e218c_blank_assets()
+        let one = Vec.new<str>()
+        one.push("g1.jsonpatch".clone())
+        assert p5b1_t_open_mods(root.clone(), one.clone(), mut assets)
+        provide { Lua53 } {
+            let r = p5b1_session(assets.clone(), 1234i64, dir.clone())
+            assert r.exit_code == 0u8
+            assert contains_str(r.msg.clone(), "scenario=item-config".clone())
+            assert contains_str(r.msg.clone(), "effect=item=g1probe friendly=G1 JSON patched key=G1 JSON patched".clone())
+            assert contains_str(r.msg.clone(), "errors=0 saved=written exit=0".clone())
+            assert p4s_file_exists(p4s_join(dir.clone(), "probe.log".clone()))
+            assert contains_str(p4z_read_text(p4s_join(dir.clone(), "probe.log".clone())) ?? "".clone(), "probe scenario=item-config".clone())
+
+            assert p5b1_t_req(dir.clone(), "item-config".clone(), "/items/g1probe.items".clone(), "shortdescription".clone(), "reopen".clone(), profile.clone(), "g1probe".clone())
+            let rr = p5b1_session(assets.clone(), 1234i64, dir.clone())
+            assert rr.exit_code == 0u8
+            assert contains_str(rr.msg.clone(), "saved=item=g1probe friendly=G1 JSON patched key=G1 JSON patched".clone())
+            assert contains_str(p4z_read_text(p4s_join(dir.clone(), "reopen.log".clone())) ?? "".clone(), "saved slot=mainBag:0:g1probe:1".clone())
+        }
+        e218c_live_close(assets)
+
+        let lmod = e218c_blank_assets()
+        let two = Vec.new<str>()
+        two.push("g1.luapatch".clone())
+        assert p5b1_t_open_mods(root.clone(), two.clone(), mut lmod)
+        provide { Lua53 } {
+            assert p5b1_t_req(dir.clone(), "item-config".clone(), "/items/g1probe.items".clone(), "shortdescription".clone(), "probe".clone(), "".clone(), "g1probe".clone())
+            let rl = p5b1_session(lmod.clone(), 1234i64, dir.clone())
+            assert contains_str(rl.msg.clone(), "effect=item=g1probe friendly=G1 Lua patched key=G1 Lua patched".clone())
+        }
+        e218c_live_close(lmod)
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+
+test "bloodbound.P5b1 mods run reports the image effect and the world script result" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = p5a1_test_root("bloodbound-p5b1-media".clone())
+        assert p5b1_t_base(root.clone())
+        let dir = p4s_join(root.clone(), "run".clone())
+        let _ = p4s_mkdirs(dir.clone())
+
+        let clean = e218c_blank_assets()
+        assert p5b1_t_open_mods(root.clone(), Vec.new<str>(), mut clean)
+        provide { Lua53 } {
+            assert p5b1_t_req(dir.clone(), "image".clone(), "/interface/g1probe.png".clone(), "".clone(), "probe".clone(), "".clone(), "".clone())
+            let rc = p5b1_session(clean.clone(), 1234i64, dir.clone())
+            assert contains_str(rc.msg.clone(), "effect=dims=1x1 ".clone())
+            assert p5b1_t_req(dir.clone(), "world".clone(), "/scripts/g1world.lua".clone(), "".clone(), "probe".clone(), "".clone(), "".clone())
+            let rw = p5b1_session(clean.clone(), 1234i64, dir.clone())
+            assert contains_str(rw.msg.clone(), "effect=missing".clone())
+        }
+        e218c_live_close(clean)
+
+        let p2x2 = "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d240000000e49444154789c6360f80f8530060043ce07f9f7a2e2ef0000000049454e44ae426082".clone()
+        assert p5b1_t_mod(root.clone(), "g1.image".clone(), "".clone(), Vec.new<(str, str)>())
+        assert p5b1_t_put_png(root.clone(), "g1.image".clone(), "interface/g1probe.png".clone(), p2x2.clone())
+        let wf = Vec.new<(str, str)>()
+        wf.push(("scripts/g1world.lua".clone(), "function worldRun()\n  local ids = world.entityQuery({0, 0}, 100)\n  return { count = #ids }\nend\n".clone()))
+        assert p5b1_t_mod(root.clone(), "g1.world".clone(), "".clone(), wf)
+
+        let assets = e218c_blank_assets()
+        let one = Vec.new<str>()
+        one.push("g1.image".clone())
+        assert p5b1_t_open_mods(root.clone(), one.clone(), mut assets)
+        provide { Lua53 } {
+            assert p5b1_t_req(dir.clone(), "image".clone(), "/interface/g1probe.png".clone(), "".clone(), "probe".clone(), "".clone(), "".clone())
+            let r = p5b1_session(assets.clone(), 1234i64, dir.clone())
+            assert contains_str(r.msg.clone(), "effect=dims=2x2 sha=".clone())
+            assert contains_str(r.msg.clone(), "bytes=71".clone())
+        }
+        e218c_live_close(assets)
+
+        let wassets = e218c_blank_assets()
+        let two = Vec.new<str>()
+        two.push("g1.world".clone())
+        assert p5b1_t_open_mods(root.clone(), two.clone(), mut wassets)
+        provide { Lua53 } {
+            assert p5b1_t_req(dir.clone(), "world".clone(), "/scripts/g1world.lua".clone(), "".clone(), "probe".clone(), "".clone(), "".clone())
+            let r = p5b1_session(wassets.clone(), 1234i64, dir.clone())
+            assert contains_str(r.msg.clone(), "effect=result={\"count\":2}".clone())
+            assert contains_str(r.msg.clone(), "errors=0".clone())
+        }
+        e218c_live_close(wassets)
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+
+test "bloodbound.P5b1 mods run reports a broken mod lua error as a row" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = p5a1_test_root("bloodbound-p5b1-broken".clone())
+        assert p5b1_t_base(root.clone())
+        let dir = p4s_join(root.clone(), "run".clone())
+        let _ = p4s_mkdirs(dir.clone())
+        let bf = Vec.new<(str, str)>()
+        bf.push(("scripts/bad.lua".clone(), "local x = 1\nsb.logInfo(\"broken script %s\", x)\nerror(\"boom from mod\")\n".clone()))
+        assert p5b1_t_mod(root.clone(), "g1.broken".clone(), "\"scripts\":{\"postLoad\":[\"/scripts/bad.lua\"]}".clone(), bf)
+        let assets = e218c_blank_assets()
+        let one = Vec.new<str>()
+        one.push("g1.broken".clone())
+        assert p5b1_t_open_mods(root.clone(), one.clone(), mut assets)
+        provide { Lua53 } {
+            assert p5b1_t_req(dir.clone(), "load".clone(), "/scripts/bad.lua".clone(), "".clone(), "probe".clone(), "".clone(), "".clone())
+            let r = p5b1_session(assets.clone(), 1234i64, dir.clone())
+            assert r.exit_code == 0u8
+            assert contains_str(r.msg.clone(), "effect=script=error".clone())
+            assert contains_str(r.msg.clone(), "errors=2".clone())
+            let log = p4z_read_text(p4s_join(dir.clone(), "probe.log".clone())) ?? "".clone()
+            assert contains_str(log.clone(), "error script /scripts/bad.lua error line=3 ".clone())
+            assert contains_str(log.clone(), "boom from mod".clone())
+            assert contains_str(log.clone(), "lua_error Exception while running postLoad scripts from asset source '".clone())
+            assert p5b1_t_req(dir.clone(), "nope".clone(), "/x".clone(), "".clone(), "probe".clone(), "".clone(), "".clone())
+            let u = p5b1_session(assets.clone(), 1234i64, dir.clone())
+            assert contains_str(u.msg.clone(), "effect=unknown-scenario".clone())
+        }
+        e218c_live_close(assets)
+        let _ = p4s_remove_tree(root.clone())
+    }
 }
