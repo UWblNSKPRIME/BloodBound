@@ -3,7 +3,7 @@
 // directory: manifest, per-check logs, results and a short report. See docs/playable-release-plan.md.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { scanText } from "./check-comments.mjs";
@@ -560,8 +560,9 @@ function writeReq(dir, req) {
 function runModsMatrix(opts) {
   const startedAt = new Date();
   const matrix = opts.matrix || "g1";
+  if (matrix === "g1-real") return runModsReal(opts);
   if (matrix !== "g1") {
-    console.error(`playable mods: unknown matrix ${matrix} (only g1)`);
+    console.error(`playable mods: unknown matrix ${matrix} (g1 or g1-real)`);
     return 64;
   }
   const runId = `${stamp(startedAt)}-${opts.seed}-mods`;
@@ -632,7 +633,7 @@ function runModsMatrix(opts) {
 
     const clean = runClean(sc);
     const original = g1Original(sc, modsById);
-    const order = p1.sources.findIndex((s) => s.name === mod.id);
+    const order = p1.sources.findIndex((s) => s.name === (mod.sourceName || mod.id));
     const actual = p1.summary ? p1.summary.effect : `no-summary exit=${r1.exitCode}`;
     const savedEffect = p2.summary ? p2.summary.saved : "no-summary";
     const passed = sc.check === "saved" ? savedEffect === sc.expected && errors.length === 0 : actual === sc.expected && savedEffect === sc.expected && clean !== sc.expected && errors.length === 0 && savedSlot !== "";
@@ -715,6 +716,424 @@ function runModsMatrix(opts) {
     ...results.map(
       (r) =>
         `| ${r.scenario} | ${r.id} | ${r.version} | ${r.hash.slice(0, 12)} | ${r.dependencies.join(",")} | ${r.order} | ${r.expected} | ${r.actual} | ${r.clean} | ${r.original} | ${r.errors.length} | ${r.saved.effect} | ${r.passed ? "pass" : "FAIL"} |`,
+    ),
+    "",
+    `Verdict: ${modsPassed === mods.length && scenariosPassed === results.length ? "PASS" : "FAIL"}`,
+    "",
+  ].join("\n");
+  writeBounded(path.join(runDir, "report.md"), report);
+  console.log(`run dir: ${runDir}`);
+  return modsPassed === mods.length && scenariosPassed === results.length ? 0 : 1;
+}
+
+const G1R_STEAM = process.env.BLOODBOUND_STEAM || "D:/Steam/steamapps/common/Starbound";
+const G1R_OPEN_SB = process.env.BLOODBOUND_OPENSTARBOUND || path.join(ROOT, "..", "OpenStarbound", "assets", "opensb");
+
+function pakRead(file) {
+  const b = readFileSync(file);
+  if (b.subarray(0, 8).toString("ascii") !== "SBAsset6") throw new Error("bad pak " + file);
+  let p = Number(b.readBigUInt64BE(8));
+  if (b.subarray(p, p + 5).toString("ascii") !== "INDEX") throw new Error("no index " + file);
+  p += 5;
+  const vlq = () => {
+    let v = 0n;
+    for (;;) {
+      const byte = b[p++];
+      v = (v << 7n) | BigInt(byte & 0x7f);
+      if (byte < 0x80) break;
+    }
+    return v;
+  };
+  const str = () => {
+    const n = Number(vlq());
+    const s = b.subarray(p, p + n).toString("utf8");
+    p += n;
+    return s;
+  };
+  const json = () => {
+    const t = b[p++] - 1;
+    if (t === 1) { const d = b.readDoubleBE(p); p += 8; return d; }
+    if (t === 2) return b[p++] !== 0;
+    if (t === 3) { const z = vlq(); const neg = (z & 1n) === 1n; const mag = z >> 1n; return Number(neg ? -mag - 1n : mag); }
+    if (t === 4) return str();
+    if (t === 5) { const n = Number(vlq()); const a = []; for (let i = 0; i < n; i++) a.push(json()); return a; }
+    if (t === 6) { const n = Number(vlq()); const o = {}; for (let i = 0; i < n; i++) { const k = str(); o[k] = json(); } return o; }
+    return null;
+  };
+  const mcount = Number(vlq());
+  const meta = {};
+  for (let i = 0; i < mcount; i++) { const k = str(); meta[k] = json(); }
+  const count = Number(vlq());
+  const entries = {};
+  for (let i = 0; i < count; i++) {
+    const name = str();
+    const off = Number(b.readBigUInt64BE(p)); p += 8;
+    const len = Number(b.readBigUInt64BE(p)); p += 8;
+    entries[name] = b.subarray(off, off + len);
+  }
+  return { meta, entries };
+}
+
+function pakEntry(file, name) {
+  const p = pakRead(file);
+  return p.entries[name];
+}
+
+function g1rMerge(base, patch) {
+  if (patch && typeof patch === "object" && !Array.isArray(patch) && base && typeof base === "object" && !Array.isArray(base)) {
+    const out = { ...base };
+    for (const k of Object.keys(patch)) out[k] = g1rMerge(out[k], patch[k]);
+    return out;
+  }
+  return patch;
+}
+
+function g1rJsonPatchApply(doc, ops) {
+  let out = JSON.parse(JSON.stringify(doc));
+  const parts = (p) => p.split("/").filter((s) => s.length > 0);
+  for (const op of ops) {
+    if (op.op !== "replace" && op.op !== "add") continue;
+    const segs = parts(op.path);
+    let cur = out;
+    for (let i = 0; i < segs.length - 1; i++) cur = cur[segs[i]];
+    cur[segs[segs.length - 1]] = op.value;
+  }
+  return out;
+}
+
+function g1rQuery(doc, key) {
+  const segs = [];
+  for (const part of key.split(".")) {
+    const m = /^([^[]*)((\[\d+\])*)$/.exec(part);
+    if (m[1]) segs.push(m[1]);
+    for (const idx of m[2].matchAll(/\[(\d+)\]/g)) segs.push(Number(idx[1]));
+  }
+  let cur = doc;
+  for (const s of segs) {
+    if (cur === null || cur === undefined) return undefined;
+    cur = cur[s];
+  }
+  return cur;
+}
+
+const G1R_MODS = [
+  { id: "CompactCrops", version: "1.40", requires: [], kind: "pak", workshop: "731044896" },
+  { id: "patbettermenu", version: "cy33kkW", requires: [], kind: "pak", workshop: "1591078543" },
+  { id: "OmRaceTraits", version: "4.0.3", requires: [], kind: "pak", workshop: "2622273194" },
+  { id: "EnhancedStorage", version: "6.0.4", requires: [], kind: "pak", workshop: "731220462", sourceName: "Enhanced Storage" },
+  { id: "StarboundOptimizer", version: "2.41", requires: [], kind: "pak", workshop: "2777369762", sourceName: "Starbound Optimizer" },
+  { id: "opensb.luapatch", version: "0.1.16", requires: [], kind: "opensb-patch", files: ["interface/windowconfig/title.config.patch.lua"] },
+  { id: "opensb_base", version: "0.1.16", requires: ["base"], kind: "opensb" },
+];
+
+const G1R_BASE_CORN = "/objects/farmables/corn/cornseed.object";
+const G1R_TITLE = "/interface/windowconfig/title.config";
+const G1R_ITEM = "/items/active/om_rthelper/om_rthelper.activeitem";
+const G1R_OBJECT = "/objects/crafting/capacitylevelindicators/capacitylevelindicator3.object";
+const G1R_WORLD = "/worldserver.config";
+
+const G1R_SCENARIOS = [
+  {
+    name: "json-patch.object",
+    mod: "CompactCrops",
+    probe: { scenario: "json-key", target: G1R_BASE_CORN, key: "orientations[0].spaces" },
+    expected: "key=[[0,0],[0,1],[0,2],[0,3],[0,4]]",
+    original: (ctx) => {
+      const base = JSON.parse(ctx.basePak.entries[G1R_BASE_CORN].toString("utf8"));
+      const patch = JSON.parse(ctx.modPak.entries["/objects/farmables/corn/cornseed.object.patch"].toString("utf8"));
+      return `key=${JSON.stringify(g1rQuery(g1rJsonPatchApply(base, patch), "orientations[0].spaces"))}`;
+    },
+  },
+  {
+    name: "lua-patch.title",
+    mod: "opensb.luapatch",
+    probe: { scenario: "json-key", target: G1R_TITLE, key: "skyBackdropDarken" },
+    expected: "key=[0,0,0,64]",
+    original: () => ({ value: "key=[0,0,0,64]", source: "declared" }),
+  },
+  {
+    name: "image.replace",
+    mod: "patbettermenu",
+    probe: { scenario: "image", target: "/interface/title/quit.png" },
+    expected: "dims=70x22 sha=110d11acf2be3a2c bytes=442",
+    original: (ctx) => {
+      const buf = ctx.modPak.entries["/interface/title/quit.png"];
+      const w = buf.readUInt32BE(16);
+      const h = buf.readUInt32BE(20);
+      return `dims=${w}x${h} sha=${createHash("sha256").update(buf).digest("hex").slice(0, 16)} bytes=${buf.length}`;
+    },
+  },
+  {
+    name: "item-script.activate",
+    mod: "OmRaceTraits",
+    probe: { scenario: "entity-script", target: G1R_ITEM, key: "activate" },
+    expected: "script=/items/active/om_rthelper/om_rthelper.lua fn=activate events=playSound:fire:0;interact:ScriptPane:/interface/scripted/om_rthelper/om_rthelpergui.config:1",
+    original: () => ({ value: "declared", source: "declared" }),
+  },
+  {
+    name: "object-script.init",
+    mod: "EnhancedStorage",
+    probe: { scenario: "entity-script", target: G1R_OBJECT, key: "init" },
+    expected: "script=/scripts/capacitylevelindicator.lua fn=init events=setAnimationState:indicatorState:metal_off",
+    original: () => ({ value: "declared", source: "declared" }),
+  },
+  {
+    name: "world-config.retries",
+    mod: "StarboundOptimizer",
+    probe: { scenario: "json-key", target: G1R_WORLD, key: "spawnDungeonRetries" },
+    expected: "key=1",
+    original: (ctx) => {
+      const base = JSON.parse(g1rStripJsonComments(ctx.basePak.entries[G1R_WORLD].toString("utf8")));
+      const ops = JSON.parse(g1rStripJsonComments(ctx.modPak.entries["/worldserver.config.patch"].toString("utf8")));
+      return `key=${JSON.stringify(g1rQuery(g1rJsonPatchApply(base, ops), "spawnDungeonRetries"))}`;
+    },
+  },
+  {
+    name: "load-script.opensb",
+    mod: "opensb_base",
+    probe: { scenario: "load", target: "/scripts/opensb/assets/postload.lua" },
+    expected: "script=ok added=21",
+    opensb: "real",
+    original: () => ({ value: "script=ok added=21", source: "declared" }),
+  },
+];
+
+function g1rCopyMod(modsRoot, mod) {
+  const dir = path.join(modsRoot, mod.id);
+  mkdirSync(dir, { recursive: true });
+  if (mod.kind === "pak") {
+    const dst = path.join(dir, `${mod.id}.pak`);
+    copyFileSync(path.join(WORKSHOP, mod.workshop, "contents.pak"), dst);
+    return [dst];
+  }
+  if (mod.kind === "opensb-patch") {
+    const out = [];
+    for (const rel of mod.files) {
+      const dst = path.join(dir, rel);
+      mkdirSync(path.dirname(dst), { recursive: true });
+      copyFileSync(path.join(G1R_OPEN_SB, rel), dst);
+      out.push(dst);
+    }
+    const meta = path.join(dir, "_metadata");
+    writeFileSync(meta, JSON.stringify({ name: mod.id, version: mod.version }));
+    out.push(meta);
+    return out;
+  }
+  return [];
+}
+
+function g1rStripJsonComments(text) {
+  let out = "";
+  let i = 0;
+  let inStr = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (inStr) {
+      out += c;
+      if (c === "\\") { out += text[i + 1] ?? ""; i += 2; continue; }
+      if (c === '"') inStr = false;
+      i += 1;
+      continue;
+    }
+    if (c === '"') { inStr = true; out += c; i += 1; continue; }
+    if (c === "/" && text[i + 1] === "/") { while (i < text.length && text[i] !== "\n") i += 1; continue; }
+    if (c === "/" && text[i + 1] === "*") { i += 2; while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1; i += 2; continue; }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+function g1rHash(files) {
+  const h = createHash("sha256");
+  for (const f of files) {
+    h.update(path.basename(f));
+    h.update("\0");
+    h.update(readFileSync(f));
+    h.update("\0");
+  }
+  return h.digest("hex");
+}
+
+function runModsReal(opts) {
+  const startedAt = new Date();
+  const runId = `${stamp(startedAt)}-${opts.seed}-mods-real`;
+  const runDir = path.join(opts.out || RUNS_DIR, runId);
+  mkdirSync(path.join(runDir, "logs"), { recursive: true });
+  const harness = path.join(runDir, "harness", "g1-real");
+  const basePak = path.join(G1R_STEAM, "assets", "packed.pak");
+  const emptyOpensb = path.join(harness, "empty-opensb.pak");
+  mkdirSync(harness, { recursive: true });
+  writeFileSync(emptyOpensb, pakBytes(encMeta({ name: "opensb_base", version: "0.1.16", requires: ["base"] }), []));
+  const basePakDoc = pakRead(basePak);
+  const modsById = Object.fromEntries(G1R_MODS.map((m) => [m.id, m]));
+  const modFiles = {};
+  for (const mod of G1R_MODS) {
+    if (mod.kind === "opensb") {
+      modFiles[mod.id] = [path.join(G1R_OPEN_SB, "_metadata"), path.join(G1R_OPEN_SB, "scripts", "opensb", "assets", "postload.lua")];
+    } else {
+      modFiles[mod.id] = g1rCopyMod(path.join(harness, "mods"), mod);
+    }
+  }
+  const modPaks = {};
+  for (const mod of G1R_MODS) if (mod.kind === "pak") modPaks[mod.id] = pakRead(path.join(harness, "mods", mod.id, `${mod.id}.pak`));
+
+  const cleanCache = new Map();
+  const runClean = (sc) => {
+    const key = `${sc.opensb || "empty"}:${JSON.stringify(sc.probe)}`;
+    if (cleanCache.has(key)) return cleanCache.get(key);
+    const dir = path.join(runDir, "clean", sc.name);
+    writeReq(dir, { ...sc.probe, step: "probe" });
+    const r = g1Exe(["--clean", "--pak", basePak, "--opensb", emptyOpensb, "--mods-run", dir], opts.timeoutMs);
+    writeBounded(path.join(runDir, "logs", `clean-${sc.name}.log`), r.output);
+    const p = parseModsRun(r.output);
+    const value = p.summary ? p.summary.effect : `no-summary exit=${r.exitCode}`;
+    cleanCache.set(key, value);
+    return value;
+  };
+
+  const runOne = (scName, sc, mod, cat, label) => {
+    const scDir = path.join(runDir, "scenarios", scName);
+    const probeDir = path.join(scDir, "probe");
+    const profile = path.join(scDir, "profile");
+    writeReq(probeDir, { ...sc.probe, step: "probe", profile });
+    const opensb = sc.opensb === "real" ? G1R_OPEN_SB : emptyOpensb;
+    const modsArgs = cat ? ["--mods", cat] : [];
+    const head = new Date();
+    const r1 = g1Exe(["--clean", "--pak", basePak, "--opensb", opensb, ...modsArgs, "--mods-run", probeDir], opts.timeoutMs);
+    writeBounded(path.join(runDir, "logs", `${scName}-probe.log`), r1.output);
+    const p1 = parseModsRun(r1.output);
+    const logPath = path.join(probeDir, "probe.log");
+    const logText = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+    const errors = logText
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("error "))
+      .map((l) => l.slice(6));
+    const reopenDir = path.join(scDir, "reopen");
+    writeReq(reopenDir, { ...sc.probe, step: "reopen", profile });
+    const r2 = g1Exe(["--clean", "--pak", basePak, "--opensb", opensb, ...modsArgs, "--mods-run", reopenDir], opts.timeoutMs);
+    writeBounded(path.join(runDir, "logs", `${scName}-reopen.log`), r2.output);
+    const p2 = parseModsRun(r2.output);
+    const reopenLog = existsSync(path.join(reopenDir, "reopen.log")) ? readFileSync(path.join(reopenDir, "reopen.log"), "utf8") : "";
+    const slotLine = reopenLog.split(/\r?\n/).find((l) => l.startsWith("saved slot=")) ?? "";
+    const savedSlot = /^saved slot=(\S+)/.exec(slotLine)?.[1] ?? "";
+    const actual = p1.summary ? p1.summary.effect : `no-summary exit=${r1.exitCode}`;
+    const savedEffect = p2.summary ? p2.summary.saved : "no-summary";
+    const clean = runClean(sc);
+    let original = { value: sc.expected, source: "declared" };
+    if (sc.original) {
+      const o = sc.original({ basePak: basePakDoc, modPak: modPaks[mod.id], files: modFiles[mod.id] });
+      original = typeof o === "string" ? { value: o, source: "computed" } : o;
+    }
+    const order = p1.sources.findIndex((s) => s.name === (mod.sourceName || mod.id));
+    const passed = actual === sc.expected && savedEffect === sc.expected && clean !== sc.expected && errors.length === 0 && savedSlot !== "";
+    const rec = {
+      scenario: scName,
+      profile: label,
+      id: mod.id,
+      version: mod.version,
+      hash: g1rHash(modFiles[mod.id]),
+      dependencies: mod.requires,
+      order,
+      probe: sc.probe,
+      expected: sc.expected,
+      actual,
+      clean,
+      original: original.value,
+      originalSource: original.source,
+      errors,
+      saved: { effect: savedEffect, slot: savedSlot },
+      exitCode: r1.exitCode,
+      durationMs: Date.now() - head.getTime(),
+      passed,
+    };
+    process.stdout.write(`${passed ? "ok  " : "FAIL"} ${scName} [${label}] mod=${mod.id} order=${order} actual=${actual}\n`);
+    if (!passed) process.stdout.write(`     expected=${sc.expected} clean=${clean} saved=${savedEffect} slot=${savedSlot} errors=${errors.length}\n`);
+    return rec;
+  };
+
+  const results = [];
+  for (const sc of G1R_SCENARIOS) {
+    const mod = modsById[sc.mod];
+    const cat = sc.opensb === "real" ? null : path.join(runDir, "catalog", sc.name);
+    if (cat) {
+      const root = path.join(harness, "mods", mod.id);
+      for (const f of modFiles[mod.id]) {
+        const dst = mod.kind === "pak" ? path.join(cat, path.relative(root, f)) : path.join(cat, mod.id, path.relative(root, f));
+        mkdirSync(path.dirname(dst), { recursive: true });
+        copyFileSync(f, dst);
+      }
+    }
+    results.push(runOne(sc.name, sc, mod, cat, "standalone"));
+  }
+  const jointCat = path.join(runDir, "catalog", "joint");
+  mkdirSync(jointCat, { recursive: true });
+  for (const mod of G1R_MODS) {
+    if (mod.kind === "opensb") continue;
+    const root = path.join(harness, "mods", mod.id);
+    for (const f of modFiles[mod.id]) {
+      const dst = mod.kind === "pak" ? path.join(jointCat, path.relative(root, f)) : path.join(jointCat, mod.id, path.relative(root, f));
+      mkdirSync(path.dirname(dst), { recursive: true });
+      copyFileSync(f, dst);
+    }
+  }
+  for (const sc of G1R_SCENARIOS) {
+    if (sc.opensb === "real") continue;
+    results.push(runOne(`joint.${sc.name}`, sc, modsById[sc.mod], jointCat, "joint"));
+  }
+
+  const mods = G1R_MODS.map((mod) => {
+    const rows = results.filter((r) => r.id === mod.id && r.profile === "standalone");
+    const passed = rows.length > 0 && rows.every((r) => r.passed);
+    const first = rows[0];
+    return {
+      id: mod.id,
+      version: mod.version,
+      hash: first.hash,
+      dependencies: mod.requires,
+      order: first.order,
+      scenario: rows.map((r) => r.scenario).join(","),
+      expected: rows.map((r) => r.expected).join(" | "),
+      actual: rows.map((r) => r.actual).join(" | "),
+      clean: rows.map((r) => r.clean).join(" | "),
+      original: rows.map((r) => r.original).join(" | "),
+      errors: rows.flatMap((r) => r.errors),
+      saved: rows.map((r) => r.saved.effect).join(" | "),
+      savedSlot: rows.map((r) => r.saved.slot).join(" | "),
+      passed,
+    };
+  });
+  const modsPassed = mods.filter((m) => m.passed).length;
+  const scenariosPassed = results.filter((r) => r.passed).length;
+  for (const m of mods) process.stdout.write(`${JSON.stringify(m)}\n`);
+  const frac = `mods: ${modsPassed}/${mods.length} passed; scenarios: ${scenariosPassed}/${results.length} passed`;
+  process.stdout.write(`${frac}\n`);
+  const manifest = {
+    runId,
+    scenario: "mods",
+    matrix: "g1-real",
+    startedAt: startedAt.toISOString(),
+    finishedAt: new Date().toISOString(),
+    seed: opts.seed,
+    exe: EXE,
+    environment: { platform: process.platform, arch: process.arch, bun: Bun.version, host: process.env.COMPUTERNAME || null, steam: G1R_STEAM, workshop: WORKSHOP, opensb: G1R_OPEN_SB },
+    inputs: { mainBlood: sha256(path.join(ROOT, "main.blood")), exe: sha256(EXE), basePak: sha256(basePak) },
+    fixedSet: { mods: G1R_MODS.map((m) => ({ id: m.id, version: m.version, requires: m.requires })), scenarios: G1R_SCENARIOS.map((s) => s.name) },
+  };
+  writeBounded(path.join(runDir, "manifest.json"), JSON.stringify(manifest, null, 2));
+  writeBounded(path.join(runDir, "results.json"), JSON.stringify({ runId, matrix: "g1-real", mods, scenarios: results }, null, 2));
+  const report = [
+    `# Playable mods matrix g1-real run ${runId}`,
+    "",
+    `- started: ${manifest.startedAt}; finished: ${manifest.finishedAt}`,
+    `- exe: ${EXE}`,
+    `- ${frac}`,
+    "",
+    "| scenario | profile | mod | version | hash | requires | order | expected | actual | clean | original | errors | saved | result |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ...results.map(
+      (r) =>
+        `| ${r.scenario} | ${r.profile} | ${r.id} | ${r.version} | ${r.hash.slice(0, 12)} | ${r.dependencies.join(",")} | ${r.order} | ${r.expected} | ${r.actual} | ${r.clean} | ${r.original} | ${r.errors.length} | ${r.saved.effect} | ${r.passed ? "pass" : "FAIL"} |`,
     ),
     "",
     `Verdict: ${modsPassed === mods.length && scenariosPassed === results.length ? "PASS" : "FAIL"}`,
@@ -846,7 +1265,7 @@ function notYet(name) {
 }
 
 function usage() {
-  console.log("usage: bun scripts/playable.mjs <baseline|title|persist|mods|session|enter|release> [--matrix g1] [--seed N] [--out DIR] [--skip-gates] [--timeout-ms N]");
+  console.log("usage: bun scripts/playable.mjs <baseline|title|persist|mods|session|enter|release> [--matrix g1|g1-real] [--seed N] [--out DIR] [--skip-gates] [--timeout-ms N]");
   console.log("       bun scripts/playable.mjs parts <file>...   (comment hygiene on sandbox parts before append)");
 }
 
