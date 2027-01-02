@@ -25,13 +25,13 @@ dependencies and in one joint profile. Two fractions are printed: **mods 7/7, sc
 
 Parts (append order for ORC: `impl1.blood` then `tests1.blood` at the end of `main.blood`):
 
-- `/tmp/midori/p5b2/parts/impl1.blood` — 475 lines, prefix `p5b2_` / `P5b2`, SHA256 `44a7111aa025…766c3387d`.
+- `/tmp/midori/p5b2/parts/impl1.blood` — 475 lines, prefix `p5b2_` / `P5b2`, SHA256 `d8722d32bbdf…aef8e5636`.
 - `/tmp/midori/p5b2/parts/tests1.blood` — 97 lines, 3 tests `bloodbound.P5b2 …`, SHA256 `9fae7495dbdf…67ab643e`.
 - `/tmp/midori/p5b2/playable.mjs` — full `scripts/playable.mjs` with the `--matrix g1-real` mode (1 298 lines,
   SHA256 `25672e5b03d0…3fdfe9a4`) and `/tmp/midori/p5b2/playable.mjs.patch` (unified diff, CRLF-independent copy is
   the deliverable, as in P5b-1).
-- `/tmp/midori/p5b2/probe/` — `package.blood`, `workspace.blood`, `pkg/`, `vendor/`; `probe.blood` (173 996 lines)
-  = HEAD `ac43d55` `main.blood` + wiring + parts; `p5b2probe.exe` (2 758 656 B, release build).
+- `/tmp/midori/p5b2/probe/` — `package.blood`, `workspace.blood`, `pkg/`, `vendor/`; `probe.blood` (174 475 lines,
+  SHA256 `5d811b3905cc…711b40a3`) = HEAD `a00ac86` `main.blood` + wiring + parts; `p5b2probe.exe` (2 748 416 B, release build).
 - `/tmp/midori/p5b2/matrix-g1-real.out`, `report-g1-real.md`, `runs2/` — final matrix run and its run directory.
 
 ### Exe session `--mods-run DIR` (`p5b2_session`)
@@ -210,5 +210,6 @@ On the rebased probe (P5a-2 r3 `d7dd168` in main):
   — the Lua-patch case uses the real OpenStarbound Lua patch (`title.config.patch.lua` copied as its own mod) and
   the world case is the real mod's world-server config patch (`/worldserver.config` `spawnDungeonRetries`), not a
   world script; the `pkg/lua` example is `opensb_base`'s `postload.lua` run through the P5a-2 load driver with
-  `sb.parseJson`/`sb.printJson` added in the `p5b2` prelude; `sb.parseJson`/`sb.printJson` were missing from the
-  P5a-2 prelude (real opensb postLoad failed at line 63 before this part).
+  `sb.parseJson`/`sb.printJson` added in the `p5b2` prelude — a **temporary shim** (`p5b2_sb_extra_lua`, marked in the
+  code) until P5a-4 (BLOO-80) exposes parseJson/printJson as host ops; they were missing from the P5a-2 prelude
+  (real opensb postLoad failed at line 63 before this part). The shim does not touch `lua53x_prelude`.

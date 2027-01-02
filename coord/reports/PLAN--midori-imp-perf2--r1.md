@@ -119,8 +119,13 @@ found); `pf2_title_frame_mut` produces the same digest, size and sampled pixels 
 `p1b_title_frame` on the bare title; 120 `pf2_title_frame_mut` frames leave the tape ≤ 512 and the
 digest unchanged; `p3s_fill_sector` equals `p3t_fill_sector` tile-for-tile over a 32×32 sector.
 
-Pending: the after-bench (`pf2bench.exe` build in progress) and the `--micro digest` comparison
-(before: `blockinfo=1362217690259002158 filled=1356692034193774751 chunks=4`).
+Pending: the after-bench. `blood build --release --opt 2 -o pf2bench.exe tF.blood` (base + parts +
+perf-ring impl + `scenes_after` + `micro`, 165 333 lines) ran on pid 20712 for 3 h 10 min of CPU with
+no output and no `pf2bench.exe`; the same slot's object cache scans took >60 s again (shared load,
+another `blood.exe` building). The check phase of the same file is 20 s, so this is the optimizer on
+fresh content, not a compile error. When it lands: run the three commands below, then
+`--micro 1 digest` must print `blockinfo=1362217690259002158 filled=1356692034193774751 chunks=4`
+(the before values from `micro1.exe`) and `analyze.mjs` prints the after p50 / count(>2× warm p50).
 - Existing tests are not edited; `p1bc_step`, `p1b_title_frame` and the value-style `p14_gl_*` stay,
   so the P1b/P1bc/P14 tests keep compiling against the old API.
 
