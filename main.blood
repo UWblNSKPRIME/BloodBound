@@ -174471,3 +174471,1572 @@ test "bloodbound.P5b2 json key probe reads a patched value and reports a missing
         let _ = p4s_remove_tree(root.clone())
     }
 }
+// P6a cooperative world: StarUniverseServer.cpp:2093-2370, StarWorldServer.cpp:459-489, StarWorldClient.cpp:948-1009.
+// Injected: the P2a login and the P3s world run on one TCP connection per client (P3a-3 used a fresh link).
+// Interpolation reference: StarInterpolationTracker.cpp:7-66; default config disables interpolation (lead 0).
+
+priv const P6A_DT: f64 = 0.05
+priv const P6A_DRAIN_NS: u64 = 100000000u64
+priv const P6A_WAIT_NS: u64 = 2000000000u64
+priv const P6A_MAX_TICKS: u64 = 12u64
+priv const P6A_NPC_ID: i64 = 1i64
+priv const P6A_NPC_X: f32 = 18.0f32
+priv const P6A_NPC_Y: f32 = 16.0f32
+priv const P6A_START_X: f32 = 16.0f32
+priv const P6A_START_Y: f32 = 16.0f32
+priv const P6A_TILE_X: i64 = 17i64
+priv const P6A_TILE_Y: i64 = 17i64
+priv const P6A_TILE_MAT: u16 = 101u16
+priv const P6A_NPC_DESTROY_STEP: u64 = 8u64
+priv const P6A_MOVE_A_X: f32 = 20.0f32
+priv const P6A_MOVE_B_X: f32 = 24.0f32
+priv const P6A_MOVE_A2_X: f32 = 21.5f32
+priv const P6A_POS_TOL: f32 = 0.0f32
+priv const P6A_INTERP_LEAD_US: i64 = 0i64
+priv const P6A_RULES: str = "v21"
+
+priv const P6A_PT_PROTOCOL_REQUEST: u8 = 0u8
+priv const P6A_PT_PROTOCOL_RESPONSE: u8 = 1u8
+priv const P6A_PT_SERVER_DISCONNECT: u8 = 2u8
+priv const P6A_PT_CONNECT_SUCCESS: u8 = 3u8
+priv const P6A_PT_CONNECT_FAILURE: u8 = 4u8
+priv const P6A_PT_HANDSHAKE_CHALLENGE: u8 = 5u8
+priv const P6A_PT_CHAT_RECEIVE: u8 = 6u8
+priv const P6A_PT_UNIVERSE_TIME: u8 = 7u8
+priv const P6A_PT_PAUSE: u8 = 11u8
+priv const P6A_PT_SERVER_INFO: u8 = 12u8
+priv const P6A_PT_CLIENT_CONNECT: u8 = 13u8
+priv const P6A_PT_CLIENT_DISCONNECT_REQUEST: u8 = 14u8
+priv const P6A_PT_HANDSHAKE_RESPONSE: u8 = 15u8
+priv const P6A_PT_CHAT_SEND: u8 = 18u8
+priv const P6A_PT_WORLD_START: u8 = 21u8
+priv const P6A_PT_WORLD_STOP: u8 = 22u8
+priv const P6A_PT_CENTRAL_STRUCT: u8 = 25u8
+priv const P6A_PT_TILE_ARRAY: u8 = 26u8
+priv const P6A_PT_TILE_UPDATE: u8 = 27u8
+priv const P6A_PT_MODIFY_TILE_LIST: u8 = 39u8
+priv const P6A_PT_WORLD_CLIENT_STATE: u8 = 46u8
+priv const P6A_PT_WORLD_START_ACK: u8 = 48u8
+priv const P6A_PT_ENTITY_CREATE: u8 = 50u8
+priv const P6A_PT_ENTITY_UPDATE_SET: u8 = 51u8
+priv const P6A_PT_ENTITY_DESTROY: u8 = 52u8
+priv const P6A_PT_ENTITY_INTERACT: u8 = 53u8
+priv const P6A_PT_ENTITY_INTERACT_RESULT: u8 = 54u8
+priv const P6A_PT_STEP_UPDATE: u8 = 61u8
+
+priv fn p6a_has_type(xs: Vec<u8>, t: u8) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == t { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn p6a_count_type(xs: Vec<u8>, t: u8) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == t { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn p6a_join(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push(sep.clone()) }
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn p6a_csv_has(csv: str, v: str) -> bool {
+    let ps = csv.split(",".clone())
+    let i = 0u64
+    while i < ps.len() {
+        if ps[i].clone() == v.clone() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn p6a_pos_close(ax: f32, ay: f32, bx: f32, by: f32, tol: f32) -> bool {
+    let dx = ax - bx
+    let dy = ay - by
+    dx >= -tol && dx <= tol && dy >= -tol && dy <= tol
+}
+
+priv fn p6a_chat_desc(m: ChatRecvMsg) -> str {
+    "m${m.ctx.mode}|${m.from_nick}|${m.text}"
+}
+
+priv fn p6a_chat_line(dir: str, cid: u64, m: ChatRecvMsg) -> str {
+    "chat.${dir}:${cid}:${p6a_chat_desc(m.clone())}".clone()
+}
+
+priv fn p6a_zero_write(id: i64, from_ver: u64, rules: str) -> WsvWriteOut {
+    wsv_write_ok(Vec.new<u8>(), from_ver + 1u64)
+}
+
+priv fn p6a_tile_fg(g: P3tGrid, x: i64, y: i64) -> u16 {
+    p3t_grid_tile(g.clone(), x, y).fg
+}
+
+priv fn p6a_entity_pos_str(m: EmMap, id: i64) -> str {
+    if em_entity(m.clone(), id.clone()) is .Some(e) {
+        return "x=${mo_fmt_f64(e.pos.x.to_f64())}:y=${mo_fmt_f64(e.pos.y.to_f64())}".clone()
+    }
+    "absent".clone()
+}
+
+priv fn p6a_map_ids_str(m: EmMap) -> str {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < m.entries.len() {
+        let e = m.entries[i].clone()
+        out.push("${e.id}:${e.ent_type}:${mo_fmt_f64(e.pos.x.to_f64())}:${mo_fmt_f64(e.pos.y.to_f64())}".clone())
+        i = i + 1u64
+    }
+    p6a_join(out, ";".clone())
+}
+
+priv struct P6aPeer {
+    cid: u64,
+    role: str,
+    name: str,
+    uuid_hex: str,
+    open: bool,
+    rx_types: Vec<u8>,
+    tx_types: Vec<u8>,
+    n_rx: u64,
+    n_tx: u64,
+    chat_sent: u64,
+    cmd_sent: u64,
+    tiles_sent: u64,
+    interacts: u64,
+    pos_updates: u64,
+}
+
+priv fn p6a_peer_new(cid: u64, role: str, name: str, uuid_hex: str) -> P6aPeer {
+    P6aPeer {
+        cid: cid, role: role.clone(), name: name.clone(), uuid_hex: uuid_hex.clone(), open: true,
+        rx_types: Vec.new<u8>(), tx_types: Vec.new<u8>(), n_rx: 0u64, n_tx: 0u64,
+        chat_sent: 0u64, cmd_sent: 0u64, tiles_sent: 0u64, interacts: 0u64, pos_updates: 0u64,
+    }
+}
+
+
+priv fn p6a_peer_login(cid: u64, role: str, name: str, uuid_hex: str, rx: Vec<u8>, tx: Vec<u8>) -> P6aPeer {
+    let p = p6a_peer_new(cid, role, name, uuid_hex)
+    p.rx_types = rx.clone()
+    p.tx_types = tx.clone()
+    p.n_rx = rx.len()
+    p.n_tx = tx.len()
+    p
+}
+priv struct P6aSrvSt {
+    world: P3sSrv,
+    chat: ChatProc,
+    peers: Vec<P6aPeer>,
+    out_a: Vec<P3sPkt>,
+    out_b: Vec<P3sPkt>,
+    pend_a: Vec<PktFrame>,
+    pend_b: Vec<PktFrame>,
+    closed_a: bool,
+    closed_b: bool,
+    step: u64,
+    npc_id: i64,
+    npc_alive: bool,
+    inter_seq: u64,
+    log: Vec<str>,
+    snaps: Vec<str>,
+}
+
+priv fn p6a_srv_new() -> P6aSrvSt {
+    let t = p3t_t_template()
+    let w = p3s_srv_new(64i64, 64i64, t.clone(), p3t_mat_db_new(), P6A_START_X, P6A_START_Y, 1234.5)
+    w.window_border = 0i64
+    w.presence_border = 0i64
+    let ad = p3s_srv_add_entity(w.clone(), p3s_spec_at(EF_TYPE_MONSTER, P6A_NPC_X.to_f64(), P6A_NPC_Y.to_f64(), WSV_CEM_SLAVE_ONLY), 0u64, P6A_NPC_ID)
+    P6aSrvSt {
+        world: ad.0.clone(), chat: chatcp_handler_add(chatcp_handler_on(chatcp_new()), "ping".clone(), 0i64, "pong from server".clone(), 0u64), peers: Vec.new<P6aPeer>(),
+        out_a: Vec.new<P3sPkt>(), out_b: Vec.new<P3sPkt>(), pend_a: Vec.new<PktFrame>(), pend_b: Vec.new<PktFrame>(), closed_a: false, closed_b: false,
+        step: 0u64, npc_id: P6A_NPC_ID, npc_alive: true, inter_seq: 0u64,
+        log: Vec.new<str>(), snaps: Vec.new<str>(),
+    }
+}
+
+priv fn p6a_srv_set_peers(st0: P6aSrvSt, pa: P6aPeer, pb: P6aPeer, two: bool) -> P6aSrvSt {
+    let st = st0.clone()
+    st.peers = Vec.new<P6aPeer>()
+    st.peers.push(pa.clone())
+    if two { st.peers.push(pb.clone()) }
+    st
+}
+
+// WorldServer::addClient (StarWorldServer.cpp:284-369) + ChatProcessor::connectClient.
+priv fn p6a_srv_world_connect(st0: P6aSrvSt, idx: u8) -> (P6aSrvSt, Vec<P3sPkt>) {
+    let st = st0.clone()
+    let pk = st.peers[idx.to_u64()].clone()
+    let cid = pk.cid.clone()
+    let sp = wsv_conn_space(cid.clone())
+    st.world = p3s_srv_seam(st.world.clone(), sp.0.clone(), p3s_spec_at(EF_TYPE_PLAYER, P6A_START_X.to_f64(), P6A_START_Y.to_f64(), WSV_CEM_SLAVE_ONLY))
+    let cn = p3s_srv_connect(st.world.clone(), cid.clone(), false, false, true, P6A_RULES.clone(), false, 0.0, 0.0)
+    st.world = cn.0.clone()
+    let cc = chatcp_connect(st.chat.clone(), cid.to_u16(), pk.name.clone())
+    st.chat = cc.0.clone()
+    st.log.push("world.connect:${pk.role}:${cid}".clone())
+    (st, cn.1.clone())
+}
+
+// StarWorldServer.cpp:2356-2371 pending sectors + :2399-2449 entity queue with position deltas.
+priv fn p6a_queue_entities(s0: WsvServer, receiver: u64, mon0: Vec<i64>) -> (WsvServer, Vec<P3sPkt>, Vec<str>) {
+    let s = s0.clone()
+    let pkts = Vec.new<P3sPkt>()
+    let logs = Vec.new<str>()
+    let ci = wsv_client_index(s.clients.clone(), receiver.clone())
+    if ci < 0i64 { return (s, pkts, logs) }
+    let cl = s.clients[ci.to_u64()].clone()
+    let rules = cl.rules.clone()
+    let mon = wsv_unique_ids(mon0.clone())
+    let kept = Vec.new<(i64, u64)>()
+    let ti = 0u64
+    while ti < cl.slaves_net_version.len() {
+        let p = cl.slaves_net_version[ti].clone()
+        if wsv_in_ids(mon.clone(), p.0.clone()) {
+            kept.push(p.clone())
+        } else {
+            pkts.push(p3s_pkt(P6A_PT_ENTITY_DESTROY, pkt_entity_destroy_write(Vec.new<u8>(), p.0.clone(), Vec.new<u8>(), false)))
+            logs.push("entity.untrack:${receiver}:${p.0}".clone())
+        }
+        ti = ti + 1u64
+    }
+    cl.slaves_net_version = kept.clone()
+    let ups = Vec.new<WsvUpdateSetPkt>()
+    let mi = 0u64
+    while mi < mon.len() {
+        let id = mon[mi].clone()
+        if em_entity(s.map.clone(), id.clone()) is .Some(ent) {
+            let conn = wsv_connection_for_entity(id.clone())
+            if conn != receiver {
+                let vi = wsv_ver_index(cl.slaves_net_version.clone(), id.clone())
+                let lv = LV2 { x: ent.pos.x.clone(), y: ent.pos.y.clone() }
+                if vi >= 0i64 {
+                    let ver = cl.slaves_net_version[vi.to_u64()].1.clone()
+                    let w = p3m_pos_write(id.clone(), ver.clone(), rules.clone(), lv.clone())
+                    let ui = wsv_update_idx(ups.clone(), conn.clone())
+                    if ui >= 0i64 {
+                        let up = ups[ui.to_u64()].clone()
+                        up.deltas.push(EntDelta { entity_id: id.clone(), delta: w.delta.clone() })
+                        ups[ui.to_u64()] = up.clone()
+                    } else {
+                        let up = WsvUpdateSetPkt { for_connection: conn.clone(), deltas: Vec.new<EntDelta>() }
+                        up.deltas.push(EntDelta { entity_id: id.clone(), delta: w.delta.clone() })
+                        ups.push(up.clone())
+                    }
+                    cl.slaves_net_version = wsv_set_version(cl.slaves_net_version.clone(), id.clone(), w.version.clone())
+                    logs.push("entity.update:${receiver}:${id}:v${w.version}:${mo_fmt_f64(ent.pos.x.to_f64())}:${mo_fmt_f64(ent.pos.y.to_f64())}".clone())
+                } else {
+                    if !wsv_role_master_only(s.roles.clone(), id.clone()) {
+                        let first = p3m_pos_encode(lv.clone())
+                        let st = p3s_store(id.clone(), rules.clone())
+                        pkts.push(p3s_pkt(P6A_PT_ENTITY_CREATE, pkt_entity_create_write(Vec.new<u8>(), ent.ent_type.to_u8(), st.bytes.clone(), first.clone(), id.clone())))
+                        cl.slaves_net_version.push((id.clone(), 1u64))
+                        logs.push("entity.create:${receiver}:${id}:${ent.ent_type}:${mo_fmt_f64(ent.pos.x.to_f64())}:${mo_fmt_f64(ent.pos.y.to_f64())}".clone())
+                    }
+                }
+            }
+        }
+        mi = mi + 1u64
+    }
+    let ui2 = 0u64
+    while ui2 < ups.len() {
+        pkts.push(p3s_pkt_of_update(ups[ui2].clone()))
+        ui2 = ui2 + 1u64
+    }
+    s.clients[ci.to_u64()] = cl.clone()
+    (s, pkts, logs)
+}
+
+priv fn p6a_srv_build_for(st0: P6aSrvSt, idx: u8, dt: f64) -> P6aSrvSt {
+    let st = st0.clone()
+    if idx.to_u64() >= st.peers.len() { return st }
+    let pk = st.peers[idx.to_u64()].clone()
+    if pk.open == false { return st }
+    let cid = pk.cid.clone()
+    let ci = p3s_conn_index(st.world.conns.clone(), cid.clone())
+    if ci < 0i64 { return st }
+    let outs = Vec.new<P3sPkt>()
+    outs.push(p3s_pkt(P6A_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), st.world.universe_time.clone())))
+    outs.push(p3s_pkt(P6A_PT_STEP_UPDATE, pkt_step_update_write(Vec.new<u8>(), st.world.time.clone(), false)))
+    let c = st.world.conns[ci.to_u64()].clone()
+    let sz = p3t_grid_size(st.world.grid.clone())
+    let pi = 0u64
+    while pi < c.pending.len() {
+        let sec = c.pending[pi].clone()
+        if p3t_grid_sector_loaded(st.world.grid.clone(), sec.clone()) == false {
+            st.world.grid = p3s_fill_sector(st.world.template.clone(), st.world.matdb.clone(), st.world.grid.clone(), sec.clone())
+            st.log.push("sector.fill:${sec.x},${sec.y}".clone())
+        }
+        let reg = ws_sector_region(sz.0.clone(), sz.1.clone(), sec.clone())
+        let ww = reg.x1 - reg.x0
+        let hh = reg.y1 - reg.y0
+        let tiles = Vec.new<NetTile>()
+        let gy = reg.y0
+        while gy < reg.y1 {
+            let gx = reg.x0
+            while gx < reg.x1 {
+                tiles.push(p3s_net_tile(p3t_grid_tile(st.world.grid.clone(), gx.clone(), gy.clone())))
+                gx = gx + 1i64
+            }
+            gy = gy + 1i64
+        }
+        outs.push(p3s_pkt(P6A_PT_TILE_ARRAY, pkt_tile_array_write(Vec.new<u8>(), Vec2IPair { x: reg.x0.clone(), y: reg.y0.clone() }, tiles.clone(), ww.to_u64(), hh.to_u64())))
+        st.log.push("sector.tx:${cid}:${sec.x},${sec.y}:${ww}x${hh}".clone())
+        pi = pi + 1u64
+    }
+    c.pending = Vec.new<WsSector>()
+    st.world.conns[ci.to_u64()] = c.clone()
+    let regions = p3s_cs_monitoring_regions(c.cs.clone(), p3s_map_bounds_list(st.world.wsv.map.clone()))
+    let mon = p3s_monitored_ids(st.world.wsv.map.clone(), regions.clone())
+    let eq = p6a_queue_entities(st.world.wsv.clone(), cid.clone(), mon.clone())
+    st.world.wsv = eq.0.clone()
+    let ei = 0u64
+    while ei < eq.1.len() {
+        outs.push(eq.1[ei].clone())
+        ei = ei + 1u64
+    }
+    let li = 0u64
+    while li < eq.2.len() {
+        st.log.push(eq.2[li].clone())
+        li = li + 1u64
+    }
+    let cp = chatcp_pull_pending(st.chat.clone(), cid.to_u16())
+    st.chat = cp.0.clone()
+    let mi = 0u64
+    while mi < cp.1.len() {
+        let cm = cp.1[mi].clone()
+        outs.push(p3s_pkt(P6A_PT_CHAT_RECEIVE, pkt_chat_receive_write(Vec.new<u8>(), cm.clone(), true)))
+        st.log.push(p6a_chat_line("tx", cid.clone(), cm.clone()))
+        mi = mi + 1u64
+    }
+    let base = if idx == 0u8 { st.out_a.clone() } else { st.out_b.clone() }
+    let oi = 0u64
+    while oi < outs.len() {
+        base.push(outs[oi].clone())
+        oi = oi + 1u64
+    }
+    if idx == 0u8 { st.out_a = base.clone() } else { st.out_b = base.clone() }
+    st
+}
+
+priv fn p6a_srv_tick(st0: P6aSrvSt, dt: f64) -> P6aSrvSt {
+    let st = st0.clone()
+    st.out_a = Vec.new<P3sPkt>()
+    st.out_b = Vec.new<P3sPkt>()
+    st.step = st.step + 1u64
+    st.world.time = st.world.time + dt
+    st.world.universe_time = st.world.universe_time + dt
+    st.world.step = st.world.step + 1u64
+    let ws = wsv_world_step(st.world.wsv.clone(), dt, st.world.step.clone(), false, p3s_write, p3s_destroy, p3s_uninit, p3s_entity_step, p3s_tile_hook)
+    st.world.wsv = ws.0.clone()
+    if ws.1.ok == false { st.log.push("world.step.err:${wsv_what(ws.1.err)}".clone()) }
+    if st.step == P6A_NPC_DESTROY_STEP {
+        let ids = em_ids(st.world.wsv.map.clone())
+        let si = 0u64
+        while si < ids.len() {
+            if em_entity(st.world.wsv.map.clone(), ids[si].clone()) is .Some(en) {
+                let sn = "step:${st.step}:id:${ids[si]}:x:${mo_fmt_f64(en.pos.x.to_f64())}:y:${mo_fmt_f64(en.pos.y.to_f64())}".clone()
+                st.snaps.push(sn.clone())
+                st.log.push("snap:${sn}".clone())
+            }
+            si = si + 1u64
+        }
+        let stt = "step:${st.step}:tile:${p6a_tile_fg(st.world.grid.clone(), P6A_TILE_X, P6A_TILE_Y)}".clone()
+        st.snaps.push(stt.clone())
+        st.log.push("snap:${stt}".clone())
+        if st.npc_alive {
+            let rm = wsv_remove_entity(st.world.wsv.clone(), st.npc_id.clone(), false, p6a_zero_write, p3s_destroy, p3s_uninit, p3s_tile_hook)
+            st.world.wsv = rm.0.clone()
+            st.npc_alive = false
+            let di = 0u64
+            while di < rm.1.len() {
+                let d = rm.1[di].clone()
+                let dp = p3s_pkt_of_destroy(d.clone())
+                if d.client == st.peers[0u64].cid {
+                    st.out_a.push(dp.clone())
+                    st.log.push("destroy.npc:${d.client}:${d.entity_id}".clone())
+                } else if st.peers.len() > 1u64 && d.client == st.peers[1u64].cid {
+                    st.out_b.push(dp.clone())
+                    st.log.push("destroy.npc:${d.client}:${d.entity_id}".clone())
+                }
+                di = di + 1u64
+            }
+        }
+    }
+    st = p6a_srv_build_for(st.clone(), 0u8, dt)
+    st = p6a_srv_build_for(st.clone(), 1u8, dt)
+    st.world.wsv = wsv_end_tick(st.world.wsv.clone())
+    st
+}
+
+priv fn p6a_send_list_a(move e: P2bEnd, move st0: P6aSrvSt, pkts: Vec<P3sPkt>, i: u64) -> (P2bEnd, P6aSrvSt) needs { std.sys.Net } {
+    if i >= pkts.len() { return (e, st0) }
+    let st = st0.clone()
+    let p = pkts[i].clone()
+    let e2 = p2b_end_send(move e, p.ptype.clone(), p.payload.clone(), P2A_MODE_AUTO)
+    let pk = st.peers[0u64].clone()
+    pk.tx_types.push(p.ptype.clone())
+    pk.n_tx = pk.n_tx + 1u64
+    st.peers[0u64] = pk.clone()
+    st.log.push("srv-tx:A:${p.ptype}:${p.payload.len()}".clone())
+    p6a_send_list_a(move e2, st.clone(), pkts.clone(), i + 1u64)
+}
+
+priv fn p6a_send_list_b(move e: P2bEnd, move st0: P6aSrvSt, pkts: Vec<P3sPkt>, i: u64) -> (P2bEnd, P6aSrvSt) needs { std.sys.Net } {
+    if i >= pkts.len() { return (e, st0) }
+    let st = st0.clone()
+    let p = pkts[i].clone()
+    let e2 = p2b_end_send(move e, p.ptype.clone(), p.payload.clone(), P2A_MODE_AUTO)
+    if st.peers.len() > 1u64 {
+        let pk = st.peers[1u64].clone()
+        pk.tx_types.push(p.ptype.clone())
+        pk.n_tx = pk.n_tx + 1u64
+        st.peers[1u64] = pk.clone()
+    }
+    st.log.push("srv-tx:B:${p.ptype}:${p.payload.len()}".clone())
+    p6a_send_list_b(move e2, st.clone(), pkts.clone(), i + 1u64)
+}
+
+priv struct P6aHandleOut {
+    st: P6aSrvSt,
+    out_a: Vec<P3sPkt>,
+    out_b: Vec<P3sPkt>,
+    close_a: bool,
+    close_b: bool,
+}
+
+priv fn p6a_srv_on_frame(st0: P6aSrvSt, idx: u8, fr: PktFrame) -> P6aHandleOut {
+    let st = st0.clone()
+    let out_a = Vec.new<P3sPkt>()
+    let out_b = Vec.new<P3sPkt>()
+    let close_a = false
+    let close_b = false
+    let pk = st.peers[idx.to_u64()].clone()
+    let cid = pk.cid.clone()
+    let rl = if idx == 0u8 { "A" } else { "B" }
+    pk.rx_types.push(fr.ptype.clone())
+    pk.n_rx = pk.n_rx + 1u64
+    st.peers[idx.to_u64()] = pk.clone()
+    st.log.push("srv-rx:${rl}:${fr.ptype}:${fr.payload.len()}".clone())
+    let ptype = fr.ptype.clone()
+    if ptype == P6A_PT_WORLD_START_ACK || ptype == P6A_PT_WORLD_CLIENT_STATE || ptype == P6A_PT_ENTITY_CREATE || ptype == P6A_PT_ENTITY_DESTROY {
+        let r = p3s_srv_handle(st.world.clone(), cid.clone(), p3s_pkt(ptype.clone(), fr.payload.clone()))
+        st.world = r.0.clone()
+        if r.2 != "" { st.log.push("srv.err:${r.2}".clone()) }
+        if ptype == P6A_PT_ENTITY_CREATE {
+            let e = pkt_entity_create_read(dsr_new(fr.payload.clone())).1
+            if e is .Some(v) { st.log.push("srv.create:${cid}:${v.3}:${v.0}".clone()) }
+        } else if ptype == P6A_PT_ENTITY_DESTROY {
+            let d = pkt_entity_destroy_read(dsr_new(fr.payload.clone())).1
+            if d is .Some(v) { st.log.push("srv.destroy:${cid}:${v.0}".clone()) }
+        } else if ptype == P6A_PT_WORLD_CLIENT_STATE {
+            st.log.push("srv.state:${cid}".clone())
+        } else {
+            st.log.push("srv.start.ack:${cid}".clone())
+        }
+    } else if ptype == P6A_PT_ENTITY_UPDATE_SET {
+        let have_conn = p3s_conn_index(st.world.conns.clone(), cid.clone()) >= 0i64
+        let u = pkt_entity_update_set_read(dsr_new(fr.payload.clone())).1
+        if have_conn == false { u = .None }
+        if u is .Some(v) {
+            let r = wsv_handle_entity_update_set(st.world.wsv.clone(), cid.clone(), v.1.clone(), 0.1, p3m_pos_delta_read)
+            st.world.wsv = r.0.clone()
+            if r.1.ok == false { st.log.push("srv.update.err:${wsv_what(r.1.err)}".clone()) }
+            let di = 0u64
+            while di < v.1.len() {
+                let d = v.1[di].clone()
+                if p3m_pos_decode(d.delta.clone()) is .Some(pos) {
+                    let ei = em_index(st.world.wsv.map.clone(), d.entity_id.clone())
+                    if ei >= 0i64 {
+                        st.world.wsv.map.entries[ei.to_u64()].pos = pos.clone()
+                        let pk2 = st.peers[idx.to_u64()].clone()
+                        pk2.pos_updates = pk2.pos_updates + 1u64
+                        st.peers[idx.to_u64()] = pk2.clone()
+                        st.log.push("srv.pos:${cid}:${d.entity_id}:${mo_fmt_f64(pos.x.to_f64())}:${mo_fmt_f64(pos.y.to_f64())}".clone())
+                    }
+                }
+                di = di + 1u64
+            }
+        }
+    } else if ptype == P6A_PT_CHAT_SEND {
+        let cs = pkt_chat_send_read(dsr_new(fr.payload.clone()), true).1
+        if cs is .Some(v) {
+            let text = v.0.clone()
+            let mode = v.1.clone()
+            let cr = if mode == 0u8 {
+                chatcp_broadcast(st.chat.clone(), cid.to_u16(), text.clone(), v.2.clone())
+            } else {
+                chatcp_message(st.chat.clone(), cid.to_u16(), 1u8, "".clone(), text.clone(), v.2.clone())
+            }
+            st.chat = cr.0.clone()
+            if cr.1 != "" { st.log.push("chat.err:${cr.1}".clone()) }
+            let pk2 = st.peers[idx.to_u64()].clone()
+            if chatcp_starts_with(text.clone(), "/".clone()) {
+                pk2.cmd_sent = pk2.cmd_sent + 1u64
+            } else {
+                pk2.chat_sent = pk2.chat_sent + 1u64
+            }
+            st.peers[idx.to_u64()] = pk2.clone()
+            st.log.push("srv.chat:${cid}:${text}".clone())
+            let pa = chatcp_pull_pending(st.chat.clone(), st.peers[0u64].cid.to_u16())
+            st.chat = pa.0.clone()
+            let ai = 0u64
+            while ai < pa.1.len() {
+                let cm = pa.1[ai].clone()
+                out_a.push(p3s_pkt(P6A_PT_CHAT_RECEIVE, pkt_chat_receive_write(Vec.new<u8>(), cm.clone(), true)))
+                st.log.push(p6a_chat_line("tx", st.peers[0u64].cid.clone(), cm.clone()))
+                ai = ai + 1u64
+            }
+            if st.peers.len() > 1u64 {
+                let pb = chatcp_pull_pending(st.chat.clone(), st.peers[1u64].cid.to_u16())
+                st.chat = pb.0.clone()
+                let bi = 0u64
+                while bi < pb.1.len() {
+                    let cm = pb.1[bi].clone()
+                    out_b.push(p3s_pkt(P6A_PT_CHAT_RECEIVE, pkt_chat_receive_write(Vec.new<u8>(), cm.clone(), true)))
+                    st.log.push(p6a_chat_line("tx", st.peers[1u64].cid.clone(), cm.clone()))
+                    bi = bi + 1u64
+                }
+            }
+        }
+    } else if ptype == P6A_PT_MODIFY_TILE_LIST {
+        let ml = pkt_modify_tile_list_read(dsr_new(fr.payload.clone())).1
+        if ml is .Some(v) {
+            let k = 0u64
+            while k < v.0.len() {
+                let en = v.0[k].clone()
+                let tx = en.pos.x.clone()
+                let ty = en.pos.y.clone()
+                let tg = p3t_grid_tile(st.world.grid.clone(), tx.clone(), ty.clone())
+                if en.tm.kind == 0i64 {
+                    tg.fg = en.tm.mat.material.clone()
+                    tg.fg_hue = en.tm.mat.hue ?? 0u8
+                    tg.fg_var = 0u8
+                    tg.fg_mod = 65535u16
+                    tg.fg_mod_hue = 0u8
+                    st.world.grid = p3t_grid_set_tile(st.world.grid.clone(), tx.clone(), ty.clone(), tg.clone())
+                    let sec = ws_sector_for(64i64, 64i64, tx.clone(), ty.clone())
+                    let c0 = p3s_conn_index(st.world.conns.clone(), st.peers[0u64].cid.clone())
+                    let any0 = c0 >= 0i64 && p3s_sector_in(st.world.conns[c0.to_u64()].active.clone(), sec.clone())
+                    if (any0 || st.world.conns.len() == 0u64) && st.peers[0u64].open {
+                        out_a.push(p3s_pkt(P6A_PT_TILE_UPDATE, pkt_tile_update_write(Vec.new<u8>(), Vec2IPair { x: tx.clone(), y: ty.clone() }, p3s_net_tile(tg.clone()))))
+                        let pk2 = st.peers[0u64].clone()
+                        pk2.tiles_sent = pk2.tiles_sent + 1u64
+                        st.peers[0u64] = pk2.clone()
+                    }
+                    if st.peers.len() > 1u64 {
+                        let c1 = p3s_conn_index(st.world.conns.clone(), st.peers[1u64].cid.clone())
+                        let any1 = c1 >= 0i64 && p3s_sector_in(st.world.conns[c1.to_u64()].active.clone(), sec.clone())
+                        if any1 && st.peers[1u64].open {
+                            out_b.push(p3s_pkt(P6A_PT_TILE_UPDATE, pkt_tile_update_write(Vec.new<u8>(), Vec2IPair { x: tx.clone(), y: ty.clone() }, p3s_net_tile(tg.clone()))))
+                            let pk2 = st.peers[1u64].clone()
+                            pk2.tiles_sent = pk2.tiles_sent + 1u64
+                            st.peers[1u64] = pk2.clone()
+                        }
+                    }
+                    st.log.push("srv.tile:${cid}:${tx}:${ty}:${tg.fg}".clone())
+                }
+                k = k + 1u64
+            }
+        }
+    } else if ptype == P6A_PT_ENTITY_INTERACT {
+        let it = pkt_entity_interact_read(dsr_new(fr.payload.clone())).1
+        if it is .Some(v) {
+            let rq = v.0.clone()
+            let req_id = v.1.clone()
+            let target_conn = wsv_connection_for_entity(rq.target_id.clone())
+            if target_conn == 0u64 {
+                st.inter_seq = st.inter_seq + 1u64
+                let dj = jp_obj_set(empty_json_obj(), "source".clone(), std.json.Value.from_i64(rq.source_id.clone()))
+                dj = jp_obj_set(dj.clone(), "seq".clone(), std.json.Value.from_i64(st.inter_seq.to_i64()))
+                let act = InteractAct { typ: 1u8, entity_id: rq.target_id.clone(), data_json: .Some(dj.clone()) }
+                let rp = p3s_pkt(P6A_PT_ENTITY_INTERACT_RESULT, pkt_entity_interact_result_write(Vec.new<u8>(), act.clone(), req_id.clone(), rq.source_id.clone()))
+                if idx == 0u8 { out_a.push(rp) } else { out_b.push(rp) }
+                let pk2 = st.peers[idx.to_u64()].clone()
+                pk2.interacts = pk2.interacts + 1u64
+                st.peers[idx.to_u64()] = pk2.clone()
+                st.log.push("srv.interact:${cid}:${rq.source_id}:${rq.target_id}:${st.inter_seq}".clone())
+            }
+        }
+    } else if ptype == P6A_PT_CLIENT_DISCONNECT_REQUEST {
+        let dc = p3s_srv_disconnect(st.world.clone(), cid.clone())
+        st.world = dc.0.clone()
+        let cd = chatcp_disconnect(st.chat.clone(), cid.to_u16())
+        st.chat = cd.0.clone()
+        let other = if idx == 0u8 { 1u64 } else { 0u64 }
+        if other < st.peers.len() {
+            let po = chatcp_pull_pending(st.chat.clone(), st.peers[other].cid.to_u16())
+            st.chat = po.0.clone()
+            let oi = 0u64
+            while oi < po.1.len() {
+                let om = po.1[oi].clone()
+                let op = p3s_pkt(P6A_PT_CHAT_RECEIVE, pkt_chat_receive_write(Vec.new<u8>(), om.clone(), true))
+                if other == 0u64 { out_a.push(op) } else { out_b.push(op) }
+                oi = oi + 1u64
+            }
+        }
+        let bye = p3s_pkt(P6A_PT_SERVER_DISCONNECT, pkt_disconnect_write(Vec.new<u8>(), "".clone()))
+        if idx == 0u8 {
+            out_a.push(bye)
+            close_a = true
+        } else {
+            out_b.push(bye)
+            close_b = true
+        }
+        let pk2 = st.peers[idx.to_u64()].clone()
+        pk2.open = false
+        st.peers[idx.to_u64()] = pk2.clone()
+        st.log.push("srv.disconnect:${cid}".clone())
+    } else {
+        st.log.push("srv.ignore:${cid}:${ptype}".clone())
+    }
+    P6aHandleOut { st: st.clone(), out_a: out_a.clone(), out_b: out_b.clone(), close_a: close_a.clone(), close_b: close_b.clone() }
+}
+
+priv fn p6a_drain(move ea: P2bEnd, move eb: P2bEnd, st0: P6aSrvSt, wait: u64) -> (P2bEnd, P2bEnd, P6aSrvSt) needs { std.sys.Net, std.sys.Poll } {
+    let st = st0.clone()
+    if st.closed_a && st.closed_b { return (ea, eb, st) }
+    let (ea1, pend_a, fa, tsa) = p2b_next(move ea, st.pend_a.clone(), wait.clone())
+    if fa is .Some(fr) {
+        let h = p6a_srv_on_frame(st.clone(), 0u8, fr.clone())
+        let sa = p6a_send_list_a(ea1, h.st.clone(), h.out_a.clone(), 0u64)
+        let sb = p6a_send_list_b(eb, sa.1.clone(), h.out_b.clone(), 0u64)
+        let st2 = sb.1.clone()
+        st2.pend_a = pend_a.clone()
+        if h.close_a { st2.closed_a = true }
+        if h.close_b { st2.closed_b = true }
+        return p6a_drain(move sa.0, move sb.0, st2, wait)
+    }
+    let (eb1, pend_b, fb, tsb) = p2b_next(move eb, st.pend_b.clone(), wait.clone())
+    if fb is .Some(fr) {
+        let h = p6a_srv_on_frame(st.clone(), 1u8, fr.clone())
+        let sa = p6a_send_list_a(ea1, h.st.clone(), h.out_a.clone(), 0u64)
+        let sb = p6a_send_list_b(eb1, sa.1.clone(), h.out_b.clone(), 0u64)
+        let st2 = sb.1.clone()
+        st2.pend_b = pend_b.clone()
+        if h.close_a { st2.closed_a = true }
+        if h.close_b { st2.closed_b = true }
+        return p6a_drain(move sa.0, move sb.0, st2, wait)
+    }
+    (ea1, eb1, st)
+}
+
+priv fn p6a_drain1(move ea: P2bEnd, st0: P6aSrvSt, wait: u64) -> (P2bEnd, P6aSrvSt) needs { std.sys.Net, std.sys.Poll } {
+    let st = st0.clone()
+    if st.closed_a { return (ea, st) }
+    let (ea1, pend_a, fa, tsa) = p2b_next(move ea, st.pend_a.clone(), wait.clone())
+    if fa is .Some(fr) {
+        let h = p6a_srv_on_frame(st.clone(), 0u8, fr.clone())
+        let sa = p6a_send_list_a(ea1, h.st.clone(), h.out_a.clone(), 0u64)
+        let st2 = sa.1.clone()
+        st2.pend_a = pend_a.clone()
+        if h.close_a { st2.closed_a = true }
+        return p6a_drain1(move sa.0, st2, wait)
+    }
+    (ea1, st)
+}
+
+priv fn p6a_srv_loop(move ea: P2bEnd, move eb: P2bEnd, st0: P6aSrvSt) -> (P2bEnd, P2bEnd, P6aSrvSt) needs { std.sys.Net, std.sys.Poll } {
+    let st = st0.clone()
+    if st.closed_a && st.closed_b { return (ea, eb, st) }
+    if st.step >= P6A_MAX_TICKS { return (ea, eb, st) }
+    let t = p6a_srv_tick(st.clone(), P6A_DT)
+    let sa = p6a_send_list_a(move ea, t.clone(), t.out_a.clone(), 0u64)
+    let sb = p6a_send_list_b(move eb, sa.1.clone(), t.out_b.clone(), 0u64)
+    let dr = p6a_drain(move sa.0, move sb.0, sb.1.clone(), P6A_DRAIN_NS)
+    p6a_srv_loop(move dr.0, move dr.1, dr.2.clone())
+}
+
+priv fn p6a_srv_loop1(move ea: P2bEnd, st0: P6aSrvSt) -> (P2bEnd, P6aSrvSt) needs { std.sys.Net, std.sys.Poll } {
+    let st = st0.clone()
+    if st.closed_a { return (ea, st) }
+    if st.step >= P6A_MAX_TICKS { return (ea, st) }
+    let t = p6a_srv_tick(st.clone(), P6A_DT)
+    let sa = p6a_send_list_a(move ea, t.clone(), t.out_a.clone(), 0u64)
+    let dr = p6a_drain1(move sa.0, sa.1.clone(), P6A_DRAIN_NS)
+    p6a_srv_loop1(move dr.0, dr.1.clone())
+}
+
+priv struct P6aLoginOut {
+    end: P2bEnd,
+    ok: bool,
+    client_id: u64,
+    uuid_hex: str,
+    name: str,
+    rx_types: Vec<u8>,
+    tx_types: Vec<u8>,
+    err: str,
+}
+
+priv fn p6a_login_fail(move e: P2bEnd, rx: Vec<u8>, tx: Vec<u8>, msg: str) -> P6aLoginOut {
+    P6aLoginOut { end: e, ok: false, client_id: 0u64, uuid_hex: "".clone(), name: "".clone(), rx_types: rx.clone(), tx_types: tx.clone(), err: msg.clone() }
+}
+
+priv fn p6a_srv_login(move e0: P2bEnd, psrv0: P2aServer, players_now: u16) -> P6aLoginOut needs { std.sys.Net, std.sys.Poll } {
+    let rx = Vec.new<u8>()
+    let tx = Vec.new<u8>()
+    let (e1, p1, f1, t1) = p2b_next(move e0, Vec.new<PktFrame>(), P2B_WAIT_NS)
+    if f1 is .None { return p6a_login_fail(move e1, rx, tx, "no ProtocolRequest".clone()) }
+    let fr1 = f1 ?? p2a_frame_blank()
+    rx.push(fr1.ptype.clone())
+    if fr1.ptype != P6A_PT_PROTOCOL_REQUEST { return p6a_login_fail(move e1, rx, tx, "expected ProtocolRequest".clone()) }
+    let pv = dsr_u32be(dsr_new(fr1.payload.clone())).1 ?? 0u32
+    let legacy = !fr1.compressed
+    let allowed = pv == protocol_version()
+    let linfo = empty_json_obj()
+    linfo = jp_obj_set(linfo.clone(), "compression".clone(), std.json.Value.Str { value: "None".clone() })
+    linfo = jp_obj_set(linfo.clone(), "openProtocolVersion".clone(), std.json.Value.from_i64(netcompat_protocol_version().to_i64()))
+    let e2 = p2b_end_send(move e1, P6A_PT_PROTOCOL_RESPONSE, pkt_protocol_response_write(Vec.new<u8>(), allowed.clone(), linfo.clone(), legacy.clone()), P2A_MODE_ON)
+    tx.push(P6A_PT_PROTOCOL_RESPONSE)
+    if allowed == false { return p6a_login_fail(move e2, rx, tx, "unsupported protocol version".clone()) }
+    let (e3, p3, f3, t3) = p2b_next(move e2, p1.clone(), P2B_WAIT_NS)
+    if f3 is .None { return p6a_login_fail(move e3, rx, tx, "no ClientConnect".clone()) }
+    let fr3 = f3 ?? p2a_frame_blank()
+    rx.push(fr3.ptype.clone())
+    if fr3.ptype != P6A_PT_CLIENT_CONNECT { return p6a_login_fail(move e3, rx, tx, "expected ClientConnect".clone()) }
+    let cc = pkt_client_connect_read(dsr_new(fr3.payload.clone()), legacy.clone()).1 ?? ClientConnectWire { digest: Vec.new<u8>(), allow_mismatch: false, uuid: Vec.new<u8>(), name: "".clone(), species: "".clone(), chunks: Vec.new<BytesMaybeWire>(), upgrades: p2a_upg_default(), intro: false, account: "".clone(), info: std.json.Value.Null }
+    let cid = psrv0.next_id.clone()
+    let e4 = p2b_end_send(move e3, P6A_PT_CONNECT_SUCCESS, pkt_connect_success_write(Vec.new<u8>(), cid.clone(), psrv0.server_uuid.clone(), psrv0.celestial.clone()), P2A_MODE_AUTO)
+    tx.push(P6A_PT_CONNECT_SUCCESS)
+    let e5 = p2b_end_send(move e4, P6A_PT_UNIVERSE_TIME, pkt_universe_time_write(Vec.new<u8>(), psrv0.universe_time.clone()), P2A_MODE_AUTO)
+    tx.push(P6A_PT_UNIVERSE_TIME)
+    let e6 = p2b_end_send(move e5, P6A_PT_PAUSE, pkt_pause_write(Vec.new<u8>(), psrv0.paused.clone(), psrv0.timescale.clone(), legacy.clone()), P2A_MODE_AUTO)
+    tx.push(P6A_PT_PAUSE)
+    let e7 = p2b_end_send(move e6, P6A_PT_SERVER_INFO, pkt_server_info_write(Vec.new<u8>(), players_now.clone(), psrv0.max_players.to_u16()), P2A_MODE_AUTO)
+    tx.push(P6A_PT_SERVER_INFO)
+    P6aLoginOut { end: e7, ok: true, client_id: cid, uuid_hex: p2b_test_hex(cc.uuid.clone()), name: cc.name.clone(), rx_types: rx.clone(), tx_types: tx.clone(), err: "".clone() }
+}
+
+priv struct P6aCliSt {
+    role: str,
+    profile: P2aPlayer,
+    digest: Vec<u8>,
+    pending: Vec<PktFrame>,
+    client_id: u64,
+    ok: bool,
+    failed: bool,
+    server_uuid_len: u64,
+    legacy: bool,
+    in_world: bool,
+    world: P3sCli,
+    clock_n: u64,
+    sent_connect: bool,
+    got_connect_success: bool,
+    got_server_disconnect: bool,
+    disconnect_sent: bool,
+    stop_reason: str,
+    err: str,
+    rx_types: Vec<u8>,
+    tx_types: Vec<u8>,
+    log: Vec<str>,
+    chats: Vec<str>,
+    cmd_results: Vec<str>,
+    inter_results: Vec<str>,
+    tile_fg: u16,
+    tile_seen: bool,
+    npc_seen: bool,
+    npc_removed: bool,
+    step_ticks: u64,
+    recv_max: u64,
+    wait_ns: u64,
+}
+
+priv fn p6a_cli_new(role: str, profile: P2aPlayer, recv_max: u64) -> P6aCliSt {
+    P6aCliSt {
+        role: role.clone(), profile: profile.clone(), digest: Vec.new<u8>(), pending: Vec.new<PktFrame>(),
+        client_id: 0u64, ok: false, failed: false, server_uuid_len: 0u64, legacy: false, in_world: false,
+        world: p3s_cli_new(0u64, P6A_RULES.clone(), 64i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 1234.5),
+        clock_n: 0u64, sent_connect: false, got_connect_success: false, got_server_disconnect: false,
+        disconnect_sent: false, stop_reason: "".clone(), err: "".clone(), rx_types: Vec.new<u8>(),
+        tx_types: Vec.new<u8>(), log: Vec.new<str>(), chats: Vec.new<str>(), cmd_results: Vec.new<str>(),
+        inter_results: Vec.new<str>(), tile_fg: 65535u16, tile_seen: false, npc_seen: false, npc_removed: false,
+        step_ticks: 0u64, recv_max: recv_max.clone(), wait_ns: P6A_WAIT_NS,
+    }
+}
+
+priv fn p6a_cli_send_all(move e: P2bEnd, move st0: P6aCliSt, pkts: Vec<P3sPkt>, i: u64) -> (P2bEnd, P6aCliSt) needs { std.sys.Net } {
+    if i >= pkts.len() { return (e, st0) }
+    let st = st0.clone()
+    let p = pkts[i].clone()
+    let e2 = p2b_end_send(move e, p.ptype.clone(), p.payload.clone(), P2A_MODE_AUTO)
+    st.tx_types.push(p.ptype.clone())
+    st.log.push("cli-tx:${st.role}:${p.ptype}:${p.payload.len()}".clone())
+    p6a_cli_send_all(move e2, st.clone(), pkts.clone(), i + 1u64)
+}
+
+priv fn p6a_cli_set_pos(wc0: WclClient, id: i64, lv: LV2) -> WclClient {
+    let wc = wc0.clone()
+    let ei = em_index(wc.map.clone(), id.clone())
+    if ei >= 0i64 {
+        let e = wc.map.entries[ei.to_u64()].clone()
+        e.pos = LV2 { x: lv.x.clone(), y: lv.y.clone() }
+        wc.map.entries[ei.to_u64()] = e.clone()
+    }
+    wc
+}
+
+priv fn p6a_cli_move(s0: P6aCliSt, x: f32, y: f32) -> P6aCliSt {
+    let s = s0.clone()
+    let i = 0u64
+    while i < s.world.wc.map.entries.len() {
+        let e = s.world.wc.map.entries[i].clone()
+        if wcl_entity_is_master(e.clone()) {
+            e.pos = LV2 { x: x.clone(), y: y.clone() }
+            s.world.wc.map.entries[i] = e.clone()
+            s.log.push("move:${e.id}:${mo_fmt_f64(x.to_f64())}:${mo_fmt_f64(y.to_f64())}".clone())
+        }
+        i = i + 1u64
+    }
+    s
+}
+
+// Client master position update: StarWorldClient.cpp:1755-1788 with the P3b-1 position delta.
+priv fn p6a_cli_tick(s0: P6aCliSt, dt: f64) -> (P6aCliSt, Vec<P3sPkt>) {
+    let s = s0.clone()
+    let out = Vec.new<P3sPkt>()
+    s.step_ticks = s.step_ticks + 1u64
+    s.world.step = s.world.step + 1u64
+    s.world.tick = s.world.tick + 1u64
+    s.world.time = s.world.time + dt
+    let r = wcl_world_step(s.world.wc.clone(), dt, s.world.step.clone(), false, p3s_write, p3s_store, p3s_destroy, p3s_uninit, p3s_entity_step)
+    s.world.wc = r.0.clone()
+    if r.1.ok == false { s.err = wsv_what(r.1.err.clone()) }
+    out.push(p3s_pkt(P6A_PT_STEP_UPDATE, pkt_step_update_write(Vec.new<u8>(), s.world.time.clone(), false)))
+    if s.world.tick % s.world.state_every == 0u64 {
+        let sd = p3s_cs_write_delta(s.world.cs.clone())
+        s.world.cs = sd.0.clone()
+        out.push(p3s_pkt(P6A_PT_WORLD_CLIENT_STATE, pkt_world_client_state_write(Vec.new<u8>(), sd.1.clone())))
+    }
+    let deltas = Vec.new<EntDelta>()
+    let mi = 0u64
+    while mi < s.world.wc.map.entries.len() {
+        let e = s.world.wc.map.entries[mi].clone()
+        if wcl_entity_is_master(e.clone()) {
+            let vi = wcl_ver_index(s.world.wc.master_net_version.clone(), e.id.clone())
+            if vi >= 0i64 {
+                let ver = s.world.wc.master_net_version[vi.to_u64()].1.clone()
+                let w = p3m_pos_write(e.id.clone(), ver.clone(), s.world.rules.clone(), LV2 { x: e.pos.x.clone(), y: e.pos.y.clone() })
+                deltas.push(EntDelta { entity_id: e.id.clone(), delta: w.delta.clone() })
+                s.world.wc.master_net_version = wcl_ver_set(s.world.wc.master_net_version.clone(), e.id.clone(), w.version.clone())
+                s.log.push("cli-pos:${e.id}:${mo_fmt_f64(e.pos.x.to_f64())}:${mo_fmt_f64(e.pos.y.to_f64())}:v${w.version}".clone())
+            }
+        }
+        mi = mi + 1u64
+    }
+    if deltas.len() > 0u64 {
+        out.push(p3s_pkt(P6A_PT_ENTITY_UPDATE_SET, pkt_entity_update_set_write(Vec.new<u8>(), s.client_id.clone(), deltas.clone())))
+    }
+    (s, out)
+}
+
+priv fn p6a_req_id(role: str, n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < 16u64 { out.push(0u8); i = i + 1u64 }
+    if role == "A" { out[0u64] = 10u8 } else { out[0u64] = 20u8 }
+    out[1u64] = n.to_u8()
+    out
+}
+
+priv fn p6a_cli_script(s0: P6aCliSt) -> (P6aCliSt, Vec<P3sPkt>) {
+    let s = s0.clone()
+    let out = Vec.new<P3sPkt>()
+    let role = s.role.clone()
+    let n = s.clock_n.clone()
+    if n == 2u64 {
+        let nx = if role == "A" { P6A_MOVE_A_X } else { P6A_MOVE_B_X }
+        s = p6a_cli_move(s.clone(), nx, P6A_START_Y)
+    } else if n == 3u64 {
+        let txt = if role == "A" { "hello from A" } else { "hello from B" }
+        out.push(p3s_pkt(P6A_PT_CHAT_SEND, pkt_chat_send_write(Vec.new<u8>(), txt.clone(), 0u8, chatrecv_empty_data(), true)))
+    } else if n == 4u64 {
+        let txt = if role == "A" { "/ping" } else { "/nope" }
+        out.push(p3s_pkt(P6A_PT_CHAT_SEND, pkt_chat_send_write(Vec.new<u8>(), txt.clone(), 0u8, chatrecv_empty_data(), true)))
+    } else if n == 5u64 {
+        if role == "A" {
+            let entries = Vec.new<TileModEntry>()
+            let tm = TileMod { kind: 0i64, mat: PlaceMaterial { layer: 0u8, material: P6A_TILE_MAT, hue: .Some(0u8), override_kind: 0u8 }, pmod: PlaceMod { layer: 0u8, mod_id: 0u16, hue: .None }, color: 0u8, liq: PlaceLiquid { liquid: 0u8, level: 0.0f32 } }
+            entries.push(TileModEntry { pos: Vec2IPair { x: P6A_TILE_X, y: P6A_TILE_Y }, tm: tm.clone() })
+            out.push(p3s_pkt(P6A_PT_MODIFY_TILE_LIST, pkt_modify_tile_list_write(Vec.new<u8>(), entries.clone(), false)))
+        }
+    } else if n == 6u64 {
+        if role == "A" { s = p6a_cli_move(s.clone(), P6A_MOVE_A2_X, P6A_START_Y) }
+    } else if n == 7u64 {
+        let own = -(s.client_id.to_i64()) * 65536i64
+        let rq = InteractReq { source_id: own.clone(), sx: P6A_START_X.clone(), sy: P6A_START_Y.clone(), target_id: P6A_NPC_ID.clone(), ix: P6A_NPC_X.clone(), iy: P6A_NPC_Y.clone() }
+        out.push(p3s_pkt(P6A_PT_ENTITY_INTERACT, pkt_entity_interact_write(Vec.new<u8>(), rq.clone(), p6a_req_id(role.clone(), n.clone()))))
+    } else if n == 9u64 {
+        s.disconnect_sent = true
+        out.push(p3s_pkt(P6A_PT_CLIENT_DISCONNECT_REQUEST, pkt_client_disconnect_req_write(Vec.new<u8>())))
+    }
+    (s, out)
+}
+
+priv fn p6a_cli_on_frame(st0: P6aCliSt, fr: PktFrame) -> (P6aCliSt, Vec<P3sPkt>) {
+    let st = st0.clone()
+    let out = Vec.new<P3sPkt>()
+    st.rx_types.push(fr.ptype.clone())
+    st.log.push("cli-rx:${st.role}:${fr.ptype}:${fr.payload.len()}".clone())
+    let ptype = fr.ptype.clone()
+    if ptype == P6A_PT_PROTOCOL_RESPONSE {
+        let legacy_server = !fr.compressed
+        let allowed = dsr_bool(dsr_new(fr.payload.clone())).1 ?? false
+        if legacy_server == false {
+            let rr = pkt_protocol_response_read(dsr_new(fr.payload.clone()))
+            if rr.1 is .Some(rv) { allowed = rv.0.clone() }
+        }
+        st.legacy = legacy_server.clone()
+        if allowed == false {
+            st.failed = true
+            st.err = "Join failed! Server does not support connections with protocol version".clone()
+        } else {
+            let info = empty_json_obj()
+            info = jp_obj_set(info.clone(), "brand".clone(), std.json.Value.Str { value: "OpenStarbound".clone() })
+            info = jp_obj_set(info.clone(), "openProtocolVersion".clone(), std.json.Value.from_i64(netcompat_protocol_version().to_i64()))
+            let cc = ClientConnectWire { digest: st.digest.clone(), allow_mismatch: false, uuid: st.profile.uuid.clone(), name: st.profile.name.clone(), species: st.profile.species.clone(), chunks: st.profile.ship_chunks.clone(), upgrades: st.profile.upgrades.clone(), intro: st.profile.intro_complete.clone(), account: st.profile.account.clone(), info: info.clone() }
+            out.push(p3s_pkt(P6A_PT_CLIENT_CONNECT, pkt_client_connect_write(Vec.new<u8>(), cc.clone(), st.legacy.clone())))
+            st.sent_connect = true
+        }
+    } else if ptype == P6A_PT_HANDSHAKE_CHALLENGE {
+        let salt = pkt_handshake_challenge_read(dsr_new(fr.payload.clone())).1 ?? Vec.new<u8>()
+        out.push(p3s_pkt(P6A_PT_HANDSHAKE_RESPONSE, pkt_handshake_response_write(Vec.new<u8>(), p2a_pass_hash(st.profile.password.clone(), st.profile.account.clone(), salt.clone()))))
+    } else if ptype == P6A_PT_CONNECT_SUCCESS {
+        let cs = pkt_connect_success_read(dsr_new(fr.payload.clone())).1
+        if cs is .Some(cv) {
+            st.client_id = cv.0.clone()
+            st.server_uuid_len = cv.1.len()
+            st.ok = true
+            st.got_connect_success = true
+            st.world = p3s_cli_new(cv.0.clone(), P6A_RULES.clone(), 64i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 1234.5)
+            st.log.push("connect.success:${cv.0}".clone())
+        } else {
+            st.failed = true
+            st.err = "bad ConnectSuccess".clone()
+        }
+    } else if ptype == P6A_PT_CONNECT_FAILURE {
+        st.failed = true
+        st.err = pkt_connect_failure_read(dsr_new(fr.payload.clone())).1 ?? "join failed".clone()
+    } else if ptype == P6A_PT_SERVER_DISCONNECT {
+        st.got_server_disconnect = true
+        st.stop_reason = pkt_disconnect_read(dsr_new(fr.payload.clone())).1 ?? "".clone()
+        st.log.push("server.disconnect:${st.stop_reason}".clone())
+    } else if ptype == P6A_PT_UNIVERSE_TIME {
+        let t = pkt_universe_time_read(dsr_new(fr.payload.clone())).1 ?? 0.0
+        let dt = t - st.world.last_clock
+        st.world.clock = t
+        st.world.last_clock = t
+        st.world.clock_updates = st.world.clock_updates + 1u64
+        if st.world.in_world && dt > 0.0 {
+            st.clock_n = st.clock_n + 1u64
+            if st.clock_n == 9u64 {
+                let tk = p6a_cli_tick(st.clone(), dt)
+                st = tk.0.clone()
+                let ti = 0u64
+                while ti < tk.1.len() {
+                    out.push(tk.1[ti].clone())
+                    ti = ti + 1u64
+                }
+                let sc = p6a_cli_script(st.clone())
+                st = sc.0.clone()
+                let si = 0u64
+                while si < sc.1.len() {
+                    out.push(sc.1[si].clone())
+                    si = si + 1u64
+                }
+            } else {
+                let sc = p6a_cli_script(st.clone())
+                st = sc.0.clone()
+                let si = 0u64
+                while si < sc.1.len() {
+                    out.push(sc.1[si].clone())
+                    si = si + 1u64
+                }
+                let tk = p6a_cli_tick(st.clone(), dt)
+                st = tk.0.clone()
+                let ti = 0u64
+                while ti < tk.1.len() {
+                    out.push(tk.1[ti].clone())
+                    ti = ti + 1u64
+                }
+            }
+        }
+    } else if ptype == P6A_PT_ENTITY_CREATE {
+        let e = pkt_entity_create_read(dsr_new(fr.payload.clone())).1
+        if e is .Some(v) {
+            let et = v.0.clone().to_i64()
+            let spec = p3s_spec_at(et.clone(), 0.0, 0.0, WSV_CEM_SLAVE_ONLY)
+            let r = wcl_handle_entity_create(st.world.wc.clone(), spec.clone(), et.clone(), v.1.clone(), v.2.clone(), v.3.clone(), p3s_write, p3s_read, p3s_load, p3s_destroy, p3s_uninit)
+            st.world.wc = r.0.clone()
+            if r.1.ok == false { st.err = wsv_what(r.1.err.clone()) }
+            if p3m_pos_decode(v.2.clone()) is .Some(lv) {
+                st.world.wc = p6a_cli_set_pos(st.world.wc.clone(), v.3.clone(), lv.clone())
+            }
+            st.log.push("entity.create:${v.3}:${et}:${p6a_entity_pos_str(st.world.wc.map.clone(), v.3.clone())}".clone())
+            if v.3.clone() == P6A_NPC_ID { st.npc_seen = true }
+        }
+    } else if ptype == P6A_PT_ENTITY_UPDATE_SET {
+        let u = pkt_entity_update_set_read(dsr_new(fr.payload.clone())).1
+        if u is .Some(v) {
+            let r = wcl_handle_entity_update_set(st.world.wc.clone(), v.0.clone(), v.1.clone(), 0.0, p3m_pos_delta_read)
+            st.world.wc = r.0.clone()
+            if r.1.ok == false { st.err = wsv_what(r.1.err.clone()) }
+            let di = 0u64
+            while di < v.1.len() {
+                let d = v.1[di].clone()
+                if p3m_pos_decode(d.delta.clone()) is .Some(lv) {
+                    st.world.wc = p6a_cli_set_pos(st.world.wc.clone(), d.entity_id.clone(), lv.clone())
+                    st.log.push("pos:${v.0}:${d.entity_id}:${mo_fmt_f64(lv.x.to_f64())}:${mo_fmt_f64(lv.y.to_f64())}".clone())
+                }
+                di = di + 1u64
+            }
+        }
+    } else if ptype == P6A_PT_ENTITY_DESTROY {
+        let d = pkt_entity_destroy_read(dsr_new(fr.payload.clone())).1
+        if d is .Some(v) {
+            let r = wcl_handle_entity_destroy(st.world.wc.clone(), v.0.clone(), v.1.clone(), v.2.clone(), 0.0, p3s_write, p3s_read, p3s_destroy, p3s_uninit)
+            st.world.wc = r.0.clone()
+            if r.1.ok == false { st.err = wsv_what(r.1.err.clone()) }
+            st.log.push("entity.destroy:${v.0}:${v.2}".clone())
+            if v.0.clone() == P6A_NPC_ID { st.npc_removed = true }
+        }
+    } else if ptype == P6A_PT_TILE_UPDATE {
+        let tu = pkt_tile_update_read(dsr_new(fr.payload.clone())).1
+        if tu is .Some(v) {
+            let nt = v.1.clone()
+            let stile = p3s_tile_from_net(nt.clone())
+            st.world.grid = p3t_grid_set_tile(st.world.grid.clone(), v.0.x.clone(), v.0.y.clone(), stile.clone())
+            st.log.push("tile:${v.0.x}:${v.0.y}:${stile.fg}".clone())
+            if v.0.x.clone() == P6A_TILE_X && v.0.y.clone() == P6A_TILE_Y {
+                st.tile_fg = stile.fg.clone()
+                st.tile_seen = true
+            }
+        }
+    } else if ptype == P6A_PT_CHAT_RECEIVE {
+        let cm = pkt_chat_receive_read(dsr_new(fr.payload.clone()), true).1
+        if cm is .Some(m) {
+            let d = p6a_chat_desc(m.clone())
+            st.chats.push(d.clone())
+            if m.ctx.mode == 4u8 { st.cmd_results.push(m.text.clone()) }
+            st.log.push("chat.rx:${d}".clone())
+        }
+    } else if ptype == P6A_PT_ENTITY_INTERACT_RESULT {
+        let ir = pkt_entity_interact_result_read(dsr_new(fr.payload.clone())).1
+        if ir is .Some(v) {
+            let act = v.0.clone()
+            let line = "${act.typ}:${act.entity_id}:${v.2}".clone()
+            st.inter_results.push(line.clone())
+            st.log.push("interact.result:${line}".clone())
+        }
+    } else if ptype == P6A_PT_WORLD_START {
+        let r = p3s_cli_on_packet(st.world.clone(), p3s_pkt(P6A_PT_WORLD_START, fr.payload.clone()))
+        st.world = r.0.clone()
+        if r.2 != "" { st.err = r.2.clone() }
+        let oi = 0u64
+        while oi < r.1.len() {
+            out.push(r.1[oi].clone())
+            oi = oi + 1u64
+        }
+        st.in_world = st.world.in_world
+        st.log.push("world.start".clone())
+    } else if ptype == P6A_PT_WORLD_STOP || ptype == P6A_PT_CENTRAL_STRUCT || ptype == P6A_PT_TILE_ARRAY || ptype == P6A_PT_STEP_UPDATE {
+        let r = p3s_cli_on_packet(st.world.clone(), p3s_pkt(ptype.clone(), fr.payload.clone()))
+        st.world = r.0.clone()
+        if r.2 != "" { st.err = r.2.clone() }
+        let oi = 0u64
+        while oi < r.1.len() {
+            out.push(r.1[oi].clone())
+            oi = oi + 1u64
+        }
+    } else {
+        st.log.push("cli.ignore:${ptype}".clone())
+    }
+    (st, out)
+}
+
+priv fn p6a_cli_loop(move e: P2bEnd, st0: P6aCliSt) -> P6aCliSt needs { std.sys.Net, std.sys.Poll } {
+    let st = st0.clone()
+    if st.got_server_disconnect || st.failed {
+        let z = p2b_end_close(move e)
+        return st
+    }
+    if st.clock_n > P6A_MAX_TICKS + 1u64 {
+        let z = p2b_end_close(move e)
+        return st
+    }
+    let (e1, pend1, f1, ts1) = p2b_next(move e, st.pending.clone(), st.wait_ns.clone())
+    let pending = pend1.clone()
+    if f1 is .None {
+        let z = p2b_end_close(move e1)
+        let s = st.clone()
+        if s.err == "".clone() { s.err = "no frame (${ts1})".clone() }
+        s.pending = pending.clone()
+        return s
+    }
+    let fr = f1 ?? p2a_frame_blank()
+    let r = p6a_cli_on_frame(st.clone(), fr.clone())
+    let st2 = r.0.clone()
+    st2.pending = pending.clone()
+    let es = p6a_cli_send_all(move e1, st2.clone(), r.1.clone(), 0u64)
+    p6a_cli_loop(move es.0, es.1.clone())
+}
+
+priv fn p6a_cli_session(move e: P2bEnd, st0: P6aCliSt, digest: Vec<u8>, ver: u32) -> P6aCliSt needs { std.sys.Net, std.sys.Poll } {
+    let st = st0.clone()
+    st.digest = digest.clone()
+    let s0 = st.clone()
+    s0.tx_types.push(P6A_PT_PROTOCOL_REQUEST)
+    s0.log.push("cli-tx:${s0.role}:0".clone())
+    let e1 = p2b_end_send(move e, P6A_PT_PROTOCOL_REQUEST, ds_w_u32be(Vec.new<u8>(), ver), P2A_MODE_ON)
+    p6a_cli_loop(move e1, s0.clone())
+}
+
+priv fn p6a_cli_report_text(st0: P6aCliSt) -> str needs { std.sys.Process } {
+    let st = st0.clone()
+    let own = -(st.client_id.to_i64()) * 65536i64
+    let peer = if st.client_id == 1u64 { -131072i64 } else { if st.client_id == 2u64 { -65536i64 } else { 0i64 } }
+    let m = st.world.wc.map.clone()
+    let own_e = em_entity(m.clone(), own.clone())
+    let peer_e = em_entity(m.clone(), peer.clone())
+    let own_x = if own_e is .Some(e) { mo_fmt_f64(e.pos.x.to_f64()) } else { "none".clone() }
+    let own_y = if own_e is .Some(e) { mo_fmt_f64(e.pos.y.to_f64()) } else { "none".clone() }
+    let peer_x = if peer_e is .Some(e) { mo_fmt_f64(e.pos.x.to_f64()) } else { "none".clone() }
+    let peer_y = if peer_e is .Some(e) { mo_fmt_f64(e.pos.y.to_f64()) } else { "none".clone() }
+    let t = ""
+    t = p2b_rep_add(t.clone(), "pid".clone(), p2b_test_num(std.sys.Process.pid().to_u64()))
+    t = p2b_rep_add(t.clone(), "role".clone(), st.role.clone())
+    t = p2b_rep_add(t.clone(), "client_id".clone(), p2b_test_num(st.client_id.clone()))
+    t = p2b_rep_add(t.clone(), "ok".clone(), p2b_test_bool(st.ok.clone()))
+    t = p2b_rep_add(t.clone(), "world_started".clone(), p2b_test_bool(st.in_world.clone()))
+    t = p2b_rep_add(t.clone(), "rx_types".clone(), p2b_test_csv(st.rx_types.clone()))
+    t = p2b_rep_add(t.clone(), "tx_types".clone(), p2b_test_csv(st.tx_types.clone()))
+    t = p2b_rep_add(t.clone(), "rx_count".clone(), p2b_test_num(st.rx_types.len()))
+    t = p2b_rep_add(t.clone(), "tx_count".clone(), p2b_test_num(st.tx_types.len()))
+    t = p2b_rep_add(t.clone(), "chats".clone(), p6a_join(st.chats.clone(), "||".clone()))
+    t = p2b_rep_add(t.clone(), "cmd_results".clone(), p6a_join(st.cmd_results.clone(), "||".clone()))
+    t = p2b_rep_add(t.clone(), "inter_results".clone(), p6a_join(st.inter_results.clone(), "||".clone()))
+    t = p2b_rep_add(t.clone(), "tile_fg".clone(), p2b_test_num(st.tile_fg.to_u64()))
+    t = p2b_rep_add(t.clone(), "tile_seen".clone(), p2b_test_bool(st.tile_seen.clone()))
+    t = p2b_rep_add(t.clone(), "npc_seen".clone(), p2b_test_bool(st.npc_seen.clone()))
+    t = p2b_rep_add(t.clone(), "npc_removed".clone(), p2b_test_bool(st.npc_removed.clone()))
+    t = p2b_rep_add(t.clone(), "own_id".clone(), num_i64_str(own.clone()))
+    t = p2b_rep_add(t.clone(), "own_x".clone(), own_x.clone())
+    t = p2b_rep_add(t.clone(), "own_y".clone(), own_y.clone())
+    t = p2b_rep_add(t.clone(), "peer_id".clone(), num_i64_str(peer.clone()))
+    t = p2b_rep_add(t.clone(), "peer_x".clone(), peer_x.clone())
+    t = p2b_rep_add(t.clone(), "peer_y".clone(), peer_y.clone())
+    t = p2b_rep_add(t.clone(), "clock_n".clone(), p2b_test_num(st.clock_n.clone()))
+    t = p2b_rep_add(t.clone(), "step_ticks".clone(), p2b_test_num(st.step_ticks.clone()))
+    t = p2b_rep_add(t.clone(), "chunks".clone(), p2b_test_num(st.world.chunks.clone()))
+    t = p2b_rep_add(t.clone(), "interp_enabled".clone(), p2b_test_bool(st.world.wc.interp_enabled.clone()))
+    t = p2b_rep_add(t.clone(), "interp_lead_us".clone(), num_i64_str((interp_lead_time(interp_from_config(std.json.Value.Null)).to_f64() * 1000000.0).to_i64()))
+    t = p2b_rep_add(t.clone(), "stop_reason".clone(), st.stop_reason.clone())
+    t = p2b_rep_add(t.clone(), "err".clone(), st.err.clone())
+    t.clone()
+}
+
+priv fn p6a_write_log(path: str, lines: Vec<str>) -> bool needs { std.sys.Fs } {
+    let text = ""
+    let i = 0u64
+    while i < lines.len() {
+        text.push(lines[i].clone())
+        text.push("\n".clone())
+        i = i + 1u64
+    }
+    p2b_test_write(path.clone(), text.clone())
+}
+
+priv fn p6a_srv_snaps_has(snaps: Vec<str>, needle: str) -> bool {
+    let i = 0u64
+    while i < snaps.len() {
+        if snaps[i].clone().contains(needle.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+// P6a three-process cooperation test: parent is the server, children A and B are clients.
+
+priv fn p6a_log_dir() -> str needs { std.sys.Env } {
+    let d = std.os.env("BLOODBOUND_P6A_DIR".clone()) ?? "".clone()
+    if d != "".clone() { return d.clone() }
+    std.sys.temp_dir()
+}
+
+priv fn p6a_test_is_child() -> bool needs { std.sys.Env } {
+    (std.os.env("BLOODBOUND_P6A_JOB".clone()) ?? "".clone()) != "".clone()
+}
+
+priv fn p6a_job_text(port: u16, role: str, uuid_hex: str, name: str, account: str, password: str, digest_hex: str) -> str {
+    let j = "{\"p6a_role\":\"".clone()
+    j.push(role.clone())
+    j.push("\",\"p6a_port\":".clone())
+    j.push(num_i64_str(port.to_i64()))
+    j.push(",\"p6a_recv_max\":65536,\"p6a_digest\":\"".clone())
+    j.push(digest_hex.clone())
+    j.push("\",\"p6a_version\":".clone())
+    j.push(num_i64_str(protocol_version().to_i64()))
+    j.push(",\"uuid\":\"".clone())
+    j.push(uuid_hex.clone())
+    j.push("\",\"name\":\"".clone())
+    j.push(name.clone())
+    j.push("\",\"species\":\"human\",\"account\":\"".clone())
+    j.push(account.clone())
+    j.push("\",\"password\":\"".clone())
+    j.push(password.clone())
+    j.push("\",\"log\":{\"deathCount\":0,\"playTime\":12.5,\"introComplete\":true,\"scannedObjects\":[],\"radioMessages\":[],\"cinematics\":[],\"collections\":{}},\"shipUpgrades\":{\"shipLevel\":2,\"maxFuel\":400,\"crewSize\":1,\"fuelEfficiency\":1.25,\"shipSpeed\":3,\"capabilities\":[]},\"shipChunks\":[]}".clone())
+    j.clone()
+}
+
+priv fn p6a_spawn_child(job: str, rpath: str, lpath: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    let me = std.sys.Process.self_path() ?? "".clone()
+    let args = std.os.args()
+    let cmd = std.sys.command(me.clone())
+    if args.len() > 0u64 { std.sys.arg(mut cmd, args[0u64].clone()) }
+    let envs = Vec.new<str>()
+    let vs = std.sys.Env.vars()
+    let vi = 0u64
+    while vi < vs.len() {
+        envs.push(p2a_cat(p2a_cat(vs[vi].0.clone(), "=".clone()), vs[vi].1.clone()))
+        vi = vi + 1u64
+    }
+    envs.push(p2a_cat("BLOODBOUND_P6A_JOB=".clone(), job.clone()))
+    envs.push(p2a_cat("BLOODBOUND_P6A_REPORT=".clone(), rpath.clone()))
+    envs.push(p2a_cat("BLOODBOUND_P6A_LOG=".clone(), lpath.clone()))
+    cmd.env = .Some(envs.clone())
+    try {
+        Option<std.sys.IoChild>.Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.IoChild>.None,
+    }
+}
+
+priv fn p6a_test_child_run() needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let jt = std.os.env("BLOODBOUND_P6A_JOB".clone()) ?? "".clone()
+    let rp = std.os.env("BLOODBOUND_P6A_REPORT".clone()) ?? "".clone()
+    let lp = std.os.env("BLOODBOUND_P6A_LOG".clone()) ?? "".clone()
+    let job = star_json_parse_value(jt.clone()) ?? std.json.Value.Null
+    let role = star_json_opt_key_string(job.clone(), "p6a_role".clone()) ?? "A".clone()
+    let port = (star_json_opt_key_uint(job.clone(), "p6a_port".clone()) ?? 0u64).to_u16()
+    let recv_max = star_json_opt_key_uint(job.clone(), "p6a_recv_max".clone()) ?? 65536u64
+    let dhex = star_json_opt_key_string(job.clone(), "p6a_digest".clone()) ?? "".clone()
+    let ver = (star_json_opt_key_uint(job.clone(), "p6a_version".clone()) ?? 747u64).to_u32()
+    let pl = p2a_player_load(job.clone()) ?? p2a_test_player_blank()
+    match tcp_connect_localhost(port.clone()) {
+        .None => {
+            let st = p6a_cli_new(role.clone(), pl.clone(), recv_max.clone())
+            st.err = "connect failed".clone()
+            let _ = p6a_write_log(lp.clone(), st.log.clone())
+            let _ = p2b_test_write(rp.clone(), p6a_cli_report_text(st.clone()))
+            assert false
+        },
+        .Some(fd) => {
+            let st0 = p6a_cli_new(role.clone(), pl.clone(), recv_max.clone())
+            let st = p6a_cli_session(p2b_end_new(move fd, recv_max.clone()), st0, png_hex_bytes(dhex.clone()), ver.clone())
+            let _ = p6a_write_log(lp.clone(), st.log.clone())
+            let _ = p2b_test_write(rp.clone(), p6a_cli_report_text(st.clone()))
+            assert st.ok && st.got_server_disconnect
+        },
+    }
+}
+
+priv fn p6a_run1(move ea: P2bEnd, st0: P6aSrvSt) -> P6aSrvSt needs { std.sys.Net, std.sys.Poll } {
+    let wc0 = p6a_srv_world_connect(st0.clone(), 0u8)
+    let sa = p6a_send_list_a(move ea, wc0.0.clone(), wc0.1.clone(), 0u64)
+    let dr = p6a_drain1(move sa.0, sa.1.clone(), P6A_DRAIN_NS)
+    let lp = p6a_srv_loop1(move dr.0, dr.1.clone())
+    let z = p2b_end_close(move lp.0)
+    lp.1.clone()
+}
+
+priv fn p6a_run3(move ea: P2bEnd, move eb: P2bEnd, st0: P6aSrvSt) -> P6aSrvSt needs { std.sys.Net, std.sys.Poll } {
+    let wc0 = p6a_srv_world_connect(st0.clone(), 0u8)
+    let sa = p6a_send_list_a(move ea, wc0.0.clone(), wc0.1.clone(), 0u64)
+    let wc1 = p6a_srv_world_connect(sa.1.clone(), 1u8)
+    let sb = p6a_send_list_b(move eb, wc1.0.clone(), wc1.1.clone(), 0u64)
+    let dr = p6a_drain(move sa.0, move sb.0, sb.1.clone(), P6A_DRAIN_NS)
+    let lp = p6a_srv_loop(move dr.0, move dr.1, dr.2.clone())
+    let z1 = p2b_end_close(move lp.0)
+    let z2 = p2b_end_close(move lp.1)
+    lp.2.clone()
+}
+
+test "P6a two process world packets" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        if p6a_test_is_child() {
+            p6a_test_child_run()
+        } else {
+            let psrv = p2a_srv_new()
+            let hexA = "aa00112233445566778899aabbccddee".clone()
+            let tmp = p6a_log_dir()
+            let logS = p2a_cat(tmp.clone(), "/bloodbound-p6a1-server.log".clone())
+            let logA = p2a_cat(tmp.clone(), "/bloodbound-p6a1-A.log".clone())
+            let repA = p2a_cat(tmp.clone(), "/bloodbound-p6a1-A.rep".clone())
+            match tcp_listen_localhost(0u16) {
+                .None => { assert false },
+                .Some(l) => {
+                    let port = tcp_local_port(l)
+                    let jobA = p6a_job_text(port.clone(), "A", hexA.clone(), "Alpha", "alpha", "pw-a", p2b_test_hex(psrv.assets_digest.clone()))
+                    match p6a_spawn_child(jobA, repA.clone(), logA.clone()) {
+                        .None => { std.sys.Net.close_quiet(move l); assert false },
+                        .Some(cA) => {
+                            match p2b_accept_within(l, P2B_ACCEPT_NS) {
+                                .None => { std.sys.Net.close_quiet(move l); assert false },
+                                .Some(fdA) => {
+                                    let lgA = p6a_srv_login(p2b_end_new(move fdA, P2B_RECV_MAX), psrv.clone(), 1u16)
+                                    std.sys.Net.close_quiet(move l)
+                                    assert lgA.ok && lgA.client_id == 1u64 && lgA.uuid_hex == hexA.clone()
+                                    assert p2a_bytes_eq(lgA.rx_types.clone(), p2a_test_u8([0i64, 13i64].to_vec()))
+                                    assert p2a_bytes_eq(lgA.tx_types.clone(), p2a_test_u8([1i64, 3i64, 7i64, 11i64, 12i64].to_vec()))
+                                    let s0 = p6a_srv_new()
+                                    let st0 = p6a_srv_set_peers(s0.clone(), p6a_peer_login(1u64, "A".clone(), "Alpha".clone(), hexA.clone(), lgA.rx_types.clone(), lgA.tx_types.clone()), p6a_peer_new(0u64, "".clone(), "".clone(), "".clone()), false)
+                                    let fin = p6a_run1(move lgA.end, st0.clone())
+                                    let _ = p6a_write_log(logS.clone(), fin.log.clone())
+                                    let ex1 = try {
+                                        std.sys.IoChild.wait_within(mut cA, P2B_CHILD_NS)?
+                                    } catch {
+                                        std.sys.IoError { .. } => Option<std.sys.Exit>.None,
+                                    }
+                                    let okc = match ex1 {
+                                        .Some(e) => p2b_test_exit_ok(e.clone()),
+                                        .None => false,
+                                    }
+                                    let z1 = try { std.sys.IoChild.close(move cA)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone(), timed_out: false, elapsed_ms: 0u64 } }
+                                    let rep = p2b_test_read(repA.clone())
+                                    assert fin.step == 9u64
+                                    assert p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_PROTOCOL_REQUEST) && p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_CLIENT_CONNECT)
+                                    assert p6a_has_type(fin.peers[0u64].tx_types.clone(), P6A_PT_WORLD_START)
+                                    assert p6a_has_type(fin.peers[0u64].tx_types.clone(), P6A_PT_CENTRAL_STRUCT)
+                                    assert p6a_has_type(fin.peers[0u64].tx_types.clone(), P6A_PT_TILE_ARRAY)
+                                    assert p6a_has_type(fin.peers[0u64].tx_types.clone(), P6A_PT_ENTITY_CREATE)
+                                    assert p6a_has_type(fin.peers[0u64].tx_types.clone(), P6A_PT_ENTITY_DESTROY)
+                                    assert p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_WORLD_START_ACK)
+                                    assert p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_ENTITY_CREATE)
+                                    assert p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_ENTITY_UPDATE_SET)
+                                    assert p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_MODIFY_TILE_LIST)
+                                    assert p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_ENTITY_INTERACT)
+                                    assert p6a_has_type(fin.peers[0u64].rx_types.clone(), P6A_PT_CLIENT_DISCONNECT_REQUEST)
+                                    assert fin.inter_seq == 1u64 && fin.npc_alive == false
+                                    assert em_size(fin.world.wsv.map.clone()) == 0i64
+                                    assert p6a_srv_snaps_has(fin.snaps.clone(), "step:8:id:1:x:18:y:16".clone())
+                                    assert p6a_srv_snaps_has(fin.snaps.clone(), "step:8:tile:101".clone())
+                                    assert okc
+                                    assert p2b_rep_get(rep.clone(), "role".clone()) == "A".clone()
+                                    assert p2b_rep_get(rep.clone(), "client_id".clone()) == "1".clone()
+                                    assert p2b_rep_get(rep.clone(), "ok".clone()) == "1".clone()
+                                    assert p2b_rep_get(rep.clone(), "world_started".clone()) == "1".clone()
+                                    assert p2b_rep_get(rep.clone(), "npc_seen".clone()) == "1".clone()
+                                    assert p2b_rep_get(rep.clone(), "npc_removed".clone()) == "1".clone()
+                                    assert p2b_rep_get(rep.clone(), "tile_seen".clone()) == "1".clone()
+                                    assert p2b_rep_get(rep.clone(), "tile_fg".clone()) == "101".clone()
+                                    assert p2b_rep_get(rep.clone(), "cmd_results".clone()) == "pong from server".clone()
+                                    assert p2b_rep_get(rep.clone(), "inter_results".clone()).contains("1:1:-65536".clone())
+                                    assert p2b_rep_get(rep.clone(), "chats".clone()).contains("hello from A".clone())
+                                    assert p2b_rep_get(rep.clone(), "rx_count".clone()) == p2b_test_num(fin.peers[0u64].n_tx.clone())
+                                    assert p2b_rep_get(rep.clone(), "tx_count".clone()) == p2b_test_num(fin.peers[0u64].n_rx.clone())
+                                    assert p2b_rep_get(rep.clone(), "interp_enabled".clone()) == "0".clone()
+                                    assert p2b_rep_get(rep.clone(), "interp_lead_us".clone()) == "0".clone()
+                                    assert p2b_rep_get(rep.clone(), "err".clone()) == "".clone()
+                                    assert p6a_csv_has(p2b_rep_get(rep.clone(), "rx_types".clone()), "21".clone())
+                                    assert p6a_csv_has(p2b_rep_get(rep.clone(), "rx_types".clone()), "25".clone())
+                                    assert p6a_csv_has(p2b_rep_get(rep.clone(), "rx_types".clone()), "26".clone())
+                                    assert p6a_csv_has(p2b_rep_get(rep.clone(), "rx_types".clone()), "50".clone())
+                                    assert p6a_csv_has(p2b_rep_get(rep.clone(), "rx_types".clone()), "52".clone())
+                                    assert p6a_csv_has(p2b_rep_get(rep.clone(), "tx_types".clone()), "51".clone())
+                                    assert p2b_rep_get(rep.clone(), "chunks".clone()) != "0".clone()
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+test "P6a three process coop world" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        if p6a_test_is_child() {
+            p6a_test_child_run()
+        } else {
+            let psrv = p2a_srv_new()
+            let hexA = "aa00112233445566778899aabbccddee".clone()
+            let hexB = "bb00112233445566778899aabbccddee".clone()
+            let tmp = p6a_log_dir()
+            let logS = p2a_cat(tmp.clone(), "/bloodbound-p6a3-server.log".clone())
+            let logA = p2a_cat(tmp.clone(), "/bloodbound-p6a3-A.log".clone())
+            let logB = p2a_cat(tmp.clone(), "/bloodbound-p6a3-B.log".clone())
+            let repA = p2a_cat(tmp.clone(), "/bloodbound-p6a3-A.rep".clone())
+            let repB = p2a_cat(tmp.clone(), "/bloodbound-p6a3-B.rep".clone())
+            match tcp_listen_localhost(0u16) {
+                .None => { assert false },
+                .Some(l) => {
+                    let port = tcp_local_port(l)
+                    let jobA = p6a_job_text(port.clone(), "A", hexA.clone(), "Alpha", "alpha", "pw-a", p2b_test_hex(psrv.assets_digest.clone()))
+                    match p6a_spawn_child(jobA, repA.clone(), logA.clone()) {
+                        .None => { std.sys.Net.close_quiet(move l); assert false },
+                        .Some(cA) => {
+                            match p2b_accept_within(l, P2B_ACCEPT_NS) {
+                                .None => { std.sys.Net.close_quiet(move l); assert false },
+                                .Some(fdA) => {
+                                    let lgA = p6a_srv_login(p2b_end_new(move fdA, P2B_RECV_MAX), psrv.clone(), 1u16)
+                                    let psrvB = psrv.clone()
+                                    psrvB.next_id = 2u64
+                                    let jobB = p6a_job_text(port.clone(), "B", hexB.clone(), "Beta", "beta", "pw-b", p2b_test_hex(psrv.assets_digest.clone()))
+                                    match p6a_spawn_child(jobB, repB.clone(), logB.clone()) {
+                                        .None => { std.sys.Net.close_quiet(move l); assert false },
+                                        .Some(cB) => {
+                                            match p2b_accept_within(l, P2B_ACCEPT_NS) {
+                                                .None => { std.sys.Net.close_quiet(move l); assert false },
+                                                .Some(fdB) => {
+                                                    let lgB = p6a_srv_login(p2b_end_new(move fdB, P2B_RECV_MAX), psrvB.clone(), 2u16)
+                                                    std.sys.Net.close_quiet(move l)
+                                                    assert lgA.ok && lgA.client_id == 1u64 && lgA.uuid_hex == hexA.clone() && lgA.name == "Alpha".clone()
+                                                    assert lgB.ok && lgB.client_id == 2u64 && lgB.uuid_hex == hexB.clone() && lgB.name == "Beta".clone()
+                                                    assert p6a_has_type(lgA.tx_types.clone(), P6A_PT_CONNECT_SUCCESS) && p6a_has_type(lgB.tx_types.clone(), P6A_PT_CONNECT_SUCCESS)
+                                                    let s0 = p6a_srv_new()
+                                                    let st0 = p6a_srv_set_peers(s0.clone(), p6a_peer_login(1u64, "A".clone(), "Alpha".clone(), hexA.clone(), lgA.rx_types.clone(), lgA.tx_types.clone()), p6a_peer_login(2u64, "B".clone(), "Beta".clone(), hexB.clone(), lgB.rx_types.clone(), lgB.tx_types.clone()), true)
+                                                    let fin = p6a_run3(move lgA.end, move lgB.end, st0.clone())
+                                                    let _ = p6a_write_log(logS.clone(), fin.log.clone())
+                                                    let ex1 = try {
+                                                        std.sys.IoChild.wait_within(mut cA, P2B_CHILD_NS)?
+                                                    } catch {
+                                                        std.sys.IoError { .. } => Option<std.sys.Exit>.None,
+                                                    }
+                                                    let okA = match ex1 {
+                                                        .Some(e) => p2b_test_exit_ok(e.clone()),
+                                                        .None => false,
+                                                    }
+                                                    let z1 = try { std.sys.IoChild.close(move cA)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone(), timed_out: false, elapsed_ms: 0u64 } }
+                                                    let ex2 = try {
+                                                        std.sys.IoChild.wait_within(mut cB, P2B_CHILD_NS)?
+                                                    } catch {
+                                                        std.sys.IoError { .. } => Option<std.sys.Exit>.None,
+                                                    }
+                                                    let okB = match ex2 {
+                                                        .Some(e) => p2b_test_exit_ok(e.clone()),
+                                                        .None => false,
+                                                    }
+                                                    let z2 = try { std.sys.IoChild.close(move cB)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone(), timed_out: false, elapsed_ms: 0u64 } }
+                                                    let ra = p2b_test_read(repA.clone())
+                                                    let rb = p2b_test_read(repB.clone())
+                                                    assert fin.step == 9u64 && fin.inter_seq == 2u64 && fin.npc_alive == false
+                                                    assert fin.peers[0u64].cid == 1u64 && fin.peers[1u64].cid == 2u64
+                                                    assert fin.peers[0u64].uuid_hex == hexA.clone() && fin.peers[1u64].uuid_hex == hexB.clone()
+                                                    assert fin.peers[0u64].uuid_hex != fin.peers[1u64].uuid_hex
+                                                    assert fin.peers[0u64].chat_sent == 1u64 && fin.peers[1u64].chat_sent == 1u64
+                                                    assert fin.peers[0u64].cmd_sent == 1u64 && fin.peers[1u64].cmd_sent == 1u64
+                                                    assert fin.peers[0u64].tiles_sent == 1u64 && fin.peers[1u64].tiles_sent == 1u64
+                                                    assert fin.peers[0u64].interacts == 1u64 && fin.peers[1u64].interacts == 1u64
+                                                    assert fin.peers[0u64].pos_updates >= 2u64 && fin.peers[1u64].pos_updates >= 2u64
+                                                    assert em_size(fin.world.wsv.map.clone()) == 0i64
+                                                    assert p6a_srv_snaps_has(fin.snaps.clone(), "step:8:id:-65536:x:21.5:y:16".clone())
+                                                    assert p6a_srv_snaps_has(fin.snaps.clone(), "step:8:id:-131072:x:24:y:16".clone())
+                                                    assert p6a_srv_snaps_has(fin.snaps.clone(), "step:8:id:1:x:18:y:16".clone())
+                                                    assert p6a_srv_snaps_has(fin.snaps.clone(), "step:8:tile:101".clone())
+                                                    assert okA && okB
+                                                    assert p2b_rep_get(ra.clone(), "role".clone()) == "A".clone()
+                                                    assert p2b_rep_get(ra.clone(), "client_id".clone()) == "1".clone()
+                                                    assert p2b_rep_get(ra.clone(), "ok".clone()) == "1".clone()
+                                                    assert p2b_rep_get(ra.clone(), "world_started".clone()) == "1".clone()
+                                                    assert p2b_rep_get(ra.clone(), "own_id".clone()) == "-65536".clone()
+                                                    assert p2b_rep_get(ra.clone(), "own_x".clone()) == "21.5".clone()
+                                                    assert p2b_rep_get(ra.clone(), "own_y".clone()) == "16".clone()
+                                                    assert p2b_rep_get(ra.clone(), "peer_id".clone()) == "-131072".clone()
+                                                    assert p2b_rep_get(ra.clone(), "peer_x".clone()) == "24".clone()
+                                                    assert p2b_rep_get(ra.clone(), "peer_y".clone()) == "16".clone()
+                                                    assert p2b_rep_get(ra.clone(), "npc_seen".clone()) == "1".clone()
+                                                    assert p2b_rep_get(ra.clone(), "npc_removed".clone()) == "1".clone()
+                                                    assert p2b_rep_get(ra.clone(), "tile_seen".clone()) == "1".clone()
+                                                    assert p2b_rep_get(ra.clone(), "tile_fg".clone()) == "101".clone()
+                                                    assert p2b_rep_get(ra.clone(), "cmd_results".clone()) == "pong from server".clone()
+                                                    assert p2b_rep_get(ra.clone(), "inter_results".clone()).contains("1:1:-65536".clone())
+                                                    assert p2b_rep_get(ra.clone(), "chats".clone()).contains("hello from A".clone())
+                                                    assert p2b_rep_get(ra.clone(), "chats".clone()).contains("hello from B".clone())
+                                                    assert p2b_rep_get(ra.clone(), "rx_count".clone()) == p2b_test_num(fin.peers[0u64].n_tx.clone())
+                                                    assert p2b_rep_get(ra.clone(), "tx_count".clone()) == p2b_test_num(fin.peers[0u64].n_rx.clone())
+                                                    assert p2b_rep_get(ra.clone(), "clock_n".clone()) == "9".clone()
+                                                    assert p2b_rep_get(ra.clone(), "step_ticks".clone()) == "9".clone()
+                                                    assert p2b_rep_get(ra.clone(), "interp_enabled".clone()) == "0".clone()
+                                                    assert p2b_rep_get(ra.clone(), "interp_lead_us".clone()) == "0".clone()
+                                                    assert p2b_rep_get(ra.clone(), "err".clone()) == "".clone()
+                                                    assert p2b_rep_get(rb.clone(), "role".clone()) == "B".clone()
+                                                    assert p2b_rep_get(rb.clone(), "client_id".clone()) == "2".clone()
+                                                    assert p2b_rep_get(rb.clone(), "ok".clone()) == "1".clone()
+                                                    assert p2b_rep_get(rb.clone(), "world_started".clone()) == "1".clone()
+                                                    assert p2b_rep_get(rb.clone(), "own_id".clone()) == "-131072".clone()
+                                                    assert p2b_rep_get(rb.clone(), "own_x".clone()) == "24".clone()
+                                                    assert p2b_rep_get(rb.clone(), "own_y".clone()) == "16".clone()
+                                                    assert p2b_rep_get(rb.clone(), "peer_id".clone()) == "-65536".clone()
+                                                    assert p2b_rep_get(rb.clone(), "peer_x".clone()) == "21.5".clone()
+                                                    assert p2b_rep_get(rb.clone(), "peer_y".clone()) == "16".clone()
+                                                    assert p2b_rep_get(rb.clone(), "npc_seen".clone()) == "1".clone()
+                                                    assert p2b_rep_get(rb.clone(), "npc_removed".clone()) == "1".clone()
+                                                    assert p2b_rep_get(rb.clone(), "tile_seen".clone()) == "1".clone()
+                                                    assert p2b_rep_get(rb.clone(), "tile_fg".clone()) == "101".clone()
+                                                    assert p2b_rep_get(rb.clone(), "cmd_results".clone()) == "".clone()
+                                                    assert p2b_rep_get(rb.clone(), "inter_results".clone()).contains("1:1:-131072".clone())
+                                                    assert p2b_rep_get(rb.clone(), "chats".clone()).contains("hello from A".clone())
+                                                    assert p2b_rep_get(rb.clone(), "chats".clone()).contains("hello from B".clone())
+                                                    assert p2b_rep_get(rb.clone(), "rx_count".clone()) == p2b_test_num(fin.peers[1u64].n_tx.clone())
+                                                    assert p2b_rep_get(rb.clone(), "tx_count".clone()) == p2b_test_num(fin.peers[1u64].n_rx.clone())
+                                                    assert p2b_rep_get(rb.clone(), "clock_n".clone()) == "9".clone()
+                                                    assert p2b_rep_get(rb.clone(), "step_ticks".clone()) == "9".clone()
+                                                    assert p2b_rep_get(rb.clone(), "interp_enabled".clone()) == "0".clone()
+                                                    assert p2b_rep_get(rb.clone(), "interp_lead_us".clone()) == "0".clone()
+                                                    assert p2b_rep_get(rb.clone(), "err".clone()) == "".clone()
+                                                    assert p6a_csv_has(p2b_rep_get(ra.clone(), "rx_types".clone()), "52".clone())
+                                                    assert p6a_csv_has(p2b_rep_get(rb.clone(), "rx_types".clone()), "52".clone())
+                                                    assert p6a_csv_has(p2b_rep_get(ra.clone(), "tx_types".clone()), "53".clone())
+                                                    assert p6a_csv_has(p2b_rep_get(rb.clone(), "tx_types".clone()), "53".clone())
+                                                    assert p6a_csv_has(p2b_rep_get(ra.clone(), "rx_types".clone()), "18".clone()) == false
+                                                    assert p6a_csv_has(p2b_rep_get(ra.clone(), "tx_types".clone()), "39".clone())
+                                                    assert p6a_csv_has(p2b_rep_get(rb.clone(), "rx_types".clone()), "27".clone())
+                                                    assert p6a_csv_has(p2b_rep_get(ra.clone(), "rx_types".clone()), "27".clone())
+                                                    assert p6a_pos_close(21.5f32, 16.0f32, 21.5f32, 16.0f32, P6A_POS_TOL)
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+test "P6a interpolation reference tolerance" {
+    let def = interp_from_config(std.json.Value.Null)
+    assert interp_enabled(def.clone()) == false
+    assert interp_extrapolation_hint(def.clone()) == 0i64
+    assert interp_lead_time(def.clone()) == 0.0f32
+    let cf = std.json.Value.parse("{\"interpolationEnabled\": true, \"entityUpdateDelta\": 3, \"stepLead\": 6, \"extrapolationHint\": 2, \"stepTrackFactor\": 0.5, \"stepMaxDistance\": 6}")?
+    let it0 = interp_from_config(cf.clone())
+    assert interp_enabled(it0.clone()) && interp_extrapolation_hint(it0.clone()) == 2i64
+    let it1 = interp_update(interp_receive(it0.clone(), 100.0), 0.016)
+    let lead1 = interp_lead_time(it1.clone())
+    assert lead1 > 0.09f32 && lead1 < 0.11f32
+    let it2 = interp_update(it1.clone(), 0.032)
+    let lead2 = interp_lead_time(it2.clone())
+    assert lead2 > 0.09f32 && lead2 < 0.11f32
+    assert P6A_POS_TOL == 0.0f32 && P6A_INTERP_LEAD_US == 0i64
+    assert p6a_pos_close(20.0f32, 16.0f32, 20.0f32, 16.0f32, P6A_POS_TOL)
+    assert p6a_pos_close(20.0f32, 16.0f32, 20.01f32, 16.0f32, P6A_POS_TOL) == false
+    assert p6a_pos_close(21.5f32, 16.0f32, 21.5f32, 16.0f32, P6A_POS_TOL)
+}
