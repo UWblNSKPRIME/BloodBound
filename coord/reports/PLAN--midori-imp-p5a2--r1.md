@@ -34,11 +34,11 @@ behaviour are unchanged; the `--mods-plan` driver is switched to the P5a-2 super
 
 Parts (append order for ORC: `impl1.blood` then `tests1.blood` at the end of `main.blood`):
 
-- `/tmp/midori/p5a2/parts/impl1.blood` — 813 lines, prefix `p5a2_` / `P5a2*`, SHA256 `281b7d339c5d…cb624ac`.
+- `/tmp/midori/p5a2/parts/impl1.blood` — 873 lines, prefix `p5a2_` / `P5a2*`, SHA256 `c248c66d3179…3cc59c79`.
 - `/tmp/midori/p5a2/parts/tests1.blood` — 150 lines, 2 tests `bloodbound.P5a2 …` + fixture helpers, SHA256
   `74ba519d0730…651db22`.
 - Probe: `/tmp/midori/p5a2/probe/` — `main.blood` at HEAD 43be5b3 (169 238 lines, P5a-1 integrated, P5a-3 not)
-  + 813 + 150 plus the wiring below (= 170 205 lines).
+  + 873 + 150 plus the wiring below (= 170 265 lines).
   Symbols `p5a2_|P5a2|P5A2_` in `main.blood`: 0.
 
 ### Ops added (host op string → Lua method)
@@ -165,6 +165,52 @@ and `setConfigurationPath("obj.value", 42)` succeed and `getConfigurationPath("o
 `/gen.json` `{"b":2}`, `/data.json` `{"a":1,"b":99}`, `/gone.json` absent, `origin("/gen.json")` =
 `…/mods/alpha::onLoad`; `assetSources` fails with the original Lua nil-call message above.
 
+## Performance fix (r2)
+
+Regression after integration (9f40c05): `bloodbound.exe --mods-plan --clean` on the real sources
+(`packed.pak` 50 387 entries + `OpenStarbound/assets/opensb`) took **6 min 30 s** (Captain's run; my own run of
+the 9f40c05 exe hit a 45 s timeout and the instrumented build showed 177 `assets.patch` calls per 10 s, ~55 ms
+each) and stopped at `opensb` postLoad line 63. Profiling counters (`OP`/`GROUP` prints and per-section wall
+clock, before/after) gave two causes:
+
+- **Deep copy of `LiveAssets`/`LiveIndex.entries` on every host call**: `p5a2_host`/`p5a2_host_ops` passed
+  `assets.clone()` into each helper, and `p5a2_base_exists`/`p5a2_base_read` copied `assets.sources[ix]` (the
+  50 387-entry index map). `assets.patch` does two existence checks per object × ~1400 objects, plus
+  `assets.byExtension`/`assets.scan` over the whole index. The existing `live_asset` → `e218c_pakh_view` path also
+  clones the same map per hit, so the P5a-2 helpers must not go through it.
+- **Quadratic dedupe**: `p5a2_all_paths` used `Vec.contains` over the 50 387 paths for `byExtension`/`scan`
+  (O(n²) string compares).
+
+Fix in `impl1.blood`:
+
+1. `p5a2_all_paths` dedupes with `std.Map<str, bool>` (`seen.lookup_str`/`insert`) instead of `Vec.contains`.
+2. `p5a2_base_exists` checks `entries.lookup_str` / directory `stat` directly; `p5a2_base_read` reads a pak entry
+   with `read_exact_at(fd, span.0, span.1)` from the already-open fd (no `LiveIndex`/index clone). `visible_exists`
+   / `visible_bytes` / `assets.bytes` use these, and `assets.exists`/`bytes`/`patch` on real sources no longer call
+   `live_asset` (`e218c_pakh_view`).
+3. Inside the P5a-2 dispatch `assets` is passed by borrow (no `.clone()` on the 50k-entry source list per host op);
+   `assets.add`/`add_image`/patch update `mem.current` in place instead of rebuilding a whole `P5a2Mem`.
+
+Measured (same real sources, `SDL_*` dummy, `--clean --mods-plan`):
+
+| build | result |
+|---|---|
+| integrated 9f40c05 exe (before) | 6 min 30 s (Captain); my run >45 s timeout, instrumented ~55 ms per `assets.patch` (177 in 10 s) |
+| intermediate (all_paths map only, before clone fix) | >120 s timeout (still ~7 ms per patch from the index clone) |
+| fixed (`/tmp/midori/p5a2/perf/bound.exe`, built from current integrated main + new `impl1.blood`) | **3.07 s** real, runs to the end: 1 call, 1 script, error line 63 (existing `sb.parseJson` missing in the prelude, not a P5a-2 op) |
+
+Command for the measurement:
+
+```bash
+cd /tmp/midori/p5a2/perf && SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+  time ./bound.exe --steam D:/Steam/steamapps/common/Starbound \
+  --opensb D:/Projects/BloodStarBound/OpenStarbound/assets/opensb --clean --mods-plan
+```
+
+Output: `BloodBound: mods plan ok sources=2 calls=1 scripts=1 errors=1 exit=0` in 3.07 s.
+Re-verification on the fixed parts: `blood check probe.blood` ok; `bloodbound.P5a2` 2/2; full probe suite
+782/782 (85.3 s); check-comments 0; playable parts ok; live fixture `/tmp/midori/p5a2/live` output unchanged.
+
 ## Changes for ORC
 
 Baseline: HEAD 43be5b3 (main.blood 169 238 lines, P5a-1 only). Apply the two anchor edits by text and point
@@ -190,7 +236,8 @@ Baseline: HEAD 43be5b3 (main.blood 169 238 lines, P5a-1 only). Apply the two anc
 4. If P5a-3 is integrated in the same main, its `p5a3_run`/`p5a3_pass` (which currently call `p5a1_group`) must
    thread one `P5a2Mem` across onLoad/postLoad and call `p5a2_group(...)` so `assets.add` from onLoad is visible to
    postLoad; the `--mods-plan` session then stays `p5a3_mods_session`.
-5. Append `parts/impl1.blood` + `parts/tests1.blood` at the end of `main.blood`.
+5. Append `parts/impl1.blood` + `parts/tests1.blood` at the end of `main.blood` (on the integrated main 9f40c05 the
+   already-appended `p5a2_*` block is replaced by the new `impl1.blood` — same symbols, plus the performance fix).
 
 ## Deferred / Injected / Divergence
 

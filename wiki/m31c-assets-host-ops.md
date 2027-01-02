@@ -8,7 +8,7 @@ Integrated 2027-01-02: `main.blood` 172 400–173 362 (`p5a2_*`, 2 test blocks `
 
 ## Measured on the real profile
 
-`bloodbound.exe --mods-plan --clean` now runs the `opensb` postLoad script to line 63 (`assets.parseJson` still missing) and takes about 6m30s, where P5a-1 alone answered in seconds — the script does far more work once these ops exist. Flagged for the next P5a wave.
+`bloodbound.exe --mods-plan --clean` first took about 6m30s (the `opensb` postLoad script reaches line 63 and stops at `assets.parseJson`, which is still missing). The r3 fix removed the per-call clones of the 50 387-entry `LiveIndex.entries` and the O(n²) `Vec.contains` in `p5a2_all_paths` (direct `entries.lookup_str` + `read_exact_at`, borrowed assets, `std.Map` dedup, in-place `mem.current`): after it the clean plan is **2.97 s** and the real workshop profile (102 sources) **5.06 s**.
 
 ## Gates (blood 0.0.30, `SDL_VIDEODRIVER=dummy`)
 
