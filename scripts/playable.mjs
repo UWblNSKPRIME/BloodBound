@@ -74,6 +74,49 @@ const SCENARIOS = {
       { id: "title.frames", kind: "frames", dir: "title" },
     ],
   },
+  persist: {
+    command: "persist",
+    revision: 1,
+    checks: [
+      {
+        id: "persist.play",
+        kind: "persist",
+        step: "play",
+        profile: "main",
+        expect: /BloodBound: persist play ok uuid=00112233445566778899aabbccddeeff world=20x50 chunks=7 tile=3,25:65535:65531 object=chest1 slot=extra:0:stone:1 exit=0/,
+      },
+      {
+        id: "persist.reopen",
+        kind: "persist",
+        step: "reopen",
+        profile: "main",
+        expect: /BloodBound: persist reopen ok matched=5 uuid=00112233445566778899aabbccddeeff world=20x50 chunks=7 tile=3,25:65535:65531 object=chest1 slot=extra:0:stone:1 exit=0/,
+      },
+      {
+        id: "persist.clean",
+        kind: "persist",
+        step: "clean",
+        profile: "clean",
+        expect: /BloodBound: persist clean ok edits=0 tile=3,25:100:65535 uuid=none exit=0/,
+      },
+      {
+        id: "persist.repeat",
+        kind: "persist",
+        step: "repeat",
+        profile: "main",
+        expect: /BloodBound: persist repeat ok writes=2 reads=2 equal=1 leftovers=0 exit=0/,
+      },
+      {
+        id: "persist.error",
+        kind: "persist",
+        step: "error",
+        profile: "error",
+        source: "main",
+        expect: /BloodBound: persist error ok blocked=2 kept=1 retry=1 exit=0/,
+      },
+      { id: "persist.files", kind: "persist-files", profile: "main" },
+    ],
+  },
   session: { command: "session", revision: 0, checks: [] },
   enter: { command: "enter", revision: 0, checks: [] },
   release: { command: "release", revision: 0, checks: [] },
@@ -174,9 +217,57 @@ function titleFramesProblems(dir, log) {
   return { problems, frames };
 }
 
-function runCheck(check, runDir, timeoutMs) {
+function runCheck(check, runDir, timeoutMs, seed) {
   const logFile = path.join(runDir, "logs", `${check.id}.log`);
   const started = Date.now();
+  if (check.kind === "persist") {
+    const dir = path.join(runDir, "persist");
+    mkdirSync(dir, { recursive: true });
+    const profile = path.join(runDir, "profiles", check.profile);
+    mkdirSync(path.dirname(profile), { recursive: true });
+    const request = { step: check.step, profile, seed };
+    if (check.source) request.source = path.join(runDir, "profiles", check.source);
+    writeBounded(path.join(dir, "request.json"), JSON.stringify(request));
+    const r = exe(["--persist-run", dir, "--workshop", WORKSHOP], timeoutMs);
+    const output = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+    writeBounded(logFile, output);
+    const exitCode = r.status ?? (r.error ? 1 : 0);
+    return {
+      id: check.id,
+      ok: exitCode === 0 && check.expect.test(output),
+      exitCode,
+      timedOut: r.error?.code === "ETIMEDOUT" || Boolean(r.signal),
+      durationMs: Date.now() - started,
+      log: path.relative(runDir, logFile),
+      expected: String(check.expect),
+      actual: output.trim().split(/\r?\n/).slice(-1).join("").slice(0, 300),
+    };
+  }
+  if (check.kind === "persist-files") {
+    const prof = path.join(runDir, "profiles", check.profile);
+    const files = (d) => (existsSync(d) ? readdirSync(d) : []);
+    const chunks = files(path.join(prof, "universe", "12_34_56_3_1.world", "chunks"));
+    const players = files(path.join(prof, "player"));
+    const need = ["00.chk", "0100000000.chk", "0100000001.chk", "0200000000.chk", "0200000001.chk", "03fc223d74.chk", "0400000001.chk"];
+    const problems = need.filter((n) => !chunks.includes(n)).map((n) => `missing ${n}`);
+    if (chunks.some((n) => n.endsWith(".new")) || players.some((n) => n.endsWith(".new"))) problems.push("stale .new");
+    if (!players.includes("00112233445566778899aabbccddeeff.player")) problems.push("player file");
+    const metaPath = path.join(prof, "player", "metadata");
+    if (existsSync(metaPath)) {
+      const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+      if (JSON.stringify(meta.order) !== JSON.stringify(["00112233445566778899aabbccddeeff"])) problems.push("metadata order");
+    } else problems.push("metadata file");
+    return {
+      id: check.id,
+      ok: problems.length === 0,
+      exitCode: 0,
+      timedOut: false,
+      durationMs: Date.now() - started,
+      log: "",
+      expected: "7 chunk files, character file, metadata order, no .new",
+      actual: problems.length ? problems.join("; ") : `chunks ${chunks.length} players ${players.length}`,
+    };
+  }
   if (check.kind === "frames") {
     const dir = path.join(runDir, check.dir);
     const logPath = path.join(dir, "events.log");
@@ -278,7 +369,7 @@ function runScenario(name, opts) {
       results.push({ id: check.id, ok: null, skipped: true, reason: "--skip-gates" });
       continue;
     }
-    results.push(runCheck(check, runDir, opts.timeoutMs));
+    results.push(runCheck(check, runDir, opts.timeoutMs, opts.seed));
     process.stdout.write(`${results.at(-1).ok ? "ok  " : results.at(-1).skipped ? "skip" : "FAIL"} ${check.id}\n`);
   }
 
@@ -302,7 +393,7 @@ function runScenario(name, opts) {
   const report = [
     `# Playable ${name} run ${runId}`,
     "",
-    `- scenario: baseline r${scenario.revision}; seed ${opts.seed}`,
+    `- scenario: ${scenario.command} r${scenario.revision}; seed ${opts.seed}`,
     `- started: ${manifestAfter.startedAt}; finished: ${manifestAfter.finishedAt}`,
     `- inputs: main.blood ${manifestAfter.inputs.mainBlood.sha256}; exe ${manifestAfter.outputs.exeAfter}`,
     `- sources: ${(manifestAfter.sources ?? []).length}`,
@@ -358,7 +449,7 @@ function notYet(name) {
 }
 
 function usage() {
-  console.log("usage: bun scripts/playable.mjs <baseline|title|session|enter|release> [--seed N] [--out DIR] [--skip-gates] [--timeout-ms N]");
+  console.log("usage: bun scripts/playable.mjs <baseline|title|persist|session|enter|release> [--seed N] [--out DIR] [--skip-gates] [--timeout-ms N]");
   console.log("       bun scripts/playable.mjs parts <file>...   (comment hygiene on sandbox parts before append)");
 }
 

@@ -64364,6 +64364,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
     let local = false
     let check = false
     let title_dir = ""
+    let persist_dir = ""
     let clean = false
     let query = ""
     let i = 0u64
@@ -64371,7 +64372,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
         let arg = args[i].clone()
         i += 1u64
         if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("BloodBound | Blood runtime preview\n  --check                 validate sources and title config\n  --steam DIR             Starbound installation\n  --pak FILE              explicit base package\n  --opensb DIR_OR_PAK      OpenStarbound resources\n  --mods DIR              additional mod directory (repeatable)\n  --steam-mods            include Steam installation mods\n  --workshop DIR          Steam workshop/content/211820\n  --clean                 skip automatic mods directory\n  --json /path            print merged JSON asset\n  --title-run DIR        run the scripted title session and save frames + events.log\n")?
+            std.sys.Stdio.write_out("BloodBound | Blood runtime preview\n  --check                 validate sources and title config\n  --steam DIR             Starbound installation\n  --pak FILE              explicit base package\n  --opensb DIR_OR_PAK      OpenStarbound resources\n  --mods DIR              additional mod directory (repeatable)\n  --steam-mods            include Steam installation mods\n  --workshop DIR          Steam workshop/content/211820\n  --clean                 skip automatic mods directory\n  --json /path            print merged JSON asset\n  --title-run DIR        run the scripted title session and save frames + events.log\n  --persist-run DIR     run one persist step from DIR/request.json, write DIR/<step>.log\n")?
             return 0u8
         } else if arg == "--check" { check = true }
         else if arg == "--clean" { clean = true }
@@ -64387,6 +64388,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
             else if arg == "--workshop" { workshop = value.clone() }
             else if arg == "--json" { query = value.clone(); check = true }
             else if arg == "--title-run" { title_dir = value.clone() }
+            else if arg == "--persist-run" { persist_dir = value.clone() }
             else { return live_fail("Unknown option $arg")? }
         }
     }
@@ -64422,6 +64424,13 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
         std.sys.Stdio.write_out(r.msg.clone())?
         std.sys.Stdio.write_out("\n".clone())?
         e218c_live_close(assets)
+        return r.exit_code
+    }
+    if persist_dir != "" {
+        e218c_live_close(assets)
+        let r = p4z_persist_session(persist_dir.clone())
+        std.sys.Stdio.write_out(r.msg.clone())?
+        std.sys.Stdio.write_out("\n".clone())?
         return r.exit_code
     }
     let target = if query == "" { "/interface/windowconfig/title.config" } else { query.clone() }
@@ -167277,5 +167286,1429 @@ test "bloodbound.P4u storage index classifies player, ship, world and mod saves"
         assert idx[4u64].0 == "unique-abc.world".clone() && idx[4u64].1 == "world".clone()
         assert idx[5u64].0 == "universe.dat".clone() && idx[5u64].1 == "settings".clone()
         let _ = p4u_remove_path(root.clone())
+    }
+}
+// P4a-3 crafting driver over idb_* recipes and pinv_* inventory: frontend/StarCraftingInterface.cpp:268-271,292-301,
+// 428-480,506-560,563-594,736-744; game/StarItemDatabase.cpp:296-316,355-386. Injected: P4a idb_*, pinv_* value cores;
+// Deferred: world drop for spill, collectables, blueprint markAsRead, audio and UI refresh, admin crafting.
+
+priv const P4C_QUEUE_MAX: u64 = 64u64
+
+priv struct P4cOrder { recipe: Recipe, remaining: u64, timer: f64 }
+priv struct P4cCraft {
+    inv: Pinv,
+    idb: EgItemDb,
+    queue: Vec<P4cOrder>,
+    active: bool,
+    craft_count: u64,
+    max_spin: u64,
+    disable_timer: bool,
+    spill: Vec<EgItem>,
+}
+priv struct P4cRes { ok: bool, etype: str, err: str, craft: P4cCraft }
+priv struct P4cInvRes { ok: bool, etype: str, err: str, inv: Pinv }
+
+priv fn p4c_res_ok(craft: P4cCraft) -> P4cRes {
+    P4cRes { ok: true, etype: "".clone(), err: "".clone(), craft: craft.clone() }
+}
+priv fn p4c_res_err(etype: str, err: str, craft: P4cCraft) -> P4cRes {
+    P4cRes { ok: false, etype: etype.clone(), err: err.clone(), craft: craft.clone() }
+}
+priv fn p4c_new(inv: Pinv, idb: EgItemDb) -> P4cCraft {
+    P4cCraft {
+        inv: inv.clone(),
+        idb: idb.clone(),
+        queue: Vec.new<P4cOrder>(),
+        active: false,
+        craft_count: 1u64,
+        max_spin: 1000u64,
+        disable_timer: false,
+        spill: Vec.new<EgItem>(),
+    }
+}
+priv fn p4c_set_craft_count(c0: P4cCraft, n: u64) -> P4cCraft {
+    let c = c0.clone()
+    c.craft_count = if n == 0u64 { 1u64 } else { n }
+    c
+}
+priv fn p4c_set_disable_timer(c0: P4cCraft, flag: bool) -> P4cCraft {
+    let c = c0.clone()
+    c.disable_timer = flag
+    c
+}
+priv fn p4c_set_max_spin(c0: P4cCraft, n: u64) -> P4cCraft {
+    let c = c0.clone()
+    c.max_spin = n
+    c
+}
+
+// Recipe from JSON config with the C++ defaultCraftDuration fallback (StarItemDatabase.cpp:372).
+priv fn p4c_recipe_from_cfg(db: ItemDb, cfg: std.json.Value, defaults: std.json.Value) -> Option<Recipe> {
+    let pr = idb_parse_recipe(db.clone(), cfg.clone())
+    if pr is .Some(r0) {
+        let d = idb_recipe_duration(cfg.clone(), defaults.clone())
+        return .Some(Recipe { inputs: r0.inputs.clone(), output: r0.output.clone(), curr_ins: r0.curr_ins.clone(), groups: r0.groups.clone(), duration: d, match_params: r0.match_params, output_rarity: r0.output_rarity, gui_filter: r0.gui_filter.clone() })
+    }
+    .None
+}
+
+priv fn p4c_cur_get(cs: Vec<(str, u64)>, name: str) -> u64 {
+    let i = 0u64
+    while i < cs.len() {
+        if cs[i].0 == name { return cs[i].1 }
+        i = i + 1u64
+    }
+    0u64
+}
+
+// availableItems() / availableCurrencies() in the Vec<ScDef> shape idb_* consumes.
+priv fn p4c_bag(inv: Pinv) -> Vec<ScDef> {
+    let nr = pinv_available_items(inv.clone())
+    let out = Vec.new<ScDef>()
+    let i = 0u64
+    while i < nr.entries.len() {
+        out.push(ScDef { name: desc_key(desc_singular(nr.entries[i].0.clone())), is_pct: false, val: nr.entries[i].1.to_f64() })
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p4c_currs(inv: Pinv) -> Vec<ScDef> {
+    let cs = pinv_available_currencies(inv.clone())
+    let out = Vec.new<ScDef>()
+    let i = 0u64
+    while i < cs.len() {
+        out.push(ScDef { name: cs[i].0.clone(), is_pct: false, val: cs[i].1.to_f64() })
+        i = i + 1u64
+    }
+    out.clone()
+}
+priv fn p4c_can_make(c: P4cCraft, r: Recipe) -> bool {
+    idb_can_make(r.clone(), p4c_bag(c.inv.clone()), p4c_currs(c.inv.clone()))
+}
+priv fn p4c_max_craftable(c: P4cCraft, r: Recipe) -> u64 {
+    let m = idb_max_craftable(r.clone(), p4c_bag(c.inv.clone()), p4c_currs(c.inv.clone()))
+    if c.max_spin < m { c.max_spin } else { m }
+}
+
+// consumeIngredients (StarCraftingInterface.cpp:506-542): check currencies and normalized bag, then consume.
+priv fn p4c_consume_ingredients(inv0: Pinv, r: Recipe, count: u64) -> P4cInvRes {
+    let inv = inv0.clone()
+    let bag = p4c_bag(inv.clone())
+    let currs = pinv_available_currencies(inv.clone())
+    let i = 0u64
+    while i < r.curr_ins.len() {
+        let need = r.curr_ins[i].val.to_u64() * count
+        let have = p4c_cur_get(currs.clone(), r.curr_ins[i].name.clone())
+        if have < need {
+            let em = "Insufficient currency '".clone()
+            em.push(r.curr_ins[i].name.clone())
+            em.push("' for recipe '".clone())
+            em.push(r.output.name.clone())
+            em.push("': need ${need}, have ${have}".clone())
+            return P4cInvRes { ok: false, etype: "InsufficientIngredients".clone(), err: em.clone(), inv: inv.clone() }
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < r.inputs.len() {
+        let inp = r.inputs[j].clone()
+        let need = inp.count * count
+        let have = idb_get_count(bag.clone(), inp.clone(), r.match_params)
+        if have < need {
+            let em = "Insufficient item '".clone()
+            em.push(inp.name.clone())
+            em.push("' for recipe '".clone())
+            em.push(r.output.name.clone())
+            em.push("': need ${need}, have ${have}".clone())
+            return P4cInvRes { ok: false, etype: "InsufficientIngredients".clone(), err: em.clone(), inv: inv.clone() }
+        }
+        j = j + 1u64
+    }
+    let a = 0u64
+    while a < r.curr_ins.len() {
+        let need = r.curr_ins[a].val.to_u64()
+        if need > 0u64 {
+            let cr = pinv_consume_currency(inv.clone(), r.curr_ins[a].name.clone(), need * count)
+            inv = cr.inv.clone()
+            if cr.ok == false { return P4cInvRes { ok: false, etype: cr.etype.clone(), err: cr.err.clone(), inv: inv.clone() } }
+            if cr.flag == false {
+                let em = "Insufficient currency '".clone()
+                em.push(r.curr_ins[a].name.clone())
+                em.push("' for recipe '".clone())
+                em.push(r.output.name.clone())
+                em.push("'".clone())
+                return P4cInvRes { ok: false, etype: "InsufficientIngredients".clone(), err: em.clone(), inv: inv.clone() }
+            }
+        }
+        a = a + 1u64
+    }
+    let b = 0u64
+    while b < r.inputs.len() {
+        let inp = r.inputs[b].clone()
+        if count > 0u64 {
+            let d = SDesc { name: inp.name.clone(), params: inp.params.clone(), count: inp.count * count }
+            let cr2 = pinv_consume_items(inv.clone(), d.clone(), r.match_params)
+            inv = cr2.inv.clone()
+            if cr2.ok == false { return P4cInvRes { ok: false, etype: cr2.etype.clone(), err: cr2.err.clone(), inv: inv.clone() } }
+        }
+        b = b + 1u64
+    }
+    P4cInvRes { ok: true, etype: "".clone(), err: "".clone(), inv: inv.clone() }
+}
+
+// craft(count) (StarCraftingInterface.cpp:563-594) on the head order.
+priv fn p4c_craft_head(c0: P4cCraft, count: u64) -> P4cRes {
+    let c = c0.clone()
+    if c.queue.len() == 0u64 { return p4c_res_err("NoRecipe".clone(), "craft queue is empty".clone(), c.clone()) }
+    let r = c.queue[0u64].recipe.clone()
+    let cr = p4c_consume_ingredients(c.inv.clone(), r.clone(), count)
+    c.inv = cr.inv.clone()
+    if cr.ok == false {
+        c.active = false
+        return p4c_res_err(cr.etype.clone(), cr.err.clone(), c.clone())
+    }
+    let remaining = r.output.count * count
+    while remaining > 0u64 {
+        let d = SDesc { name: r.output.name.clone(), params: r.output.params.clone(), count: remaining }
+        let ir = eg_idb_item(c.idb.clone(), d.clone(), .None, .None, false, Vec.new<BuilderOutcome>(), .None)
+        c.idb = ir.db.clone()
+        if ir.ok == false {
+            c.active = false
+            return p4c_res_err("ItemException".clone(), ir.err.clone(), c.clone())
+        }
+        let made = ir.item ?? eg_item_dummy()
+        if made.count == 0u64 {
+            c.active = false
+            return p4c_res_err("CraftException".clone(), "crafted item '${r.output.name}' has zero count".clone(), c.clone())
+        }
+        remaining = remaining - made.count
+        let gr = pinv_add_items(c.inv.clone(), .Some(made.clone()), c.idb.clone())
+        c.inv = gr.inv.clone()
+        if gr.ok == false {
+            c.active = false
+            return p4c_res_err(gr.etype.clone(), gr.err.clone(), c.clone())
+        }
+        if gr.item is .Some(sp) { c.spill.push(sp.clone()) }
+    }
+    let head = c.queue[0u64].clone()
+    if count >= head.remaining {
+        let q = Vec.new<P4cOrder>()
+        let qi = 1u64
+        while qi < c.queue.len() {
+            q.push(c.queue[qi].clone())
+            qi = qi + 1u64
+        }
+        c.queue = q.clone()
+        if c.queue.len() == 0u64 {
+            c.active = false
+        } else {
+            c.queue[0u64].timer = c.queue[0u64].recipe.duration
+        }
+    } else {
+        let h2 = P4cOrder { recipe: head.recipe.clone(), remaining: head.remaining - count, timer: head.timer }
+        c.queue[0u64] = h2.clone()
+    }
+    p4c_res_ok(c.clone())
+}
+
+// toggleCraft (StarCraftingInterface.cpp:553-560): timed recipes join the queue, zero-duration ones craft at once.
+priv fn p4c_enqueue(c0: P4cCraft, r: Recipe, count: u64) -> P4cRes {
+    let c = c0.clone()
+    if count == 0u64 { return p4c_res_err("BadCount".clone(), "craft count must be positive".clone(), c.clone()) }
+    if c.queue.len() >= P4C_QUEUE_MAX {
+        return p4c_res_err("QueueFull".clone(), "craft queue is full".clone(), c.clone())
+    }
+    if p4c_can_make(c.clone(), r.clone()) == false {
+        let em = "Recipe '".clone()
+        em.push(r.output.name.clone())
+        em.push("' cannot be made with the available items and currencies".clone())
+        return p4c_res_err("InsufficientIngredients".clone(), em.clone(), c.clone())
+    }
+    let was_empty = c.queue.len() == 0u64
+    c.queue.push(P4cOrder { recipe: r.clone(), remaining: count, timer: r.duration })
+    if was_empty {
+        c.active = true
+        if r.duration <= 0.0 || c.disable_timer {
+            return p4c_craft_head(c.clone(), count)
+        }
+    }
+    p4c_res_ok(c.clone())
+}
+
+// update(dt) craft loop (StarCraftingInterface.cpp:268-271): wrapTick per order, craft the settled batch.
+priv fn p4c_tick(c0: P4cCraft, dt: f64) -> P4cRes {
+    let c = c0.clone()
+    if dt < 0.0 { return p4c_res_err("BadDelta".clone(), "craft tick delta must be non-negative".clone(), c.clone()) }
+    while c.active && c.queue.len() > 0u64 {
+        let h = c.queue[0u64].clone()
+        if h.recipe.duration <= 0.0 || c.disable_timer {
+            let cr = p4c_craft_head(c.clone(), h.remaining)
+            c = cr.craft.clone()
+            if cr.ok == false { return cr.clone() }
+            continue
+        }
+        let nt = h.timer - dt
+        let timer = if nt <= 0.0 { 0.0 } else { nt }
+        c.queue[0u64].timer = timer
+        if timer != 0.0 { break }
+        c.queue[0u64].timer = h.recipe.duration
+        let n = if c.craft_count < h.remaining { c.craft_count } else { h.remaining }
+        let cr = p4c_craft_head(c.clone(), n)
+        c = cr.craft.clone()
+        if cr.ok == false { return cr.clone() }
+    }
+    p4c_res_ok(c.clone())
+}
+
+priv fn p4c_stop(c0: P4cCraft) -> P4cCraft {
+    let c = c0.clone()
+    c.active = false
+    if c.queue.len() > 0u64 { c.queue[0u64].timer = c.queue[0u64].recipe.duration }
+    c
+}
+priv fn p4c_start(c0: P4cCraft) -> P4cCraft {
+    let c = c0.clone()
+    if c.queue.len() > 0u64 {
+        c.active = true
+        c.queue[0u64].timer = c.queue[0u64].recipe.duration
+    }
+    c
+}
+priv fn p4c_clear(c0: P4cCraft) -> P4cCraft {
+    let c = c0.clone()
+    c.queue = Vec.new<P4cOrder>()
+    c.active = false
+    c
+}
+// P4a-3 tests: vectors hand-derived from frontend/StarCraftingInterface.cpp:506-605 and
+// game/StarItemDatabase.cpp:296-316,355-386 (currency check/consume, craft loop, item clamp, maxCraftable).
+
+priv fn t4c_j(text: str) -> std.json.Value { star_json_parse_value(text.clone()) ?? std.json.Value.Null }
+priv fn t4c_vdb() -> VDb { vdb_new(t4c_j("{\"Item\": 2}"), std.json.Value.Null) }
+priv fn t4c_idb() -> EgItemDb {
+    let idb = eg_idb_new(eg_assets_default(), t4c_vdb())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "stone".clone(), "/items/".clone(), t4c_j("{\"itemName\":\"stone\",\"rarity\":\"common\",\"maxStack\":100,\"price\":10}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_MATERIAL, "wood".clone(), "/items/".clone(), t4c_j("{\"itemName\":\"wood\",\"rarity\":\"common\",\"maxStack\":100}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "plank".clone(), "/items/".clone(), t4c_j("{\"itemName\":\"plank\",\"rarity\":\"common\",\"maxStack\":100}"), empty_json_obj())
+    let idb = eg_idb_add_def(idb, EG_IT_GENERIC, "torch".clone(), "/items/".clone(), t4c_j("{\"itemName\":\"torch\",\"rarity\":\"common\",\"maxStack\":20}"), empty_json_obj())
+    eg_idb_add_def(idb, EG_IT_CURRENCY, "pixel".clone(), "/items/".clone(), t4c_j("{\"itemName\":\"pixel\",\"rarity\":\"common\",\"maxStack\":9999,\"currency\":\"money\",\"value\":10,\"currencyType\":\"money\",\"currencyValue\":10}"), empty_json_obj())
+}
+priv fn t4c_item(idb: EgItemDb, spec: str) -> EgItem {
+    let r = eg_idb_from_json(idb.clone(), std.json.Value.Str { value: spec.clone() }, .None, .None, Vec.new<BuilderOutcome>(), .None)
+    assert r.ok
+    r.item ?? eg_item_dummy()
+}
+priv fn t4c_n(idb: EgItemDb, name: str, n: u64) -> EgItem {
+    let it = t4c_item(idb.clone(), name.clone())
+    it.count = n
+    it.clone()
+}
+priv fn t4c_cfg() -> PinvConfig {
+    pinv_cfg(
+        t4c_j("{\"itemBags\":{\"main\":{\"size\":6,\"priority\":10}},\"customBarGroups\":0,\"customBarIndexes\":0}"),
+        t4c_j("{\"money\":{\"playerMax\":10000}}"),
+        t4c_j("{\"default\":{}}"),
+        false)
+}
+priv fn t4c_inv(idb: EgItemDb, name: str, n: u64) -> Pinv {
+    let inv = pinv_new(t4c_cfg()).inv.clone()
+    if name != "".clone() {
+        let r = pinv_add_items(inv.clone(), .Some(t4c_n(idb.clone(), name.clone(), n)), idb.clone())
+        assert r.ok
+        inv = r.inv.clone()
+    }
+    inv.clone()
+}
+priv fn t4c_count(inv: Pinv, name: str) -> u64 {
+    let nr = pinv_available_items(inv.clone())
+    let i = 0u64
+    while i < nr.entries.len() {
+        if nr.entries[i].0.name == name.clone() { return nr.entries[i].1 }
+        i = i + 1u64
+    }
+    0u64
+}
+priv fn t4c_rec(idb: EgItemDb, cfg_text: str, defaults_text: str) -> Recipe {
+    let r = p4c_recipe_from_cfg(idb.base.clone(), t4c_j(cfg_text.clone()), t4c_j(defaults_text.clone()))
+    assert r is .Some(_)
+    r ?? idb_make_recipe(Vec.new<SDesc>(), SDesc { name: "".clone(), params: "{}".clone(), count: 0u64 }, 0.0, Vec.new<str>(), idb.base.clone())
+}
+
+test "bloodbound.P4c instant recipe consumes inputs and adds output" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":1}],\"output\":\"torch\"}", "{\"defaultCraftDuration\":0}")
+    assert rec.duration == 0.0
+    let c = p4c_new(t4c_inv(idb.clone(), "wood".clone(), 5u64), idb.clone())
+    let r = p4c_enqueue(c.clone(), rec.clone(), 2u64)
+    assert r.ok && r.etype == "" && r.err == ""
+    assert t4c_count(r.craft.inv.clone(), "wood".clone()) == 3u64
+    assert t4c_count(r.craft.inv.clone(), "torch".clone()) == 2u64
+    assert r.craft.queue.len() == 0u64 && r.craft.active == false
+    let r2 = p4c_enqueue(r.craft.clone(), rec.clone(), 5u64)
+    assert r2.ok == false && r2.etype == "InsufficientIngredients"
+    assert r2.err == "Insufficient item 'wood' for recipe 'torch': need 5, have 3"
+    assert t4c_count(r2.craft.inv.clone(), "wood".clone()) == 3u64 && t4c_count(r2.craft.inv.clone(), "torch".clone()) == 2u64
+    let empty = p4c_new(t4c_inv(idb.clone(), "".clone(), 0u64), idb.clone())
+    let r2b = p4c_enqueue(empty.clone(), rec.clone(), 1u64)
+    assert r2b.ok == false && r2b.etype == "InsufficientIngredients"
+    assert r2b.err == "Recipe 'torch' cannot be made with the available items and currencies"
+    let r3 = p4c_enqueue(r.craft.clone(), rec.clone(), 0u64)
+    assert r3.ok == false && r3.etype == "BadCount"
+}
+
+test "bloodbound.P4c timed recipe waits and refuses when ingredients run out" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":2}],\"output\":\"plank\",\"duration\":2}", "{\"defaultCraftDuration\":0}")
+    let c = p4c_new(t4c_inv(idb.clone(), "wood".clone(), 5u64), idb.clone())
+    let r = p4c_enqueue(c.clone(), rec.clone(), 3u64)
+    assert r.ok && r.craft.active && r.craft.queue.len() == 1u64
+    assert r.craft.queue[0u64].remaining == 3u64 && r.craft.queue[0u64].timer == 2.0
+    let r1 = p4c_tick(r.craft.clone(), 1.0)
+    assert r1.ok && t4c_count(r1.craft.inv.clone(), "plank".clone()) == 0u64
+    assert r1.craft.queue[0u64].timer == 1.0
+    let r2 = p4c_tick(r1.craft.clone(), 1.0)
+    assert r2.ok && t4c_count(r2.craft.inv.clone(), "wood".clone()) == 3u64 && t4c_count(r2.craft.inv.clone(), "plank".clone()) == 1u64
+    assert r2.craft.queue[0u64].remaining == 2u64 && r2.craft.queue[0u64].timer == 1.0
+    let r3 = p4c_tick(r2.craft.clone(), 1.0)
+    assert r3.ok && t4c_count(r3.craft.inv.clone(), "wood".clone()) == 1u64 && t4c_count(r3.craft.inv.clone(), "plank".clone()) == 2u64
+    assert r3.craft.queue[0u64].remaining == 1u64 && r3.craft.queue[0u64].timer == 1.0
+    let r4 = p4c_tick(r3.craft.clone(), 1.0)
+    assert r4.ok == false && r4.etype == "InsufficientIngredients"
+    assert r4.err == "Insufficient item 'wood' for recipe 'plank': need 2, have 1"
+    assert t4c_count(r4.craft.inv.clone(), "wood".clone()) == 1u64 && t4c_count(r4.craft.inv.clone(), "plank".clone()) == 2u64
+    assert r4.craft.active == false && r4.craft.queue.len() == 1u64 && r4.craft.queue[0u64].remaining == 1u64
+    let r5 = p4c_tick(r4.craft.clone(), 10.0)
+    assert r5.ok && t4c_count(r5.craft.inv.clone(), "wood".clone()) == 1u64 && t4c_count(r5.craft.inv.clone(), "plank".clone()) == 2u64
+}
+
+test "bloodbound.P4c queue runs orders in sequence" {
+    let idb = t4c_idb()
+    let a = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":2}],\"output\":\"plank 2\",\"duration\":1}", "{\"defaultCraftDuration\":0}")
+    let b = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"stone\",\"count\":1}],\"output\":\"torch\",\"duration\":2}", "{\"defaultCraftDuration\":0}")
+    let inv = t4c_inv(idb.clone(), "wood".clone(), 4u64)
+    let st = pinv_add_items(inv.clone(), .Some(t4c_n(idb.clone(), "stone".clone(), 2u64)), idb.clone())
+    inv = st.inv.clone()
+    let c = p4c_new(inv.clone(), idb.clone())
+    let r = p4c_enqueue(c.clone(), a.clone(), 1u64)
+    assert r.ok && r.craft.active && r.craft.queue.len() == 1u64
+    let rb = p4c_enqueue(r.craft.clone(), b.clone(), 1u64)
+    assert rb.ok && rb.craft.queue.len() == 2u64 && rb.craft.active
+    let r1 = p4c_tick(rb.craft.clone(), 1.0)
+    assert r1.ok && t4c_count(r1.craft.inv.clone(), "wood".clone()) == 2u64 && t4c_count(r1.craft.inv.clone(), "plank".clone()) == 2u64
+    assert t4c_count(r1.craft.inv.clone(), "torch".clone()) == 0u64
+    assert r1.craft.queue.len() == 1u64 && r1.craft.queue[0u64].recipe.output.name == "torch".clone()
+    assert r1.craft.queue[0u64].timer == 1.0
+    let r2 = p4c_tick(r1.craft.clone(), 1.0)
+    assert r2.ok && t4c_count(r2.craft.inv.clone(), "stone".clone()) == 1u64 && t4c_count(r2.craft.inv.clone(), "torch".clone()) == 1u64
+    assert t4c_count(r2.craft.inv.clone(), "plank".clone()) == 2u64
+    assert r2.craft.queue.len() == 0u64 && r2.craft.active == false
+}
+
+test "bloodbound.P4c batch clamps output to maxStack" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":1}],\"output\":\"torch\"}", "{\"defaultCraftDuration\":0}")
+    let c = p4c_new(t4c_inv(idb.clone(), "wood".clone(), 25u64), idb.clone())
+    let r = p4c_enqueue(c.clone(), rec.clone(), 25u64)
+    assert r.ok
+    assert t4c_count(r.craft.inv.clone(), "wood".clone()) == 0u64
+    assert t4c_count(r.craft.inv.clone(), "torch".clone()) == 25u64
+    let bag = pinv_bag_find(r.craft.inv.bags.clone(), "main".clone()).to_u64()
+    assert r.craft.inv.bags[bag].1.slots[0u64] is .Some(_)
+    if r.craft.inv.bags[bag].1.slots[0u64] is .Some(s0) { assert s0.count == 20u64 }
+    if r.craft.inv.bags[bag].1.slots[1u64] is .Some(s1) { assert s1.count == 5u64 }
+    assert r.craft.inv.bags[bag].1.slots[2u64] is .None
+    assert r.craft.spill.len() == 0u64
+    assert r.craft.queue.len() == 0u64 && r.craft.active == false
+}
+
+test "bloodbound.P4c currency inputs consumed and missing refused" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"currencyInputs\":{\"money\":20},\"input\":[{\"item\":\"stone\",\"count\":1}],\"output\":\"plank\"}", "{\"defaultCraftDuration\":0}")
+    let inv = t4c_inv(idb.clone(), "stone".clone(), 2u64)
+    let ar = pinv_add_currency(inv.clone(), "money".clone(), 50u64)
+    inv = ar.inv.clone()
+    let c = p4c_new(inv.clone(), idb.clone())
+    let r = p4c_enqueue(c.clone(), rec.clone(), 2u64)
+    assert r.ok
+    assert pinv_currency(r.craft.inv.clone(), "money".clone()) == 10u64
+    assert t4c_count(r.craft.inv.clone(), "stone".clone()) == 0u64
+    assert t4c_count(r.craft.inv.clone(), "plank".clone()) == 2u64
+    let r2 = p4c_enqueue(r.craft.clone(), rec.clone(), 1u64)
+    assert r2.ok == false && r2.etype == "InsufficientIngredients"
+    assert r2.err == "Recipe 'plank' cannot be made with the available items and currencies"
+    assert pinv_currency(r2.craft.inv.clone(), "money".clone()) == 10u64
+    assert t4c_count(r2.craft.inv.clone(), "plank".clone()) == 2u64
+    let timed = t4c_rec(idb.clone(), "{\"currencyInputs\":{\"money\":20},\"input\":[{\"item\":\"stone\",\"count\":1}],\"output\":\"plank\",\"duration\":1}", "{\"defaultCraftDuration\":0}")
+    let invb = t4c_inv(idb.clone(), "stone".clone(), 5u64)
+    let arb = pinv_add_currency(invb.clone(), "money".clone(), 50u64)
+    let cb = p4c_set_craft_count(p4c_new(arb.inv.clone(), idb.clone()), 3u64)
+    let rb = p4c_enqueue(cb.clone(), timed.clone(), 3u64)
+    assert rb.ok && rb.craft.active
+    let rb1 = p4c_tick(rb.craft.clone(), 1.0)
+    assert rb1.ok == false && rb1.etype == "InsufficientIngredients"
+    assert rb1.err == "Insufficient currency 'money' for recipe 'plank': need 60, have 50"
+    assert pinv_currency(rb1.craft.inv.clone(), "money".clone()) == 50u64
+    assert t4c_count(rb1.craft.inv.clone(), "stone".clone()) == 5u64 && t4c_count(rb1.craft.inv.clone(), "plank".clone()) == 0u64
+    assert rb1.craft.active == false && rb1.craft.queue.len() == 1u64 && rb1.craft.queue[0u64].remaining == 3u64
+    let fold = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"pixel\",\"count\":2},{\"item\":\"wood\",\"count\":1}],\"output\":\"plank\"}", "{\"defaultCraftDuration\":2.5}")
+    assert fold.duration == 2.5
+    assert fold.curr_ins.len() == 1u64 && fold.curr_ins[0u64].name == "money".clone() && fold.curr_ins[0u64].val == 20.0
+    assert fold.inputs.len() == 1u64 && fold.inputs[0u64].name == "wood".clone() && fold.inputs[0u64].count == 1u64
+    let inv2 = t4c_inv(idb.clone(), "wood".clone(), 1u64)
+    let ar2 = pinv_add_currency(inv2.clone(), "money".clone(), 25u64)
+    let c2 = p4c_set_disable_timer(p4c_new(ar2.inv.clone(), idb.clone()), true)
+    let r3 = p4c_enqueue(c2.clone(), fold.clone(), 1u64)
+    assert r3.ok
+    assert pinv_currency(r3.craft.inv.clone(), "money".clone()) == 5u64
+    assert t4c_count(r3.craft.inv.clone(), "wood".clone()) == 0u64
+    assert t4c_count(r3.craft.inv.clone(), "plank".clone()) == 1u64
+    assert r3.craft.queue.len() == 0u64 && r3.craft.active == false
+}
+
+test "bloodbound.P4c max craftable and can make" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":2}],\"output\":\"plank\",\"duration\":1}", "{\"defaultCraftDuration\":0}")
+    let c = p4c_new(t4c_inv(idb.clone(), "wood".clone(), 5u64), idb.clone())
+    assert p4c_can_make(c.clone(), rec.clone()) == true
+    assert p4c_max_craftable(c.clone(), rec.clone()) == 2u64
+    assert p4c_max_craftable(p4c_set_max_spin(c.clone(), 1u64), rec.clone()) == 1u64
+    let c1 = p4c_new(t4c_inv(idb.clone(), "wood".clone(), 1u64), idb.clone())
+    assert p4c_can_make(c1.clone(), rec.clone()) == false
+    assert p4c_max_craftable(c1.clone(), rec.clone()) == 0u64
+    let free = t4c_rec(idb.clone(), "{\"input\":[],\"output\":\"plank\",\"duration\":1}", "{\"defaultCraftDuration\":0}")
+    assert p4c_can_make(c1.clone(), free.clone()) == true
+    assert p4c_max_craftable(c1.clone(), free.clone()) == 1000u64
+}
+
+test "bloodbound.P4c queue bound refuses the sixty fifth order" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":1}],\"output\":\"torch\",\"duration\":1}", "{\"defaultCraftDuration\":0}")
+    let c = p4c_new(t4c_inv(idb.clone(), "wood".clone(), 100u64), idb.clone())
+    let i = 0u64
+    while i < 64u64 {
+        let r = p4c_enqueue(c.clone(), rec.clone(), 1u64)
+        assert r.ok
+        c = r.craft.clone()
+        i = i + 1u64
+    }
+    assert c.queue.len() == 64u64
+    let r = p4c_enqueue(c.clone(), rec.clone(), 1u64)
+    assert r.ok == false && r.etype == "QueueFull" && r.craft.queue.len() == 64u64
+}
+
+test "bloodbound.P4c stop and start reset the craft timer" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":1}],\"output\":\"torch\",\"duration\":4}", "{\"defaultCraftDuration\":0}")
+    let c = p4c_new(t4c_inv(idb.clone(), "wood".clone(), 4u64), idb.clone())
+    let r = p4c_enqueue(c.clone(), rec.clone(), 1u64)
+    let r1 = p4c_tick(r.craft.clone(), 3.0)
+    assert r1.ok && r1.craft.queue[0u64].timer == 1.0 && t4c_count(r1.craft.inv.clone(), "torch".clone()) == 0u64
+    let s = p4c_stop(r1.craft.clone())
+    assert s.active == false
+    let r2 = p4c_tick(s.clone(), 5.0)
+    assert r2.ok && t4c_count(r2.craft.inv.clone(), "torch".clone()) == 0u64
+    let s2 = p4c_start(s.clone())
+    assert s2.active && s2.queue[0u64].timer == 4.0
+    let r3 = p4c_tick(s2.clone(), 3.0)
+    assert r3.ok && t4c_count(r3.craft.inv.clone(), "torch".clone()) == 0u64
+    let r4 = p4c_tick(r3.craft.clone(), 1.0)
+    assert r4.ok && t4c_count(r4.craft.inv.clone(), "torch".clone()) == 1u64
+    assert t4c_count(r4.craft.inv.clone(), "wood".clone()) == 3u64
+    assert r4.craft.queue.len() == 0u64 && r4.craft.active == false
+    let e = p4c_enqueue(c.clone(), rec.clone(), 2u64)
+    assert e.ok && e.craft.queue.len() == 1u64
+    let cl = p4c_clear(e.craft.clone())
+    assert cl.queue.len() == 0u64 && cl.active == false
+    let r5 = p4c_tick(cl.clone(), 5.0)
+    assert r5.ok && t4c_count(r5.craft.inv.clone(), "torch".clone()) == 0u64
+}
+
+test "bloodbound.P4c craft count crafts a batch per timer wrap" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":1}],\"output\":\"plank\",\"duration\":1}", "{\"defaultCraftDuration\":0}")
+    let c = p4c_set_craft_count(p4c_new(t4c_inv(idb.clone(), "wood".clone(), 5u64), idb.clone()), 2u64)
+    let r = p4c_enqueue(c.clone(), rec.clone(), 5u64)
+    let r0 = p4c_tick(r.craft.clone(), 0.6)
+    assert r0.ok && t4c_count(r0.craft.inv.clone(), "plank".clone()) == 0u64 && r0.craft.queue[0u64].timer > 0.3 && r0.craft.queue[0u64].timer < 0.5
+    let r1 = p4c_tick(r0.craft.clone(), 0.6)
+    assert r1.ok && t4c_count(r1.craft.inv.clone(), "plank".clone()) == 2u64 && t4c_count(r1.craft.inv.clone(), "wood".clone()) == 3u64
+    assert r1.craft.queue[0u64].remaining == 3u64 && r1.craft.queue[0u64].timer > 0.3 && r1.craft.queue[0u64].timer < 0.5
+    let r2 = p4c_tick(r1.craft.clone(), 0.6)
+    assert r2.ok && t4c_count(r2.craft.inv.clone(), "plank".clone()) == 4u64 && t4c_count(r2.craft.inv.clone(), "wood".clone()) == 1u64
+    assert r2.craft.queue[0u64].remaining == 1u64 && r2.craft.queue[0u64].timer > 0.3 && r2.craft.queue[0u64].timer < 0.5
+    let r3 = p4c_tick(r2.craft.clone(), 0.6)
+    assert r3.ok && t4c_count(r3.craft.inv.clone(), "plank".clone()) == 5u64 && t4c_count(r3.craft.inv.clone(), "wood".clone()) == 0u64
+    assert r3.craft.queue.len() == 0u64 && r3.craft.active == false
+    let c2 = p4c_set_craft_count(p4c_new(t4c_inv(idb.clone(), "wood".clone(), 1u64), idb.clone()), 2u64)
+    let b = p4c_enqueue(c2.clone(), rec.clone(), 3u64)
+    assert b.ok
+    let b1 = p4c_tick(b.craft.clone(), 1.0)
+    assert b1.ok == false && b1.etype == "InsufficientIngredients"
+    assert b1.err == "Insufficient item 'wood' for recipe 'plank': need 2, have 1"
+    assert t4c_count(b1.craft.inv.clone(), "wood".clone()) == 1u64 && t4c_count(b1.craft.inv.clone(), "plank".clone()) == 0u64
+    assert b1.craft.active == false && b1.craft.queue.len() == 1u64 && b1.craft.queue[0u64].remaining == 3u64
+}
+
+test "bloodbound.P4c disable timer crafts immediately and queued instant order runs" {
+    let idb = t4c_idb()
+    let rec = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":1}],\"output\":\"torch\",\"duration\":2}", "{\"defaultCraftDuration\":0}")
+    let c = p4c_set_disable_timer(p4c_new(t4c_inv(idb.clone(), "wood".clone(), 4u64), idb.clone()), true)
+    let r = p4c_enqueue(c.clone(), rec.clone(), 2u64)
+    assert r.ok
+    assert t4c_count(r.craft.inv.clone(), "wood".clone()) == 2u64 && t4c_count(r.craft.inv.clone(), "torch".clone()) == 2u64
+    assert r.craft.queue.len() == 0u64 && r.craft.active == false
+    let a = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"wood\",\"count\":1}],\"output\":\"plank\",\"duration\":1}", "{\"defaultCraftDuration\":0}")
+    let b = t4c_rec(idb.clone(), "{\"input\":[{\"item\":\"plank\",\"count\":1}],\"output\":\"torch\"}", "{\"defaultCraftDuration\":0}")
+    let inv = t4c_inv(idb.clone(), "wood".clone(), 1u64)
+    let pr = pinv_add_items(inv.clone(), .Some(t4c_n(idb.clone(), "plank".clone(), 1u64)), idb.clone())
+    inv = pr.inv.clone()
+    let c2 = p4c_new(inv.clone(), idb.clone())
+    let r2 = p4c_enqueue(c2.clone(), a.clone(), 1u64)
+    assert r2.ok && r2.craft.active
+    let r3 = p4c_enqueue(r2.craft.clone(), b.clone(), 1u64)
+    assert r3.ok && r3.craft.queue.len() == 2u64
+    let r4 = p4c_tick(r3.craft.clone(), 1.0)
+    assert r4.ok
+    assert t4c_count(r4.craft.inv.clone(), "wood".clone()) == 0u64
+    assert t4c_count(r4.craft.inv.clone(), "plank".clone()) == 1u64
+    assert t4c_count(r4.craft.inv.clone(), "torch".clone()) == 1u64
+    assert r4.craft.queue.len() == 0u64 && r4.craft.active == false
+}
+// P4b-3 persist scenario: leave sector, exit, relaunch, compare; clean control, repeat, write error.
+// Originals: StarPlayerStorage.cpp:159-174, StarWorldStorage.cpp:394-404,819,852; Injected: profile path, request.json step, fixture world; Deferred: real asset items, P4a-3/P4a-4 edits.
+priv const P4Z_UUID_HEX: str = "00112233445566778899aabbccddeeff"
+priv const P4Z_NAME: str = "Ann"
+priv const P4Z_NAME2: str = "Ann2"
+priv const P4Z_SPECIES: str = "human"
+priv const P4Z_WORLD_KIND: str = "celestial"
+priv const P4Z_WORLD_ID: str = "12:34:56:3:1"
+priv const P4Z_WORLD_W: i64 = 20i64
+priv const P4Z_WORLD_H: i64 = 50i64
+priv const P4Z_TTL_LO: f64 = 1.0
+priv const P4Z_TTL_HI: f64 = 2.0
+priv const P4Z_TTL_GENQ: f64 = 5.0
+priv const P4Z_TILE_GEN: i64 = 4i64
+priv const P4Z_MINE_X: i64 = 3i64
+priv const P4Z_MINE_Y: i64 = 25i64
+priv const P4Z_EDIT_X: i64 = 4i64
+priv const P4Z_EDIT_Y: i64 = 25i64
+priv const P4Z_OBJ_UID: str = "chest1"
+priv const P4Z_OBJ_X: f64 = 10.5
+priv const P4Z_OBJ_Y: f64 = 36.5
+priv const P4Z_POS_X: f64 = 10.5
+priv const P4Z_POS_Y: f64 = 35.5
+priv const P4Z_STONE_FG: u16 = 100u16
+priv const P4Z_EMPTY_FG: u16 = 65535u16
+priv const P4Z_DESTROYED_DG: u16 = 65531u16
+priv const P4Z_NO_DG: u16 = 65535u16
+priv const P4Z_COLLISION_NONE: u8 = 1u8
+priv const P4Z_SLOT: str = "extra:0:stone:1"
+
+priv struct P4zProfile { root: str, player: str, universe: str, world: str, db: VDb }
+priv fn p4z_db() -> VDb {
+    let cur = star_json_parse_value("{\"PlayerEntity\": 1, \"UniverseSettings\": 1, \"TempWorldIndex\": 3, \"ClientContext\": 1}") ?? std.json.Value.Null
+    vdb_new(cur.clone(), empty_json_obj())
+}
+priv fn p4z_profile(root: str) -> P4zProfile {
+    let uni = p4s_join(root.clone(), "universe".clone())
+    let wd = p4s_world_dir(uni.clone(), P4Z_WORLD_KIND.clone(), P4Z_WORLD_ID.clone()) ?? "".clone()
+    P4zProfile { root: root.clone(), player: p4s_join(root.clone(), "player".clone()), universe: uni.clone(), world: wd.clone(), db: p4z_db() }
+}
+priv fn p4z_sec0() -> WsSector { WsSector { x: 0i64, y: 0i64 } }
+priv fn p4z_sec1() -> WsSector { WsSector { x: 0i64, y: 1i64 } }
+
+priv fn p4z_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let r: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(path.clone(), bytes_of_str(text.clone()))?) } catch { e => .Err(e) }
+    r is .Ok(_)
+}
+priv fn p4z_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path.clone())?) } catch { e => .Err(e) }
+    if r is .Ok(b) { return .Some(bytes_to_str(b.clone())) }
+    .None
+}
+priv fn p4z_dir_names(dir: str) -> Vec<(str, bool)> needs { std.sys.Fs } {
+    let out = Vec.new<(str, bool)>()
+    let ls: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(dir.clone())?) } catch { e => .Err(e) }
+    if ls is .Ok(es) {
+        let i = 0u64
+        while i < es.len() {
+            let e = es[i].clone()
+            let isdir = if e.kind is .Dir { true } else { false }
+            out.push((e.name.clone(), isdir.clone()))
+            i = i + 1u64
+        }
+    }
+    out.clone()
+}
+priv fn p4z_copy_tree(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let ls: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(src.clone())?) } catch { e => .Err(e) }
+    if ls is .Err(_) { return false }
+    let _ = p4s_mkdirs(dst.clone())
+    let ok = true
+    let entries = match ls { .Ok(es) => es.clone(), .Err(_) => Vec.new<std.sys.DirEntry>() }
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let from = p4s_join(src.clone(), e.name.clone())
+        let to = p4s_join(dst.clone(), e.name.clone())
+        if e.kind is .Dir {
+            if p4z_copy_tree(from.clone(), to.clone()) == false { ok = false }
+        } else {
+            let rb: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(from.clone())?) } catch { e2 => .Err(e2) }
+            if rb is .Ok(b) {
+                let wb: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write(to.clone(), b.clone())?) } catch { e3 => .Err(e3) }
+                if wb is .Err(_) { ok = false }
+            } else { ok = false }
+        }
+        i = i + 1u64
+    }
+    ok
+}
+
+priv fn p4z_world(seed: u64) -> P4hWorld {
+    let w0 = p4h_t_world(seed.clone())
+    let g = p3t_fill_sector(p3t_t_template(), p3t_mat_db_new(), w0.srv.grid.clone(), p4z_sec0())
+    let g2 = p3t_fill_sector(p3t_t_template(), p3t_mat_db_new(), g.clone(), p4z_sec1())
+    let w = w0.clone()
+    w.srv.grid = g2.clone()
+    w.item_db = p4p_t_idb()
+    w.clone()
+}
+
+priv fn p4z_player(w: P4hWorld) -> P4pPlayer {
+    P4pPlayer { world: w.clone(), inv: pinv_new(t221b_cfg()).inv.clone(), entity_id: 1i64, dead: false }
+}
+
+priv fn p4z_mine(w0: P4hWorld) -> Option<P4hWorld> {
+    let w = w0.clone()
+    let tool = t3_item_from(w.item_db.clone(), "{\"name\":\"miner\",\"count\":1,\"parameters\":{\"durabilityHit\":0}}")
+    let aim = V2 { x: 3.0, y: 25.0 }
+    let owner = V2 { x: 2.0, y: 25.0 }
+    let n = 0u64
+    let dead = false
+    while n < 16u64 && dead == false {
+        let f = p4h_mine(w.clone(), .Some(tool.clone()), 0u8, false, aim.clone(), owner.clone(), false, true, true, true, .None)
+        if f.ok == false { return .None }
+        w = f.world.clone()
+        dead = tds_dead(p4h_dmg_get(w.clone(), P4Z_MINE_X.clone(), P4Z_MINE_Y.clone()).0.clone())
+        n = n + 1u64
+    }
+    if dead == false { return .None }
+    .Some(p4h_update(w.clone(), 0.0f32))
+}
+
+priv fn p4z_inv_json(inv: Pinv) -> std.json.Value {
+    let o = empty_json_obj()
+    let bi = 0u64
+    while bi < inv.bags.len() {
+        let bname = inv.bags[bi].0.clone()
+        let bag = inv.bags[bi].1.clone()
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let si = 0u64
+        while si < bag.slots.len() {
+            let s = bag.slots[si].clone()
+            if s is .Some(it) {
+                let so = empty_json_obj()
+                so = jp_obj_set(so.clone(), "name".clone(), std.json.Value.Str { value: it.name.clone() })
+                so = jp_obj_set(so.clone(), "count".clone(), std.json.Value.from_u64(it.count.clone()))
+                items.push(so.clone())
+            } else {
+                items.push(std.json.Value.Null)
+            }
+            si = si + 1u64
+        }
+        o = jp_obj_set(o.clone(), bname.clone(), std.json.Value.List { items: move items })
+        bi = bi + 1u64
+    }
+    o.clone()
+}
+
+priv fn p4z_vec2_json(x: f64, y: f64) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_f64(x.clone()))
+    items.push(std.json.Value.from_f64(y.clone()))
+    std.json.Value.List { items: move items }
+}
+
+priv fn p4z_content(uuid_hex: str, name: str, species: str, inv: Pinv, px: f64, py: f64) -> std.json.Value {
+    let c = empty_json_obj()
+    c = jp_obj_set(c.clone(), "uuid".clone(), std.json.Value.Str { value: uuid_hex.clone() })
+    let ident = empty_json_obj()
+    ident = jp_obj_set(ident.clone(), "name".clone(), std.json.Value.Str { value: name.clone() })
+    ident = jp_obj_set(ident.clone(), "species".clone(), std.json.Value.Str { value: species.clone() })
+    c = jp_obj_set(c.clone(), "identity".clone(), ident.clone())
+    c = jp_obj_set(c.clone(), "inventory".clone(), p4z_inv_json(inv.clone()))
+    let mc = empty_json_obj()
+    mc = jp_obj_set(mc.clone(), "position".clone(), p4z_vec2_json(px.clone(), py.clone()))
+    mc = jp_obj_set(mc.clone(), "velocity".clone(), p4z_vec2_json(0.0, 0.0))
+    mc = jp_obj_set(mc.clone(), "rotation".clone(), std.json.Value.from_f64(0.0))
+    c = jp_obj_set(c.clone(), "movementController".clone(), mc.clone())
+    c.clone()
+}
+
+priv fn p4z_slot_of(content: std.json.Value) -> (str, i64) {
+    let inv = star_json_opt_key_object(content.clone(), "inventory".clone()) ?? std.json.Value.Null
+    if inv is .Object { keys, values } {
+        let total = 0i64
+        let first = "".clone()
+        let i = 0u64
+        while i < keys.len() {
+            let bag = values.get(i).clone()
+            if bag is .List { items } {
+                let s = 0u64
+                while s < items.len() {
+                    let el = items.get(s).clone()
+                    if el is .Object { .. } {
+                        total = total + 1i64
+                        if first == "" {
+                            let nm = star_json_opt_key_string(el.clone(), "name".clone()) ?? "".clone()
+                            let ct = star_json_opt_key_int(el.clone(), "count".clone()) ?? 0i64
+                            let fs = keys.get(i).clone()
+                            fs.push(":".clone())
+                            fs.push(num_i64_str(s.to_i64()))
+                            fs.push(":".clone())
+                            fs.push(nm.clone())
+                            fs.push(":".clone())
+                            fs.push(num_i64_str(ct.clone()))
+                            first = fs.clone()
+                        }
+                    }
+                    s = s + 1u64
+                }
+            }
+            i = i + 1u64
+        }
+        return (first.clone(), total.clone())
+    }
+    ("".clone(), 0i64)
+}
+
+priv struct P4zSnapshot {
+    ok: bool,
+    uuid: str,
+    name: str,
+    species: str,
+    world_w: i64,
+    world_h: i64,
+    chunk_count: i64,
+    tile_gen: i64,
+    tile_fg: u16,
+    tile_bg: u16,
+    tile_dungeon: u16,
+    tile_collision: u8,
+    edit_fg: u16,
+    edit_dungeon: u16,
+    obj_uid: str,
+    obj_x: f64,
+    obj_y: f64,
+    obj_persist: bool,
+    slot: str,
+    slot_total: i64,
+    pos_x: f64,
+    pos_y: f64,
+}
+priv fn p4z_snapshot_empty() -> P4zSnapshot {
+    P4zSnapshot {
+        ok: false, uuid: "".clone(), name: "".clone(), species: "".clone(),
+        world_w: 0i64, world_h: 0i64, chunk_count: 0i64, tile_gen: 0i64,
+        tile_fg: 0u16, tile_bg: 0u16, tile_dungeon: 0u16, tile_collision: 0u8,
+        edit_fg: 0u16, edit_dungeon: 0u16,
+        obj_uid: "".clone(), obj_x: 0.0, obj_y: 0.0, obj_persist: false,
+        slot: "".clone(), slot_total: 0i64, pos_x: 0.0, pos_y: 0.0,
+    }
+}
+priv fn p4z_snapshot_eq(a: P4zSnapshot, b: P4zSnapshot) -> bool {
+    a.ok == b.ok && a.uuid == b.uuid && a.name == b.name && a.species == b.species
+        && a.world_w == b.world_w && a.world_h == b.world_h && a.chunk_count == b.chunk_count && a.tile_gen == b.tile_gen
+        && a.tile_fg == b.tile_fg && a.tile_bg == b.tile_bg && a.tile_dungeon == b.tile_dungeon && a.tile_collision == b.tile_collision
+        && a.edit_fg == b.edit_fg && a.edit_dungeon == b.edit_dungeon
+        && a.obj_uid == b.obj_uid && (a.obj_x - b.obj_x).abs() < 0.0001 && (a.obj_y - b.obj_y).abs() < 0.0001 && a.obj_persist == b.obj_persist
+        && a.slot == b.slot && a.slot_total == b.slot_total && (a.pos_x - b.pos_x).abs() < 0.0001 && (a.pos_y - b.pos_y).abs() < 0.0001
+}
+
+priv fn p4z_tile_of(tiles: Vec<ServerTile>, tx: i64, ty: i64) -> ServerTile {
+    let idx = p3t_chunk_index(tx.clone(), ty.clone())
+    if idx >= tiles.len() { return stv_default() }
+    tiles[idx].clone()
+}
+
+priv fn p4z_capture(root: str) -> P4zSnapshot needs { std.sys.Fs } {
+    let p = p4z_profile(root.clone())
+    let snap = p4z_snapshot_empty()
+    let wo = p4s_open_world(p.world.clone(), P4Z_TTL_LO, P4Z_TTL_HI, P4Z_TTL_GENQ)
+    if wo is .None { return snap.clone() }
+    let st = match wo { .Some(v) => v.clone(), .None => ws_new(0i64, 0i64, 0.0, 0.0, 0.0) }
+    snap.world_w = st.w.clone()
+    snap.world_h = st.h.clone()
+    snap.chunk_count = st.chunks.len().to_i64()
+    let l0 = ws_load_sector(st.clone(), p4z_sec0(), 0.5)
+    let l1 = ws_load_sector(l0.clone(), p4z_sec1(), 0.5)
+    let payload = ws_tiles_get(l1.clone(), p4z_sec0()) ?? Vec.new<u8>()
+    let rt = ws_tile_read_tiles(payload)
+    if rt is .Some(v) {
+        let tv = v.clone()
+        snap.tile_gen = tv.0
+        let mined = p4z_tile_of(tv.2.clone(), P4Z_MINE_X.clone(), P4Z_MINE_Y.clone())
+        snap.tile_fg = mined.fg
+        snap.tile_bg = mined.bg
+        snap.tile_dungeon = mined.dungeon
+        snap.tile_collision = mined.collision
+        let edited = p4z_tile_of(tv.2.clone(), P4Z_EDIT_X.clone(), P4Z_EDIT_Y.clone())
+        snap.edit_fg = edited.fg
+        snap.edit_dungeon = edited.dungeon
+    }
+    let i = 0u64
+    while i < l1.live.len() {
+        let e = l1.live[i].clone()
+        if e.uid == P4Z_OBJ_UID.clone() {
+            snap.obj_uid = e.uid.clone()
+            snap.obj_x = e.pos.x
+            snap.obj_y = e.pos.y
+            snap.obj_persist = e.persist.clone()
+        }
+        i = i + 1u64
+    }
+    let store = p4u_store_open(p.player.clone(), p.db.clone(), Vec.new<(str, Option<std.json.Value>)>(), false)
+    if store.cache.len() >= 1u64 {
+        snap.uuid = p4u_uuid_hex(store.cache[0u64].0.clone())
+        let content = store.cache[0u64].1.clone()
+        let ident = star_json_opt_key_object(content.clone(), "identity".clone()) ?? std.json.Value.Null
+        snap.name = star_json_opt_key_string(ident.clone(), "name".clone()) ?? "".clone()
+        snap.species = star_json_opt_key_string(ident.clone(), "species".clone()) ?? "".clone()
+        let mc = star_json_opt_key_object(content.clone(), "movementController".clone())
+        if mc is .Some(m) {
+            let pv = star_json_get_key(m.clone(), "position".clone())
+            if pv is .Some(pos) {
+                let rv = part_json_to_vec2f(pos.clone())
+                if rv.1 == "".clone() { snap.pos_x = rv.0.x; snap.pos_y = rv.0.y }
+            }
+        }
+        let sl = p4z_slot_of(content.clone())
+        snap.slot = sl.0.clone()
+        snap.slot_total = sl.1.clone()
+    }
+    snap.ok = true
+    snap.clone()
+}
+
+priv fn p4z_tile_summary(s: P4zSnapshot) -> str {
+    let o = num_i64_str(P4Z_MINE_X.clone())
+    o.push(",".clone())
+    o.push(num_i64_str(P4Z_MINE_Y.clone()))
+    o.push(":".clone())
+    o.push(num_i64_str(s.tile_fg.to_i64()))
+    o.push(":".clone())
+    o.push(num_i64_str(s.tile_dungeon.to_i64()))
+    o.clone()
+}
+priv fn p4z_world_summary(s: P4zSnapshot) -> str {
+    let o = num_i64_str(s.world_w.clone())
+    o.push("x".clone())
+    o.push(num_i64_str(s.world_h.clone()))
+    o.clone()
+}
+priv fn p4z_obj_summary(s: P4zSnapshot) -> str {
+    if s.obj_uid == "".clone() { return "none".clone() }
+    s.obj_uid.clone()
+}
+priv fn p4z_slot_summary(s: P4zSnapshot) -> str {
+    if s.slot == "".clone() { return "none".clone() }
+    s.slot.clone()
+}
+
+priv fn p4z_tiles_payload(grid: P3tGrid, sec: WsSector) -> Option<Vec<u8>> {
+    let idx = p3t_grid_chunk_index(grid.clone(), sec.clone())
+    if idx < 0i64 { return .None }
+    let c = grid.chunks[idx.to_u64()].clone()
+    .Some(ws_tile_write_tiles(P4Z_TILE_GEN, stv_ser_version(), c.tiles.clone()))
+}
+
+priv fn p4z_leave(st0: WsStorage, grid: P3tGrid, sec: WsSector) -> (WsStorage, P3tGrid, bool) {
+    let idx = p3t_grid_chunk_index(grid.clone(), sec.clone())
+    if idx < 0i64 { return (st0.clone(), grid.clone(), false) }
+    let c = grid.chunks[idx.to_u64()].clone()
+    let payload = ws_tile_write_tiles(P4Z_TILE_GEN, stv_ser_version(), c.tiles.clone())
+    let st = ws_meta_upsert(st0.clone(), WsMeta { sector: sec.clone(), load: 2i64, gen: P4Z_TILE_GEN, ttl: 0.0 })
+    let st2 = ws_tiles_set(st.clone(), sec.clone(), payload.clone())
+    let ul = ws_unload_to(st2.clone(), sec.clone(), 0i64, true)
+    let st3 = ul.0.clone()
+    let stored = ws_db_get(st3.chunks.clone(), ws_tile_key(sec.clone())) is .Some(_)
+    let un = p3t_grid_unload(grid.clone(), sec.clone())
+    (st3.clone(), un.0.clone(), stored && un.1)
+}
+
+priv struct P4zStepRes { ok: bool, summary: str, lines: Vec<str> }
+priv fn p4z_step_fail(summary: str, lines: Vec<str>) -> P4zStepRes {
+    P4zStepRes { ok: false, summary: summary.clone(), lines: lines.clone() }
+}
+priv fn p4z_step_lines(lines: Vec<str>) -> str {
+    let o = "".clone()
+    let i = 0u64
+    while i < lines.len() {
+        o.push(lines[i].clone())
+        o.push("\n".clone())
+        i = i + 1u64
+    }
+    o.clone()
+}
+
+priv fn p4z_play(root: str, seed: u64) -> P4zStepRes needs { std.sys.Fs } {
+    let _ = p4s_remove_tree(root.clone())
+    let p = p4z_profile(root.clone())
+    let _ = p4s_mkdirs(p.root.clone())
+    let lines = Vec.new<str>()
+    let made = p4s_create_world(p.world.clone(), P4Z_WORLD_W, P4Z_WORLD_H, P4Z_TTL_LO, P4Z_TTL_HI, P4Z_TTL_GENQ)
+    if made is .None { return p4z_step_fail("world=create-failed".clone(), lines.clone()) }
+    let st0 = match made { .Some(v) => v.clone(), .None => ws_new(0i64, 0i64, 0.0, 0.0, 0.0) }
+    let w = p4z_world(seed.clone())
+    let pl = p4z_player(w.clone())
+    let mined = p4z_mine(pl.world.clone())
+    if mined is .None {
+        lines.push("mine=failed".clone())
+        return p4z_step_fail("mine=failed".clone(), lines.clone())
+    }
+    let w1 = mined ?? w.clone()
+    let pick = p4z_player(w1.clone())
+    pick.world.item_db = p4p_t_idb()
+    let pos = V2 { x: 3.5, y: 25.5 }
+    let srv_world = pick.world.clone()
+    let sc = p4p_pickup_scan(pick.clone(), Vec.new<i64>(), pos.clone(), 2.0, 0.0, 1u64, 100i64)
+    if sc.requested.len() == 0u64 {
+        lines.push("pickup=none".clone())
+        return p4z_step_fail("pickup=none".clone(), lines.clone())
+    }
+    let rq = p4p_request_drop(srv_world.clone(), sc.requested[0u64].clone(), 1i64)
+    if rq.taken is .None {
+        lines.push("take=none".clone())
+        return p4z_step_fail("take=none".clone(), lines.clone())
+    }
+    let gi = p4p_give_item(sc.player.clone(), rq.taken.clone(), pos.clone())
+    if gi.ok == false {
+        lines.push("give=failed".clone())
+        return p4z_step_fail("give=failed".clone(), lines.clone())
+    }
+    let grid = gi.player.world.srv.grid.clone()
+    let left = p4z_leave(st0.clone(), grid.clone(), p4z_sec0())
+    let st = left.0.clone()
+    let grid2 = left.1.clone()
+    let payload1 = p4z_tiles_payload(grid2.clone(), p4z_sec1())
+    let st1 = ws_meta_upsert(st.clone(), WsMeta { sector: p4z_sec1(), load: 2i64, gen: P4Z_TILE_GEN, ttl: 0.0 })
+    let st2 = ws_tiles_set(st1.clone(), p4z_sec1(), payload1 ?? Vec.new<u8>())
+    let live = Vec.new<WsEnt>()
+    live.push(ws_ent_new(P4Z_OBJ_UID.clone(), V2 { x: P4Z_OBJ_X, y: P4Z_OBJ_Y }, false, true, ws_empty_vj()))
+    let st3 = ws_with_live(st2.clone(), live.clone())
+    let ex = p4s_exit_save(p.world.clone(), st3.clone())
+    let world_ok = ex.1
+    let uuid = p4u_hex_uuid(P4Z_UUID_HEX.clone()) ?? Vec.new<u8>()
+    let content = p4z_content(P4Z_UUID_HEX.clone(), P4Z_NAME.clone(), P4Z_SPECIES.clone(), gi.player.inv.clone(), P4Z_POS_X, P4Z_POS_Y)
+    let store0 = p4u_store_open(p.player.clone(), p.db.clone(), Vec.new<(str, Option<std.json.Value>)>(), false)
+    let sv = p4u_store_save(store0.clone(), p.db.clone(), uuid.clone(), content.clone())
+    let cl = p4u_store_close(sv.0.clone())
+    let player_ok = sv.1 && cl.1
+    let snap = p4z_capture(root.clone())
+    let snap_ok = snap.ok && snap.uuid == P4Z_UUID_HEX.clone() && snap.name == P4Z_NAME.clone()
+        && snap.tile_fg == P4Z_EMPTY_FG && snap.tile_dungeon == P4Z_DESTROYED_DG && snap.obj_uid == P4Z_OBJ_UID.clone()
+        && snap.slot != "".clone() && snap.slot_total == 1i64 && snap.chunk_count == 7i64
+    let ok = left.2 && world_ok && player_ok && snap_ok && gi.spill is .None
+    let summary = "".clone()
+    summary.push("uuid=".clone()); summary.push(snap.uuid.clone())
+    summary.push(" world=".clone()); summary.push(p4z_world_summary(snap.clone()))
+    summary.push(" chunks=".clone()); summary.push(num_i64_str(snap.chunk_count.clone()))
+    summary.push(" tile=".clone()); summary.push(p4z_tile_summary(snap.clone()))
+    summary.push(" object=".clone()); summary.push(p4z_obj_summary(snap.clone()))
+    summary.push(" slot=".clone()); summary.push(p4z_slot_summary(snap.clone()))
+    lines.push("left=${left.2} world=${world_ok} player=${player_ok} snap=${snap_ok}".clone())
+    lines.push("spill=${gi.spill is .None} pickup_requested=${sc.requested.len()}".clone())
+    P4zStepRes { ok: ok, summary: summary.clone(), lines: lines.clone() }
+}
+
+priv fn p4z_match_count(s: P4zSnapshot) -> i64 {
+    let m = 0i64
+    if s.uuid == P4Z_UUID_HEX.clone() { m = m + 1i64 }
+    if s.world_w == P4Z_WORLD_W && s.world_h == P4Z_WORLD_H && s.chunk_count == 7i64 && s.tile_gen == P4Z_TILE_GEN { m = m + 1i64 }
+    if s.tile_fg == P4Z_EMPTY_FG && s.tile_dungeon == P4Z_DESTROYED_DG { m = m + 1i64 }
+    if s.obj_uid == P4Z_OBJ_UID.clone() && (s.obj_x - P4Z_OBJ_X).abs() < 0.0001 && (s.obj_y - P4Z_OBJ_Y).abs() < 0.0001 && s.obj_persist { m = m + 1i64 }
+    if s.slot_total == 1i64 && s.slot == P4Z_SLOT.clone() { m = m + 1i64 }
+    m
+}
+
+priv fn p4z_reopen(root: str, seed: u64) -> P4zStepRes needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    let _ = seed
+    let snap = p4z_capture(root.clone())
+    let m = if snap.ok { p4z_match_count(snap.clone()) } else { 0i64 }
+    let ok = snap.ok && m == 5i64
+    let summary = "".clone()
+    summary.push("matched=".clone()); summary.push(num_i64_str(m.clone()))
+    summary.push(" uuid=".clone()); summary.push(snap.uuid.clone())
+    summary.push(" world=".clone()); summary.push(p4z_world_summary(snap.clone()))
+    summary.push(" chunks=".clone()); summary.push(num_i64_str(snap.chunk_count.clone()))
+    summary.push(" tile=".clone()); summary.push(p4z_tile_summary(snap.clone()))
+    summary.push(" object=".clone()); summary.push(p4z_obj_summary(snap.clone()))
+    summary.push(" slot=".clone()); summary.push(p4z_slot_summary(snap.clone()))
+    lines.push("name=${snap.name} species=${snap.species} pos=${num_f64_str(snap.pos_x)},${num_f64_str(snap.pos_y)}".clone())
+    lines.push("tile_bg=${snap.tile_bg} collision=${snap.tile_collision} obj_x=${num_f64_str(snap.obj_x)} obj_y=${num_f64_str(snap.obj_y)}".clone())
+    lines.push("edit=${snap.edit_fg}:${snap.edit_dungeon} slot_total=${snap.slot_total}".clone())
+    P4zStepRes { ok: ok, summary: summary.clone(), lines: lines.clone() }
+}
+
+priv fn p4z_clean(root: str, seed: u64) -> P4zStepRes needs { std.sys.Fs } {
+    let _ = p4s_remove_tree(root.clone())
+    let p = p4z_profile(root.clone())
+    let _ = p4s_mkdirs(p.root.clone())
+    let lines = Vec.new<str>()
+    let made = p4s_create_world(p.world.clone(), P4Z_WORLD_W, P4Z_WORLD_H, P4Z_TTL_LO, P4Z_TTL_HI, P4Z_TTL_GENQ)
+    if made is .None { return p4z_step_fail("world=create-failed".clone(), lines.clone()) }
+    let st0 = match made { .Some(v) => v.clone(), .None => ws_new(0i64, 0i64, 0.0, 0.0, 0.0) }
+    let w = p4z_world(seed.clone())
+    let left = p4z_leave(st0.clone(), w.srv.grid.clone(), p4z_sec0())
+    let payload1 = p4z_tiles_payload(left.1.clone(), p4z_sec1())
+    let st1 = ws_meta_upsert(left.0.clone(), WsMeta { sector: p4z_sec1(), load: 2i64, gen: P4Z_TILE_GEN, ttl: 0.0 })
+    let st2 = ws_tiles_set(st1.clone(), p4z_sec1(), payload1 ?? Vec.new<u8>())
+    let ex = p4s_exit_save(p.world.clone(), st2.clone())
+    let snap = p4z_capture(root.clone())
+    let edits = 0i64
+    if snap.tile_fg != P4Z_STONE_FG { edits = edits + 1i64 }
+    if snap.tile_dungeon != P4Z_NO_DG { edits = edits + 1i64 }
+    if snap.tile_bg == P4Z_EMPTY_FG { edits = edits + 1i64 }
+    if snap.obj_uid != "".clone() { edits = edits + 1i64 }
+    if snap.uuid != "".clone() { edits = edits + 1i64 }
+    if snap.slot_total != 0i64 { edits = edits + 1i64 }
+    let ok = ex.1 && left.2 && snap.ok && edits == 0i64
+    let summary = "".clone()
+    summary.push("edits=".clone()); summary.push(num_i64_str(edits.clone()))
+    summary.push(" tile=".clone()); summary.push(p4z_tile_summary(snap.clone()))
+    summary.push(" uuid=".clone()); summary.push(if snap.uuid == "".clone() { "none".clone() } else { snap.uuid.clone() })
+    lines.push("world=${ex.1} left=${left.2} capture=${snap.ok} chunks=${snap.chunk_count}".clone())
+    lines.push("tile_bg=${snap.tile_bg} tile_collision=${snap.tile_collision} obj=${snap.obj_uid} slot_total=${snap.slot_total}".clone())
+    P4zStepRes { ok: ok, summary: summary.clone(), lines: lines.clone() }
+}
+
+priv fn p4z_new_files(world: str) -> i64 needs { std.sys.Fs } {
+    let n = 0i64
+    let entries = p4z_dir_names(p4s_chunks_dir(world.clone()))
+    let i = 0u64
+    while i < entries.len() {
+        if ends_with_str(entries[i].0.clone(), P4S_TMP_SUFFIX.clone()) { n = n + 1i64 }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn p4z_repeat(root: str, seed: u64) -> P4zStepRes needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    let _ = seed
+    let p = p4z_profile(root.clone())
+    let before = p4z_capture(root.clone())
+    let writes = 0i64
+    let reads = 0i64
+    let equal = true
+    let k = 0u64
+    while k < 2u64 {
+        let wo = p4s_open_world(p.world.clone(), P4Z_TTL_LO, P4Z_TTL_HI, P4Z_TTL_GENQ)
+        let world_ok = false
+        if wo is .Some(v) {
+            let ex = p4s_exit_save(p.world.clone(), v.clone())
+            world_ok = ex.1
+        }
+        let player_ok = false
+        let stp = p4u_store_open(p.player.clone(), p.db.clone(), Vec.new<(str, Option<std.json.Value>)>(), false)
+        if stp.cache.len() == 1u64 {
+            let sv = p4u_store_save(stp.clone(), p.db.clone(), stp.cache[0u64].0.clone(), stp.cache[0u64].1.clone())
+            let cl = p4u_store_close(sv.0.clone())
+            player_ok = sv.1 && cl.1
+        }
+        if world_ok && player_ok { writes = writes + 1i64 }
+        let now = p4z_capture(root.clone())
+        reads = reads + 1i64
+        if p4z_snapshot_eq(before.clone(), now.clone()) == false { equal = false }
+        k = k + 1u64
+    }
+    let leftovers = p4z_new_files(p.world.clone())
+    let ok = before.ok && writes == 2i64 && reads == 2i64 && equal && leftovers == 0i64
+    let summary = "".clone()
+    summary.push("writes=".clone()); summary.push(num_i64_str(writes.clone()))
+    summary.push(" reads=".clone()); summary.push(num_i64_str(reads.clone()))
+    summary.push(" equal=".clone()); summary.push(if equal { "1".clone() } else { "0".clone() })
+    summary.push(" leftovers=".clone()); summary.push(num_i64_str(leftovers.clone()))
+    lines.push("capture=${before.ok} chunks=${before.chunk_count}".clone())
+    P4zStepRes { ok: ok, summary: summary.clone(), lines: lines.clone() }
+}
+
+priv fn p4z_tile_edit(st: WsStorage, tx: i64, ty: i64) -> Option<WsStorage> {
+    let raw = ws_db_get(st.chunks.clone(), ws_tile_key(p4z_sec0()))
+    if raw is .None { return .None }
+    let tr = ws_tile_read(raw ?? Vec.new<u8>())
+    if tr is .None { return .None }
+    let tval = tr ?? (0i64, 0u64, Vec.new<u8>())
+    let rt = ws_tile_read_tiles(tval.2.clone())
+    if rt is .None { return .None }
+    let rv = rt ?? (0i64, 0u64, Vec.new<ServerTile>())
+    let idx = p3t_chunk_index(tx.clone(), ty.clone())
+    if idx >= rv.2.len() { return .None }
+    let tiles = rv.2.clone()
+    let cur = tiles[idx].clone()
+    cur.fg = P4Z_EMPTY_FG
+    cur.fg_mod = 65535u16
+    cur.fg_hue = 0u8
+    cur.fg_var = 0u8
+    cur.dungeon = P4Z_DESTROYED_DG
+    cur.collision = P4Z_COLLISION_NONE
+    tiles[idx] = cur.clone()
+    let payload = ws_tile_write_tiles(rv.0.clone(), rv.1.clone(), tiles.clone())
+    let blob = ws_tile_write(rv.0.clone(), st.tile_ver.clone(), payload.clone())
+    .Some(ws_with_chunks(st.clone(), ws_db_put(st.chunks.clone(), ws_tile_key(p4z_sec0()), blob.clone())))
+}
+
+priv fn p4z_error(source: str, dest: str, seed: u64) -> P4zStepRes needs { std.sys.Fs } {
+    let _ = seed
+    let lines = Vec.new<str>()
+    let _ = p4s_remove_tree(dest.clone())
+    if p4z_copy_tree(source.clone(), dest.clone()) == false { return p4z_step_fail("copy=failed".clone(), lines.clone()) }
+    let p = p4z_profile(dest.clone())
+    let confirmed = p4z_capture(dest.clone())
+    if confirmed.ok == false || confirmed.tile_fg != P4Z_EMPTY_FG { return p4z_step_fail("confirmed=missing".clone(), lines.clone()) }
+    let tfile = p4s_chunk_file(p.world.clone(), ws_tile_key(p4z_sec0()))
+    let pfile = p4u_player_path(p.player.clone(), P4Z_UUID_HEX.clone())
+    let b1 = apath_cat(tfile.clone(), P4S_TMP_SUFFIX.clone())
+    let b2 = apath_cat(pfile.clone(), ".new".clone())
+    let _ = p4s_mkdirs(b1.clone())
+    let _ = p4s_mkdirs(b2.clone())
+    let world_blocked = false
+    let wo = p4s_open_world(p.world.clone(), P4Z_TTL_LO, P4Z_TTL_HI, P4Z_TTL_GENQ)
+    if wo is .Some(v) {
+        let ed = p4z_tile_edit(v.clone(), P4Z_EDIT_X.clone(), P4Z_EDIT_Y.clone())
+        if ed is .Some(e) {
+            let ex = p4s_exit_save(p.world.clone(), e.clone())
+            world_blocked = ex.1 == false
+        }
+    }
+    let player_blocked = false
+    let content0 = star_json_parse_value("{}") ?? std.json.Value.Null
+    let stp = p4u_store_open(p.player.clone(), p.db.clone(), Vec.new<(str, Option<std.json.Value>)>(), false)
+    if stp.cache.len() == 1u64 {
+        let c0 = stp.cache[0u64].1.clone()
+        let ident = star_json_opt_key_object(c0.clone(), "identity".clone()) ?? empty_json_obj()
+        let ident2 = jp_obj_set(ident.clone(), "name".clone(), std.json.Value.Str { value: P4Z_NAME2.clone() })
+        let c2 = jp_obj_set(c0.clone(), "identity".clone(), ident2.clone())
+        content0 = c2.clone()
+        let sv = p4u_store_save(stp.clone(), p.db.clone(), stp.cache[0u64].0.clone(), c2.clone())
+        player_blocked = sv.1 == false
+    }
+    let _ = p4s_remove_tree(b1.clone())
+    let _ = p4s_remove_tree(b2.clone())
+    let kept_snap = p4z_capture(dest.clone())
+    let kept = p4z_snapshot_eq(kept_snap.clone(), confirmed.clone())
+    let world_retry = false
+    let wo2 = p4s_open_world(p.world.clone(), P4Z_TTL_LO, P4Z_TTL_HI, P4Z_TTL_GENQ)
+    if wo2 is .Some(v) {
+        let ed2 = p4z_tile_edit(v.clone(), P4Z_EDIT_X.clone(), P4Z_EDIT_Y.clone())
+        if ed2 is .Some(e) {
+            let ex2 = p4s_exit_save(p.world.clone(), e.clone())
+            world_retry = ex2.1
+        }
+    }
+    let player_retry = false
+    let stp2 = p4u_store_open(p.player.clone(), p.db.clone(), Vec.new<(str, Option<std.json.Value>)>(), false)
+    if stp2.cache.len() == 1u64 {
+        let sv2 = p4u_store_save(stp2.clone(), p.db.clone(), stp2.cache[0u64].0.clone(), content0.clone())
+        let cl2 = p4u_store_close(sv2.0.clone())
+        player_retry = sv2.1 && cl2.1
+    }
+    let final = p4z_capture(dest.clone())
+    let retried = world_retry && player_retry && final.ok && final.edit_fg == P4Z_EMPTY_FG && final.edit_dungeon == P4Z_DESTROYED_DG && final.name == P4Z_NAME2.clone()
+    let ok = world_blocked && player_blocked && kept && retried
+    let summary = "".clone()
+    summary.push("blocked=".clone()); summary.push(num_i64_str((if world_blocked { 1i64 } else { 0i64 }) + (if player_blocked { 1i64 } else { 0i64 })))
+    summary.push(" kept=".clone()); summary.push(if kept { "1".clone() } else { "0".clone() })
+    summary.push(" retry=".clone()); summary.push(if retried { "1".clone() } else { "0".clone() })
+    lines.push("confirmed_tile=${p4z_tile_summary(confirmed.clone())} kept_tile=${p4z_tile_summary(kept_snap.clone())}".clone())
+    lines.push("final_edit=${final.edit_fg}:${final.edit_dungeon} final_name=${final.name}".clone())
+    P4zStepRes { ok: ok, summary: summary.clone(), lines: lines.clone() }
+}
+
+priv struct P4zSessionRes { msg: str, exit_code: u8 }
+priv fn p4z_session_res(step: str, r: P4zStepRes) -> P4zSessionRes {
+    let msg = "BloodBound: persist ".clone()
+    msg.push(step.clone())
+    msg.push(if r.ok { " ok ".clone() } else { " fail ".clone() })
+    msg.push(r.summary.clone())
+    msg.push(if r.ok { " exit=0".clone() } else { " exit=1".clone() })
+    P4zSessionRes { msg: msg.clone(), exit_code: if r.ok { 0u8 } else { 1u8 } }
+}
+priv fn p4z_session_fail(step: str, why: str) -> P4zSessionRes {
+    let msg = "BloodBound: persist ".clone()
+    msg.push(step.clone())
+    msg.push(" fail ".clone())
+    msg.push(why.clone())
+    msg.push(" exit=2".clone())
+    P4zSessionRes { msg: msg.clone(), exit_code: 2u8 }
+}
+
+priv fn p4z_run_step(step: str, profile: str, source: str, seed: u64) -> P4zStepRes needs { std.sys.Fs } {
+    if step == "play".clone() { return p4z_play(profile.clone(), seed.clone()) }
+    if step == "reopen".clone() { return p4z_reopen(profile.clone(), seed.clone()) }
+    if step == "clean".clone() { return p4z_clean(profile.clone(), seed.clone()) }
+    if step == "repeat".clone() { return p4z_repeat(profile.clone(), seed.clone()) }
+    if step == "error".clone() { return p4z_error(source.clone(), profile.clone(), seed.clone()) }
+    p4z_step_fail("unknown-step=${step}".clone(), Vec.new<str>())
+}
+
+priv fn p4z_persist_session(dir: str) -> P4zSessionRes needs { std.sys.Host, std.sys.Fs } {
+    let rp = p4s_join(dir.clone(), "request.json".clone())
+    let txt = p4z_read_text(rp.clone())
+    if txt is .None { return p4z_session_fail("request".clone(), "cannot-read ${rp}".clone()) }
+    let req = star_json_parse_value(txt ?? "{}".clone()) ?? std.json.Value.Null
+    let step = star_json_opt_key_string(req.clone(), "step".clone()) ?? "".clone()
+    let profile = star_json_opt_key_string(req.clone(), "profile".clone()) ?? "".clone()
+    let source = star_json_opt_key_string(req.clone(), "source".clone()) ?? "".clone()
+    let seed = (star_json_opt_key_int(req.clone(), "seed".clone()) ?? 1i64).to_u64()
+    if step == "".clone() || profile == "".clone() { return p4z_session_fail("request".clone(), "missing-step-or-profile".clone()) }
+    let known = step == "play".clone() || step == "reopen".clone() || step == "clean".clone() || step == "repeat".clone() || step == "error".clone()
+    if known == false { return p4z_session_fail(step.clone(), "unknown-step".clone()) }
+    let res = p4z_run_step(step.clone(), profile.clone(), source.clone(), seed.clone())
+    let log = p4z_step_lines(res.lines.clone())
+    let _ = p4z_write_text(p4s_join(dir.clone(), apath_cat(step.clone(), ".log".clone())), log.clone())
+    p4z_session_res(step.clone(), res.clone())
+}
+priv fn p4z_test_root(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = p4s_join(std.sys.temp_dir(), name.clone())
+    let _ = p4s_remove_tree(root.clone())
+    let _ = p4s_mkdirs(root.clone())
+    root.clone()
+}
+
+priv fn p4z_req(dir: str, step: str, profile: str, source: str, seed: i64) -> bool needs { std.sys.Fs } {
+    let o = empty_json_obj()
+    o = jp_obj_set(o.clone(), "step".clone(), std.json.Value.Str { value: step.clone() })
+    o = jp_obj_set(o.clone(), "profile".clone(), std.json.Value.Str { value: profile.clone() })
+    if source != "".clone() { o = jp_obj_set(o.clone(), "source".clone(), std.json.Value.Str { value: source.clone() }) }
+    o = jp_obj_set(o.clone(), "seed".clone(), std.json.Value.from_i64(seed.clone()))
+    p4z_write_text(p4s_join(dir.clone(), "request.json".clone()), o.clone().encode())
+}
+
+test "bloodbound.P4z persist play leaves the sector and reopens the same character" {
+    provide { std.sys.Host } {
+        let root = p4z_test_root("bloodbound-p4z-play".clone())
+        let w = p4z_world(42u64)
+        let lv = p4z_leave(ws_new(P4Z_WORLD_W, P4Z_WORLD_H, P4Z_TTL_LO, P4Z_TTL_HI, P4Z_TTL_GENQ), w.srv.grid.clone(), p4z_sec0())
+        assert lv.2 && p3t_grid_sector_loaded(lv.1.clone(), p4z_sec0()) == false
+        assert ws_db_get(lv.0.chunks.clone(), ws_tile_key(p4z_sec0())) is .Some(_)
+        assert p3t_grid_tile(w.srv.grid.clone(), P4Z_MINE_X, P4Z_MINE_Y).fg == P4Z_STONE_FG
+
+        let r = p4z_play(root.clone(), 42u64)
+        assert r.ok
+        let s = p4z_capture(root.clone())
+        assert s.ok && s.uuid == P4Z_UUID_HEX.clone() && s.name == "Ann".clone() && s.species == "human".clone()
+        assert s.world_w == 20i64 && s.world_h == 50i64 && s.chunk_count == 7i64 && s.tile_gen == 4i64
+        assert s.tile_fg == 65535u16 && s.tile_dungeon == 65531u16 && s.tile_collision == 1u8 && s.tile_bg == 100u16
+        assert s.obj_uid == "chest1".clone() && (s.obj_x - 10.5).abs() < 0.0001 && (s.obj_y - 36.5).abs() < 0.0001 && s.obj_persist
+        assert s.slot == P4Z_SLOT.clone() && s.slot_total == 1i64
+        assert (s.pos_x - 10.5).abs() < 0.0001 && (s.pos_y - 35.5).abs() < 0.0001
+        assert s.edit_fg == 100u16 && s.edit_dungeon == 65535u16
+
+        let p = p4z_profile(root.clone())
+        assert p4s_file_exists(p4s_chunk_file(p.world.clone(), ws_tile_key(p4z_sec0())))
+        assert p4s_file_exists(p4s_chunk_file(p.world.clone(), ws_entity_key(p4z_sec1())))
+        assert p4s_file_exists(p4u_player_path(p.player.clone(), P4Z_UUID_HEX.clone()))
+        assert p4z_new_files(p.world.clone()) == 0i64
+
+        let rr = p4z_reopen(root.clone(), 42u64)
+        assert rr.ok
+        let s2 = p4z_capture(root.clone())
+        assert p4z_snapshot_eq(s.clone(), s2.clone())
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+
+test "bloodbound.P4z clean profile with the same seed has no edits" {
+    provide { std.sys.Host } {
+        let root = p4z_test_root("bloodbound-p4z-clean".clone())
+        let r = p4z_clean(root.clone(), 42u64)
+        assert r.ok
+        let s = p4z_capture(root.clone())
+        assert s.ok && s.tile_fg == 100u16 && s.tile_dungeon == 65535u16 && s.tile_bg == 100u16
+        assert s.tile_gen == 4i64 && s.chunk_count == 5i64
+        assert s.obj_uid == "".clone() && s.uuid == "".clone() && s.slot_total == 0i64
+        let rp = p4z_test_root("bloodbound-p4z-clean-play".clone())
+        assert p4z_play(rp.clone(), 42u64).ok
+        let sp = p4z_capture(rp.clone())
+        assert sp.tile_fg == 65535u16 && sp.tile_dungeon == 65531u16
+        assert sp.tile_bg == s.tile_bg && sp.edit_fg == s.edit_fg && sp.edit_dungeon == s.edit_dungeon
+        let _ = p4s_remove_tree(root.clone())
+        let _ = p4s_remove_tree(rp.clone())
+    }
+}
+
+test "bloodbound.P4z repeated write and read keeps the same state" {
+    provide { std.sys.Host } {
+        let root = p4z_test_root("bloodbound-p4z-repeat".clone())
+        assert p4z_play(root.clone(), 42u64).ok
+        let r = p4z_repeat(root.clone(), 42u64)
+        assert r.ok
+        assert p4z_reopen(root.clone(), 42u64).ok
+        let p = p4z_profile(root.clone())
+        assert p4z_new_files(p.world.clone()) == 0i64
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+
+test "bloodbound.P4z write error keeps the last confirmed state" {
+    provide { std.sys.Host } {
+        let root = p4z_test_root("bloodbound-p4z-error-src".clone())
+        let copy = p4z_test_root("bloodbound-p4z-error-dst".clone())
+        assert p4z_play(root.clone(), 42u64).ok
+        let r = p4z_error(root.clone(), copy.clone(), 42u64)
+        assert r.ok
+        let s = p4z_capture(copy.clone())
+        assert s.ok && s.tile_fg == 65535u16 && s.tile_dungeon == 65531u16
+        assert s.edit_fg == 65535u16 && s.edit_dungeon == 65531u16 && s.name == "Ann2".clone()
+        assert s.obj_uid == "chest1".clone() && s.slot == P4Z_SLOT.clone()
+        let src = p4z_capture(root.clone())
+        assert src.ok && src.edit_fg == 100u16 && src.name == "Ann".clone()
+        let p = p4z_profile(copy.clone())
+        assert p4z_new_files(p.world.clone()) == 0i64
+        let _ = p4s_remove_tree(root.clone())
+        let _ = p4s_remove_tree(copy.clone())
+    }
+}
+
+test "bloodbound.P4z persist session reads request and logs each step" {
+    provide { std.sys.Host } {
+        let base = p4z_test_root("bloodbound-p4z-session".clone())
+        let dir = p4s_join(base.clone(), "run".clone())
+        let _ = p4s_mkdirs(dir.clone())
+        let mainp = p4s_join(base.clone(), "main".clone())
+        let cleanp = p4s_join(base.clone(), "clean".clone())
+        let errorp = p4s_join(base.clone(), "error".clone())
+
+        assert p4z_req(dir.clone(), "play".clone(), mainp.clone(), "".clone(), 42i64)
+        let r1 = p4z_persist_session(dir.clone())
+        assert r1.exit_code == 0u8 && contains_str(r1.msg.clone(), "BloodBound: persist play ok uuid=".clone())
+        assert contains_str(r1.msg.clone(), "tile=3,25:65535:65531".clone()) && contains_str(r1.msg.clone(), "object=chest1".clone())
+        assert contains_str(r1.msg.clone(), "slot=${P4Z_SLOT}".clone()) && p4s_file_exists(p4s_join(dir.clone(), "play.log".clone()))
+
+        assert p4z_req(dir.clone(), "reopen".clone(), mainp.clone(), "".clone(), 42i64)
+        let r2 = p4z_persist_session(dir.clone())
+        assert r2.exit_code == 0u8 && contains_str(r2.msg.clone(), "BloodBound: persist reopen ok matched=5".clone())
+        assert p4s_file_exists(p4s_join(dir.clone(), "reopen.log".clone()))
+
+        assert p4z_req(dir.clone(), "clean".clone(), cleanp.clone(), "".clone(), 42i64)
+        let r3 = p4z_persist_session(dir.clone())
+        assert r3.exit_code == 0u8 && contains_str(r3.msg.clone(), "BloodBound: persist clean ok edits=0".clone())
+        assert contains_str(r3.msg.clone(), "tile=3,25:100:65535".clone())
+
+        assert p4z_req(dir.clone(), "repeat".clone(), mainp.clone(), "".clone(), 42i64)
+        let r4 = p4z_persist_session(dir.clone())
+        assert r4.exit_code == 0u8 && contains_str(r4.msg.clone(), "BloodBound: persist repeat ok writes=2 reads=2 equal=1".clone())
+
+        assert p4z_req(dir.clone(), "error".clone(), errorp.clone(), mainp.clone(), 42i64)
+        let r5 = p4z_persist_session(dir.clone())
+        assert r5.exit_code == 0u8 && contains_str(r5.msg.clone(), "BloodBound: persist error ok blocked=2 kept=1 retry=1".clone())
+
+        assert p4z_req(dir.clone(), "nope".clone(), mainp.clone(), "".clone(), 42i64)
+        let r6 = p4z_persist_session(dir.clone())
+        assert r6.exit_code == 2u8 && contains_str(r6.msg.clone(), "persist nope fail".clone())
+        let _ = p4s_remove_tree(base.clone())
     }
 }
