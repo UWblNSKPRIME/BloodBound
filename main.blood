@@ -169236,3 +169236,1394 @@ test "bloodbound.P5a1 conflicting sources keep the higher priority source script
         let _ = p4s_remove_tree(root.clone())
     }
 }
+// P3b-1: player control over the P3a-1 sector tile grid: collision blocks from P3tGrid tiles,
+// movement tick, camera clamped to the sector border, player position in the wsv_* deltas.
+// Originals: StarCollisionGenerator.cpp:9-243, StarWorldClient.cpp:348-365,2417-2445,
+// StarWorldCamera.hpp:111-124, StarWorldCamera.cpp:5-46, StarActorMovementController.cpp:698-993,
+// StarMovementController.cpp:477-696, StarPlayer.cpp:888-1010,1771-1865,2890-2908,
+// StarClientApplication.cpp:1352-1424, StarWorldClient.cpp:1755-1788.
+priv const P3M_COL_NULL: i64 = 0i64
+priv const P3M_COL_NONE: i64 = 1i64
+priv const P3M_COL_PLATFORM: i64 = 2i64
+priv const P3M_COL_DYNAMIC: i64 = 3i64
+priv const P3M_COL_SLIPPERY: i64 = 4i64
+priv const P3M_COL_BLOCK: i64 = 5i64
+priv const P3M_INFLUENCE_RADIUS: i64 = 2i64
+priv const P3M_TILE_PIXELS: f32 = 8.0f32
+
+// Tile collision kind (StarWorldClient.cpp:342-346 -> ServerTile::getCollision). An
+// unloaded sector has no tile and reads Null (WorldTile default collision).
+priv fn p3m_tile_kind(g: P3tGrid, x: i64, y: i64) -> i64 {
+    let s = p3t_grid_sector_for(g.clone(), x.clone(), y.clone())
+    if p3t_grid_sector_loaded(g.clone(), s.clone()) == false { return P3M_COL_NULL }
+    p3t_grid_tile(g.clone(), x.clone(), y.clone()).collision.to_i64()
+}
+
+priv struct P3mKindBuf { x0: i64, y0: i64, w: i64, h: i64, kinds: Vec<i64> }
+// CollisionGenerator::populateCollisionBuffer (StarCollisionGenerator.cpp:216-228).
+priv fn p3m_kind_buffer(g: P3tGrid, r#region: RectI) -> P3mKindBuf {
+    let x0 = r#region.x0 - P3M_INFLUENCE_RADIUS
+    let y0 = r#region.y0 - P3M_INFLUENCE_RADIUS
+    let w = r#region.x1 - r#region.x0 + 2i64 * P3M_INFLUENCE_RADIUS
+    let h = r#region.y1 - r#region.y0 + 2i64 * P3M_INFLUENCE_RADIUS
+    let kinds = Vec.new<i64>()
+    let i = 0i64
+    while i < w * h {
+        kinds.push(P3M_COL_NULL)
+        i = i + 1i64
+    }
+    let x = x0
+    while x < x0 + w {
+        let y = y0
+        while y < y0 + h {
+            kinds[((y - y0) * w + (x - x0)).to_u64()] = p3m_tile_kind(g.clone(), x.clone(), y.clone())
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    P3mKindBuf { x0: x0, y0: y0, w: w, h: h, kinds: kinds.clone() }
+}
+priv fn p3m_buf_kind(b: P3mKindBuf, x: i64, y: i64) -> i64 {
+    let lx = x - b.x0
+    let ly = y - b.y0
+    if lx < 0i64 || ly < 0i64 || lx >= b.w || ly >= b.h { return P3M_COL_NULL }
+    b.kinds[(ly * b.w + lx).to_u64()]
+}
+
+priv fn p3m_max4(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let m = a
+    if b > m { m = b }
+    if c > m { m = c }
+    if d > m { m = d }
+    m
+}
+priv fn p3m_poly_bounds(px: Vec<f64>, py: Vec<f64>) -> RectD {
+    let x0 = px[0u64]; let x1 = px[0u64]
+    let y0 = py[0u64]; let y1 = py[0u64]
+    let i = 1u64
+    while i < px.len() {
+        if px[i] < x0 { x0 = px[i] }
+        if px[i] > x1 { x1 = px[i] }
+        if py[i] < y0 { y0 = py[i] }
+        if py[i] > y1 { y1 = py[i] }
+        i = i + 1u64
+    }
+    RectD { mn: V2 { x: x0, y: y0 }, mx: V2 { x: x1, y: y1 } }
+}
+
+// Marching-squares vertex offsets, clockwise from bottom left plus the centre
+// (StarCollisionGenerator.cpp:96-112).
+priv fn p3m_msv(i: i64) -> (f32, f32) {
+    if i == 0i64 { return (0.5f32, 0.5f32) }
+    if i == 1i64 { return (0.5f32, 1.0f32) }
+    if i == 2i64 { return (0.5f32, 1.5f32) }
+    if i == 3i64 { return (1.0f32, 1.5f32) }
+    if i == 4i64 { return (1.5f32, 1.5f32) }
+    if i == 5i64 { return (1.5f32, 1.0f32) }
+    if i == 6i64 { return (1.5f32, 0.5f32) }
+    if i == 7i64 { return (1.0f32, 0.5f32) }
+    (1.0f32, 1.0f32)
+}
+// Polygon vertex lists packed as six 4-bit nibbles per mask (StarCollisionGenerator.cpp:114-141).
+priv fn p3m_msp_row(svi: i64) -> i64 {
+    if svi == 1i64 { return 0x999321i64 }
+    if svi == 2i64 { return 0x999543i64 }
+    if svi == 3i64 { return 0x995421i64 }
+    if svi == 4i64 { return 0x999657i64 }
+    if svi == 5i64 { return 0x765321i64 }
+    if svi == 6i64 { return 0x996437i64 }
+    if svi == 7i64 { return 0x976421i64 }
+    if svi == 8i64 { return 0x999710i64 }
+    if svi == 9i64 { return 0x997320i64 }
+    if svi == 10i64 { return 0x754310i64 }
+    if svi == 11i64 { return 0x975420i64 }
+    if svi == 12i64 { return 0x996510i64 }
+    if svi == 13i64 { return 0x965320i64 }
+    if svi == 14i64 { return 0x964310i64 }
+    if svi == 15i64 { return 0x996420i64 }
+    if svi == 16i64 { return 0x998765i64 }
+    if svi == 17i64 { return 0x997810i64 }
+    if svi == 18i64 { return 0x998320i64 }
+    if svi == 19i64 { return 0x996580i64 }
+    if svi == 20i64 { return 0x996810i64 }
+    if svi == 21i64 { return 0x994386i64 }
+    0x999999i64
+}
+priv fn p3m_ss_block(x: i64, y: i64, svi: i64, b: P3mKindBuf) -> CollisionBlockM {
+    let px = Vec.new<f64>()
+    let py = Vec.new<f64>()
+    let row = p3m_msp_row(svi.clone())
+    let k = 0i64
+    while k < 6i64 {
+        let vi = (row >> (4i64 * k)) & 15i64
+        if vi == 9i64 { break }
+        let off = p3m_msv(vi.clone())
+        px.push(x.to_f64() + off.0.to_f64())
+        py.push(y.to_f64() + off.1.to_f64())
+        k = k + 1i64
+    }
+    let kind = p3m_max4(p3m_buf_kind(b.clone(), x.clone(), y.clone()),
+        p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone()),
+        p3m_buf_kind(b.clone(), x.clone(), y.clone() + 1i64),
+        p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() + 1i64))
+    CollisionBlockM { kind: kind, sx: x, sy: y, poly_x: px.clone(), poly_y: py.clone(), bounds: p3m_poly_bounds(px.clone(), py.clone()) }
+}
+// CollisionGenerator::getBlocksMarchingSquares (StarCollisionGenerator.cpp:142-215).
+priv fn p3m_ss_blocks0(out0: Vec<CollisionBlockM>, b: P3mKindBuf, r: RectI, kind: i64) -> Vec<CollisionBlockM> {
+    let out = out0.clone()
+    let x = r.x0
+    while x < r.x1 {
+        let y = r.y0
+        while y < r.y1 {
+            let mask = 0i64
+            if p3m_buf_kind(b.clone(), x.clone(), y.clone() + 1i64) >= kind { mask = mask | 1i64 }
+            if p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() + 1i64) >= kind { mask = mask | 2i64 }
+            if p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone()) >= kind { mask = mask | 4i64 }
+            if p3m_buf_kind(b.clone(), x.clone(), y.clone()) >= kind { mask = mask | 8i64 }
+            let done = false
+            if mask == 4i64 {
+                if p3m_buf_kind(b.clone(), x.clone() + 2i64, y.clone()) >= kind && p3m_buf_kind(b.clone(), x.clone() + 2i64, y.clone() + 1i64) < kind && p3m_buf_kind(b.clone(), x.clone(), y.clone() - 1i64) < kind {
+                    out.push(p3m_ss_block(x.clone(), y.clone(), 16i64, b.clone()))
+                    done = true
+                }
+            } else if mask == 8i64 {
+                if p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone()) >= kind && p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone() + 1i64) < kind && p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() - 1i64) < kind {
+                    out.push(p3m_ss_block(x.clone(), y.clone(), 17i64, b.clone()))
+                    done = true
+                }
+            } else if mask == 13i64 {
+                if p3m_buf_kind(b.clone(), x.clone(), y.clone() + 2i64) >= kind && p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() + 2i64) < kind && p3m_buf_kind(b.clone(), x.clone() + 2i64, y.clone()) >= kind {
+                    out.push(p3m_ss_block(x.clone(), y.clone(), 18i64, b.clone()))
+                    out.push(p3m_ss_block(x.clone(), y.clone(), 19i64, b.clone()))
+                    done = true
+                }
+            } else if mask == 14i64 {
+                if p3m_buf_kind(b.clone(), x.clone(), y.clone() + 2i64) < kind && p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() + 2i64) >= kind && p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone()) >= kind {
+                    out.push(p3m_ss_block(x.clone(), y.clone(), 20i64, b.clone()))
+                    out.push(p3m_ss_block(x.clone(), y.clone(), 21i64, b.clone()))
+                    done = true
+                }
+            }
+            if done == false && mask != 0i64 { out.push(p3m_ss_block(x.clone(), y.clone(), mask.clone(), b.clone())) }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    out
+}
+
+priv fn p3m_line_block(x: i64, y: i64, kind: i64, ax: f32, ay: f32, bx: f32, by: f32) -> CollisionBlockM {
+    let px = Vec.new<f64>()
+    let py = Vec.new<f64>()
+    px.push(ax.to_f64()); py.push(ay.to_f64())
+    px.push(bx.to_f64()); py.push(by.to_f64())
+    CollisionBlockM { kind: kind, sx: x, sy: y, poly_x: px.clone(), poly_y: py.clone(), bounds: p3m_poly_bounds(px.clone(), py.clone()) }
+}
+priv fn p3m_k(x: i64, y: i64) -> f32 { x.to_f32() }
+// CollisionGenerator::getBlocksPlatforms (StarCollisionGenerator.cpp:23-95); the branch
+// `upRight && downRight && !upLeft && !upRight` is unsatisfiable upstream and stays so.
+priv fn p3m_plat_blocks0(out0: Vec<CollisionBlockM>, b: P3mKindBuf, r: RectI, kind: i64) -> Vec<CollisionBlockM> {
+    let out = out0.clone()
+    let x = r.x0
+    while x < r.x1 {
+        let y = r.y0
+        while y < r.y1 {
+            if p3m_buf_kind(b.clone(), x.clone(), y.clone()) == kind {
+                let right = p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone()) == kind
+                let left = p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone()) == kind
+                let down_right = p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() - 1i64) == kind && p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone()) != kind
+                let down_left = p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone() - 1i64) == kind && p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone()) != kind
+                let up_right = p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() + 1i64) == kind && left == false && right == false
+                let up_left = p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone() + 1i64) == kind && left == false && right == false
+                let above = p3m_buf_kind(b.clone(), x.clone(), y.clone() + 1i64) == kind
+                let below = p3m_buf_kind(b.clone(), x.clone(), y.clone() - 1i64) == kind
+                let fx = x.to_f32(); let fy = y.to_f32()
+                if down_right && down_left && up_right && up_left {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone(), fx + 1.0f32, fy + 1.0f32))
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone() + 1.0f32, fy.clone(), fx.clone(), fy.clone() + 1.0f32))
+                } else if above && below {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone() + 1.0f32, fx.clone() + 1.0f32, fy.clone() + 1.0f32))
+                } else if up_left && down_left && up_right == false && down_right == false {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone() + 1.0f32, fy.clone(), fx.clone(), fy.clone() + 1.0f32))
+                } else if up_right && down_right && up_left == false && up_right == false {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone(), fx.clone() + 1.0f32, fy.clone() + 1.0f32))
+                } else if up_right && down_left {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone(), fx.clone() + 1.0f32, fy.clone() + 1.0f32))
+                    if above && p3m_buf_kind(b.clone(), x.clone() + 1i64, y.clone() + 1i64) == kind {
+                        out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone() + 1.0f32, fy.clone() + 1.0f32, fx.clone() + 2.0f32, fy.clone() + 2.0f32))
+                    }
+                } else if up_left && down_right {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone() + 1.0f32, fy.clone(), fx.clone(), fy.clone() + 1.0f32))
+                    if above && p3m_buf_kind(b.clone(), x.clone() - 1i64, y.clone() + 1i64) == kind {
+                        out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone() + 1.0f32, fx.clone() - 1.0f32, fy.clone() + 2.0f32))
+                    }
+                } else if above && down_right == false && down_left == false {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone() + 1.0f32, fx.clone() + 1.0f32, fy.clone() + 1.0f32))
+                } else if up_left && up_right == false {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone() + 1.0f32, fy.clone(), fx.clone(), fy.clone() + 1.0f32))
+                } else if up_right && up_left == false {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone(), fx.clone() + 1.0f32, fy.clone() + 1.0f32))
+                } else if down_right && (left || below == false) {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone() + 1.0f32, fy.clone(), fx.clone(), fy.clone() + 1.0f32))
+                } else if down_left && (right || below == false) {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone(), fx.clone() + 1.0f32, fy.clone() + 1.0f32))
+                } else {
+                    out.push(p3m_line_block(x.clone(), y.clone(), kind.clone(), fx.clone(), fy.clone() + 1.0f32, fx.clone() + 1.0f32, fy.clone() + 1.0f32))
+                }
+            }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    out
+}
+
+// World::forEachCollisionBlock (StarWorldClient.cpp:348-364): Null tiles emit a null
+// block, every other tile its collision cache in tile order (marching squares, then
+// platform pieces). Deferred: collisionCacheDirty invalidation (the grid has no edits).
+priv fn p3m_grid_blocks(g: P3tGrid, r#region: RectI) -> Vec<CollisionBlockM> {
+    let out = Vec.new<CollisionBlockM>()
+    if r#region.x1 <= r#region.x0 || r#region.y1 <= r#region.y0 { return out }
+    let buf = p3m_kind_buffer(g, r#region.clone())
+    let ms_pl = p3m_ss_blocks0(Vec.new<CollisionBlockM>(), buf.clone(), r#region.clone(), P3M_COL_DYNAMIC)
+    let all = p3m_plat_blocks0(ms_pl, buf.clone(), r#region.clone(), P3M_COL_PLATFORM)
+    let x = r#region.x0
+    while x < r#region.x1 {
+        let y = r#region.y0
+        while y < r#region.y1 {
+            if p3m_buf_kind(buf.clone(), x.clone(), y.clone()) == P3M_COL_NULL {
+                out.push(cblock_null_block(x.clone(), y.clone()))
+            } else {
+                let i = 0u64
+                while i < all.len() {
+                    if all[i].sx == x && all[i].sy == y { out.push(all[i].clone()) }
+                    i = i + 1u64
+                }
+            }
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    out
+}
+
+// --- input to control (StarPlayer.cpp:1771-1865, StarTechController.cpp:200-228) ---
+priv struct P3mBindings { left: i64, right: i64, up: i64, down: i64, jump: i64 }
+priv fn p3m_bindings_default() -> P3mBindings {
+    P3mBindings { left: P13_KEY_LEFT, right: P13_KEY_RIGHT, up: P13_KEY_UP, down: P13_KEY_DOWN, jump: P13_KEY_SPACE }
+}
+priv const P3M_MOD_LSHIFT: i64 = 1i64
+priv const P3M_MOD_RSHIFT: i64 = 2i64
+// Player::processControls runs the input through the tech controller: move while the
+// direction matches, shift walks, down crouches on the ground otherwise drops through.
+// Shift comes from the P13 key mods (StarInputEvent.hpp:155-168 LShift 1, RShift 2).
+priv fn p3m_ctrl_from_keys(keys: Vec<i64>, mods: i64, b: P3mBindings, on_ground: bool) -> ActorCtrl {
+    let c = actrl_new()
+    let l = p13_key_pressed(keys.clone(), b.left.clone())
+    let r = p13_key_pressed(keys.clone(), b.right.clone())
+    let dn = p13_key_pressed(keys.clone(), b.down.clone())
+    let jp = p13_key_pressed(keys.clone(), b.jump.clone())
+    if l != r { c.move_dir = if l { -1i64 } else { 1i64 } }
+    let shifted = (mods & (P3M_MOD_LSHIFT | P3M_MOD_RSHIFT)) != 0i64
+    c.run = shifted == false
+    if dn && jp == false {
+        if on_ground { c.crouch = true } else { c.down = true }
+    }
+    if jp && dn == false { c.jump = true }
+    c
+}
+
+// --- movement tick on the grid (StarActorMovementController.cpp:698-993 + StarMovementController.cpp:477-696) ---
+priv struct P3mPlayer {
+    state: MoveState, jump: JumpState, states: ActorStates, facing: i64,
+    last_jump: bool, selected: Option<MvColId>, local: PolyD
+}
+priv fn p3m_player_new(x: f64, y: f64, local: PolyD) -> P3mPlayer {
+    P3mPlayer {
+        state: MoveState { pos: V2 { x: x, y: y }, vel: V2 { x: 0.0, y: 0.0 }, surf_vel: V2 { x: 0.0, y: 0.0 }, surf_pos: V2 { x: 0.0, y: 0.0 },
+            resting: false, rest_ticks: 0i64, colliding: false, stuck: false, null_colliding: false, on_ground: false,
+            sticking: false, correction: V2 { x: 0.0, y: 0.0 }, surface_slope: V2 { x: 1.0, y: 0.0 } },
+        jump: jump_state_new(), states: astates_new(), facing: 0i64,
+        last_jump: false, selected: Option<MvColId>.None, local: local.clone()
+    }
+}
+priv fn p3m_box_poly(w: f64, h: f64) -> PolyD {
+    let v = Vec.new<V2>()
+    v.push(V2 { x: 0.0, y: 0.0 }); v.push(V2 { x: w, y: 0.0 })
+    v.push(V2 { x: w, y: h }); v.push(V2 { x: 0.0, y: h })
+    PolyD { verts: v }
+}
+priv fn p3m_move_params(pars: ActorParams, rest_duration: i64) -> MoveParamsX {
+    MoveParamsX {
+        mass: pars.mass ?? 1.0, speed_limit: pars.speed_limit.clone(), gravity_mult: pars.gravity_mult ?? 1.0,
+        liquid_buoy: pars.liquid_buoy ?? 0.0, air_buoy: pars.air_buoy ?? 0.0,
+        liquid_fric: pars.liquid_fric ?? 0.0, air_fric: pars.air_fric ?? 0.0,
+        ground_fric: pars.normal_ground_fric ?? 0.0, friction_enabled: pars.fric_enabled ?? true,
+        gravity_enabled: pars.grav_enabled ?? true, collision_enabled: pars.coll_enabled ?? true,
+        sticky_collision: pars.sticky_coll ?? false, sticky_force: pars.sticky_force ?? 0.0,
+        bounce_factor: pars.bounce ?? 0.0, stop_on_first_bounce: pars.stop_first_bounce ?? false,
+        slope_sliding_factor: pars.slope_slide ?? 0.0, rest_duration: rest_duration,
+        max_movement_per_step: pars.max_move_step ?? 0.0, slope_sliding_enabled: pars.slope_corr ?? false
+    }
+}
+// The blocks of mv_query_plan's tile range (StarMovementController.cpp:1089 region.padded(1)).
+priv fn p3m_blocks_at(g: P3tGrid, local: PolyD, pos: V2, vel: V2, dt: f64, cap: f64) -> Vec<CollisionBlockM> {
+    let body = mv_poly_widen(mv_tick_body(local.clone(), 0.0f32, mv_narrow(pos.clone())))
+    let plan = mv_query_plan(body, v2_scale(vel.clone(), dt), cap)
+    p3m_grid_blocks(g, plan.tiles.clone())
+}
+// One master tick: control velocities (jump, fly or ground ambulation) then the E219d
+// movement snapshot over the grid's collision blocks.
+priv fn p3m_player_tick(p0: P3mPlayer, g: P3tGrid, dt: f64, world_g: f64, liquid_pct: f64,
+        pars: ActorParams, mods: ActorMods, ctrl: ActorCtrl) -> P3mPlayer {
+    let p = p0.clone()
+    let c = actor_apply_suppression(ctrl.clone(), mods.clone())
+    let running = c.run && mods.run_supp == false
+    let in_liquid = actor_liquid_movement(pars.clone(), liquid_pct)
+    let mp = p3m_move_params(pars.clone(), 3i64)
+    let mb = move_base(mp.clone())
+    let impedance = actor_liquid_impedance(pars.clone(), liquid_pct)
+    let jsel = actor_jump_profile_select(pars.clone(), mods.clone(), in_liquid, impedance)
+    let prof = jsel.0.clone()
+    let jmult = jsel.1.clone()
+    let jp = JumpParams {
+        min_sustain: pars.ground_sustain_min ?? 0.0, max_sustain: pars.ground_sustain_max ?? 0.0,
+        ground_check_dist: pars.ground_check_dist ?? 0.0, liquid_pct_for_jump: liquid_pct,
+        liquid_impedance: impedance, air_mult: jmult, liquid_mult: jmult, jump_suppressed: mods.jump_supp
+    }
+    let j_in = JumpState { ctrl_jump: c.jump, ctrl_anyway: false, last_ctrl_jump: p.last_jump, jumping: p.jump.jumping,
+        can_jump: p.jump.can_jump, ground_sustain: p.jump.ground_sustain.clone(), rejump: p.jump.rejump.clone(), hold: p.jump.hold.clone() }
+    let jr = jump_apply(mb.clone(), p.state.clone(), j_in, dt, jp, prof, p.state.correction.y)
+    let st = jr.0.clone()
+    let j_out = jr.1.clone()
+    let moved_dir = 0i64
+    if c.fly is .Some(fv) {
+        let fr = actor_fly_apply(mb.clone(), st.clone(), pars.clone(), mods.clone(), fv.clone(), liquid_pct, dt)
+        p3m_apply_vel(mut st, fr.0.clone())
+        if fv.x > 0.0 { moved_dir = 1i64 } else if fv.x < 0.0 { moved_dir = -1i64 }
+    } else if c.move_dir != 0i64 {
+        let nv = actor_ambulate_apply(mb.clone(), st.clone(), pars.clone(), mods.clone(), c.clone(), running, liquid_pct, dt)
+        p3m_apply_vel(mut st, nv.clone())
+        moved_dir = c.move_dir
+    }
+    let cap = pars.max_correction ?? 0.25
+    let blocks = p3m_blocks_at(g.clone(), p.local.clone(), st.pos.clone(), st.vel.clone(), dt, cap)
+    let scene = MvTickScene {
+        local: p.local.clone(), rotation: 0.0, width: g.w.clone(), height: g.h.to_f64(),
+        max_correction: cap, platform_base: pars.max_platform_corr ?? 0.0,
+        platform_factor: pars.max_platform_corr_vel_factor ?? 0.0, ignore_platform: false,
+        slope_enable: pars.slope_corr ?? false, ignored: Vec.new<i64>(), categories: strset_new(),
+        blocks: blocks, moving: Vec.new<MvMovingSnapshot>()
+    }
+    let frame = MvTickFrame { dt: dt, world_g: world_g, liquid_pct: liquid_pct }
+    let out = move_tick_master_snapshot(mp.clone(), st.clone(), frame, scene, p.selected.clone())
+    let ns = out.state.clone()
+    let ground_ready = gtimer_ready(j_out.ground_sustain.clone())
+    let states = actor_states_after(p.states.clone(), pars.clone(), c.clone(), running, ground_ready, ns.vel.y, gtimer_ready(j_out.rejump.clone()), in_liquid)
+    states.jumping = j_out.jumping
+    states.moving_dir = moved_dir
+    let nf = actor_facing(c.clone(), mods.clone(), moved_dir, 0i64)
+    P3mPlayer {
+        state: ns, jump: j_out, states: states, facing: if nf != 0i64 { nf } else { p.facing },
+        last_jump: c.jump, selected: out.selected_id.clone(), local: p.local.clone()
+    }
+}
+priv fn p3m_apply_vel(mut st: MoveState, vel: V2) {
+    if (st.vel.x - vel.x).abs() > 0.0001 || (st.vel.y - vel.y).abs() > 0.0001 { st.resting = false }
+    st.vel = vel.clone()
+}
+
+// --- camera (StarWorldCamera.cpp:5-46, StarWorldCamera.hpp:111-124) ---
+priv struct P3mCamera {
+    world_w: i64, world_h: i64, screen_w: i64, screen_h: i64,
+    pixel_ratio: f32, target_pixel_ratio: f32, center: LV2, raw_center: LV2
+}
+priv fn p3m_camera_new(g: P3tGrid, screen_w: i64, screen_h: i64, pixel_ratio: f32) -> P3mCamera {
+    P3mCamera { world_w: g.w.clone(), world_h: g.h.clone(), screen_w: screen_w, screen_h: screen_h,
+        pixel_ratio: pixel_ratio, target_pixel_ratio: pixel_ratio,
+        center: LV2 { x: 0.0f32, y: 0.0f32 }, raw_center: LV2 { x: 0.0f32, y: 0.0f32 } }
+}
+priv fn p3m_camera_set_center(c0: P3mCamera, pos: LV2, force: bool) -> P3mCamera {
+    let c = c0.clone()
+    c.raw_center = pos.clone()
+    let ratio = P3M_TILE_PIXELS * c.pixel_ratio
+    if force == false && (pos.x - c.center.x).abs() < 1.0f32 / (ratio * 2.0f32) && (pos.y - c.center.y).abs() < 1.0f32 / (ratio * 2.0f32) {
+        return c
+    }
+    let x = if c.world_w == 0i64 { pos.x } else { pfmod_f32(pos.x, c.world_w.to_f32()) }
+    let half = c.screen_h.to_f32() / (ratio * 2.0f32)
+    c.center = LV2 { x: x, y: lfclamp(pos.y, half, c.world_h.to_f32() - half) }
+    if c.screen_w % 2i64 == 0i64 {
+        c.center.x = std.f32.round(c.center.x * ratio) / ratio
+    } else {
+        c.center.x = (std.f32.round(c.center.x * ratio + 0.5f32) - 0.5f32) / ratio
+    }
+    if c.screen_h % 2i64 == 0i64 {
+        c.center.y = std.f32.round(c.center.y * ratio) / ratio
+    } else {
+        c.center.y = (std.f32.round(c.center.y * ratio + 0.5f32) - 0.5f32) / ratio
+    }
+    c
+}
+priv fn p3m_camera_update(c0: P3mCamera, dt: f64) -> P3mCamera {
+    let c = c0.clone()
+    let decay = std.f32.exp(-20.0f32 * dt.to_f32())
+    let mut_ratio = c.target_pixel_ratio + (c.pixel_ratio - c.target_pixel_ratio) * decay
+    if (mut_ratio - c.target_pixel_ratio).abs() < 0.0125f32 { mut_ratio = c.target_pixel_ratio }
+    if c.pixel_ratio != mut_ratio {
+        c.pixel_ratio = mut_ratio
+        c = p3m_camera_set_center(c.clone(), c.raw_center.clone(), true)
+    }
+    c
+}
+priv fn p3m_camera_screen_rect(c: P3mCamera) -> RectD {
+    let w = c.screen_w.to_f32() / (P3M_TILE_PIXELS * c.pixel_ratio)
+    let h = c.screen_h.to_f32() / (P3M_TILE_PIXELS * c.pixel_ratio)
+    RectD { mn: V2 { x: (c.center.x - w / 2.0f32).to_f64(), y: (c.center.y - h / 2.0f32).to_f64() },
+        mx: V2 { x: (c.center.x + w / 2.0f32).to_f64(), y: (c.center.y + h / 2.0f32).to_f64() } }
+}
+priv fn p3m_camera_tile_rect(c: P3mCamera) -> RectI {
+    let r = p3m_camera_screen_rect(c.clone())
+    let mnx = r.mn.x.to_f32(); let mny = r.mn.y.to_f32()
+    let fx = std.f32.floor(mnx); let fy = std.f32.floor(mny)
+    let sw = c.screen_w.to_f32() / (P3M_TILE_PIXELS * c.pixel_ratio)
+    let sh = c.screen_h.to_f32() / (P3M_TILE_PIXELS * c.pixel_ratio)
+    let x0 = fx.to_i64(); let y0 = fy.to_i64()
+    let w = std.f32.ceil(sw + (mnx - fx)).to_i64()
+    let h = std.f32.ceil(sh + (mny - fy)).to_i64()
+    RectI { x0: x0, y0: y0, x1: x0 + w, y1: y0 + h }
+}
+priv fn p3m_camera_tile_min_screen(c: P3mCamera) -> LV2 {
+    let s = p3m_camera_screen_rect(c.clone())
+    let t = p3m_camera_tile_rect(c.clone())
+    let ratio = P3M_TILE_PIXELS * c.pixel_ratio
+    LV2 { x: (t.x0.to_f32() - s.mn.x.to_f32()) * ratio, y: (t.y0.to_f32() - s.mn.y.to_f32()) * ratio }
+}
+priv fn p3m_camera_world_to_screen(c: P3mCamera, p: LV2) -> LV2 {
+    let wx = pfmod_f32(p.x, c.world_w.to_f32()) - pfmod_f32(c.center.x, c.world_w.to_f32())
+    let w = c.world_w.to_f32()
+    let mut_dx = wx
+    if mut_dx > w / 2.0f32 { mut_dx = mut_dx - w } else if mut_dx < -w / 2.0f32 { mut_dx = mut_dx + w }
+    let ratio = P3M_TILE_PIXELS * c.pixel_ratio
+    LV2 { x: mut_dx * ratio + c.screen_w.to_f32() / 2.0f32, y: (p.y - c.center.y) * ratio + c.screen_h.to_f32() / 2.0f32 }
+}
+priv fn p3m_camera_screen_to_world(c: P3mCamera, p: LV2) -> LV2 {
+    let ratio = P3M_TILE_PIXELS * c.pixel_ratio
+    LV2 { x: (p.x - c.screen_w.to_f32() / 2.0f32) / ratio + c.center.x, y: (p.y - c.screen_h.to_f32() / 2.0f32) / ratio + c.center.y }
+}
+
+// --- player position in the wsv_* deltas (StarEntity::writeNetState/readNetState payload) ---
+priv fn p3m_pos_encode(pos: LV2) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    let d1 = ds_w_u32le(d, pos.x.to_bits())
+    ds_w_u32le(d1, pos.y.to_bits())
+}
+priv fn p3m_pos_decode(delta: Vec<u8>) -> Option<LV2> {
+    if delta.len() != 8u64 { return .None }
+    let x = (delta[0u64].to_u32()) | (delta[1u64].to_u32() << 8u32) | (delta[2u64].to_u32() << 16u32) | (delta[3u64].to_u32() << 24u32)
+    let y = (delta[4u64].to_u32()) | (delta[5u64].to_u32() << 8u32) | (delta[6u64].to_u32() << 16u32) | (delta[7u64].to_u32() << 24u32)
+    .Some(LV2 { x: std.f32.from_bits(x), y: std.f32.from_bits(y) })
+}
+priv fn p3m_pos_write(id: i64, from_ver: u64, rules: str, pos: LV2) -> WsvWriteOut {
+    wsv_write_ok(p3m_pos_encode(pos.clone()), from_ver + 1u64)
+}
+priv fn p3m_pos_delta_read(id: i64, delta: Vec<u8>, lead: f64, rules: str) -> WsvErr {
+    if delta.len() != 0u64 && delta.len() != 8u64 { return wsv_err("EntityException", "bad position delta") }
+    wsv_ok()
+}
+// Client master write (StarWorldClient.cpp:1755-1788): the tracked master's delta is its
+// position; the version advances and the update set carries it to the server.
+priv fn p3m_client_pos_update(c0: WclClient, id: i64) -> (WclClient, WsvOut, WsvErr) {
+    let c = c0.clone()
+    let out = wsv_out_new()
+    let eo = em_entity(c.map.clone(), id)
+    if eo is .Some(e) {
+        let vi = wcl_ver_index(c.master_net_version.clone(), id)
+        if vi >= 0i64 {
+            let version = c.master_net_version[vi.to_u64()].1
+            let rules = c.rules.clone()
+            let w = p3m_pos_write(id, version.clone(), rules.clone(), e.pos.clone())
+            c.events.push("write:${id}:${version}:${rules}->${w.version}:${w.delta.len()}")
+            let pkt = WsvUpdateSetPkt { for_connection: c.client_id.clone(), deltas: Vec.new<EntDelta>() }
+            if w.delta.len() > 0u64 { pkt.deltas.push(EntDelta { entity_id: id, delta: w.delta.clone() }) }
+            c.master_net_version = wcl_ver_set(c.master_net_version.clone(), id, w.version.clone())
+            out.updates.push(pkt)
+        }
+    }
+    (c, out, wsv_ok())
+}
+priv fn p3m_server_apply_pos(s0: WsvServer, client_id: u64, deltas: Vec<EntDelta>, lead: f64) -> (WsvServer, WsvRecvRes) {
+    let r = wsv_handle_entity_update_set(s0, client_id, deltas.clone(), lead, p3m_pos_delta_read)
+    let s = r.0.clone()
+    if r.1.ok.clone() == false { return (s, r.1.clone()) }
+    let i = 0u64
+    while i < deltas.len() {
+        let d = deltas[i].clone()
+        if p3m_pos_decode(d.delta.clone()) is .Some(pos) {
+            let idx = em_index(s.map.clone(), d.entity_id.clone())
+            if idx >= 0i64 {
+                let e = s.map.entries[idx.to_u64()].clone()
+                e.pos = pos.clone()
+                s.map.entries[idx.to_u64()] = e.clone()
+                s.events.push("pos:${d.entity_id}")
+            }
+        }
+        i = i + 1u64
+    }
+    (s, r.1.clone())
+}
+// Server forward of the stored position to another client that tracks the entity
+// (StarWorldServer.cpp:2435-2442 writeNetState for a tracked slave).
+priv fn p3m_server_forward_pos(s0: WsvServer, entity_id: i64, client_id: u64) -> (WsvServer, Vec<WsvUpdateSetPkt>, WsvErr) {
+    let s = s0.clone()
+    let out = Vec.new<WsvUpdateSetPkt>()
+    let ci = wsv_client_index(s.clients.clone(), client_id)
+    if ci < 0i64 { return (s, out, wsv_ok()) }
+    if em_entity(s.map.clone(), entity_id) is .Some(e) {
+        let cl = s.clients[ci.to_u64()].clone()
+        let vi = wsv_ver_index(cl.slaves_net_version.clone(), entity_id)
+        if vi >= 0i64 {
+            let ver = cl.slaves_net_version[vi.to_u64()].1
+            let w = p3m_pos_write(entity_id, ver.clone(), cl.rules.clone(), e.pos.clone())
+            let pkt = WsvUpdateSetPkt { for_connection: wsv_connection_for_entity(entity_id), deltas: Vec.new<EntDelta>() }
+            if w.delta.len() > 0u64 { pkt.deltas.push(EntDelta { entity_id: entity_id, delta: w.delta.clone() }) }
+            cl.slaves_net_version = wsv_set_version(cl.slaves_net_version.clone(), entity_id, w.version.clone())
+            s.clients[ci.to_u64()] = cl.clone()
+            out.push(pkt)
+        }
+    }
+    (s, out, wsv_ok())
+}
+priv fn p3m_client_apply_pos(c0: WclClient, for_connection: u64, deltas: Vec<EntDelta>, lead: f64) -> (WclClient, WsvRecvRes) {
+    let r = wcl_handle_entity_update_set(c0, for_connection, deltas.clone(), lead, p3m_pos_delta_read)
+    let c = r.0.clone()
+    if r.1.ok.clone() == false { return (c, r.1.clone()) }
+    let i = 0u64
+    while i < deltas.len() {
+        let d = deltas[i].clone()
+        if p3m_pos_decode(d.delta.clone()) is .Some(pos) {
+            let idx = em_index(c.map.clone(), d.entity_id.clone())
+            if idx >= 0i64 {
+                let e = c.map.entries[idx.to_u64()].clone()
+                e.pos = pos.clone()
+                c.map.entries[idx.to_u64()] = e.clone()
+                c.events.push("pos:${d.entity_id}")
+            }
+        }
+        i = i + 1u64
+    }
+    (c, r.1.clone())
+}
+// P3b-1 tests: grid collision geometry, input to control, movement/collision tick, camera
+// clamp, position delta sync through the wsv_* / wcl_* model.
+priv fn p3m_t_grid(w: i64, h: i64) -> P3tGrid {
+    let g = p3t_grid_new(w, h)
+    let sx = 0i64
+    while sx * 32i64 < w {
+        let sy = 0i64
+        while sy * 32i64 < h {
+            g = p3t_grid_load_default(g.clone(), WsSector { x: sx.clone(), y: sy.clone() })
+            sy = sy + 1i64
+        }
+        sx = sx + 1i64
+    }
+    g.default_tile.collision = 1u8
+    p3m_t_set(g.clone(), 0i64, 0i64, w.clone(), h.clone(), 1u8)
+}
+priv fn p3m_t_set(g0: P3tGrid, x0: i64, y0: i64, x1: i64, y1: i64, kind: u8) -> P3tGrid {
+    let g = g0.clone()
+    let x = x0
+    while x < x1 {
+        let y = y0
+        while y < y1 {
+            let t = p3t_grid_tile(g.clone(), x.clone(), y.clone())
+            t.collision = kind.clone()
+            g = p3t_grid_set_tile(g.clone(), x.clone(), y.clone(), t.clone())
+            y = y + 1i64
+        }
+        x = x + 1i64
+    }
+    g
+}
+priv fn p3m_t_pars() -> ActorParams {
+    let j = "{\"walkSpeed\": 4.0, \"runSpeed\": 6.0, \"groundForce\": 100.0, \"airForce\": 50.0, \"liquidForce\": 50.0, \"mass\": 1.0, \"gravityMultiplier\": 1.0, \"liquidBuoyancy\": 0.0, \"airBuoyancy\": 0.0, \"bounceFactor\": 0.0, \"stopOnFirstBounce\": false, \"enableSurfaceSlopeCorrection\": false, \"slopeSlidingFactor\": 0.0, \"maxMovementPerStep\": 0.25, \"maximumCorrection\": 0.25, \"maximumPlatformCorrection\": 0.0, \"maximumPlatformCorrectionVelocityFactor\": 0.0, \"stickyCollision\": false, \"stickyForce\": 0.0, \"airFriction\": 0.0, \"liquidFriction\": 0.0, \"normalGroundFriction\": 0.0, \"groundMovementMinimumSustain\": 0.1, \"groundMovementMaximumSustain\": 0.1, \"groundMovementCheckDistance\": 1.0, \"collisionEnabled\": true, \"frictionEnabled\": false, \"gravityEnabled\": true, \"airJumpProfile\": {\"jumpSpeed\": 10.0, \"jumpControlForce\": 100.0, \"jumpInitialPercentage\": 1.0, \"jumpHoldTime\": -1.0, \"reJumpDelay\": 0.1, \"multiJump\": false, \"autoJump\": false, \"collisionCancelled\": false}, \"liquidJumpProfile\": {\"jumpSpeed\": 10.0, \"jumpControlForce\": 100.0, \"jumpInitialPercentage\": 1.0, \"jumpHoldTime\": -1.0, \"reJumpDelay\": 0.1, \"multiJump\": false, \"autoJump\": false, \"collisionCancelled\": false}}"
+    ap_from_json(star_json_parse_value(j.clone()) ?? std.json.Value.Null)
+}
+priv fn p3m_t_sky_blocks(g: P3tGrid, x0: i64, y0: i64, x1: i64, y1: i64, kind: i64) -> u64 {
+    let blocks = p3m_grid_blocks(g, RectI { x0: x0, y0: y0, x1: x1, y1: y1 })
+    let n = 0u64
+    let i = 0u64
+    while i < blocks.len() {
+        if blocks[i].kind == kind { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+test "bloodbound.P3b1 grid collision geometry" {
+    let unloaded = p3t_grid_new(64i64, 32i64)
+    let nb = p3m_grid_blocks(unloaded.clone(), RectI { x0: 0i64, y0: 0i64, x1: 2i64, y1: 1i64 })
+    assert nb.len() == 2u64
+    assert nb[0u64].kind == 0i64 && nb[0u64].sx == 0i64 && nb[0u64].sy == 0i64
+    assert nb[0u64].bounds.mn.x == 0.0 && nb[0u64].bounds.mx.x == 1.0 && nb[0u64].bounds.mx.y == 1.0
+    assert nb[1u64].sx == 1i64 && nb[1u64].kind == 0i64
+
+    let lone = p3m_t_set(p3m_t_grid(64i64, 32i64), 0i64, 0i64, 1i64, 1i64, 5u8)
+    let lb = p3m_grid_blocks(lone.clone(), RectI { x0: 0i64, y0: 0i64, x1: 1i64, y1: 1i64 })
+    assert lb.len() == 1u64 && lb[0u64].kind == 5i64
+    assert lb[0u64].poly_x.len() == 3u64
+    assert lb[0u64].poly_x[0u64] == 0.5 && lb[0u64].poly_y[0u64] == 0.5
+    assert lb[0u64].poly_x[1u64] == 0.5 && lb[0u64].poly_y[1u64] == 1.0
+    assert lb[0u64].poly_x[2u64] == 1.0 && lb[0u64].poly_y[2u64] == 0.5
+    assert lb[0u64].bounds.mx.x == 1.0 && lb[0u64].bounds.mx.y == 1.0
+
+    let floor = p3m_t_set(p3m_t_grid(64i64, 32i64), 0i64, 0i64, 4i64, 1i64, 5u8)
+    let fb = p3m_grid_blocks(floor.clone(), RectI { x0: 1i64, y0: 0i64, x1: 2i64, y1: 1i64 })
+    assert fb.len() == 1u64 && fb[0u64].kind == 5i64 && fb[0u64].poly_x.len() == 4u64
+    assert fb[0u64].poly_y[0u64] == 0.5 && fb[0u64].poly_y[2u64] == 1.0
+    assert fb[0u64].poly_x[0u64] == 1.5 && fb[0u64].poly_x[2u64] == 2.5
+
+    let plat = p3m_t_set(p3m_t_grid(64i64, 32i64), 2i64, 5i64, 3i64, 6i64, 2u8)
+    let pb = p3m_grid_blocks(plat.clone(), RectI { x0: 2i64, y0: 5i64, x1: 3i64, y1: 6i64 })
+    assert pb.len() == 1u64 && pb[0u64].kind == 2i64 && pb[0u64].poly_x.len() == 2u64
+    assert pb[0u64].poly_x[0u64] == 2.0 && pb[0u64].poly_y[0u64] == 6.0
+    assert pb[0u64].poly_x[1u64] == 3.0 && pb[0u64].poly_y[1u64] == 6.0
+    assert p3m_t_sky_blocks(plat.clone(), 2i64, 5i64, 3i64, 6i64, 3i64) == 0u64
+
+    let mixed = p3m_t_set(p3m_t_grid(64i64, 32i64), 0i64, 0i64, 4i64, 1i64, 5u8)
+    let mb = p3m_grid_blocks(mixed.clone(), RectI { x0: 0i64, y0: 0i64, x1: 4i64, y1: 1i64 })
+    assert mb.len() == 4u64
+    let i = 0u64
+    while i < mb.len() {
+        assert mb[i].kind == 5i64 && mb[i].sy == 0i64 && mb[i].sx == i.to_i64()
+        i = i + 1u64
+    }
+    assert mb[0u64].bounds.mx.x == 1.5 && mb[1u64].bounds.mx.x == 2.5
+    assert mb[2u64].bounds.mx.x == 3.5 && mb[3u64].bounds.mx.x == 4.0
+    assert mb[3u64].poly_x.len() == 4u64 && mb[3u64].poly_x[3u64] == 4.0
+}
+
+test "bloodbound.P3b1 input to control mapping" {
+    let b = p3m_bindings_default()
+    let right = Vec.new<i64>()
+    right.push(P13_KEY_RIGHT)
+    let cr = p3m_ctrl_from_keys(right.clone(), 0i64, b.clone(), true)
+    assert cr.move_dir == 1i64 && cr.run == true && cr.jump == false && cr.crouch == false
+    let cw = p3m_ctrl_from_keys(right.clone(), 1i64, b.clone(), true)
+    assert cw.move_dir == 1i64 && cw.run == false
+    let cs = p3m_ctrl_from_keys(right.clone(), 2i64, b.clone(), true)
+    assert cs.run == false
+    let both = Vec.new<i64>()
+    both.push(P13_KEY_LEFT); both.push(P13_KEY_RIGHT)
+    assert p3m_ctrl_from_keys(both.clone(), 0i64, b.clone(), true).move_dir == 0i64
+    let left = Vec.new<i64>()
+    left.push(P13_KEY_LEFT)
+    assert p3m_ctrl_from_keys(left.clone(), 0i64, b.clone(), true).move_dir == -1i64
+    let sp = Vec.new<i64>()
+    sp.push(P13_KEY_SPACE)
+    let cj = p3m_ctrl_from_keys(sp.clone(), 0i64, b.clone(), true)
+    assert cj.jump == true && cj.move_dir == 0i64
+    let down = Vec.new<i64>()
+    down.push(P13_KEY_DOWN)
+    let cd = p3m_ctrl_from_keys(down.clone(), 0i64, b.clone(), true)
+    assert cd.crouch == true && cd.down == false && cd.jump == false
+    let cd2 = p3m_ctrl_from_keys(down.clone(), 0i64, b.clone(), false)
+    assert cd2.crouch == false && cd2.down == true
+    let dj = Vec.new<i64>()
+    dj.push(P13_KEY_DOWN); dj.push(P13_KEY_SPACE)
+    let cdj = p3m_ctrl_from_keys(dj.clone(), 0i64, b.clone(), true)
+    assert cdj.jump == false && cdj.crouch == false && cdj.down == false
+}
+
+test "bloodbound.P3b1 player walk collide jump" {
+    let g = p3m_t_set(p3m_t_grid(64i64, 64i64), 0i64, 0i64, 64i64, 1i64, 5u8)
+    let pars = p3m_t_pars()
+    let mods = am_defaults()
+    let p = p3m_player_new(4.0, 1.0, p3m_box_poly(1.0, 1.0))
+    let idle = actrl_new()
+    let i = 0i64
+    while i < 20i64 {
+        p = p3m_player_tick(p.clone(), g.clone(), 0.05, 16.0, 0.0, pars.clone(), mods.clone(), idle.clone())
+        i = i + 1i64
+    }
+    assert p.state.pos.x > 3.999 && p.state.pos.x < 4.001
+    assert p.state.pos.y > 0.999 && p.state.pos.y < 1.001
+    assert p.state.on_ground == true
+    let wall = p3m_t_set(g.clone(), 10i64, 1i64, 11i64, 5i64, 5u8)
+    let walk = actrl_new()
+    walk.move_dir = 1i64
+    walk.run = false
+    let i2 = 0i64
+    while i2 < 30i64 {
+        p = p3m_player_tick(p.clone(), wall.clone(), 0.05, 16.0, 0.0, pars.clone(), mods.clone(), walk.clone())
+        i2 = i2 + 1i64
+    }
+    assert p.state.pos.x > 8.9 && p.state.pos.x <= 9.01
+    assert p.facing == 1i64
+    assert p.states.walking == true && p.states.running == false
+
+    let i3 = 0i64
+    while i3 < 120i64 {
+        p = p3m_player_tick(p.clone(), wall.clone(), 0.05, 16.0, 0.0, pars.clone(), mods.clone(), walk.clone())
+        i3 = i3 + 1i64
+    }
+    assert p.state.pos.x <= 9.01 && p.state.pos.x > 8.9
+    assert p.state.pos.y > 0.999 && p.state.pos.y < 1.001
+
+    let jump = actrl_new()
+    jump.jump = true
+    let pj = p3m_player_tick(p.clone(), g.clone(), 0.05, 16.0, 0.0, pars.clone(), mods.clone(), jump.clone())
+    assert pj.state.vel.y > 0.0 && pj.jump.jumping == true
+    let pk = p3m_player_tick(pj.clone(), g.clone(), 0.05, 16.0, 0.0, pars.clone(), mods.clone(), idle.clone())
+    assert pk.state.pos.y > 1.2
+    assert pk.jump.jumping == false
+    let i4 = 0i64
+    while i4 < 60i64 {
+        pk = p3m_player_tick(pk.clone(), g.clone(), 0.05, 16.0, 0.0, pars.clone(), mods.clone(), idle.clone())
+        i4 = i4 + 1i64
+    }
+    assert pk.state.pos.y > 0.999 && pk.state.pos.y < 1.001
+    assert pk.state.on_ground == true && pk.jump.jumping == false
+
+    let fall = p3m_player_new(20.0, 6.0, p3m_box_poly(1.0, 1.0))
+    let i5 = 0i64
+    let pf = fall.clone()
+    while i5 < 60i64 {
+        pf = p3m_player_tick(pf.clone(), g.clone(), 0.05, 16.0, 0.0, pars.clone(), mods.clone(), idle.clone())
+        i5 = i5 + 1i64
+    }
+    assert pf.state.pos.y > 0.999 && pf.state.pos.y < 1.001
+    assert pf.state.on_ground == true
+}
+
+test "bloodbound.P3b1 camera clamp and tile rect" {
+    let g = p3t_grid_new(256i64, 128i64)
+    let c0 = p3m_camera_new(g.clone(), 800i64, 600i64, 1.0f32)
+    let c1 = p3m_camera_set_center(c0.clone(), LV2 { x: 4.03f32, y: 10.0f32 }, false)
+    assert c1.center.x == 4.0f32
+    assert c1.center.y == 37.5f32
+    let tr = p3m_camera_tile_rect(c1.clone())
+    assert tr.x0 == -46i64 && tr.y0 == 0i64 && tr.x1 == 54i64 && tr.y1 == 75i64
+    let c2 = p3m_camera_set_center(c1.clone(), LV2 { x: 4.01f32, y: 37.5f32 }, false)
+    assert c2.center.x == 4.0f32 && c2.center.y == 37.5f32
+    let c3 = p3m_camera_set_center(c1.clone(), LV2 { x: 4.01f32, y: 40.0f32 }, false)
+    assert c3.center.x == 4.0f32 && c3.center.y == 40.0f32
+    let c4 = p3m_camera_set_center(c1.clone(), LV2 { x: 257.0f32, y: 300.0f32 }, false)
+    assert c4.center.x == 1.0f32
+    assert c4.center.y == 90.5f32
+    assert c4.raw_center.x == 257.0f32 && c4.raw_center.y == 300.0f32
+    let s = p3m_camera_world_to_screen(c1.clone(), LV2 { x: 4.5f32, y: 37.75f32 })
+    assert s.x == 404.0f32 && s.y == 302.0f32
+    let w = p3m_camera_screen_to_world(c1.clone(), LV2 { x: 404.0f32, y: 302.0f32 })
+    assert w.x == 4.5f32 && w.y == 37.75f32
+    let wrap = p3m_camera_world_to_screen(c1.clone(), LV2 { x: 255.5f32, y: 37.75f32 })
+    assert wrap.x == 364.0f32 && wrap.y == 302.0f32
+    let tms = p3m_camera_tile_min_screen(c1.clone())
+    assert tms.x == 0.0f32 && tms.y == 0.0f32
+    let c5 = p3m_camera_update(c1.clone(), 0.1)
+    assert c5.pixel_ratio == 1.0f32
+    let c6 = c0.clone()
+    c6.target_pixel_ratio = 2.0f32
+    let c7 = p3m_camera_update(c6.clone(), 0.1)
+    assert c7.pixel_ratio > 1.8f32 && c7.pixel_ratio < 1.9f32
+}
+
+test "bloodbound.P3b1 position delta sync" {
+    let pos = LV2 { x: 12.5f32, y: 3.25f32 }
+    let enc = p3m_pos_encode(pos.clone())
+    assert enc.len() == 8u64
+    let dec = p3m_pos_decode(enc.clone())
+    assert dec is .Some(_)
+    let dv = dec ?? LV2 { x: 0.0f32, y: 0.0f32 }
+    assert dv.x == 12.5f32 && dv.y == 3.25f32
+    assert p3m_pos_decode([1u8, 2u8].to_vec()) is .None
+    assert !wsv_err_nonempty(p3m_pos_delta_read(1i64, enc.clone(), 0.0, "R".clone()))
+    assert !wsv_err_nonempty(p3m_pos_delta_read(1i64, Vec.new<u8>(), 0.0, "R".clone()))
+    assert wsv_err_nonempty(p3m_pos_delta_read(1i64, [1u8, 2u8].to_vec(), 0.0, "R".clone()))
+
+    let s0 = wsv_new(256.0, 128.0, 1i64, 64i64)
+    let s1 = e220h_t_addc(s0.clone(), 1u64, "R".clone())
+    let cr = e220h_t_create(s1.clone(), 1u64, e220h_t_spec(EF_TYPE_PLAYER), EF_TYPE_PLAYER, e220h_t_bytes("st:-3:R"), e220h_t_bytes("w:-3:0:R"), -3i64)
+    let s2 = cr.0.clone()
+    assert em_contains(s2.map.clone(), -3i64) == true
+    let deltas = Vec.new<EntDelta>()
+    deltas.push(EntDelta { entity_id: -3i64, delta: enc.clone() })
+    let ar = p3m_server_apply_pos(s2.clone(), 1u64, deltas.clone(), 0.0)
+    assert ar.1.ok == true
+    let s3 = ar.0.clone()
+    let se = em_entity(s3.map.clone(), -3i64) ?? e220h_t_dummy()
+    assert se.pos.x == 12.5f32 && se.pos.y == 3.25f32
+    assert s3.events[s3.events.len() - 1u64] == "pos:-3".clone()
+
+    let bad = Vec.new<EntDelta>()
+    bad.push(EntDelta { entity_id: -3i64, delta: [9u8].to_vec() })
+    let br = p3m_server_apply_pos(s3.clone(), 1u64, bad.clone(), 0.0)
+    assert br.1.ok == false
+    let be = em_entity(br.0.map.clone(), -3i64) ?? e220h_t_dummy()
+    assert be.pos.x == 12.5f32
+
+    let specm = e220h_c_spec(EF_TYPE_PLAYER, WSV_CEM_MASTER_ALLOWED)
+    let c0 = wcl_new(1u64, "R".clone(), false, 0.0, 0.25, 256.0, 128.0, -65536i64, -1i64)
+    let cw = wcl_set_in_world(c0.clone(), true)
+    let ad = wcl_add_entity(cw.clone(), specm.clone(), -3i64, e220h_c_write, e220h_c_store)
+    let c1 = ad.0.clone()
+    let ce = em_entity(c1.map.clone(), -3i64) ?? e220h_t_dummy()
+    assert wcl_entity_is_master(ce) == true
+    ce.pos = LV2 { x: 20.5f32, y: 4.0f32 }
+    let ci = em_index(c1.map.clone(), -3i64).to_u64()
+    c1.map.entries[ci] = ce.clone()
+    let ver0 = c1.master_net_version[0u64].1
+    let up = p3m_client_pos_update(c1.clone(), -3i64)
+    assert up.2.etype == ""
+    assert up.1.updates.len() == 1u64
+    let pkt = up.1.updates[0u64].clone()
+    assert pkt.for_connection == 1u64 && pkt.deltas.len() == 1u64 && pkt.deltas[0u64].entity_id == -3i64
+    assert pkt.deltas[0u64].delta.len() == 8u64
+    let pd = p3m_pos_decode(pkt.deltas[0u64].delta.clone()) ?? LV2 { x: 0.0f32, y: 0.0f32 }
+    assert pd.x == 20.5f32 && pd.y == 4.0f32
+    assert up.0.master_net_version[0u64].1 == ver0 + 1u64
+    let ar2 = p3m_server_apply_pos(s3.clone(), 1u64, pkt.deltas.clone(), 0.0)
+    let se2 = em_entity(ar2.0.map.clone(), -3i64) ?? e220h_t_dummy()
+    assert se2.pos.x == 20.5f32 && se2.pos.y == 4.0f32
+
+    let s4 = e220h_t_addc(ar2.0.clone(), 2u64, "R".clone())
+    let s5 = e220h_t_track(s4.clone(), 2u64, -3i64, 5u64)
+    let fw = p3m_server_forward_pos(s5.clone(), -3i64, 2u64)
+    assert fw.2.etype == ""
+    assert fw.1.len() == 1u64
+    let fp = fw.1[0u64].clone()
+    assert fp.for_connection == 1u64 && fp.deltas.len() == 1u64
+    let fd = p3m_pos_decode(fp.deltas[0u64].delta.clone()) ?? LV2 { x: 0.0f32, y: 0.0f32 }
+    assert fd.x == 20.5f32 && fd.y == 4.0f32
+    assert fw.0.clients[1u64].slaves_net_version[0u64].1 == 6u64
+
+    let specm2 = e220h_c_spec(EF_TYPE_PLAYER, WSV_CEM_SLAVE_ONLY)
+    let d0 = wcl_new(2u64, "R".clone(), false, 0.0, 0.25, 256.0, 128.0, -65536i64, -1i64)
+    let dw = wcl_set_in_world(d0.clone(), true)
+    let dc = wcl_handle_entity_create(dw.clone(), specm2.clone(), EF_TYPE_PLAYER, e220h_t_bytes("st:-3:R"), e220h_t_bytes("w:-3:0:R"), -3i64, e220h_c_write, e220h_c_read, e220h_c_load, e220h_c_destroy, e220h_c_uninit)
+    assert dc.1.ok == true
+    let c2 = dc.0.clone()
+    let cl = p3m_client_apply_pos(c2.clone(), 1u64, fp.deltas.clone(), 0.0)
+    assert cl.1.ok == true
+    let ce2 = em_entity(cl.0.map.clone(), -3i64) ?? e220h_t_dummy()
+    assert ce2.pos.x == 20.5f32 && ce2.pos.y == 4.0f32
+    assert cl.0.events[cl.0.events.len() - 1u64] == "pos:-3".clone()
+    let clbad = p3m_client_apply_pos(c2.clone(), 1u64, bad.clone(), 0.0)
+    assert clbad.1.ok == false
+    let ce3 = em_entity(clbad.0.map.clone(), -3i64) ?? e220h_t_dummy()
+    assert ce3.pos.x == 0.0f32
+}
+// P3b-2: sector boundary crossing and world context transitions over the P3a-3 world
+// model. Originals: StarWorldClient.cpp:517-533,1543-1556,2052-2240,
+// StarClientApplication.cpp:1424, StarWorldServer.cpp:478-490,2356-2371,
+// StarWorldStorage.cpp:665-812.
+priv const P3X_SECTOR_PAD: i64 = 32i64
+
+priv fn p3x_sector_in(xs: Vec<WsSector>, s: WsSector) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if ws_sector_eq(xs[i].clone(), s.clone()) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// StarWorldClient.cpp:517-526 setClientWindow and centerClientWindowOnPlayer.
+priv fn p3x_cli_set_window(c0: P3sCli, r: RectI) -> P3sCli {
+    let c = c0.clone()
+    c.cs = p3s_cs_set_window(c.cs.clone(), r.clone())
+    c.clone()
+}
+priv fn p3x_cli_center_window(c0: P3sCli) -> P3sCli {
+    let c = c0.clone()
+    let eo = em_entity(c.wc.map.clone(), c.player_id.clone())
+    if eo is .Some(e) {
+        let w0 = c.cs.window.x1 - c.cs.window.x0
+        let h0 = c.cs.window.y1 - c.cs.window.y0
+        let w = if w0 > 0i64 { w0 } else { c.win_w.clone() }
+        let h = if h0 > 0i64 { h0 } else { c.win_h.clone() }
+        let cx = std.f32.floor(e.pos.x).to_i64()
+        let cy = std.f32.floor(e.pos.y).to_i64()
+        c.cs = p3s_cs_set_window(c.cs.clone(), p3s_rect_with_center(cx.clone(), cy.clone(), w, h))
+    }
+    c.clone()
+}
+
+priv fn p3x_rects_pad(rs: Vec<RectI>, pad: i64) -> Vec<RectI> {
+    let out = Vec.new<RectI>()
+    let i = 0u64
+    while i < rs.len() {
+        out.push(recti_padded(rs[i].clone(), pad.clone()))
+        i = i + 1u64
+    }
+    out
+}
+
+// StarWorldClient.cpp:1543-1556: unload every loaded sector outside the monitored
+// regions padded by WorldSectorSize (32).
+priv fn p3x_cli_unload_unneeded(c0: P3sCli, pad: i64) -> (P3sCli, Vec<WsSector>) {
+    let c = c0.clone()
+    let regs = p3s_cs_monitoring_regions(c.cs.clone(), p3s_map_bounds_list(c.wc.map.clone()))
+    let needed = p3s_sectors_for_regions(c.grid.clone(), p3x_rects_pad(regs.clone(), pad.clone()))
+    let loaded = p3t_grid_loaded_sectors(c.grid.clone())
+    let out = Vec.new<WsSector>()
+    let i = 0u64
+    while i < loaded.len() {
+        let s = loaded[i].clone()
+        if p3x_sector_in(needed.clone(), s.clone()) == false {
+            let u = p3t_grid_unload(c.grid.clone(), s.clone())
+            c.grid = u.0.clone()
+            out.push(s.clone())
+        }
+        i = i + 1u64
+    }
+    if out.len() > 0u64 { c.events.push("sector.unload:${out.len()}") }
+    (c.clone(), out.clone())
+}
+
+// StarClientApplication.cpp:1424 updateCamera -> setClientWindow, then
+// StarWorldClient.cpp:1320-1560 update plus the client-sector sweep.
+priv fn p3x_cli_step(c0: P3sCli, dt: f64, camera_rect: RectI) -> (P3sCli, Vec<P3sPkt>, str) {
+    let c = p3x_cli_set_window(c0.clone(), camera_rect.clone())
+    let r = p3s_cli_tick(c, dt.clone())
+    if r.2 != "" { return (r.0.clone(), r.1.clone(), r.2.clone()) }
+    let u = p3x_cli_unload_unneeded(r.0.clone(), P3X_SECTOR_PAD)
+    (u.0.clone(), r.1.clone(), "".clone())
+}
+
+priv fn p3x_grid_chunk(g: P3tGrid, s: WsSector) -> Option<P3tChunk> {
+    let idx = p3t_grid_chunk_index(g.clone(), s.clone())
+    if idx < 0i64 { return Option<P3tChunk>.None }
+    .Some(g.chunks[idx.to_u64()].clone())
+}
+priv fn p3x_chunk_from_tiles(s: WsSector, tiles: Vec<ServerTile>) -> Option<P3tChunk> {
+    if tiles.len() != 1024u64 { return Option<P3tChunk>.None }
+    let c = p3t_chunk_new(s.clone())
+    let i = 0u64
+    while i < 1024u64 {
+        c.tiles[i] = tiles[i].clone()
+        i = i + 1u64
+    }
+    .Some(c.clone())
+}
+
+// WorldStorage::unloadSectorToLevel (StarWorldStorage.cpp:799-806): tile sector container
+// (writeTileSector, StarWorldStorage.cpp:538-548) into the world database key
+// tileSectorKey, pending tiles and metadata dropped.
+priv fn p3x_storage_save(wst0: WsStorage, sec: WsSector, ch: P3tChunk) -> WsStorage {
+    let st = wst0.clone()
+    let g0 = ws_sector_gen_level(st.clone(), sec.clone())
+    let gen = if g0 is .Some(g) { g } else { P3G_LEVEL_BASE_TILES }
+    let payload = ws_tile_write_tiles(gen.clone(), stv_ser_version(), ch.tiles.clone())
+    st = ws_tiles_set(st.clone(), sec.clone(), payload.clone())
+    let tpay = ws_tiles_get(st.clone(), sec.clone()) ?? payload.clone()
+    st = ws_with_chunks(st.clone(), ws_db_put(st.chunks.clone(), ws_tile_key(sec.clone()), ws_tile_write(gen.clone(), st.tile_ver.clone(), tpay.clone())))
+    st = ws_tiles_remove(st.clone(), sec.clone())
+    st = ws_meta_remove(st.clone(), sec.clone())
+    st.clone()
+}
+
+// WorldStorage::loadSectorToLevel (StarWorldStorage.cpp:685-706): tile sector container
+// read from the world database, metadata load level raised to Tiles (1).
+priv fn p3x_storage_load(wst0: WsStorage, sec: WsSector) -> (WsStorage, Option<P3tChunk>) {
+    let raw = ws_db_get(wst0.chunks.clone(), ws_tile_key(sec.clone()))
+    if raw is .None { return (wst0.clone(), Option<P3tChunk>.None) }
+    let tr = ws_tile_read(raw ?? Vec.new<u8>())
+    if tr is .None { return (wst0.clone(), Option<P3tChunk>.None) }
+    let tv = tr ?? (0i64, 0u64, Vec.new<u8>())
+    let sr = ws_tile_read_tiles(tv.2.clone())
+    if sr is .None { return (wst0.clone(), Option<P3tChunk>.None) }
+    let sv = sr ?? (0i64, 0u64, Vec.new<ServerTile>())
+    let co = p3x_chunk_from_tiles(sec.clone(), sv.2.clone())
+    if co is .None { return (wst0.clone(), Option<P3tChunk>.None) }
+    let st = ws_meta_ensure(wst0.clone(), sec.clone())
+    let m = ws_meta_get(st.clone(), sec.clone()) ?? WsMeta { sector: sec.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    let st2 = ws_meta_upsert(st.clone(), WsMeta { sector: sec.clone(), load: 1i64, gen: sv.0.clone(), ttl: m.ttl.clone() })
+    (st2.clone(), co)
+}
+
+// A stored sector returns before a pending request falls through to sector fill.
+priv fn p3x_srv_restore(s0: P3sSrv, wst0: WsStorage) -> (P3sSrv, WsStorage) {
+    let s = s0.clone()
+    let wst = wst0.clone()
+    let ci = 0u64
+    while ci < s.conns.len() {
+        let c = s.conns[ci].clone()
+        let pi = 0u64
+        while pi < c.pending.len() {
+            let sec = c.pending[pi].clone()
+            if p3t_grid_sector_loaded(s.grid.clone(), sec.clone()) == false {
+                let r = p3x_storage_load(wst.clone(), sec.clone())
+                wst = r.0.clone()
+                if r.1 is .Some(ch) {
+                    s.grid = p3t_grid_load_chunk(s.grid.clone(), ch.clone())
+                    s.events.push("sector.restore:${sec.x},${sec.y}")
+                }
+            }
+            pi = pi + 1u64
+        }
+        ci = ci + 1u64
+    }
+    (s.clone(), wst.clone())
+}
+
+priv fn p3x_srv_keep(s: P3sSrv) -> Vec<WsSector> {
+    let out = Vec.new<WsSector>()
+    let ci = 0u64
+    while ci < s.conns.len() {
+        let c = s.conns[ci].clone()
+        let i = 0u64
+        while i < c.active.len() {
+            if p3x_sector_in(out.clone(), c.active[i].clone()) == false { out.push(c.active[i].clone()) }
+            i = i + 1u64
+        }
+        let j = 0u64
+        while j < c.pending.len() {
+            if p3x_sector_in(out.clone(), c.pending[j].clone()) == false { out.push(c.pending[j].clone()) }
+            j = j + 1u64
+        }
+        ci = ci + 1u64
+    }
+    out
+}
+
+// A loaded sector outside every connection's active set is written to the world
+// database and dropped from the grid.
+priv fn p3x_srv_save_inactive(s0: P3sSrv, wst0: WsStorage) -> (P3sSrv, WsStorage, Vec<WsSector>) {
+    let s = s0.clone()
+    let wst = wst0.clone()
+    let saved = Vec.new<WsSector>()
+    let keep = p3x_srv_keep(s.clone())
+    let loaded = p3t_grid_loaded_sectors(s.grid.clone())
+    let i = 0u64
+    while i < loaded.len() {
+        let sec = loaded[i].clone()
+        if p3x_sector_in(keep.clone(), sec.clone()) == false {
+            let cho = p3x_grid_chunk(s.grid.clone(), sec.clone())
+            if cho is .Some(ch) {
+                wst = p3x_storage_save(wst.clone(), sec.clone(), ch.clone())
+                let u = p3t_grid_unload(s.grid.clone(), sec.clone())
+                s.grid = u.0.clone()
+                saved.push(sec.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    if saved.len() > 0u64 { s.events.push("sector.save:${saved.len()}") }
+    (s.clone(), wst.clone(), saved)
+}
+
+priv fn p3x_srv_step(s0: P3sSrv, wst0: WsStorage, dt: f64, client_id: u64) -> (P3sSrv, WsStorage, Vec<P3sPkt>, str) {
+    let rs = p3x_srv_restore(s0.clone(), wst0.clone())
+    let tk = p3s_srv_tick(rs.0.clone(), dt.clone(), client_id.clone())
+    if tk.2 != "" { return (tk.0.clone(), rs.1.clone(), tk.1.clone(), tk.2.clone()) }
+    let sv = p3x_srv_save_inactive(tk.0.clone(), rs.1.clone())
+    (sv.0.clone(), sv.1.clone(), tk.1.clone(), "".clone())
+}
+
+// StarWorldClient.cpp:2161-2240 clearWorld: drop entities, grid and client state.
+priv fn p3x_cli_clear_world(c0: P3sCli) -> (P3sCli, i64) {
+    let c = c0.clone()
+    let removed = c.wc.map.entries.len().to_i64()
+    let w = c.wc.clone()
+    let m = w.map.clone()
+    w.map = em_new_world(m.geom.w.clone(), m.geom.h.clone(), m.begin_id.clone(), m.end_id.clone())
+    w.roles = Vec.new<WsvRole>()
+    w.master_net_version = Vec.new<(i64, u64)>()
+    w.startup_hidden = Vec.new<i64>()
+    w.timers = Vec.new<WclTimer>()
+    w.in_world = false
+    c.wc = w.clone()
+    let sz = p3t_grid_size(c.grid.clone())
+    c.grid = p3t_grid_new(sz.0.clone(), sz.1.clone())
+    c.cs = p3s_cs_new(c.cs.window_border.clone(), c.cs.presence_border.clone())
+    c.player_id = 0i64
+    c.in_world = false
+    c.step = 0u64
+    c.time = 0.0
+    c.chunks = 0u64
+    c.events.push("world.clear:${removed}")
+    (c.clone(), removed)
+}
+
+// StarWorldClient.cpp:948-956: WorldStart reinitializes from a cleared context, WorldStop
+// clears it.
+priv fn p3x_cli_on_packet(c0: P3sCli, pkt: P3sPkt) -> (P3sCli, Vec<P3sPkt>, str) {
+    let c = c0.clone()
+    if pkt.ptype == P3S_PT_WORLD_START {
+        let cl = p3x_cli_clear_world(c.clone())
+        return p3s_cli_on_packet(cl.0.clone(), pkt.clone())
+    }
+    if pkt.ptype == P3S_PT_WORLD_STOP {
+        let r = p3s_cli_on_packet(c.clone(), pkt.clone())
+        if r.2 != "" { return (r.0.clone(), r.1.clone(), r.2.clone()) }
+        let cl = p3x_cli_clear_world(r.0.clone())
+        return (cl.0.clone(), r.1.clone(), "".clone())
+    }
+    p3s_cli_on_packet(c.clone(), pkt.clone())
+}
+// P3b-2 tests: client window following the camera across the sector boundary, client
+// sector sweep, stored sector context across a boundary round trip, and world
+// stop/re-entry clearing old entities. Vectors: StarWorldClient.cpp:517-533,948-956,
+// 1543-1556,2052-2240, StarWorldServer.cpp:478-490,2356-2371, StarWorldStorage.cpp:665-812.
+
+priv fn p3x_t_move(cli0: P3sCli, x: f32, y: f32) -> P3sCli {
+    let c = cli0.clone()
+    let i = 0u64
+    while i < c.wc.map.entries.len() {
+        if c.wc.map.entries[i].id == c.player_id {
+            let e = c.wc.map.entries[i].clone()
+            e.pos = LV2 { x: x.clone(), y: y.clone() }
+            c.wc.map.entries[i] = e.clone()
+        }
+        i = i + 1u64
+    }
+    c.clone()
+}
+priv fn p3x_t_srv_move(s0: P3sSrv, id: i64, x: f32, y: f32) -> P3sSrv {
+    let s = s0.clone()
+    let i = 0u64
+    while i < s.wsv.map.entries.len() {
+        if s.wsv.map.entries[i].id == id {
+            let e = s.wsv.map.entries[i].clone()
+            e.pos = LV2 { x: x.clone(), y: y.clone() }
+            s.wsv.map.entries[i] = e.clone()
+        }
+        i = i + 1u64
+    }
+    s.clone()
+}
+priv fn p3x_t_cam(cli0: P3sCli, x: f32, y: f32) -> RectI {
+    let cam = p3m_camera_new(cli0.grid.clone(), 128i64, 128i64, 1.0f32)
+    let c2 = p3m_camera_set_center(cam.clone(), LV2 { x: x.clone(), y: y.clone() }, true)
+    p3m_camera_tile_rect(c2)
+}
+priv fn p3x_t_find(pkts: Vec<P3sPkt>, pt: u8) -> Option<P3sPkt> {
+    let i = 0u64
+    while i < pkts.len() {
+        if pkts[i].ptype == pt { return .Some(pkts[i].clone()) }
+        i = i + 1u64
+    }
+    Option<P3sPkt>.None
+}
+priv fn p3x_t_feed(cli0: P3sCli, pkts: Vec<P3sPkt>, i: u64) -> (P3sCli, str) {
+    if i >= pkts.len() { return (cli0.clone(), "".clone()) }
+    let r = p3x_cli_on_packet(cli0.clone(), pkts[i].clone())
+    if r.2 != "" { return (r.0.clone(), r.2.clone()) }
+    p3x_t_feed(r.0.clone(), pkts.clone(), i + 1u64)
+}
+priv fn p3x_t_storage(w: i64, h: i64) -> WsStorage {
+    ws_new(w, h, 30.0, 60.0, 30.0)
+}
+priv fn p3x_t_stored_fg(st: WsStorage, sec: WsSector, idx: u64) -> u16 {
+    let raw = ws_db_get(st.chunks.clone(), ws_tile_key(sec.clone())) ?? Vec.new<u8>()
+    let tr = ws_tile_read(raw.clone()) ?? (0i64, 0u64, Vec.new<u8>())
+    let sr = ws_tile_read_tiles(tr.2.clone()) ?? (0i64, 0u64, Vec.new<ServerTile>())
+    let ts = sr.2
+    if idx >= ts.len() { return 0u16 }
+    ts[idx].fg
+}
+
+test "bloodbound.P3x camera window crosses the sector boundary" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let s0 = p3s_srv_new(64i64, 64i64, t.clone(), db.clone(), 16.0f32, 16.0f32, 0.0)
+    s0.window_border = 0i64
+    s0.presence_border = 0i64
+    let cn = p3s_srv_connect(s0.clone(), 1u64, true, true, true, "v21".clone(), true, 0.05, 0.1)
+    let cli0 = p3s_cli_new(1u64, "v21".clone(), 64i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 0.0)
+    let ws = p3x_cli_on_packet(cli0.clone(), cn.1[0u64].clone())
+    assert ws.2 == "" && ws.0.in_world && ws.0.player_id == -65536i64
+    let cs = p3x_cli_on_packet(ws.0.clone(), cn.1[1u64].clone())
+    let srv0 = p3s_srv_seam(cn.0.clone(), -65536i64, p3s_spec_at(EF_TYPE_PLAYER, 16.0, 16.0, WSV_CEM_SLAVE_ONLY))
+    let hs = p3s_srv_handle(srv0.clone(), 1u64, ws.1[0u64].clone())
+    let he = p3s_srv_handle(hs.0.clone(), 1u64, ws.1[1u64].clone())
+    assert hs.2 == "" && he.2 == "" && em_contains(he.0.wsv.map.clone(), -65536i64)
+
+    let cam1 = p3x_t_cam(cs.0.clone(), 16.0f32, 16.0f32)
+    assert cam1.x0 == 8i64 && cam1.y0 == 8i64 && cam1.x1 == 24i64 && cam1.y1 == 24i64
+    let c1 = p3x_cli_step(cs.0.clone(), 0.05, cam1.clone())
+    assert c1.2 == "" && p3s_rect_eq(c1.0.cs.window.clone(), cam1.clone())
+    let cp1 = p3x_t_find(c1.1.clone(), P3S_PT_CLIENT_STATE) ?? p3s_pkt(0u8, Vec.new<u8>())
+    assert cp1.ptype == P3S_PT_CLIENT_STATE
+    let sh1 = p3s_srv_handle(he.0.clone(), 1u64, cp1.clone())
+    assert sh1.2 == "" && sh1.0.conns[0u64].pending.len() == 1u64
+    assert sh1.0.conns[0u64].pending[0u64].x == 0i64 && sh1.0.conns[0u64].pending[0u64].y == 0i64
+    let st1 = p3x_srv_step(sh1.0.clone(), p3x_t_storage(64i64, 64i64), 0.05, 1u64)
+    assert st1.3 == ""
+    let fd1 = p3x_t_feed(c1.0.clone(), st1.2.clone(), 0u64)
+    assert fd1.1 == "" && p3t_grid_sector_loaded(fd1.0.grid.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert fd1.0.chunks == 1u64
+
+    let cli2 = p3x_t_move(fd1.0.clone(), 34.0f32, 16.0f32)
+    let cam2 = p3x_t_cam(cli2.clone(), 34.0f32, 16.0f32)
+    assert cam2.x0 == 26i64 && cam2.x1 == 42i64 && cam2.y0 == 8i64 && cam2.y1 == 24i64
+    let c2 = p3x_cli_step(cli2.clone(), 0.05, cam2.clone())
+    assert c2.2 == "" && p3s_rect_eq(c2.0.cs.window.clone(), cam2.clone())
+    let cen = p3x_cli_center_window(c2.0.clone())
+    assert p3s_rect_eq(cen.cs.window.clone(), cam2.clone())
+    let cp2 = p3x_t_find(c2.1.clone(), P3S_PT_CLIENT_STATE) ?? p3s_pkt(0u8, Vec.new<u8>())
+    let sh2 = p3s_srv_handle(st1.0.clone(), 1u64, cp2.clone())
+    assert sh2.2 == "" && p3x_sector_in(sh2.0.conns[0u64].active.clone(), WsSector { x: 1i64, y: 0i64 })
+    assert p3x_sector_in(sh2.0.conns[0u64].pending.clone(), WsSector { x: 1i64, y: 0i64 })
+    let sm = p3x_t_srv_move(sh2.0.clone(), -65536i64, 34.0f32, 16.0f32)
+    let st2 = p3x_srv_step(sm.clone(), st1.1.clone(), 0.05, 1u64)
+    assert st2.3 == ""
+    let ta = p3x_t_find(st2.2.clone(), P3S_PT_TILE_ARRAY) ?? p3s_pkt(0u8, Vec.new<u8>())
+    assert ta.ptype == P3S_PT_TILE_ARRAY
+    let tv = pkt_tile_array_read(dsr_new(ta.payload.clone())).1 ?? (Vec2IPair { x: 0i64, y: 0i64 }, 0u64, 0u64, Vec.new<NetTile>())
+    assert tv.0.x == 32i64 && tv.0.y == 0i64 && tv.1 == 32u64 && tv.2 == 32u64 && tv.3.len() == 1024u64
+    let fd2 = p3x_t_feed(c2.0.clone(), st2.2.clone(), 0u64)
+    assert fd2.1 == ""
+    assert p3t_grid_sector_loaded(fd2.0.grid.clone(), WsSector { x: 0i64, y: 0i64 })
+    assert p3t_grid_sector_loaded(fd2.0.grid.clone(), WsSector { x: 1i64, y: 0i64 })
+    assert p3t_grid_tile(fd2.0.grid.clone(), 34i64, 5i64).fg == p3t_grid_tile(st2.0.grid.clone(), 34i64, 5i64).fg
+    assert fd2.0.chunks == 2u64
+}
+
+test "bloodbound.P3x client unloads sectors outside monitoring" {
+    let cli0 = p3s_cli_new(1u64, "v21".clone(), 256i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 0.0)
+    let cli = cli0.clone()
+    cli.grid = p3t_grid_load_default(cli.grid.clone(), WsSector { x: 0i64, y: 0i64 })
+    cli.grid = p3t_grid_load_default(cli.grid.clone(), WsSector { x: 1i64, y: 0i64 })
+    cli.grid = p3t_grid_load_default(cli.grid.clone(), WsSector { x: 2i64, y: 0i64 })
+    cli.cs = p3s_cs_set_window(cli.cs.clone(), p3s_rect_with_center(90i64, 16i64, 16i64, 16i64))
+    let u0 = p3x_cli_unload_unneeded(cli.clone(), 0i64)
+    assert u0.1.len() == 2u64 && u0.1[0u64].x == 0i64 && u0.1[1u64].x == 1i64
+    let l0 = p3t_grid_loaded_sectors(u0.0.grid.clone())
+    assert l0.len() == 1u64 && l0[0u64].x == 2i64 && l0[0u64].y == 0i64
+    let u1 = p3x_cli_unload_unneeded(cli.clone(), P3X_SECTOR_PAD)
+    assert u1.1.len() == 1u64 && u1.1[0u64].x == 0i64
+    assert p3t_grid_loaded_sectors(u1.0.grid.clone()).len() == 2u64
+    assert p3x_sector_in(p3t_grid_loaded_sectors(u1.0.grid.clone()), WsSector { x: 1i64, y: 0i64 })
+    assert p3x_sector_in(p3t_grid_loaded_sectors(u1.0.grid.clone()), WsSector { x: 2i64, y: 0i64 })
+    let u2 = p3x_cli_unload_unneeded(cli0.clone(), P3X_SECTOR_PAD)
+    assert u2.1.len() == 0u64
+}
+
+test "bloodbound.P3x sector storage preserves edits across boundary" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let s0 = p3s_srv_new(128i64, 64i64, t.clone(), db.clone(), 16.0f32, 16.0f32, 0.0)
+    s0.window_border = 0i64
+    s0.presence_border = 0i64
+    let cn = p3s_srv_connect(s0.clone(), 1u64, true, true, true, "v21".clone(), true, 0.05, 0.1)
+    let cli0 = p3s_cli_new(1u64, "v21".clone(), 128i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 0.0)
+    let ws = p3x_cli_on_packet(cli0.clone(), cn.1[0u64].clone())
+    let cs = p3x_cli_on_packet(ws.0.clone(), cn.1[1u64].clone())
+    let srv0 = p3s_srv_seam(cn.0.clone(), -65536i64, p3s_spec_at(EF_TYPE_PLAYER, 16.0, 16.0, WSV_CEM_SLAVE_ONLY))
+    let hs = p3s_srv_handle(srv0.clone(), 1u64, ws.1[0u64].clone())
+    let he = p3s_srv_handle(hs.0.clone(), 1u64, ws.1[1u64].clone())
+    assert he.2 == ""
+
+    let c1 = p3x_cli_step(cs.0.clone(), 0.05, p3x_t_cam(cs.0.clone(), 16.0f32, 16.0f32))
+    let cp1 = p3x_t_find(c1.1.clone(), P3S_PT_CLIENT_STATE) ?? p3s_pkt(0u8, Vec.new<u8>())
+    let sh1 = p3s_srv_handle(he.0.clone(), 1u64, cp1.clone())
+    let st1 = p3x_srv_step(sh1.0.clone(), p3x_t_storage(128i64, 64i64), 0.05, 1u64)
+    assert st1.3 == "" && p3t_grid_sector_loaded(st1.0.grid.clone(), WsSector { x: 0i64, y: 0i64 })
+    let fd1 = p3x_t_feed(c1.0.clone(), st1.2.clone(), 0u64)
+    assert fd1.1 == ""
+
+    let tt = p3t_grid_tile(st1.0.grid.clone(), 5i64, 5i64)
+    tt.fg = 7u16
+    let srv_e = st1.0.clone()
+    srv_e.grid = p3t_grid_set_tile(st1.0.grid.clone(), 5i64, 5i64, tt.clone())
+
+    let cli2 = p3x_t_move(fd1.0.clone(), 80.0f32, 16.0f32)
+    let srv_m = p3x_t_srv_move(srv_e.clone(), -65536i64, 80.0f32, 16.0f32)
+    let srv_m0 = p3s_srv_seam(srv_m.clone(), 1i64, p3s_spec_at(EF_TYPE_NPC, 18.0, 18.0, WSV_CEM_SLAVE_ONLY))
+    let c2 = p3x_cli_step(cli2.clone(), 0.05, p3x_t_cam(cli2.clone(), 80.0f32, 16.0f32))
+    assert c2.2 == "" && c2.0.cs.window.x0 == 72i64 && c2.0.cs.window.x1 == 88i64
+    let cp2 = p3x_t_find(c2.1.clone(), P3S_PT_CLIENT_STATE) ?? p3s_pkt(0u8, Vec.new<u8>())
+    let sh2 = p3s_srv_handle(srv_m0.clone(), 1u64, cp2.clone())
+    assert sh2.2 == ""
+    assert sh2.0.conns[0u64].active.len() == 1u64 && sh2.0.conns[0u64].active[0u64].x == 2i64
+    let st2 = p3x_srv_step(sh2.0.clone(), st1.1.clone(), 0.05, 1u64)
+    assert st2.3 == ""
+    assert p3t_grid_sector_loaded(st2.0.grid.clone(), WsSector { x: 2i64, y: 0i64 })
+    assert p3t_grid_sector_loaded(st2.0.grid.clone(), WsSector { x: 0i64, y: 0i64 }) == false
+    let sec0 = WsSector { x: 0i64, y: 0i64 }
+    assert ws_db_get(st2.1.chunks.clone(), ws_tile_key(sec0.clone())) is .Some(_)
+    assert p3x_t_stored_fg(st2.1.clone(), sec0.clone(), 165u64) == 7u16
+    assert ws_meta_get(st2.1.clone(), sec0.clone()) is .None
+    let fd2 = p3x_t_feed(c2.0.clone(), st2.2.clone(), 0u64)
+    assert fd2.1 == "" && p3t_grid_sector_loaded(fd2.0.grid.clone(), sec0.clone()) == false
+
+    let cli3 = p3x_t_move(fd2.0.clone(), 16.0f32, 16.0f32)
+    let srv_m3 = p3x_t_srv_move(st2.0.clone(), -65536i64, 16.0f32, 16.0f32)
+    let c3 = p3x_cli_step(cli3.clone(), 0.05, p3x_t_cam(cli3.clone(), 16.0f32, 16.0f32))
+    assert c3.2 == ""
+    let cp3 = p3x_t_find(c3.1.clone(), P3S_PT_CLIENT_STATE) ?? p3s_pkt(0u8, Vec.new<u8>())
+    let sh3 = p3s_srv_handle(srv_m3.clone(), 1u64, cp3.clone())
+    assert sh3.2 == "" && p3x_sector_in(sh3.0.conns[0u64].pending.clone(), sec0.clone())
+    let st3 = p3x_srv_step(sh3.0.clone(), st2.1.clone(), 0.05, 1u64)
+    assert st3.3 == ""
+    assert p3t_grid_sector_loaded(st3.0.grid.clone(), sec0.clone())
+    assert p3t_grid_tile(st3.0.grid.clone(), 5i64, 5i64).fg == 7u16
+    let m3 = ws_meta_get(st3.1.clone(), sec0.clone())
+    assert m3 is .Some(_)
+    let mm3 = m3 ?? WsMeta { sector: sec0.clone(), load: 0i64, gen: 0i64, ttl: 0.0 }
+    assert mm3.load == 1i64 && mm3.gen == P3G_LEVEL_BASE_TILES
+    let fd3 = p3x_t_feed(c3.0.clone(), st3.2.clone(), 0u64)
+    assert fd3.1 == ""
+    assert p3t_grid_sector_loaded(fd3.0.grid.clone(), sec0.clone())
+    assert p3t_grid_tile(fd3.0.grid.clone(), 5i64, 5i64).fg == 7u16
+    assert p3t_grid_tile(srv_e.grid.clone(), 5i64, 5i64).fg == 7u16
+}
+
+test "bloodbound.P3x world stop and re-entry clears old entities" {
+    let t = p3t_t_template()
+    let db = p3t_mat_db_new()
+    let s0 = p3s_srv_new(64i64, 64i64, t.clone(), db.clone(), 16.0f32, 16.0f32, 0.0)
+    s0.window_border = 0i64
+    s0.presence_border = 0i64
+    let cn = p3s_srv_connect(s0.clone(), 1u64, true, true, true, "v21".clone(), true, 0.05, 0.1)
+    let cli0 = p3s_cli_new(1u64, "v21".clone(), 64i64, 64i64, p3s_cli_cfg(), 0i64, 0i64, 0.0)
+    let ws = p3x_cli_on_packet(cli0.clone(), cn.1[0u64].clone())
+    let cs = p3x_cli_on_packet(ws.0.clone(), cn.1[1u64].clone())
+    let srv0 = p3s_srv_seam(cn.0.clone(), -65536i64, p3s_spec_at(EF_TYPE_PLAYER, 16.0, 16.0, WSV_CEM_SLAVE_ONLY))
+    let hs = p3s_srv_handle(srv0.clone(), 1u64, ws.1[0u64].clone())
+    let he = p3s_srv_handle(hs.0.clone(), 1u64, ws.1[1u64].clone())
+    assert he.2 == ""
+    let ad = p3s_srv_add_entity(he.0.clone(), p3s_spec_at(EF_TYPE_NPC, 18.0, 18.0, WSV_CEM_SLAVE_ONLY), 0u64, 0i64)
+    assert ad.2 == "" && ad.1 == 1i64
+    let c1 = p3x_cli_step(cs.0.clone(), 0.05, p3x_t_cam(cs.0.clone(), 16.0f32, 16.0f32))
+    let cp1 = p3x_t_find(c1.1.clone(), P3S_PT_CLIENT_STATE) ?? p3s_pkt(0u8, Vec.new<u8>())
+    let sh1 = p3s_srv_handle(ad.0.clone(), 1u64, cp1.clone())
+    let st1 = p3x_srv_step(sh1.0.clone(), p3x_t_storage(64i64, 64i64), 0.05, 1u64)
+    assert st1.3 == ""
+    let fd1 = p3x_t_feed(c1.0.clone(), st1.2.clone(), 0u64)
+    assert fd1.1 == "" && em_contains(fd1.0.wc.map.clone(), -65536i64)
+    assert em_contains(fd1.0.wc.map.clone(), 1i64) && em_size(fd1.0.wc.map.clone()) == 2i64
+    assert p3t_grid_loaded_sectors(fd1.0.grid.clone()).len() == 1u64
+
+    let dc = p3s_srv_disconnect(st1.0.clone(), 1u64)
+    assert dc.2 == "" && dc.1.len() == 1u64 && dc.1[0u64].ptype == P3S_PT_WORLD_STOP
+    let cl = p3x_cli_on_packet(fd1.0.clone(), dc.1[0u64].clone())
+    assert cl.2 == "" && cl.0.in_world == false && cl.0.stop_reason == "Removed".clone()
+    assert cl.0.player_id == 0i64 && em_size(cl.0.wc.map.clone()) == 0i64
+    assert cl.0.wc.roles.len() == 0u64 && cl.0.wc.master_net_version.len() == 0u64
+    assert p3t_grid_loaded_sectors(cl.0.grid.clone()).len() == 0u64 && cl.0.chunks == 0u64
+    assert cl.0.cs.version == 0u64 && cl.0.cs.player_id == 0i64
+
+    let cn2 = p3s_srv_connect(dc.0.clone(), 1u64, true, true, true, "v21".clone(), true, 0.05, 0.1)
+    let ws2 = p3x_cli_on_packet(cl.0.clone(), cn2.1[0u64].clone())
+    assert ws2.2 == "" && ws2.0.in_world && ws2.0.player_id == -65536i64
+    assert em_size(ws2.0.wc.map.clone()) == 1i64
+    assert ws2.1[0u64].ptype == P3S_PT_START_ACK && ws2.1[1u64].ptype == P3S_PT_ENTITY_CREATE
+    let cs2 = p3x_cli_on_packet(ws2.0.clone(), cn2.1[1u64].clone())
+    assert cs2.2 == ""
+    let h2a = p3s_srv_handle(cn2.0.clone(), 1u64, ws2.1[0u64].clone())
+    let h2b = p3s_srv_handle(h2a.0.clone(), 1u64, ws2.1[1u64].clone())
+    assert h2a.2 == "" && h2b.2 == ""
+    let c2 = p3x_cli_step(cs2.0.clone(), 0.05, p3x_t_cam(cs2.0.clone(), 16.0f32, 16.0f32))
+    let cp2 = p3x_t_find(c2.1.clone(), P3S_PT_CLIENT_STATE) ?? p3s_pkt(0u8, Vec.new<u8>())
+    let sh2 = p3s_srv_handle(h2b.0.clone(), 1u64, cp2.clone())
+    let st2 = p3x_srv_step(sh2.0.clone(), p3x_t_storage(64i64, 64i64), 0.05, 1u64)
+    assert st2.3 == ""
+    let fd2 = p3x_t_feed(c2.0.clone(), st2.2.clone(), 0u64)
+    assert fd2.1 == "" && em_size(fd2.0.wc.map.clone()) == 2i64
+    assert em_contains(fd2.0.wc.map.clone(), -65536i64) && em_contains(fd2.0.wc.map.clone(), 1i64)
+    assert p3t_grid_loaded_sectors(fd2.0.grid.clone()).len() == 1u64
+    assert fd2.0.chunks == 1u64
+}

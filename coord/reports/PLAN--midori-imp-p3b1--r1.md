@@ -1,18 +1,45 @@
-# P3b-1 — player control over the sector grid: movement, collision, camera, position deltas (draft r1)
+# P3b-1 — player control over the sector grid: movement, collision, camera, position deltas (draft r2)
 
 Owner: Midori (BLOO-4) thread "P3b-1 — управление персонажем". Wave: P3b-1 of P0–P8.
 Authored parts only; ORC appends them to `main.blood`.
 
-## 1. What was delivered and where
+## 1. What was delivered and where (r2)
 
 Parts (written by this thread, outside the repo tree):
 
-- `/tmp/midori/p3b1/parts/impl1.blood` — 578 lines, prefix `p3m_` / `P3m*` (38 declarations)
-- `/tmp/midori/p3b1/parts/tests1.blood` — 298 lines, 5 tests `bloodbound.P3b1 …`
+- `/tmp/midori/p3b1/parts/impl1.blood` — 578 lines, prefix `p3m_` / `P3m*` (51 declarations)
+- `/tmp/midori/p3b1/parts/tests1.blood` — 299 lines, 5 tests `bloodbound.P3b1 …`
 
 Append order for ORC: `impl1.blood` then `tests1.blood` at the end of `main.blood`.
 
 Prefix collision check against `main.blood` (`grep -cE 'p3m_|P3m'`): **0**.
+
+### r2 changes (integration feedback: 3 of 5 red)
+
+Code (`impl1.blood`) is unchanged from r1. All three failures were wrong test expectations
+in `tests1.blood`; each one is a property of the original that the test spelled wrongly:
+
+1. `grid collision geometry`: the last tile of a floor row is not a mask-12 band — it has
+   mask 8 and takes the original `upLeft` corner special case (`StarCollisionGenerator.cpp:186-193`,
+   msp row 17), so its block spans x `3.5..4.0`. The four floor-row blocks end at
+   `bounds.mx.x` = 1.5 / 2.5 / 3.5 / 4.0. Test now asserts each tile instead of a wrong sum.
+2. `camera clamp and tile rect`: `worldToScreen(255.5, 37.75)` with centre `(4.0, 37.5)` — the
+   nearest wrap difference is `251.5 - 256 = -4.5` -> `x = 364.0` (the test had 12.0); y = 302.0.
+   Also dropped a pixel-ratio assert that called `update` with `target == pixel`.
+3. `player walk collide jump`: three expectation errors, found on the probe:
+   - the test grid left every unset tile at collision kind 0 (`Null`), which the collision
+     generator turns into `nullBlock`s (solid). A generated world's empty tiles are `None` (1)
+     (`p3g_fg_collision`: empty material -> `P3G_COLLISION_NONE`). The helper `p3m_t_grid` now
+     fills the grid with kind 1 before a test sets its blocks.
+   - a body pressed against the corner of a wall stops where the smoothed corner block puts the
+     face (the mask-14 hollow corner, msp rows 20/21, has an edge at `x = 10.0`), so the wall
+     stop is at x = 9.0, not 9.5; and while touching the wall the landing correction is
+     horizontal, so `on_ground` is false on that tick — upstream `on_ground = correction[1] >
+     separationTolerance` (`StarMovementController.cpp:948`). The jump/land assertions now run
+     on the wall-free grid.
+   - `JumpState.jumping` is the jump-hold state: releasing jump clears it
+     (`StarMovementController.cpp:883-913`), so `jumping` is true on the press tick and false
+     after the key is released, while the body is still rising.
 
 ### Sources read
 
@@ -98,9 +125,11 @@ therefore a codec plus the two sides of the master/slave exchange:
    (surface `y = 1.0`); platform line `(2,6)-(3,6)`; 4-tile floor row emits 4 blocks in tile order.
 2. `input to control mapping` — right/left/both, shift walk (`mods 1` and `2`), jump, crouch on
    ground vs down in air, down+jump cancels both.
-3. `player walk collide jump` — idle rest on the floor at `y = 1.0`; walk right; wall column at
-   `x = 10` stops the body at `x ≤ 9.51` (marching-squares face at `10.5`); jump raises then lands
-   back on the floor; fall from `y = 6` lands and `on_ground`.
+3. `player walk collide jump` — idle rest on the floor at `y = 1.0` and `on_ground`; walk right
+   into the wall column at `x = 10`, which stops the body at `x = 9.0` (the mask-14 corner piece
+   has an edge at `10.0`), facing 1, `walking`; jump on the wall-free grid raises (`vel.y > 0`,
+   `jumping` while held, cleared on release) then lands at `y = 1.0` with `on_ground`; fall from
+   `y = 6` lands and `on_ground`.
 4. `camera clamp and tile rect` — deadband, y clamp `37.5`, x wrap `257 → 1.0`, pixel snap,
    `worldTileRect (-46,0)-(54,75)`, `worldToScreen (404,302)`, `screenToWorld` inverse, nearest
    wrap to `255.5 → 12`, `tileMinScreen`, pixel-ratio ease.
@@ -110,16 +139,47 @@ therefore a codec plus the two sides of the master/slave exchange:
 
 All tests are pure models: no window, no device, no file, no socket.
 
-## 6. Verification
+## 6. Verification (r2, probe = main.blood 43be5b3 171 308 lines + parts = 172 185 lines)
 
-See section 7.
+Probe: `/tmp/midori/p3b1/probe/` with `package.blood`, `workspace.blood`, `pkg/`, `vendor/`
+copied from BloodBound and exactly one `.blood` file at the root (`probe.blood`; extra copies
+had been left in the probe dir in r1 and made the compiler load two 160k-line programs).
+
+Commands (compiler `D:/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe`, lock wrapper):
+
+```
+cd /tmp/midori/p3b1/probe
+bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh \
+  "D:/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe" check probe.blood
+bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh \
+  "D:/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe" test --engine native probe.blood -k 'bloodbound.P3b1'
+bash /c/Users/freska/.capy/artifacts/captain-midori/scripts/blood-run.sh \
+  "D:/Projects/BloodStarBound/.blood-0.0.30/bin/blood.exe" test --engine native probe.blood
+```
+
+| Gate | Result |
+|---|---|
+| `blood check probe.blood` | `ok: check` (exit 0) |
+| targeted `-k 'bloodbound.P3b1'` | `ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0` |
+| full suite | `ok listed=0 picked=794 executed=794 passed=794 failed=0 skipped=0 refused=0` |
+| prefix scan `grep -cE 'p3m_\|P3m' main.blood` | 0 |
+| `bun scripts/check-comments.mjs impl1.blood tests1.blood` | 0 findings (exit 0) |
+| `bun scripts/playable.mjs parts impl1.blood tests1.blood` | `ok impl1.blood`, `ok tests1.blood` |
+| parts size | 578 + 299 lines, 51 declarations, 5 test blocks |
+
+Reproduce the probe: `cat main.blood parts/impl1.blood parts/tests1.blood > probe/probe.blood`
+with `package.blood`, `workspace.blood`, `pkg/`, `vendor/` next to it and no other `.blood`
+file in the directory. All tests are pure models: no window, no device, no file, no socket.
 
 ## 7. Deferred / Injected / Divergence
 
 - **Injected**: grid collision kinds come from `ServerTile.collision` set by P3g material
   collision; `ActorParams`/`ActorMods` are supplied by the caller (the future asset-driven
   profile); input comes from the `P13Loop.keys_down` key ledger and `InputEv.mods`.
-- **Deferred**: object collision (`ServerTile::objectCollision`), `tileCollisionKind` entity
+- **Deferred**: `on_ground` for a body pressed against a wall is false (a horizontal landing
+  correction: upstream `StarMovementController.cpp:948`), collision-cache rebuild per query
+  (the generator runs over the `mv_query_plan` tile range on every substep instead of a
+  per-tile dirty cache), object collision (`ServerTile::objectCollision`), `tileCollisionKind` entity
   overlap, lounge anchors, tech controller, fire-while-moving / stop-while-firing, encumbrance,
   crouch collision poly (the body poly is a single box per call), force regions, liquid
   sampling (the fraction is passed in), moving platforms (`MvMovingSnapshot` list is empty),
@@ -136,4 +196,6 @@ See section 7.
 
 ## 8. Next step
 
-ORC: see the verification line in section 7 before appending.
+ORC: append `impl1.blood` + `tests1.blood` at the end of `main.blood` (`impl1.blood` is
+code-identical to r1; `tests1.blood` carries the r2 expectation fixes), then run the full suite
+on the integrated tree. Deferred items above are unchanged from r1.
