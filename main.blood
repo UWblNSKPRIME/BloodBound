@@ -64424,7 +64424,7 @@ priv fn live_args(args: Vec<str>) -> u8 needs { std.sys.Host, Lua53, std.os.Libc
     if !assets.names.contains("base") || !assets.names.contains("opensb_base") { return live_fail("Expected base and opensb_base sources")? }
     let seconds = std.sys.Clock.wall().ns / 1000000000i64
     if mods_plan {
-        let r = p5a1_mods_session(assets.clone(), seconds.clone())
+        let r = p5a2_mods_session(assets.clone(), seconds.clone())
         std.sys.Stdio.write_out(r.msg.clone())?
         std.sys.Stdio.write_out("\n".clone())?
         e218c_live_close(assets)
@@ -136969,6 +136969,7 @@ priv fn lua53x_prelude() -> str {
 ")
     code.push("end
 ")
+    code.push(p5a2_assets_lua())
     code
 }
 
@@ -137315,6 +137316,9 @@ priv fn lua53x_host(op: str, arg: str, assets: LiveAssets, seconds: i64, mut sta
         state.sources[idx] = u.1.clone()
         return lua53x_ok(num_i64_str(lua53x_u64_to_i64(u.0 + ua)))
     }
+    let p5a2_fb = p5a2_mem_new()
+    let p5a2_r = p5a2_host_ops(op.clone(), arg.clone(), assets.clone(), seconds, mut state, mut p5a2_fb, depth)
+    if p5a2_r is .Some(v) { return v }
     lua53x_err("unknown host operation $op")
 }
 
@@ -172388,6 +172392,969 @@ test "bloodbound.P5b1 mods run reports a broken mod lua error as a row" {
             assert p5b1_t_req(dir.clone(), "nope".clone(), "/x".clone(), "".clone(), "probe".clone(), "".clone(), "".clone())
             let u = p5b1_session(assets.clone(), 1234i64, dir.clone())
             assert contains_str(u.msg.clone(), "effect=unknown-scenario".clone())
+        }
+        e218c_live_close(assets)
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+// P5a-2 remaining assets.* host ops for loading scripts: base/StarAssets.cpp:167-253,256-325.
+// Injected: LiveAssets sources, Lua53 host bridge; Deferred: image patch application, persistent config file.
+priv struct P5a2Layer { path: str, name: str, files: Vec<PordFile> }
+priv struct P5a2Mem {
+    current: Vec<PordFile>,
+    layers: Vec<P5a2Layer>,
+    gone: Vec<str>,
+    patches: Vec<(str, str)>,
+    cfg: StarConfigDoc
+}
+
+priv fn p5a2_mem_new() -> P5a2Mem {
+    let e = empty_json_obj()
+    P5a2Mem { current: Vec.new<PordFile>(), layers: Vec.new<P5a2Layer>(), gone: Vec.new<str>(), patches: Vec.new<(str, str)>(), cfg: cfgdoc_new(e.clone(), e.clone()) }
+}
+
+priv fn p5a2_lower(s: str) -> str { std.text.ascii_lower_str(s.clone()) }
+priv fn p5a2_ci_starts(s: str, prefix: str) -> bool { starts_with_str(p5a2_lower(s.clone()), p5a2_lower(prefix.clone())) }
+priv fn p5a2_split_nl(s: str) -> (str, str) {
+    let b = bytes_of_str(s.clone())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let a = std.text.from_utf8_lossy(b[0u64..i])
+            let c = std.text.from_utf8_lossy(b[i + 1u64..b.len()])
+            return (a, c)
+        }
+        i += 1u64
+    }
+    (s.clone(), "".clone())
+}
+
+priv fn p5a2_files_index(files: Vec<PordFile>, path: str) -> i64 {
+    let i = 0u64
+    while i < files.len() {
+        if files[i].path == path.clone() { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn p5a2_current_get(mem: P5a2Mem, path: str) -> Option<Vec<u8>> {
+    let at = p5a2_files_index(mem.current.clone(), path.clone())
+    if at < 0i64 { return .None }
+    .Some(mem.current[at.to_u64()].data.clone())
+}
+
+priv fn p5a2_is_gone(mem: P5a2Mem, path: str) -> bool {
+    let k = p5a2_lower(path.clone())
+    let i = 0u64
+    while i < mem.gone.len() {
+        if mem.gone[i] == k.clone() { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn p5a2_layer_get(mem: P5a2Mem, path: str) -> Option<(Vec<u8>, str)> {
+    let k = p5a2_lower(path.clone())
+    let li = mem.layers.len()
+    while li > 0u64 {
+        li -= 1u64
+        let f = mem.layers[li].files.clone()
+        let i = 0u64
+        while i < f.len() {
+            if p5a2_lower(f[i].path.clone()) == k.clone() { return .Some((f[i].data.clone(), mem.layers[li].path.clone())) }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn p5a2_layer_meta(mem: P5a2Mem, path: str) -> Option<str> {
+    let k = p5a2_lower(path.clone())
+    let li = mem.layers.len()
+    while li > 0u64 {
+        li -= 1u64
+        if p5a2_lower(mem.layers[li].path.clone()) == k.clone() { return .Some(pord_memory_meta(mem.layers[li].name.clone())) }
+    }
+    .None
+}
+
+priv fn p5a2_visible_bytes(mem: P5a2Mem, assets: LiveAssets, path: str) -> Option<Vec<u8>> needs { std.sys.Host, std.os.Libc } {
+    if p5a2_is_gone(mem.clone(), path.clone()) { return .None }
+    let lay = p5a2_layer_get(mem.clone(), path.clone())
+    if lay is .Some(v) { return .Some(v.0.clone()) }
+    let raw = live_asset(assets.clone(), path.clone())
+    if raw.1 == "" { return .Some(raw.0.clone()) }
+    .None
+}
+
+priv fn p5a2_visible_exists(mem: P5a2Mem, assets: LiveAssets, path: str) -> bool needs { std.sys.Host, std.os.Libc } {
+    if p5a2_is_gone(mem.clone(), path.clone()) { return false }
+    if p5a2_layer_get(mem.clone(), path.clone()) is .Some(_) { return true }
+    let raw = live_asset(assets.clone(), path.clone())
+    raw.1 == ""
+}
+
+priv fn p5a2_all_paths(mem: P5a2Mem, assets: LiveAssets) -> Vec<str> {
+    let out = Vec.new<str>()
+    let li = 0u64
+    while li < mem.layers.len() {
+        let f = mem.layers[li].files.clone()
+        let i = 0u64
+        while i < f.len() {
+            let p = f[i].path.clone()
+            let k = p5a2_lower(p.clone())
+            if !p5a2_is_gone(mem.clone(), p.clone()) && !out.contains(k.clone()) { out.push(p.clone()) }
+            i += 1u64
+        }
+        li += 1u64
+    }
+    let s = 0u64
+    while s < assets.sources.len() {
+        let keys = std.Map.keys_view(assets.sources[s].entries)
+        let i = 0u64
+        while i < keys.len() {
+            let p = keys[i].clone()
+            let k = p5a2_lower(p.clone())
+            if !p5a2_is_gone(mem.clone(), p.clone()) && !out.contains(k.clone()) { out.push(p.clone()) }
+            i += 1u64
+        }
+        s += 1u64
+    }
+    out
+}
+
+priv fn p5a2_str_list_json(items: Vec<str>) -> str {
+    let arr = std.buf.new<std.json.Value>()
+    let i = 0u64
+    while i < items.len() {
+        arr.push(std.json.Value.Str { value: items[i].clone() })
+        i += 1u64
+    }
+    std.json.Value.encode(std.json.Value.List { items: arr })
+}
+
+priv fn p5a2_single_dot_ext(ext0: str) -> Option<str> {
+    if !starts_with_str(ext0.clone(), ".".clone()) { return .None }
+    let b = bytes_of_str(ext0.clone())
+    let i = 1u64
+    while i < b.len() {
+        if b[i] == 46u8 { return .None }
+        i += 1u64
+    }
+    if b.len() < 2u64 { return .None }
+    .Some(p5a2_lower(std.text.from_utf8_lossy(b[1u64..b.len()])))
+}
+
+priv fn p5a2_ext_is(path: str, ext: str) -> bool {
+    p5a2_lower(apath_extension(path.clone())) == p5a2_lower(ext.clone())
+}
+
+priv fn p5a2_mem_add_current(mem: P5a2Mem, path: str, data: Vec<u8>) -> P5a2Mem {
+    let at = p5a2_files_index(mem.current.clone(), path.clone())
+    let nc = mem.current.clone()
+    if at >= 0i64 { nc[at.to_u64()].data = data.clone() } else { nc.push(PordFile { path: path.clone(), data: data.clone() }) }
+    P5a2Mem { current: nc, layers: mem.layers.clone(), gone: mem.gone.clone(), patches: mem.patches.clone(), cfg: mem.cfg.clone() }
+}
+
+priv fn p5a2_lookup_bytes(mem: P5a2Mem, assets: LiveAssets, path: str) -> Option<Vec<u8>> needs { std.sys.Host, std.os.Libc } {
+    let cur = p5a2_current_get(mem.clone(), path.clone())
+    if cur is .Some(v) { return .Some(v.clone()) }
+    p5a2_visible_bytes(mem.clone(), assets.clone(), path.clone())
+}
+
+priv fn p5a2_apply_patch_doc(doc: std.json.Value, target: str, patch_path: str, patch_bytes: Vec<u8>, seconds: i64, assets: LiveAssets, depth: u64) -> (std.json.Value, str) needs { std.sys.Host, Lua53, std.os.Libc } {
+    if ends_with_str(patch_path.clone(), ".lua".clone()) {
+        let r: std.Result<std.json.Value, lua.Error> = try { .Ok(live_lua53_patch(doc.clone(), target.clone(), patch_bytes.view_of(), seconds, assets.clone())?) } catch { e => .Err(e) }
+        if r is .Err(e) { return (doc.clone(), e.message.clone()) }
+        let okv = match r { .Ok(v) => v, .Err(_) => doc.clone() }
+        return (okv, "")
+    }
+    let pj_r: std.Result<std.json.Value, BtjFault> = btj_parse_asset(bytes_to_str(patch_bytes.clone()))
+    let pj = match pj_r { .Ok(v) => v, .Err(_) => return (doc.clone(), "Cannot parse json patch file: $patch_path".clone()) }
+    if pj is .List { items } {
+        let checked = e218c_check_patch_array_live(doc.clone(), items.clone(), assets.clone())
+        if checked.1 { return (checked.0.clone(), "") }
+        return (doc.clone(), "")
+    }
+    if pj is .Object { .. } { return (live_merge(doc.clone(), pj.clone()), "") }
+    (doc.clone(), "Cannot parse json patch file: $patch_path".clone())
+}
+
+priv fn p5a2_json_doc(assets: LiveAssets, seconds: i64, mut state: Lua53XState, mem: P5a2Mem, base: str, depth: u64) -> (Option<std.json.Value>, str) needs { std.sys.Host, Lua53, std.os.Libc } {
+    if p5a2_is_gone(mem.clone(), base.clone()) { return (.None, "No such asset '$base'".clone()) }
+    let lay = p5a2_layer_get(mem.clone(), base.clone())
+    let doc_v = std.json.Value.Null
+    if lay is .Some(f) {
+        let parsed: std.Result<std.json.Value, BtjFault> = btj_parse_asset(bytes_to_str(f.0.clone()))
+        if parsed is .Err(fl) { return (.None, btj_asset_fault_text(fl, base.clone(), f.0.len())) }
+        doc_v = match parsed { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    } else {
+        let r = lua53x_host("assets.json".clone(), base.clone(), assets.clone(), seconds, mut state, depth)
+        if !r.0 { return (.None, bytes_to_str(r.1.clone())) }
+        let .Some(v) = live53_json(bytes_to_str(r.1.clone())) else { return (.None, "invalid json".clone()) }
+        doc_v = v
+    }
+    let kv = p5a2_lower(base.clone())
+    let i = 0u64
+    while i < mem.patches.len() {
+        if mem.patches[i].0 == kv.clone() {
+            let pp = mem.patches[i].1.clone()
+            let pb = p5a2_lookup_bytes(mem.clone(), assets.clone(), pp.clone())
+            if pb is .None { return (.None, "No such asset '$pp'".clone()) }
+            let ap = p5a2_apply_patch_doc(doc_v.clone(), base.clone(), pp.clone(), pb ?? Vec.new<u8>(), seconds, assets.clone(), depth + 1u64)
+            if ap.1 != "" { return (.None, ap.1.clone()) }
+            doc_v = ap.0.clone()
+        }
+        i += 1u64
+    }
+    (.Some(doc_v), "")
+}
+
+priv fn p5a2_parent_dir(dir: str) -> str {
+    if dir.len() == 0u64 { return "".clone() }
+    let b = bytes_of_str(dir.clone())
+    let stop = if b.len() > 0u64 && b[b.len() - 1u64] == 47u8 { b.len() - 1u64 } else { b.len() }
+    let i = stop
+    while i > 0u64 {
+        if b[i - 1u64] == 47u8 { return std.text.from_utf8_lossy(b[0u64..i]) }
+        i -= 1u64
+    }
+    "".clone()
+}
+
+priv fn p5a2_frames_lookup(assets: LiveAssets, mem: P5a2Mem, image: str) -> Option<str> needs { std.sys.Host, std.os.Libc } {
+    let dir = apath_directory(image.clone())
+    let fname = apath_filename(image.clone())
+    let ext = apath_extension(image.clone())
+    let prefix = if ext.len() > 0u64 { apath_slice(fname.clone(), 0i64, fname.len().to_i64() - ext.len().to_i64() - 1i64) } else { fname.clone() }
+    let at = dir.clone()
+    let guard = 0u64
+    while at.len() > 0u64 && guard < 256u64 {
+        let f1 = apath_cat3(at.clone(), prefix.clone(), ".frames".clone())
+        if p5a2_visible_exists(mem.clone(), assets.clone(), f1.clone()) { return .Some(f1) }
+        let f2 = apath_cat(at.clone(), "default.frames".clone())
+        if p5a2_visible_exists(mem.clone(), assets.clone(), f2.clone()) { return .Some(f2) }
+        let up = p5a2_parent_dir(at.clone())
+        if up == at.clone() { break }
+        at = up
+    }
+    .None
+}
+
+priv fn p5a2_frames_json(assets: LiveAssets, mem: P5a2Mem, path: str) -> (Option<std.json.Value>, str) needs { std.sys.Host, std.os.Libc } {
+    let fp = p5a2_frames_lookup(assets.clone(), mem.clone(), path.clone())
+    if fp is .None { return (.Some(std.json.Value.Null), "") }
+    let fpath = fp ?? "".clone()
+    let bytes = p5a2_visible_bytes(mem.clone(), assets.clone(), fpath.clone())
+    if bytes is .None { return (.Some(std.json.Value.Null), "") }
+    let cfg = star_json_parse(bytes_to_str(bytes ?? Vec.new<u8>())) ?? std.json.Value.Null
+    let parsed = fspec_parse(cfg.clone(), fpath.clone())
+    if parsed.1 != 0i64 { return (.None, parsed.2.clone()) }
+    let spec = parsed.0.clone()
+    let ali = Vec.new<str>()
+    if star_json_opt_key(cfg.clone(), "aliases".clone()) is .Some(av) {
+        if av is .Object { keys, values } {
+            let i = 0u64
+            while i < keys.len() { ali.push(keys[i].clone()); ali.push(star_json_opt_string(values[i].clone()) ?? "".clone()); i += 1u64 }
+        }
+    }
+    let with_aliases = fspec_parse_aliases(spec.clone(), ali.clone())
+    if with_aliases.1 != 0i64 { return (.None, with_aliases.2.clone()) }
+    (.Some(fspec_to_json(with_aliases.0.clone())), "")
+}
+
+priv fn p5a2_host_ops(op: str, arg: str, assets: LiveAssets, seconds: i64, mut state: Lua53XState, mut mem: P5a2Mem, depth: u64) -> Option<(bool, Vec<u8>)> needs { std.sys.Host, Lua53, std.os.Libc } {
+    if op == "assets.add" {
+        let parts = p5a2_split_nl(arg.clone())
+        mem = p5a2_mem_add_current(mem.clone(), parts.0.clone(), bytes_of_str(parts.1.clone()))
+        return .Some(lua53x_ok("ok".clone()))
+    }
+    if op == "assets.add_image" {
+        let parts = p5a2_split_nl(arg.clone())
+        let src = p5a2_visible_bytes(mem.clone(), assets.clone(), parts.1.clone())
+        if src is .None { return .Some(lua53x_err("No such asset '${parts.1}'".clone())) }
+        mem = p5a2_mem_add_current(mem.clone(), parts.0.clone(), src ?? Vec.new<u8>())
+        return .Some(lua53x_ok("ok".clone()))
+    }
+    if op == "assets.patch" {
+        let parts = p5a2_split_nl(arg.clone())
+        let target = parts.0.clone()
+        let ppath = parts.1.clone()
+        let cur = p5a2_current_get(mem.clone(), target.clone())
+        if cur is .Some(tdata) {
+            let pb = p5a2_lookup_bytes(mem.clone(), assets.clone(), ppath.clone())
+            if pb is .None { return .Some(lua53x_ok("false".clone())) }
+            if png_is_png(tdata.clone()) { return .Some(lua53x_err("image patch not supported".clone())) }
+            let parsed: std.Result<std.json.Value, BtjFault> = btj_parse_asset(bytes_to_str(tdata.clone()))
+            if parsed is .Err(_) { return .Some(lua53x_err("Cannot parse json file: $target".clone())) }
+            let pval = match parsed { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+            let pbytes = match pb { .Some(v) => v, .None => Vec.new<u8>() }
+            let ap = p5a2_apply_patch_doc(pval, target.clone(), ppath.clone(), pbytes, seconds, assets.clone(), depth + 1u64)
+            if ap.1 != "" { return .Some(lua53x_err(ap.1.clone())) }
+            let enc = bytes_of_str(std.json.Value.encode(ap.0.clone()))
+            mem = p5a2_mem_add_current(mem.clone(), target.clone(), enc.clone())
+            return .Some(lua53x_ok("true".clone()))
+        }
+        if p5a2_visible_exists(mem.clone(), assets.clone(), target.clone()) {
+            if p5a2_current_get(mem.clone(), ppath.clone()) is .Some(_) || p5a2_visible_exists(mem.clone(), assets.clone(), ppath.clone()) {
+                mem.patches.push((p5a2_lower(target.clone()), ppath.clone()))
+                return .Some(lua53x_ok("true".clone()))
+            }
+        }
+        return .Some(lua53x_ok("false".clone()))
+    }
+    if op == "assets.erase" {
+        if p5a2_visible_exists(mem.clone(), assets.clone(), arg.clone()) {
+            let k = p5a2_lower(arg.clone())
+            if !p5a2_is_gone(mem.clone(), arg.clone()) { mem.gone.push(k.clone()) }
+            return .Some(lua53x_ok("true".clone()))
+        }
+        return .Some(lua53x_ok("false".clone()))
+    }
+    if op == "assets.by_extension" {
+        let raw_ext = p5a2_lower(arg.clone())
+        let ext = if starts_with_str(raw_ext.clone(), ".".clone()) { apath_slice(raw_ext.clone(), 1i64, raw_ext.len().to_i64()) } else { raw_ext.clone() }
+        let all = p5a2_all_paths(mem.clone(), assets.clone())
+        let out = Vec.new<str>()
+        let i = 0u64
+        while i < all.len() {
+            if p5a2_ext_is(all[i].clone(), ext.clone()) { out.push(all[i].clone()) }
+            i += 1u64
+        }
+        return .Some(lua53x_ok(p5a2_str_list_json(out.clone())))
+    }
+    if op == "assets.scan" {
+        let .Some(v) = live53_json(arg.clone()) else { return .Some(lua53x_err("invalid scan request".clone())) }
+        let a = "".clone()
+        let b = "".clone()
+        let two = false
+        if v is .List { items } {
+            if items.len() > 0u64 { if items[0u64] is .Str { value } { a = value.clone() } }
+            if items.len() > 1u64 { if items[1u64] is .Str { value } { b = value.clone(); two = true } }
+        }
+        let all = p5a2_all_paths(mem.clone(), assets.clone())
+        let out = Vec.new<str>()
+        let i = 0u64
+        while i < all.len() {
+            let path = all[i].clone()
+            let keep = false
+            if two {
+                let ext_o = p5a2_single_dot_ext(b.clone())
+                let tail = if ext_o is .Some(ex) { p5a2_ext_is(path.clone(), ex.clone()) } else { wsd_ci_ends(path.clone(), b.clone()) }
+                keep = p5a2_ci_starts(path.clone(), a.clone()) && tail
+            } else if a == "" {
+                keep = true
+            } else {
+                let ext_o = p5a2_single_dot_ext(a.clone())
+                if ext_o is .Some(ex) { keep = p5a2_ext_is(path.clone(), ex.clone()) }
+                else { keep = wsd_ci_ends(path.clone(), a.clone()) }
+            }
+            if keep { out.push(path.clone()) }
+            i += 1u64
+        }
+        return .Some(lua53x_ok(p5a2_str_list_json(out.clone())))
+    }
+    if op == "assets.image_size" {
+        let bytes = p5a2_visible_bytes(mem.clone(), assets.clone(), arg.clone())
+        if bytes is .None { return .Some(lua53x_err("No such asset '$arg'".clone())) }
+        let meta = png_read_metadata(bytes ?? Vec.new<u8>())
+        if meta is .None { return .Some(lua53x_err("Invalid image asset '$arg'".clone())) }
+        let wh = meta ?? (0u64, 0u64, 0i64)
+        let out = "".clone()
+        out.push(num_i64_str(wh.0.to_i64()))
+        out.push("\n".clone())
+        out.push(num_i64_str(wh.1.to_i64()))
+        return .Some(lua53x_ok(out.clone()))
+    }
+    if op == "assets.frames" {
+        let sp = lua53x_split_subpath(arg.clone())
+        let r = p5a2_frames_json(assets.clone(), mem.clone(), sp.0.clone())
+        if r.0 is .None { return .Some(lua53x_err(r.1.clone())) }
+        return .Some(lua53x_ok(std.json.Value.encode(r.0 ?? std.json.Value.Null)))
+    }
+    if op == "assets.get_configuration" {
+        if arg == "title".clone() { return .Some(lua53x_err("Cannot get title".clone())) }
+        let v = cfgdoc_get(mem.cfg.clone(), arg.clone(), std.json.Value.Null)
+        return .Some(lua53x_ok(std.json.Value.encode(v)))
+    }
+    if op == "assets.set_configuration" {
+        let .Some(v) = live53_json(arg.clone()) else { return .Some(lua53x_err("invalid setConfiguration request".clone())) }
+        let key = "".clone()
+        let val = std.json.Value.Null
+        if v is .List { items } {
+            if items.len() > 0u64 { if items[0u64] is .Str { value } { key = value.clone() } }
+            if items.len() > 1u64 { val = items[1u64].clone() }
+        }
+        if key == "safeScripts".clone() || key == "safe".clone() { return .Some(lua53x_err("Cannot set $key".clone())) }
+        if key == "configurationVersion".clone() { return .Some(lua53x_err("cannot set configurationVersion".clone())) }
+        let cur = mem.cfg.cur.clone()
+        let next = if val is .Null { jp_obj_erase(cur.clone(), key.clone()) } else { jp_obj_set(cur.clone(), key.clone(), val.clone()) }
+        mem.cfg = StarConfigDoc { def: mem.cfg.def.clone(), cur: next.clone() }
+        return .Some(lua53x_ok("ok".clone()))
+    }
+    if op == "assets.get_configuration_path" {
+        if arg == "" || starts_with_str(arg.clone(), "title".clone()) { return .Some(lua53x_err("Cannot get $arg".clone())) }
+        let v = cfgdoc_get_path(mem.cfg.clone(), arg.clone(), std.json.Value.Null)
+        return .Some(lua53x_ok(std.json.Value.encode(v)))
+    }
+    if op == "assets.set_configuration_path" {
+        let .Some(v) = live53_json(arg.clone()) else { return .Some(lua53x_err("invalid setConfigurationPath request".clone())) }
+        let path = "".clone()
+        let val = std.json.Value.Null
+        if v is .List { items } {
+            if items.len() > 0u64 { if items[0u64] is .Str { value } { path = value.clone() } }
+            if items.len() > 1u64 { val = items[1u64].clone() }
+        }
+        if path == "" || starts_with_str(path.clone(), "safeScripts".clone()) || cfgdoc_path_first_seg(path.clone()) == "safe".clone() {
+            return .Some(lua53x_err("Cannot set $path".clone()))
+        }
+        if cfgdoc_path_first_seg(path.clone()) == "configurationVersion".clone() {
+            return .Some(lua53x_err("cannot set configurationVersion".clone()))
+        }
+        if val is .Null {
+            let cur = mem.cfg.cur.clone()
+            let r = star_json_erase_query(cur.clone(), path.clone())
+            if r is .Some(nv) { mem.cfg = StarConfigDoc { def: mem.cfg.def.clone(), cur: nv.clone() } }
+            return .Some(lua53x_ok("ok".clone()))
+        }
+        let set = cfgdoc_set_path(mem.cfg.clone(), path.clone(), val.clone())
+        if set is .None { return .Some(lua53x_err("Cannot set $path".clone())) }
+        let nd = match set { .Some(d) => d, .None => mem.cfg.clone() }
+        mem.cfg = nd.clone()
+        return .Some(lua53x_ok("ok".clone()))
+    }
+    if op == "assets.exists" {
+        let found = p5a2_visible_exists(mem.clone(), assets.clone(), arg.clone())
+        return .Some(lua53x_ok(if found { "true".clone() } else { "false".clone() }))
+    }
+    if op == "assets.bytes" {
+        if p5a2_is_gone(mem.clone(), arg.clone()) { return .Some(lua53x_err("No such asset '$arg'".clone())) }
+        let lay = p5a2_layer_get(mem.clone(), arg.clone())
+        if lay is .Some(v) { return .Some(lua53x_ok_bytes(v.0.clone())) }
+        return .None
+    }
+    if op == "assets.origin" {
+        if p5a2_is_gone(mem.clone(), arg.clone()) { return .Some(lua53x_ok("0".clone())) }
+        let lay = p5a2_layer_get(mem.clone(), arg.clone())
+        if lay is .Some(v) {
+            let out = "1\n".clone()
+            out.push(v.1.clone())
+            return .Some(lua53x_ok(out.clone()))
+        }
+        return .None
+    }
+    if op == "assets.source_metadata" {
+        let m = p5a2_layer_meta(mem.clone(), arg.clone())
+        if m is .Some(text) {
+            let out = "1\n".clone()
+            out.push(text.clone())
+            return .Some(lua53x_ok(out.clone()))
+        }
+        return .None
+    }
+    if op == "assets.json" {
+        let sp = lua53x_split_subpath(arg.clone())
+        let base = sp.0.clone()
+        let sub = sp.1.clone()
+        let has_layer = p5a2_layer_get(mem.clone(), base.clone()) is .Some(_)
+        let has_patch = false
+        let i = 0u64
+        while i < mem.patches.len() {
+            if mem.patches[i].0 == p5a2_lower(base.clone()) { has_patch = true }
+            i += 1u64
+        }
+        if !has_layer && !has_patch && !p5a2_is_gone(mem.clone(), base.clone()) { return .None }
+        let d = p5a2_json_doc(assets.clone(), seconds, mut state, mem.clone(), base.clone(), depth)
+        if d.0 is .None { return .Some(lua53x_err(d.1.clone())) }
+        let value0 = d.0 ?? std.json.Value.Null
+        let value = value0.clone()
+        if sub != "" {
+            let segs = jp_parse_query(sub.clone())
+            if segs is .None { return .Some(lua53x_err("Could not read JSON value $arg".clone())) }
+            let found = jp_find(value0.clone(), segs ?? Vec.new<str>())
+            if found is .None { return .Some(lua53x_err("Could not read JSON value $arg".clone())) }
+            value = found ?? std.json.Value.Null
+        }
+        return .Some(lua53x_ok(std.json.Value.encode(value)))
+    }
+    .None
+}
+
+priv fn p5a2_host(op: str, arg: str, assets: LiveAssets, seconds: i64, mut state: Lua53XState, mut mem: P5a2Mem, depth: u64) -> (bool, Vec<u8>) needs { std.sys.Host, Lua53, std.os.Libc } {
+    let r = p5a2_host_ops(op.clone(), arg.clone(), assets.clone(), seconds, mut state, mut mem, depth)
+    if r is .Some(v) { return v }
+    lua53x_host(op.clone(), arg.clone(), assets.clone(), seconds, mut state, depth)
+}
+
+priv fn p5a2_assets_lua() -> str {
+    let code = ""
+    code.push("do\n")
+    code.push("  local function ahost(op, arg) return _bb.host(op, arg) end\n")
+    code.push("  assets.byExtension = function(ext)\n")
+    code.push("    return _bb.decode(ahost('assets.by_extension', _bb.to_string(ext)), true)\n")
+    code.push("  end\n")
+    code.push("  assets.scan = function(a, b)\n")
+    code.push("    local arr = jarray{_bb.to_string(a)}\n")
+    code.push("    if b ~= nil then arr[2] = _bb.to_string(b) end\n")
+    code.push("    return _bb.decode(ahost('assets.scan', _bb.encode(arr)), true)\n")
+    code.push("  end\n")
+    code.push("  assets.frames = function(path)\n")
+    code.push("    return _bb.decode(ahost('assets.frames', _bb.to_string(path)), true)\n")
+    code.push("  end\n")
+    code.push("  assets.image = function(path)\n")
+    code.push("    local p = _bb.to_string(path)\n")
+    code.push("    local wh = ahost('assets.image_size', p)\n")
+    code.push("    local sep = string.find(wh, '\\n', 1, true)\n")
+    code.push("    if sep == nil then error('invalid image size') end\n")
+    code.push("    local w = tonumber(string.sub(wh, 1, sep - 1))\n")
+    code.push("    local h = tonumber(string.sub(wh, sep + 1))\n")
+    code.push("    local obj = {}\n")
+    code.push("    obj.size = function(self) return jarray{w, h} end\n")
+    code.push("    setmetatable(obj, { __bb_image = p })\n")
+    code.push("    return obj\n")
+    code.push("  end\n")
+    code.push("  assets.getConfiguration = function(key)\n")
+    code.push("    local r = ahost('assets.get_configuration', _bb.to_string(key))\n")
+    code.push("    if r == 'null' then return nil end\n")
+    code.push("    local c = string.sub(r, 1, 1)\n")
+    code.push("    if c == '{' or c == '[' then return _bb.decode(r, true) end\n")
+    code.push("    return _bb.decode(r, false)\n")
+    code.push("  end\n")
+    code.push("  assets.setConfiguration = function(key, value)\n")
+    code.push("    ahost('assets.set_configuration', _bb.encode(jarray{_bb.to_string(key), value}))\n")
+    code.push("    return\n")
+    code.push("  end\n")
+    code.push("  assets.getConfigurationPath = function(path)\n")
+    code.push("    local r = ahost('assets.get_configuration_path', _bb.to_string(path))\n")
+    code.push("    if r == 'null' then return nil end\n")
+    code.push("    local c2 = string.sub(r, 1, 1)\n")
+    code.push("    if c2 == '{' or c2 == '[' then return _bb.decode(r, true) end\n")
+    code.push("    return _bb.decode(r, false)\n")
+    code.push("  end\n")
+    code.push("  assets.setConfigurationPath = function(path, value)\n")
+    code.push("    ahost('assets.set_configuration_path', _bb.encode(jarray{_bb.to_string(path), value}))\n")
+    code.push("    return\n")
+    code.push("  end\n")
+    code.push("end\n")
+    code
+}
+
+priv fn p5a2_load_assets_lua() -> str {
+    let code = ""
+    code.push("do\n")
+    code.push("  local function lhost(op, arg) return _bb.host(op, arg) end\n")
+    code.push("  assets.add = function(path, data)\n")
+    code.push("    local p = _bb.to_string(path)\n")
+    code.push("    if type(data) == 'table' then\n")
+    code.push("      local mt = getmetatable(data)\n")
+    code.push("      if mt ~= nil and mt.__bb_image ~= nil then\n")
+    code.push("        lhost('assets.add_image', p .. '\\n' .. mt.__bb_image)\n")
+    code.push("        return\n")
+    code.push("      end\n")
+    code.push("    end\n")
+    code.push("    local bytes\n")
+    code.push("    if type(data) == 'string' then bytes = data else bytes = _bb.encode(data) end\n")
+    code.push("    lhost('assets.add', p .. '\\n' .. bytes)\n")
+    code.push("    return\n")
+    code.push("  end\n")
+    code.push("  assets.patch = function(path, patchPath)\n")
+    code.push("    return lhost('assets.patch', _bb.to_string(path) .. '\\n' .. _bb.to_string(patchPath)) == 'true'\n")
+    code.push("  end\n")
+    code.push("  assets.erase = function(path)\n")
+    code.push("    return lhost('assets.erase', _bb.to_string(path)) == 'true'\n")
+    code.push("  end\n")
+    code.push("end\n")
+    code
+}
+
+priv fn p5a2_chunk_ok(st: std.ffi.MutPtr<u8>, script_path: str, wrapped: str, assets: LiveAssets, seconds: i64, mut state: Lua53XState, mut mem: P5a2Mem) -> (bool, str) needs { std.sys.Host, Lua53, std.os.Libc } {
+    let serr: [u8; 512] = [0u8; 512]
+    let start_rc = -1i32
+    provide { std.mem.Arena } {
+        let cr_r: std.Result<std.ffi.CStr, std.Malformed> = try { .Ok(std.ffi.CStr.from_str(script_path.clone())?) } catch { e => .Err(e) }
+        if cr_r is .Ok(cr) {
+            start_rc = Lua53.patch_start(st, bytes_of_str(wrapped.clone()).view_of(), cr, mut serr)
+        }
+    }
+    if start_rc < 0i32 { return (false, "invalid script path $script_path".clone()) }
+    if start_rc != 0i32 { return (false, "lua53: ${live53_text(serr)}".clone()) }
+    let kind = 0i32
+    let answer = Vec.with_capacity_u8(16u64)
+    let done = false
+    let failed = ""
+    let steps = 0u64
+    while !done && steps < 4096u64 {
+        steps += 1u64
+        let need: u64 = 0u64
+        let rc = Lua53.patch_step(st, kind, answer.view_of(), mut need)
+        if rc < 0i32 { failed = "no active script coroutine".clone(); break }
+        let cap = need
+        if cap == 0u64 { failed = "empty script step".clone(); break }
+        let opb = std.bytes.Bytes.zeroed(cap)
+        let argb = std.bytes.Bytes.zeroed(cap)
+        let outb = std.bytes.Bytes.zeroed(cap)
+        let _ = Lua53.patch_fetch(st, mut opb, mut argb, mut outb)
+        if rc == 0i32 { done = true; break }
+        if rc == 2i32 { failed = live53_text(outb.view_of()); break }
+        let op = live53_text(opb.view_of())
+        let arg = live53_text(argb.view_of())
+        let reply = p5a2_host(op, arg, assets.clone(), seconds, mut state, mut mem, 0u64)
+        kind = if reply.0 { 1i32 } else { 2i32 }
+        answer = Vec.with_capacity_u8(reply.1.len() + 1u64)
+        answer.push_bytes(reply.1.view_of())
+    }
+    if failed != "" { return (false, failed.clone()) }
+    if !done { return (false, "script step limit exceeded".clone()) }
+    (true, "")
+}
+
+priv fn p5a2_load_call(call: PordLoadCall, files: Vec<PordFile>, assets: LiveAssets, seconds: i64, mut mem: P5a2Mem) -> (PordLoadOutcome, Vec<P5a1ScriptOut>) needs { std.sys.Host, Lua53, std.os.Libc } {
+    let results = Vec.new<P5a1ScriptOut>()
+    let st = match Lua53.new_state() { .Some(s) => s, .None => return (PordLoadOutcome { added: Vec.new<PordFile>(), lua_error: "", fatal_error: "Failed to initialize Lua".clone() }, results.clone()) }
+    defer Lua53.close_state(st)
+    let _ = Lua53.set_string(st, c"_bb_doc_json", bytes_of_str("null".clone()).view_of())
+    let _ = Lua53.set_string(st, c"_bb_path", bytes_of_str(call.memory_path.clone()).view_of())
+    let _ = Lua53.set_i64(st, c"_bb_time", seconds)
+    let serr: [u8; 512] = [0u8; 512]
+    let prelude = lua53x_prelude()
+    if Lua53.dostring(st, bytes_of_str(prelude).view_of(), c"=p5a2_prelude", mut serr) != 0i32 {
+        return (PordLoadOutcome { added: Vec.new<PordFile>(), lua_error: "", fatal_error: "lua53: ${live53_text(serr)}".clone() }, results.clone())
+    }
+    let serr2: [u8; 512] = [0u8; 512]
+    let deco = p5a2_load_assets_lua()
+    if Lua53.dostring(st, bytes_of_str(deco).view_of(), c"=p5a2_load_assets", mut serr2) != 0i32 {
+        return (PordLoadOutcome { added: Vec.new<PordFile>(), lua_error: "", fatal_error: "lua53: ${live53_text(serr2)}".clone() }, results.clone())
+    }
+    let state = Lua53XState { global: rs_new(live_global_seed(seconds)), sources: Vec.new<RandSrc>() }
+    let i = 0u64
+    while i < call.scripts.len() {
+        let p = call.scripts[i].clone()
+        let src = ""
+        let j = 0u64
+        while j < files.len() {
+            if files[j].path == p { src = bytes_to_str(files[j].data.clone()); break }
+            j += 1u64
+        }
+        let wrapped = "_bb_co=coroutine.create(function() ".clone()
+        wrapped.push(src.clone())
+        wrapped.push("\nend)\n".clone())
+        let r = p5a2_chunk_ok(st, p.clone(), wrapped.clone(), assets.clone(), seconds, mut state, mut mem)
+        results.push(P5a1ScriptOut { path: p.clone(), ok: r.0, line: if r.0 { -1i64 } else { p5a1_lua_line(r.1.clone()) }, error: if r.0 { "".clone() } else { r.1.clone() } })
+        if !r.0 {
+            let msg = "Exception while running ".clone()
+            msg.push(call.group.clone())
+            msg.push(" scripts from asset source '".clone())
+            msg.push(call.source_path.clone())
+            msg.push("': ".clone())
+            msg.push(r.1.clone())
+            return (PordLoadOutcome { added: mem.current.clone(), lua_error: msg.clone(), fatal_error: "" }, results.clone())
+        }
+        i += 1u64
+    }
+    (PordLoadOutcome { added: mem.current.clone(), lua_error: "", fatal_error: "" }, results.clone())
+}
+
+priv fn p5a2_gone_clear(gone0: Vec<str>, files: Vec<PordFile>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < gone0.len() {
+        let g = gone0[i].clone()
+        let keep = true
+        let j = 0u64
+        while j < files.len() {
+            if p5a2_lower(files[j].path.clone()) == g.clone() { keep = false }
+            j += 1u64
+        }
+        if keep { out.push(g.clone()) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn p5a2_group(reg0: PordReg, call: PordLoadCall, files: Vec<PordFile>, assets: LiveAssets, seconds: i64, mut calls: Vec<P5a1CallOut>, mut mem: P5a2Mem) -> (PordReg, str) needs { std.sys.Host, Lua53, std.os.Libc } {
+    let out = p5a2_load_call(call.clone(), files.clone(), assets.clone(), seconds, mut mem)
+    let added_names = Vec.new<str>()
+    let a = 0u64
+    while a < out.0.added.len() { added_names.push(out.0.added[a].path.clone()); a += 1u64 }
+    calls.push(P5a1CallOut { group: call.group.clone(), source_path: call.source_path.clone(), memory_path: call.memory_path.clone(), scripts: call.scripts.clone(), results: out.1.clone(), lua_error: out.0.lua_error.clone(), added: added_names.clone() })
+    if out.0.added.len() > 0u64 {
+        mem.layers.push(P5a2Layer { path: call.memory_path.clone(), name: call.memory_name.clone(), files: out.0.added.clone() })
+        mem.current = Vec.new<PordFile>()
+        mem.gone = p5a2_gone_clear(mem.gone.clone(), out.0.added.clone())
+    }
+    if out.0.fatal_error != "" { return (reg0.clone(), out.0.fatal_error.clone()) }
+    if out.0.added.len() > 0u64 {
+        let meta = pord_memory_meta(call.memory_name.clone())
+        let added = pord_add_source(reg0.clone(), call.memory_path.clone(), meta, out.0.added.clone())
+        if added.1 != "" { return (reg0.clone(), added.1.clone()) }
+        return (added.0.clone(), "")
+    }
+    (reg0.clone(), "")
+}
+
+priv fn p5a2_run(assets: LiveAssets, seconds: i64) -> P5a1PlanOut needs { std.sys.Host, std.sys.Fs, Lua53, std.os.Libc } {
+    let sources = p5a1_sources(assets.clone())
+    let names = Vec.new<str>()
+    let paths = Vec.new<str>()
+    let lines = Vec.new<str>()
+    let k = 0u64
+    while k < sources.len() {
+        names.push(assets.names[assets.order[k].to_u64()].clone())
+        paths.push(sources[k].path.clone())
+        let ix = assets.order[k].to_u64()
+        let kind = if assets.dirs[ix] { "directory".clone() } else { "${assets.sources[ix].count} entries".clone() }
+        let line = "[".clone()
+        line.push(num_i64_str(k.to_i64()))
+        line.push("] ".clone())
+        line.push(names[k].clone())
+        line.push(" (".clone())
+        line.push(kind.clone())
+        line.push(") ".clone())
+        line.push(paths[k].clone())
+        lines.push(line.clone())
+        k += 1u64
+    }
+    let plan = pord_plan_loads(sources.clone())
+    let calls = Vec.new<P5a1CallOut>()
+    let mem = p5a2_mem_new()
+    let err = plan.1.clone()
+    if err == "" {
+        let reg = pord_new()
+        let i = 0u64
+        while i < sources.len() && err == "" {
+            let added = pord_add_source(reg.clone(), sources[i].path.clone(), sources[i].meta.clone(), sources[i].files.clone())
+            if added.1 != "" { err = added.1.clone(); break }
+            reg = added.0.clone()
+            let co = p5a1_plan_call(plan.0.clone(), i.to_i64(), "onLoad".clone())
+            if co is .Some(call) {
+                let ex = p5a2_group(reg.clone(), call, sources[i].files.clone(), assets.clone(), seconds, mut calls, mut mem)
+                reg = ex.0.clone()
+                if ex.1 != "" { err = ex.1.clone() }
+            }
+            i += 1u64
+        }
+        let j = 0u64
+        while j < sources.len() && err == "" {
+            let co = p5a1_plan_call(plan.0.clone(), j.to_i64(), "postLoad".clone())
+            if co is .Some(call) {
+                let ex = p5a2_group(reg.clone(), call, sources[j].files.clone(), assets.clone(), seconds, mut calls, mut mem)
+                reg = ex.0.clone()
+                if ex.1 != "" { err = ex.1.clone() }
+            }
+            j += 1u64
+        }
+    }
+    let script_count = 0i64
+    let error_count = 0i64
+    let c = 0u64
+    while c < calls.len() {
+        let line = "run ".clone()
+        line.push(calls[c].group.clone())
+        line.push(" from ".clone())
+        line.push(calls[c].source_path.clone())
+        line.push(" (".clone())
+        line.push(num_i64_str(calls[c].scripts.len().to_i64()))
+        line.push(" scripts)".clone())
+        lines.push(line.clone())
+        let s = 0u64
+        while s < calls[c].results.len() {
+            script_count += 1i64
+            let r = calls[c].results[s].clone()
+            let sl = "  ".clone()
+            sl.push(r.path.clone())
+            if r.ok {
+                sl.push(" ok".clone())
+            } else {
+                error_count += 1i64
+                sl.push(" error line=".clone())
+                sl.push(num_i64_str(r.line.clone()))
+                sl.push(" ".clone())
+                sl.push(r.error.clone())
+            }
+            lines.push(sl.clone())
+            s += 1u64
+        }
+        if calls[c].lua_error != "" {
+            let el = "lua_error ".clone()
+            el.push(calls[c].lua_error.clone())
+            lines.push(el.clone())
+        }
+        c += 1u64
+    }
+    let ok = err == ""
+    let summary = "BloodBound: mods plan ".clone()
+    if ok { summary.push("ok".clone()) } else { summary.push("fail".clone()) }
+    summary.push(" sources=".clone()); summary.push(num_i64_str(sources.len().to_i64()))
+    summary.push(" calls=".clone()); summary.push(num_i64_str(calls.len().to_i64()))
+    summary.push(" scripts=".clone()); summary.push(num_i64_str(script_count.clone()))
+    summary.push(" errors=".clone()); summary.push(num_i64_str(error_count.clone()))
+    if !ok {
+        summary.push(" error=".clone())
+        summary.push(err.clone())
+    }
+    summary.push(" exit=".clone())
+    summary.push(if ok { "0".clone() } else { "1".clone() })
+    P5a1PlanOut { ok: ok, error: err.clone(), names: names.clone(), paths: paths.clone(), calls: calls.clone(), lines: lines.clone(), summary: summary.clone(), exit_code: if ok { 0u8 } else { 1u8 }, script_count: script_count.clone(), error_count: error_count.clone() }
+}
+
+priv fn p5a2_mods_session(assets: LiveAssets, seconds: i64) -> P5a1Session needs { std.sys.Host, std.sys.Fs, Lua53, std.os.Libc } {
+    let r = p5a2_run(assets.clone(), seconds)
+    let msg = "".clone()
+    let i = 0u64
+    while i < r.lines.len() {
+        msg.push(r.lines[i].clone())
+        msg.push("\n".clone())
+        i += 1u64
+    }
+    msg.push(r.summary.clone())
+    P5a1Session { msg: msg.clone(), exit_code: r.exit_code.clone() }
+}
+priv fn p5a2_png() -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push(137u8); b.push(80u8); b.push(78u8); b.push(71u8); b.push(13u8); b.push(10u8); b.push(26u8); b.push(10u8)
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(13u8); b.push(73u8); b.push(72u8); b.push(68u8); b.push(82u8)
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(1u8); b.push(0u8); b.push(0u8); b.push(0u8); b.push(1u8)
+    b.push(8u8); b.push(6u8); b.push(0u8); b.push(0u8); b.push(0u8); b.push(31u8); b.push(21u8); b.push(196u8)
+    b.push(137u8); b.push(0u8); b.push(0u8); b.push(0u8); b.push(13u8); b.push(73u8); b.push(68u8); b.push(65u8)
+    b.push(84u8); b.push(120u8); b.push(218u8); b.push(99u8); b.push(100u8); b.push(96u8); b.push(248u8); b.push(95u8)
+    b.push(15u8); b.push(0u8); b.push(2u8); b.push(135u8); b.push(1u8); b.push(128u8); b.push(235u8); b.push(71u8)
+    b.push(186u8); b.push(146u8); b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8); b.push(73u8); b.push(69u8)
+    b.push(78u8); b.push(68u8); b.push(174u8); b.push(66u8); b.push(96u8); b.push(130u8)
+    b
+}
+
+priv fn p5a2_base(root: str) -> bool needs { std.sys.Fs } {
+    let be = Vec.new<(str, Vec<u8>)>()
+    be.push(e218c_e("/data.json".clone(), "{\"a\":1}".clone()))
+    be.push(e218c_e("/gone.json".clone(), "{\"g\":1}".clone()))
+    be.push(e218c_e("/extra.object".clone(), "{}".clone()))
+    be.push(e218c_e("/thing.frames".clone(), "{\"frameGrid\":{\"size\":[16,16],\"dimensions\":[2,1]}}".clone()))
+    be.push(("/img.png".clone(), p5a2_png()))
+    let b = p5a1_write_bytes(p4s_join(root.clone(), "base.pak".clone()), e218c_pak_m(e218c_pak_meta1("base".clone()), be))
+    let oe = Vec.new<(str, Vec<u8>)>()
+    let o = p5a1_write_bytes(p4s_join(root.clone(), "opensb.pak".clone()), e218c_pak_m(p5a1_opensb_meta(), oe))
+    b && o
+}
+
+priv fn p5a2_mod(root: str, name: str, on: str, post: str) -> bool needs { std.sys.Fs } {
+    let dir = p4s_join(p4s_join(root.clone(), "mods/".clone()), name.clone())
+    let _ = p4s_mkdirs(p4s_join(dir.clone(), "scripts".clone()))
+    let _ = p4z_write_text(p4s_join(dir.clone(), "_metadata".clone()), p5a1_mod_meta(name.clone(), 0i64, vec_str1(on.clone()), vec_str1(post.clone())))
+    let ok1 = p4z_write_text(p4s_join(dir.clone(), on.clone()), p5a2_on_script())
+    let ok2 = p4z_write_text(p4s_join(dir.clone(), post.clone()), p5a2_post_script())
+    ok1 && ok2
+}
+
+priv fn p5a2_on_script() -> str {
+    let s = ""
+    s.push("local img = assets.image('/img.png')\n")
+    s.push("assert(img:size()[1] == 1 and img:size()[2] == 1, 'image size')\n")
+    s.push("local objs = assets.byExtension('object')\n")
+    s.push("assert(#objs == 1 and objs[1] == '/extra.object', 'byExtension')\n")
+    s.push("local dobjs = assets.byExtension('.object')\n")
+    s.push("assert(#dobjs == 1 and dobjs[1] == '/extra.object', 'byExtension dotted')\n")
+    s.push("local sc = assets.scan('/data', '.json')\n")
+    s.push("assert(#sc == 1 and sc[1] == '/data.json', 'scan two args')\n")
+    s.push("local se = assets.scan('.json')\n")
+    s.push("assert(#se == 2, 'scan ext ' .. tostring(#se))\n")
+    s.push("local ss = assets.scan('/img.png')\n")
+    s.push("assert(#ss == 1 and ss[1] == '/img.png', 'scan suffix')\n")
+    s.push("assets.add('/gen.json', {b = 2})\n")
+    s.push("assert(not assets.exists('/gen.json'), 'add hidden in group')\n")
+    s.push("assets.add('/n.json', '{\"x\":1}')\n")
+    s.push("assets.add('/n.patch', '{\"y\":2}')\n")
+    s.push("assert(assets.patch('/n.json', '/n.patch') == true, 'patch added')\n")
+    s.push("assets.add('/gen.patch', '{\"b\": 99}')\n")
+    s.push("assert(assets.patch('/data.json', '/gen.patch') == true, 'patch base')\n")
+    s.push("assert(assets.patch('/missing.json', '/gen.patch') == false, 'patch missing')\n")
+    s.push("assert(assets.erase('/gone.json') == true, 'erase')\n")
+    s.push("assert(assets.erase('/gone.json') == false, 'erase twice')\n")
+    s.push("assert(not assets.exists('/gone.json'), 'gone immediate')\n")
+    s.push("assets.add('/imgcopy.png', assets.image('/img.png'))\n")
+    s.push("assets.setConfiguration('obj', {})\n")
+    s.push("assets.setConfigurationPath('obj.value', 42)\n")
+    s.push("assert(assets.getConfigurationPath('obj.value') == 42, 'cfg path')\n")
+    s.push("assert(assets.getConfiguration('missing') == nil, 'cfg missing')\n")
+    s.push("assets.setConfiguration('top', true)\n")
+    s.push("assert(assets.getConfiguration('top') == true, 'cfg key')\n")
+    s.push("local ok1, e1 = pcall(function() assets.getConfiguration('title') end)\n")
+    s.push("assert(not ok1 and string.find(e1, 'Cannot get title', 1, true) ~= nil, 'cfg title')\n")
+    s.push("local ok2, e2 = pcall(function() assets.setConfigurationPath('safe.x', 1) end)\n")
+    s.push("assert(not ok2 and string.find(e2, 'Cannot set safe.x', 1, true) ~= nil, 'cfg safe')\n")
+    s.push("local fr = assets.frames('/thing.png')\n")
+    s.push("assert(fr.frames['0'][3] == 16 and fr.frames['1'][1] == 16, 'frames')\n")
+    s
+}
+
+priv fn p5a2_post_script() -> str {
+    let s = ""
+    s.push("assert(assets.exists('/gen.json'), 'added next group')\n")
+    s.push("assert(assets.json('/gen.json').b == 2, 'added json')\n")
+    s.push("local d = assets.json('/data.json')\n")
+    s.push("assert(d.a == 1 and d.b == 99, 'patched base json')\n")
+    s.push("local n = assets.json('/n.json')\n")
+    s.push("assert(n.x == 1 and n.y == 2, 'patched new json')\n")
+    s.push("assert(not assets.exists('/gone.json'), 'gone next group')\n")
+    s.push("assert(assets.exists('/imgcopy.png'), 'image added')\n")
+    s.push("local o = assets.origin('/gen.json')\n")
+    s.push("assert(string.sub(o, -8) == '::onLoad', 'origin memory')\n")
+    s.push("local sm = assets.sourceMetadata(o)\n")
+    s.push("assert(sm.name == '\"alpha\"::onLoad', 'source metadata')\n")
+    s
+}
+
+test "bloodbound.P5a2 loading scripts use the remaining asset ops and memory sources" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = p5a1_test_root("bloodbound-p5a2-ops".clone())
+        assert p5a2_base(root.clone())
+        assert p5a2_mod(root.clone(), "alpha".clone(), "/scripts/on.lua".clone(), "/scripts/post.lua".clone())
+        let paths = Vec.new<str>()
+        paths.push(p4s_join(root.clone(), "base.pak".clone()))
+        paths.push(p4s_join(root.clone(), "opensb.pak".clone()))
+        live_scan(p4s_join(root.clone(), "mods".clone()), false, mut paths)?
+        let assets = e218c_blank_assets()
+        assert live_open(paths, mut assets) == ""
+        provide { Lua53 } {
+            let r = p5a2_run(assets.clone(), 1234i64)
+            assert r.ok && r.error == "" && r.exit_code == 0u8
+            assert r.calls.len() == 2u64 && r.script_count == 2i64 && r.error_count == 0i64
+            assert r.calls[0u64].results[0u64].ok && r.calls[1u64].results[0u64].ok
+            assert r.calls[0u64].added.len() == 5u64
+            let s = p5a2_mods_session(assets.clone(), 1234i64)
+            assert s.exit_code == 0u8 && contains_str(s.msg.clone(), "  /scripts/post.lua ok".clone())
+        }
+        e218c_live_close(assets)
+        let _ = p4s_remove_tree(root.clone())
+    }
+}
+
+test "bloodbound.P5a2 unknown asset field fails with the original lua message" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = p5a1_test_root("bloodbound-p5a2-unknown".clone())
+        assert p5a1_base(root.clone())
+        let dir = p4s_join(p4s_join(root.clone(), "mods/".clone()), "unknown".clone())
+        let _ = p4s_mkdirs(p4s_join(dir.clone(), "scripts".clone()))
+        let _ = p4z_write_text(p4s_join(dir.clone(), "_metadata".clone()), p5a1_mod_meta("unknown".clone(), 0i64, Vec.new<str>(), vec_str3("/scripts/detect.lua".clone(), "/scripts/fatal.lua".clone(), "/scripts/after.lua".clone())))
+        let _ = p4z_write_text(p4s_join(dir.clone(), "scripts/detect.lua".clone()), "local ok, err = pcall(function() assets.assetSources() end)\nassert(not ok, 'unknown op must fail')\nassert(string.find(err, \"attempt to call a nil value (field 'assetSources')\", 1, true) ~= nil, tostring(err))\n".clone())
+        let _ = p4z_write_text(p4s_join(dir.clone(), "scripts/fatal.lua".clone()), "assets.assetSources()\n".clone())
+        let _ = p4z_write_text(p4s_join(dir.clone(), "scripts/after.lua".clone()), "sb.logInfo('after')\n".clone())
+        let paths = Vec.new<str>()
+        paths.push(p4s_join(root.clone(), "base.pak".clone()))
+        paths.push(p4s_join(root.clone(), "opensb.pak".clone()))
+        live_scan(p4s_join(root.clone(), "mods".clone()), false, mut paths)?
+        let assets = e218c_blank_assets()
+        assert live_open(paths, mut assets) == ""
+        provide { Lua53 } {
+            let r = p5a2_run(assets.clone(), 1234i64)
+            assert r.ok && r.exit_code == 0u8
+            assert r.calls.len() == 1u64 && r.calls[0u64].results.len() == 2u64
+            assert r.calls[0u64].results[0u64].ok
+            let bad = r.calls[0u64].results[1u64].clone()
+            assert !bad.ok && bad.line == 1i64
+            assert contains_str(bad.error.clone(), "[string \"/scripts/fatal.lua\"]:1: attempt to call a nil value (field 'assetSources')".clone())
+            assert contains_str(r.calls[0u64].lua_error.clone(), "Exception while running postLoad scripts from asset source '".clone())
+            assert r.error_count == 1i64 && r.script_count == 2i64
         }
         e218c_live_close(assets)
         let _ = p4s_remove_tree(root.clone())
