@@ -13,3 +13,7 @@ Integrated 2027-01-02: `main.blood` 166 482–167 281 (`p4u_*`/`P4u*`/`P4U_*`, 5
 | targeted `bloodbound.P4u` | 5/5 |
 | full suite | 762/762, failed=0 |
 | lint / release build / preview | 0 `: error lint` · ok · `OK 102 sources` |
+
+## Verification finding fixed
+
+`p4u_store_list_by_name` filtered by name prefix; the original (`StarPlayerStorage.cpp:149`) matches a substring anywhere in the name. Now `contains_str`, with mid-name queries ("nn", "a", "nna") in the select test.
